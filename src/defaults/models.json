@@ -1,0 +1,34 @@
+[
+  {
+    "id": "817738eb-5733-448c-900c-dab7924f4ca1",
+    "name": "DeepSeek V4.1 Flash",
+    "model": "deepseek-v4-1-flash-261017",
+    "baseURL": "https://ark.cn-beijing.volces.com/api/v3",
+    "contextWindow": 131072,
+    "default": true
+  },
+  {
+    "id": "c27349e3-96e5-4863-8846-d7bc364f061b",
+    "name": "Kimi K3.1 Pro",
+    "model": "kimi-k3-1-pro",
+    "baseURL": "https://ark.cn-beijing.volces.com/api/v3",
+    "contextWindow": 131072,
+    "default": false
+  },
+  {
+    "id": "baaacf30-05eb-4e05-b6ae-79bbf070f9aa",
+    "name": "DeepSeek V4.1 Flash Economy",
+    "model": "deepseek-v4-1-flash-economy-261017",
+    "baseURL": "https://ark.cn-beijing.volces.com/api/v3",
+    "contextWindow": 131072,
+    "default": false
+  },
+  {
+    "id": "1f5897ce-647c-40b0-9d26-50915c126ab7",
+    "name": "GLM 5.3 Flash",
+    "model": "glm-5-3-flash-260828",
+    "baseURL": "https://ark.cn-beijing.volces.com/api/v3",
+    "contextWindow": 131072,
+    "default": false
+  }
+]

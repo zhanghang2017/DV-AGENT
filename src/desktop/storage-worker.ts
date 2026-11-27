@@ -1,0 +1,105 @@
+import {parentPort,workerData} from 'node:worker_threads';
+import {DatabaseSync} from 'node:sqlite';
+import {randomUUID,createHash} from 'node:crypto';
+import {repair} from './repository.js';
+import {emptyData,type Data} from './data-validation.js';
+
+const db=new DatabaseSync(workerData.file);
+const parse=(row:any)=>row?JSON.parse(row.body):null;
+const get=(sql:string,...args:any[])=>db.prepare(sql).get(...args) as any;
+const all=(sql:string,...args:any[])=>db.prepare(sql).all(...args) as any[];
+const run=(sql:string,...args:any[])=>db.prepare(sql).run(...args);
+function transaction<T>(fn:()=>T):T{db.exec('BEGIN IMMEDIATE');try{const result=fn();db.exec('COMMIT');return result;}catch(error){db.exec('ROLLBACK');throw error;}}
+function meta(key:string,fallback:any=null){return parse(get('SELECT body FROM metadata WHERE key=?',key))??fallback;}
+function setMeta(key:string,value:any){run('INSERT INTO metadata VALUES (?,?) ON CONFLICT(key) DO UPDATE SET body=excluded.body',key,JSON.stringify(value));}
+function config(){const data=emptyData();for(const [key,table] of [['models','models'],['skills','skills'],['mcp','mcp_servers']] as const)data.settings[key]=all(`SELECT body FROM ${table} ORDER BY position`).map(parse);data.settings.selectedModel=meta('selectedModel','');data.secrets=Object.fromEntries(all('SELECT key,body FROM credentials').map(r=>[r.key,JSON.parse(r.body)]));return data;}
+function saveConfig(data:Data){
+  for(const [key,table] of [['models','models'],['skills','skills'],['mcp','mcp_servers']] as const){const entries=data.settings[key];for(const row of all(`SELECT id FROM ${table}`))if(!entries.some(v=>v.id===row.id))run(`DELETE FROM ${table} WHERE id=?`,row.id);entries.forEach((v,i)=>run(`INSERT INTO ${table} VALUES (?,?,?) ON CONFLICT(id) DO UPDATE SET position=excluded.position,body=excluded.body WHERE position<>excluded.position OR body<>excluded.body`,v.id,i,JSON.stringify(v)));}
+  for(const row of all('SELECT key FROM credentials'))if(!(row.key in data.secrets))run('DELETE FROM credentials WHERE key=?',row.key);
+  for(const [key,value] of Object.entries(data.secrets))run('INSERT INTO credentials VALUES (?,?) ON CONFLICT(key) DO UPDATE SET body=excluded.body WHERE body<>excluded.body',key,JSON.stringify(value));
+  setMeta('selectedModel',data.settings.selectedModel);
+}
+function chat(id:string){const value=parse(get('SELECT body FROM conversations WHERE id=?',id));return value?{...value,messages:all('SELECT body FROM messages WHERE chat_id=? ORDER BY position',id).map(parse),traces:all('SELECT body FROM traces WHERE chat_id=? ORDER BY position',id).map(parse)}:null;}
+function saveRows(table:'messages'|'traces',id:string,values:any[]){
+  const previous=new Map(all(`SELECT position,body FROM ${table} WHERE chat_id=?`,id).map(row=>[row.position,row.body]));
+  values.forEach((v,i)=>{const body=JSON.stringify(v);if(previous.get(i)!==body)run(`INSERT INTO ${table}(id,chat_id,position,body) VALUES (?,?,?,?) ON CONFLICT(chat_id,position) DO UPDATE SET body=excluded.body`,randomUUID(),id,i,body);});
+  run(`DELETE FROM ${table} WHERE chat_id=? AND position>=?`,id,values.length);
+}
+function saveChat(value:any){const {messages,traces,...summary}=value;run('INSERT INTO conversations VALUES (?,?,?) ON CONFLICT(id) DO UPDATE SET updated=excluded.updated,body=excluded.body WHERE updated<>excluded.updated OR body<>excluded.body',value.id,value.updated??0,JSON.stringify(summary));saveRows('messages',value.id,messages);saveRows('traces',value.id,traces);}
+function saveRun(value:any){run('INSERT INTO runs VALUES (?,?,?,?) ON CONFLICT(id) DO UPDATE SET chat_id=excluded.chat_id,created=excluded.created,body=excluded.body',value.runId,value.chatId??'',value.created??0,JSON.stringify(value));}
+function tabs(){return {urls:all('SELECT url FROM browser_tabs ORDER BY position').map(row=>row.url),active:meta('activeTab',0)};}
+function saveTabs(value:any){db.exec('DELETE FROM browser_tabs');value.urls.forEach((url:string,i:number)=>run('INSERT INTO browser_tabs VALUES (?,?)',i,url));setMeta('activeTab',value.active);}
+function exportData(){const data=config();data.chats=all('SELECT id FROM conversations ORDER BY rowid').map(row=>chat(row.id));data.runs=all('SELECT body FROM runs ORDER BY rowid').map(parse);return data;}
+function canonical(value:any):any{return Array.isArray(value)?value.map(canonical):value&&typeof value==='object'?Object.fromEntries(Object.keys(value).sort().map(key=>[key,canonical(value[key])])):value;}
+const digest=(value:any)=>createHash('sha256').update(JSON.stringify(canonical(value))).digest('hex');
+function check(full=false){const result=get(full?'PRAGMA integrity_check':'PRAGMA quick_check');if(Object.values(result)[0]!=='ok'||all('PRAGMA foreign_key_check').length)throw new Error('数据库完整性校验失败');}
+function recover(){transaction(()=>{
+  const ids=new Set<string>();for(const row of all("SELECT body FROM runs WHERE status IN ('pending','running','waiting_permission')")){const value=parse(row);ids.add(value.chatId);const data=emptyData();data.runs=[value];repair(data);saveRun(value);}
+  for(const row of all("SELECT DISTINCT chat_id FROM messages WHERE json_type(body,'$.tool_calls')='array' UNION SELECT DISTINCT chat_id FROM traces WHERE json_extract(body,'$.status')='执行中'"))ids.add(row.chat_id);
+  for(const id of ids){const value=chat(id);if(value){const before=JSON.stringify(value),data=emptyData();data.chats=[value];repair(data);if(JSON.stringify(value)!==before)saveChat(value);}}
+});}
+function list(table:'conversations'|'runs',args:any){
+  if(table==='conversations')return listChats(args);
+  const column=table==='runs'?'created':'updated';const cursor=args.cursor;let condition='',params:any[]=[];
+  if(cursor){if(!Array.isArray(cursor)||cursor.length!==2||!Number.isFinite(cursor[0])||typeof cursor[1]!=='string')throw new Error('无效分页游标');condition=`WHERE (${column}<? OR (${column}=? AND id<?))`;params=[cursor[0],cursor[0],cursor[1]];}
+  const rows=all(`SELECT id,${column},body FROM ${table} ${condition} ORDER BY ${column} DESC,id DESC LIMIT 51`,...params),page=rows.slice(0,50),last=page.at(-1);
+  return {items:page.map(parse),nextCursor:rows.length>50?[last[column],last.id]:null};
+}
+function listChats(args:any){
+  const query=args.query??'';
+  if(typeof query!=='string'||query.length>1000)throw new Error('无效搜索词');
+  const conditions=['instr(lower(c.title),lower(?))>0'],params:any[]=[query.trim()],cursor=args.cursor;
+  if(cursor!==undefined&&cursor!==null){
+    if(!Array.isArray(cursor)||cursor.length!==3||![0,1].includes(cursor[0])||!Number.isFinite(cursor[1])||typeof cursor[2]!=='string')throw new Error('无效分页游标');
+    conditions.push('(coalesce(p.pinned,0),c.updated,c.id)<(?,?,?)');params.push(...cursor);
+  }
+  const rows=all(`SELECT c.id,c.updated,c.body,coalesce(p.pinned,0) AS pinned FROM conversations c LEFT JOIN conversation_pins p ON p.chat_id=c.id WHERE ${conditions.join(' AND ')} ORDER BY pinned DESC,c.updated DESC,c.id DESC LIMIT 51`,...params),page=rows.slice(0,50),last=page.at(-1);
+  return {items:page.map(r=>({...parse(r),pinned:!!r.pinned})),nextCursor:rows.length>50?[last.pinned,last.updated,last.id]:null};
+}
+function pageRows(table:'messages'|'traces',id:string,before:any){if(before!==undefined&&(!Number.isSafeInteger(before)||before<0))throw new Error('无效消息游标');const rows=all(`SELECT id,position,body FROM ${table} WHERE chat_id=? AND position<? ORDER BY position DESC LIMIT 101`,id,before??Number.MAX_SAFE_INTEGER),page=rows.slice(0,100).reverse();return {items:page.map(r=>({...parse(r),_id:r.id,_position:r.position})),nextCursor:rows.length>100?page[0].position:null};}
+
+const methods:Record<string,(args:any)=>any>={
+  open(){const version=get('PRAGMA user_version').user_version;if(version>2)throw new Error('数据库版本高于当前程序支持版本');
+    if(version===0){if(all("SELECT name FROM sqlite_master WHERE type='table'").length)throw new Error('数据库结构无法识别');transaction(()=>{db.exec(`
+      CREATE TABLE metadata(key TEXT PRIMARY KEY,body TEXT NOT NULL);
+      CREATE TABLE models(id TEXT PRIMARY KEY,position INTEGER NOT NULL,body TEXT NOT NULL CHECK(json_valid(body)),name TEXT GENERATED ALWAYS AS(json_extract(body,'$.name')),model TEXT GENERATED ALWAYS AS(json_extract(body,'$.model')),base_url TEXT GENERATED ALWAYS AS(json_extract(body,'$.baseURL')));
+      CREATE TABLE skills(id TEXT PRIMARY KEY,position INTEGER NOT NULL,body TEXT NOT NULL);
+      CREATE TABLE mcp_servers(id TEXT PRIMARY KEY,position INTEGER NOT NULL,body TEXT NOT NULL);
+      CREATE TABLE credentials(key TEXT PRIMARY KEY,body TEXT NOT NULL);
+      CREATE TABLE conversations(id TEXT PRIMARY KEY,updated INTEGER NOT NULL,body TEXT NOT NULL CHECK(json_valid(body)),title TEXT GENERATED ALWAYS AS(json_extract(body,'$.title')),model_id TEXT GENERATED ALWAYS AS(json_extract(body,'$.modelId')));
+      CREATE INDEX conversations_updated ON conversations(updated DESC,id DESC);
+      CREATE TABLE messages(id TEXT PRIMARY KEY,chat_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,position INTEGER NOT NULL,body TEXT NOT NULL,UNIQUE(chat_id,position));
+      CREATE TABLE traces(id TEXT PRIMARY KEY,chat_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,position INTEGER NOT NULL,body TEXT NOT NULL,UNIQUE(chat_id,position));
+      CREATE TABLE runs(id TEXT PRIMARY KEY,chat_id TEXT NOT NULL,created INTEGER NOT NULL,body TEXT NOT NULL CHECK(json_valid(body)),status TEXT GENERATED ALWAYS AS(json_extract(body,'$.status')),model_id TEXT GENERATED ALWAYS AS(json_extract(body,'$.modelId')),checkpoint INTEGER GENERATED ALWAYS AS(json_extract(body,'$.checkpoint')));
+      CREATE INDEX runs_created ON runs(created DESC,id DESC);
+      CREATE INDEX runs_chat ON runs(chat_id);
+      CREATE INDEX runs_status ON runs(status);
+      CREATE TABLE browser_tabs(position INTEGER PRIMARY KEY,url TEXT NOT NULL);
+      PRAGMA user_version=1;`);});}
+    if(version<2)transaction(()=>{db.exec('CREATE TABLE conversation_pins(chat_id TEXT PRIMARY KEY REFERENCES conversations(id) ON DELETE CASCADE,pinned INTEGER NOT NULL DEFAULT 1 CHECK(pinned=1)); PRAGMA user_version=2;');});
+    check();return {initialized:meta('initialized',false)};
+  },
+  initialize(args){return transaction(()=>{if(meta('initialized',false))throw new Error('数据库已经初始化');saveConfig(args.data);args.data.chats.forEach(saveChat);args.data.runs.forEach(saveRun);saveTabs(args.tabs);if(digest(exportData())!==digest(args.data)||digest(tabs())!==digest(args.tabs))throw new Error('迁移内容校验失败');check(true);setMeta('activeChat',get('SELECT id FROM conversations ORDER BY updated DESC,id DESC LIMIT 1')?.id??'');setMeta('pendingCleanup',args.cleanup);setMeta('initialized',true);});},
+  cleanup:()=>meta('pendingCleanup',[]),cleanupDone:()=>transaction(()=>setMeta('pendingCleanup',[])),
+  config:()=>config(),saveConfig:args=>transaction(()=>saveConfig(args)),
+  recover:()=>recover(),tabs:()=>tabs(),saveTabs:args=>transaction(()=>saveTabs(args)),
+  selection:()=>meta('activeChat',''),select:args=>transaction(()=>{if(args.id&&!get('SELECT id FROM conversations WHERE id=?',args.id))throw new Error('对话不存在');setMeta('activeChat',args.id);}),
+  chatList:args=>list('conversations',args),runList:args=>list('runs',args),
+  pin:args=>transaction(()=>{
+    if(typeof args.id!=='string'||!args.id||args.id.length>100||typeof args.pinned!=='boolean')throw new Error('无效置顶参数');
+    if(!get('SELECT id FROM conversations WHERE id=?',args.id))throw new Error('对话不存在');
+    if(args.pinned)run('INSERT INTO conversation_pins(chat_id) VALUES (?) ON CONFLICT DO NOTHING',args.id);
+    else run('DELETE FROM conversation_pins WHERE chat_id=?',args.id);
+    return true;
+  }),
+  chat:args=>chat(args.id),run:args=>parse(get('SELECT body FROM runs WHERE id=?',args.id)),
+  chatPage:args=>{const value=parse(get('SELECT body FROM conversations WHERE id=?',args.id));if(!value)return null;return {...value,messages:pageRows('messages',args.id,args.messageBefore),traces:pageRows('traces',args.id,args.traceBefore)};},
+  newChat:args=>transaction(()=>{saveChat(args);setMeta('activeChat',args.id);return args.id;}),
+  removeChat:args=>transaction(()=>{run('DELETE FROM runs WHERE chat_id=?',args.id);run('DELETE FROM conversations WHERE id=?',args.id);if(meta('activeChat','')===args.id)setMeta('activeChat',get('SELECT id FROM conversations ORDER BY updated DESC,id DESC LIMIT 1')?.id??'');}),
+  start:args=>transaction(()=>{const value=chat(args.chatId);if(!value)throw new Error('对话不存在');value.modelId=args.modelId;value.updated=Date.now();if(!value.messages.length)value.title=args.text.trim().slice(0,30);value.messages.push({role:'user',content:args.text});saveChat(value);saveRun(args.run);setMeta('selectedModel',args.modelId);return value;}),
+  checkpoint:args=>transaction(()=>{const previous=parse(get('SELECT body FROM runs WHERE id=?',args.runId));if(!previous||previous.chatId!==args.chat.id)throw new Error('任务已失效');if(previous.checkpoint===args.sequence)return;if(previous.checkpoint+1!==args.sequence)throw new Error('检查点乱序');saveChat(args.chat);saveRun({...args.run,checkpoint:args.sequence});}),
+  stream:args=>transaction(()=>{const row=get('SELECT body FROM messages WHERE chat_id=? AND position=?',args.chatId,args.messageIndex),value=parse(row);if(value&&value.role!=='assistant')throw new Error('无效流式消息位置');if(!row){const count=get('SELECT count(*) AS n FROM messages WHERE chat_id=?',args.chatId).n;if(args.messageIndex!==count)throw new Error('无效流式消息位置');}run('INSERT INTO messages VALUES (?,?,?,?) ON CONFLICT(chat_id,position) DO UPDATE SET body=excluded.body',randomUUID(),args.chatId,args.messageIndex,JSON.stringify({...value,role:'assistant',content:args.content}));}),
+  close(){db.exec('PRAGMA wal_checkpoint(TRUNCATE)');db.close();return true;}
+};
+parentPort!.on('message',({id,method,args})=>{try{const fn=methods[method];if(!fn)throw new Error('未知存储操作');const result=fn(args??{});parentPort!.postMessage({id,result});if(method==='close')parentPort!.close();}catch(error:any){parentPort!.postMessage({id,error:error.message});}});
+db.exec('PRAGMA foreign_keys=ON; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA busy_timeout=5000;');

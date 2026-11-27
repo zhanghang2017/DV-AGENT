@@ -1,0 +1,127 @@
+import asyncio
+import copy
+
+from .errors import AppError
+from .model import ModelClient
+from .mcp_client import MCPManager
+from .runtime import TaskRuntime
+from .skills import import_skill, read_skill
+from .context import ExecutionConfig
+
+
+class Application:
+    def __init__(self, peer):
+        self.peer = peer
+        self.config = self.model = self.mcp = self.runtime = None
+        self.ready = False
+        self.background = set()
+        self.mutations = asyncio.Lock()
+        self.restore_mcp = True
+
+    def spawn(self, operation):
+        async def safe():
+            try:
+                await operation
+            except Exception:
+                pass
+        task = asyncio.create_task(safe())
+        self.background.add(task)
+        task.add_done_callback(self.background.discard)
+
+    async def changed(self):
+        if self.ready and not self.peer.closed:
+            await self.peer.event("state", state=self.snapshot())
+
+    async def event(self, event, **payload):
+        if not self.peer.closed:
+            await self.peer.event(event, **payload)
+
+    def snapshot(self):
+        return copy.deepcopy({"mcp": self.mcp.state(), "running": self.runtime.running})
+
+    def idle(self):
+        if self.runtime.running:
+            raise AppError("请先停止任务", "BUSY")
+
+    async def configure(self, config, reconnect=()):
+        previous = {c["id"]: c for c in self.config.settings.get("mcp", [])}
+        current = {c["id"]: c for c in config["mcp"]}
+        # Model edits during a task affect the next task only.
+        if self.runtime.running and (config["mcp"] != self.config.settings["mcp"] or config["skills"] != self.config.settings["skills"]):
+            self.idle()
+        for identifier, old in previous.items():
+            if old != current.get(identifier) or not current[identifier].get("enabled") or identifier in reconnect:
+                await self.mcp.disconnect(identifier)
+        self.config.settings = copy.deepcopy(config)
+        for server in config["mcp"] if self.restore_mcp else []:
+            if server.get("enabled"):
+                self.spawn(self.mcp.connect(server["id"]))
+        await self.changed()
+
+    async def handle(self, method, args):
+        if method == "initialize":
+            if self.config:
+                raise AppError("后端已经初始化")
+            if args.get("protocol") != 2:
+                raise AppError("通信协议版本不匹配", "PROTOCOL_VERSION")
+            self.config = ExecutionConfig({"models": [], "skills": [], "mcp": []}, self.peer.request)
+            self.model = ModelClient()
+            self.mcp = MCPManager(self.config, self.changed)
+            self.runtime = TaskRuntime(self.config, self.model, self.mcp, self.peer.request, self.event, self.changed, args["browserTools"])
+            self.restore_mcp = args.get("restoreMcp", True)
+            self.ready = True
+            await self.configure(args["config"])
+            return {"protocol": 2, "state": self.snapshot()}
+        if method == "shutdown":
+            await self.close()
+            return True
+        if not self.ready:
+            raise AppError("AI 后端尚未就绪", "NOT_READY")
+        if method == "state":
+            return self.snapshot()
+        if method == "config.update":
+            async with self.mutations:
+                await self.configure(args["config"], args.get("reconnect", []))
+            return True
+        if method in ("chat.send", "run.start"):
+            return await self.runtime.start(args)
+        if method == "chat.stop":
+            await self.runtime.stop()
+            return True
+        if method == "run.permission":
+            if self.runtime.running and self.runtime.running["runId"] == args.get("runId"):
+                await self.runtime.permission(bool(args.get("waiting")))
+            return True
+        if method == "model.test":
+            model = next((m for m in self.config.settings["models"] if m["id"] == args.get("id")), None)
+            if not model:
+                raise AppError("请先保存模型配置")
+            async def ignore(_): pass
+            async with asyncio.timeout(20):
+                result = await self.model.complete(model, await self.config.secret("model:" + model["id"]), [{"role": "user", "content": "Reply OK."}], [], ignore)
+            return result["content"]
+        if method == "mcp.test":
+            self.idle()
+            await self.mcp.disconnect(args["id"])
+            await self.mcp.connect(args["id"])
+            return next(state for state in self.mcp.state() if state["id"] == args["id"])
+        if method == "skill.inspect":
+            return await asyncio.to_thread(import_skill, args["directory"])
+        if method == "skill.read":
+            skill = next((s for s in self.config.settings["skills"] if s["id"] == args.get("id")), None)
+            if not skill:
+                raise AppError("技能不存在")
+            return await asyncio.to_thread(read_skill, skill["directory"])
+        raise AppError("未知后端方法", "METHOD_NOT_FOUND")
+
+    async def close(self):
+        self.ready = False
+        if self.runtime:
+            await self.runtime.stop()
+        for task in list(self.background):
+            task.cancel()
+        await asyncio.gather(*self.background, return_exceptions=True)
+        if self.mcp:
+            await self.mcp.close()
+        if self.model:
+            await self.model.close()

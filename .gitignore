@@ -1,0 +1,15 @@
+node_modules/
+dist/
+release/
+*.log
+artifacts/
+.playwright-mcp/
+data/
+data.migrating-*/
+.venv/
+build/
+__pycache__/
+*.pyc
+.env
+.env.*
+!.env.example

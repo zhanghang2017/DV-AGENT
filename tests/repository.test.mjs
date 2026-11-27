@@ -1,0 +1,183 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {mkdtemp,rm,readFile,writeFile,readdir} from 'node:fs/promises';
+import {tmpdir} from 'node:os';
+import path from 'node:path';
+import {DatabaseSync} from 'node:sqlite';
+import {Repository} from '../dist/desktop/repository.js';
+import {DesktopApplication} from '../dist/desktop/application.js';
+import {decodeFiles} from '../dist/desktop/data-validation.js';
+
+const credentials={encrypt:async value=>Buffer.from('test:'+value).toString('base64'),decrypt:async value=>Buffer.from(value,'base64').toString().slice(5)};
+const model={id:'m',name:'Model',model:'fixture',baseURL:'https://example.test/v1'};
+const chat={id:'c',title:'History',modelId:'m',messages:[{role:'user',content:'hello'}],traces:[],updated:1};
+async function fixture(t,seed={}){const directory=await mkdtemp(path.join(tmpdir(),'dv-sqlite-')),repositories=[];t.after(async()=>{for(const r of repositories)await r.close().catch(()=>{});await rm(directory,{recursive:true,force:true,maxRetries:10});});for(const [name,value] of Object.entries(seed))await writeFile(path.join(directory,name),typeof value==='string'?value:JSON.stringify(value));const open=async(auth=credentials)=>{const repository=new Repository(directory,auth);repositories.push(repository);await repository.load();return repository;};return {directory,open};}
+const seed=()=>({'models.json':[{...model,default:true}],'browser-v2.json':{settings:{},conversations:[structuredClone(chat)]}});
+function sql(directory,fn){const db=new DatabaseSync(path.join(directory,'dv-agent.sqlite'));try{return fn(db);}finally{db.close();}}
+
+test('v1 upgrade preserves history; pins survive checkpoints and restart and cascade on delete',async t=>{
+  const {directory,open}=await fixture(t,seed());let r=await open();await r.close();
+  sql(directory,db=>db.exec('DROP TABLE conversation_pins; PRAGMA user_version=1'));
+  r=await open();assert.equal(sql(directory,db=>db.prepare('PRAGMA user_version').get().user_version),2);
+  assert.deepEqual(await r.chat('c'),chat);assert.equal((await r.listChats()).items[0].pinned,false);
+  const service=new DesktopApplication(r,{status:'failed',message:'offline',state:{}},()=>{},()=>{});
+  await service.request('chat.pin',{id:'c',pinned:true});assert.equal((await r.chat('c')).updated,1);
+  const run={runId:'pin-run',chatId:'c',modelId:'m',status:'pending',checkpoint:0};
+  const value=await r.startRun({chatId:'c',modelId:'m',text:'hello',run});
+  await r.checkpoint({runId:'pin-run',sequence:1,run:{...run,status:'succeeded'},chat:value});
+  assert.equal((await r.listChats()).items[0].pinned,true);
+  await r.close();r=await open();assert.equal((await r.listChats()).items[0].pinned,true);
+  await assert.rejects(r.call('pin',{id:'c',pinned:'true'}),/参数/);
+  await assert.rejects(r.call('pin',{id:'missing',pinned:true}),/不存在/);
+  await r.call('pin',{id:'c',pinned:false});assert.equal((await r.listChats()).items[0].pinned,false);
+  await r.call('pin',{id:'c',pinned:true});await r.call('removeChat',{id:'c'});
+  assert.equal(sql(directory,db=>db.prepare('SELECT count(*) AS n FROM conversation_pins').get().n),0);
+});
+
+test('title search spans all pages with literal matching and stable pinned ordering',async t=>{
+  const input=seed();input['browser-v2.json'].conversations=Array.from({length:125},(_,i)=>({...structuredClone(chat),id:'s'+String(i).padStart(3,'0'),title:`模型 Search ${i}`,updated:1,messages:[]}));
+  input['browser-v2.json'].conversations.push({...structuredClone(chat),id:'special',title:'100% _ " <安全>',updated:2});
+  const {open}=await fixture(t,input),r=await open();
+  await r.call('pin',{id:'s000',pinned:true});await r.call('pin',{id:'s001',pinned:true});
+  let cursor,items=[];do{const page=await r.listChats({query:'seARCH',cursor});items.push(...page.items);cursor=page.nextCursor;}while(cursor);
+  assert.equal(items.length,125);assert.equal(new Set(items.map(c=>c.id)).size,125);
+  assert.deepEqual(items.slice(0,3).map(c=>c.id),['s001','s000','s124']);
+  assert.equal((await r.listChats({query:'模型 Search 0'})).items[0].id,'s000');
+  assert.deepEqual((await r.listChats({query:'% _ " <'})).items.map(c=>c.id),['special']);
+  assert.equal((await r.listChats({query:'missing'})).items.length,0);
+  await assert.rejects(r.listChats({query:{}}),/搜索/);
+  await assert.rejects(r.listChats({cursor:[1,'bad']}),/游标/);
+});
+
+test('migration preserves exact content, encrypted keys, tabs and orphan runs; removes source files',async t=>{
+  const encryptedKey=await credentials.encrypt('fixture-key'),input=seed();input['models.json'][0].encryptedKey=encryptedKey;input['tabs.json']={urls:['https://example.test/'],active:0};input['runs.json']={version:1,runs:[{runId:'orphan',chatId:'removed',status:'succeeded'}]};
+  const {directory,open}=await fixture(t,input),repository=await open();
+  assert.deepEqual(await repository.chat('c'),chat);assert.equal(await repository.secret('model','m'),'fixture-key');assert.deepEqual(await repository.call('tabs'),input['tabs.json']);assert.equal((await repository.run('orphan')).chatId,'removed');
+  assert.deepEqual((await readdir(directory)).filter(n=>n.endsWith('.json')),[]);
+  assert.equal(sql(directory,db=>JSON.parse(db.prepare('SELECT body FROM credentials WHERE key=?').get('model:m').body)),encryptedKey);
+  await repository.close();const reopened=await open();assert.deepEqual(await reopened.chat('c'),chat);assert.equal(reopened.publicSettings().selectedModel,'m');
+});
+
+test('migration validator does not mutate source maps',()=>{const files={...seed(),'runs.json':{version:1,runs:[]}};const before=JSON.stringify(files);decodeFiles(files);assert.equal(JSON.stringify(files),before);});
+
+test('invalid sources and encryption failure remain intact and can retry initialization',async t=>{
+  const {directory,open}=await fixture(t,{'models.json':[model,{...model,id:' m '}]});const original=await readFile(path.join(directory,'models.json'),'utf8');await assert.rejects(open(),/重复/);assert.equal(await readFile(path.join(directory,'models.json'),'utf8'),original);
+  await writeFile(path.join(directory,'models.json'),JSON.stringify([{...model,key:'fixture-key'}]));await assert.rejects(open({...credentials,encrypt:async()=>{throw new Error('unavailable');}}),/unavailable/);assert.match(await readFile(path.join(directory,'models.json'),'utf8'),/fixture-key/);
+  const r=await open();assert.equal(await r.secret('model','m'),'fixture-key');
+});
+
+test('journal is validated in memory and can repair corrupt included sources',async t=>{
+  const files={...seed(),'runs.json':{version:1,runs:[]}},input={'models.json':'{broken','checkpoint.json':{version:1,files}};
+  const {directory,open}=await fixture(t,input);const r=await open();assert.equal((await r.chat('c')).id,'c');assert.equal((await readdir(directory)).some(n=>n.endsWith('.json')),false);
+});
+
+test('malformed or unknown-path journals never overwrite or delete sources',async t=>{
+  const input=seed();input['checkpoint.json']={version:2,files:{'../outside.json':{}}};const {directory,open}=await fixture(t,input);await assert.rejects(open(),/无效/);assert.deepEqual(JSON.parse(await readFile(path.join(directory,'browser-v2.json'),'utf8')),input['browser-v2.json']);
+});
+
+test('committed migration resumes cleanup without reimporting and rejects modified source hashes',async t=>{
+  const {directory,open}=await fixture(t,seed()),r=new Repository(directory,credentials);t.after(()=>r.close().catch(()=>{}));
+  r.cleanup=async()=>{throw new Error('cleanup interrupted');};await assert.rejects(r.load(),/cleanup interrupted/);
+  const raw=await readFile(path.join(directory,'browser-v2.json'),'utf8');await writeFile(path.join(directory,'browser-v2.json'),raw+' ');await assert.rejects(open(),/改变/);
+  await writeFile(path.join(directory,'browser-v2.json'),raw);const resumed=await open();assert.equal((await resumed.listChats()).items.length,1);assert.deepEqual(await resumed.call('cleanup'),[]);
+});
+
+test('unknown database versions and corruption are rejected without replacement',async t=>{
+  const {directory,open}=await fixture(t);let r=await open();await r.close();sql(directory,db=>db.exec('PRAGMA user_version=999'));await assert.rejects(open(),/版本/);assert.equal(sql(directory,db=>db.prepare('PRAGMA user_version').get().user_version),999);
+  await writeFile(path.join(directory,'dv-agent.sqlite'),'invalid database');await assert.rejects(open());assert.equal(await readFile(path.join(directory,'dv-agent.sqlite'),'utf8'),'invalid database');
+});
+
+test('offline CRUD hides credentials; state carries no historical messages or runs',async t=>{
+  const {open}=await fixture(t),r=await open(),service=new DesktopApplication(r,{status:'failed',message:'offline',state:{}},()=>{},()=>{});
+  const id=await service.request('model.save',{value:{...model,key:'fixture-key'}}),chatId=await service.request('chat.new');const state=await service.snapshot();assert.equal(state.settings.models[0].hasKey,true);assert.equal(state.activeChat,chatId);assert.equal(state.chats,undefined);assert.equal(state.runs,undefined);assert.doesNotMatch(JSON.stringify(state),/fixture-key|encryptedKey/);
+  await assert.rejects(service.request('chat.send',{chatId,modelId:id,text:'go'}),/offline/);await service.request('model.remove',{id});assert.ok(await r.chat(chatId));
+});
+
+test('pagination has stable cursors, message IDs and no cross-chat writes',async t=>{
+  const input=seed();input['browser-v2.json'].conversations=Array.from({length:125},(_,i)=>({...structuredClone(chat),id:'c'+String(i).padStart(3,'0'),updated:i,messages:i===0?Array.from({length:240},(_,j)=>({role:'user',content:'m'+j})):[]}));
+  const {directory,open}=await fixture(t,input),r=await open();let cursor,ids=[];do{const page=await r.listChats({cursor});ids.push(...page.items.map(c=>c.id));cursor=page.nextCursor;}while(cursor);assert.equal(ids.length,125);assert.equal(new Set(ids).size,125);
+  const first=await r.call('chatPage',{id:'c000'}),second=await r.call('chatPage',{id:'c000',messageBefore:first.messages.nextCursor});assert.equal(first.messages.items.length,100);assert.equal(first.messages.items[0].content,'m140');assert.equal(second.messages.items.at(-1).content,'m139');
+  const before=sql(directory,db=>db.prepare('SELECT id,body FROM messages WHERE chat_id=?').all('c000'));
+  await r.call('newChat',{...chat,id:'other'});await r.call('stream',{chatId:'other',messageIndex:1,content:'partial'});await r.call('stream',{chatId:'other',messageIndex:1,content:'done'});
+  assert.deepEqual(sql(directory,db=>db.prepare('SELECT id,body FROM messages WHERE chat_id=?').all('c000')),before);
+  const a=await r.call('chatPage',{id:'other'});await r.call('stream',{chatId:'other',messageIndex:1,content:'updated'});const b=await r.call('chatPage',{id:'other'});assert.equal(a.messages.items.at(-1)._id,b.messages.items.at(-1)._id);
+});
+
+test('checkpoint is atomic, idempotent and rejects stale sequence; deletes cascade',async t=>{
+  const {directory,open}=await fixture(t,seed()),r=await open();const run={runId:'r',chatId:'c',modelId:'m',status:'pending',checkpoint:0};const value=await r.startRun({chatId:'c',modelId:'m',text:'go',run}),args={runId:'r',sequence:1,run:{...run,status:'running'},chat:{...value,title:'changed'}};
+  sql(directory,db=>db.exec("CREATE TRIGGER fail_run BEFORE UPDATE ON runs BEGIN SELECT RAISE(ABORT,'disk failure'); END"));await assert.rejects(r.checkpoint(args),/disk failure/);assert.equal((await r.chat('c')).title,'History');assert.equal((await r.run('r')).checkpoint,0);
+  sql(directory,db=>db.exec('DROP TRIGGER fail_run'));await r.checkpoint(args);await r.checkpoint({...args,chat:{...args.chat,title:'duplicate'}});assert.equal((await r.chat('c')).title,'changed');await assert.rejects(r.checkpoint({...args,sequence:3}),/乱序/);
+  await r.call('removeChat',{id:'c'});assert.equal(await r.chat('c'),null);assert.equal(await r.run('r'),null);assert.equal(sql(directory,db=>db.prepare('SELECT count(*) AS n FROM messages').get().n),0);
+});
+
+test('restart repairs interrupted tools without replaying operations and preserves partial stream',async t=>{
+  const input=seed();input['browser-v2.json'].conversations[0].messages=[{role:'assistant',content:null,tool_calls:[{id:'tool',type:'function',function:{name:'browser_click',arguments:'{}'}}]}];input['browser-v2.json'].conversations[0].traces=[{id:'tool',status:'执行中'}];input['runs.json']={version:1,runs:[{runId:'r',chatId:'c',status:'running'}]};
+  const {open}=await fixture(t,input),r=await open();assert.equal((await r.run('r')).status,'interrupted');assert.equal((await r.chat('c')).messages.at(-1).tool_call_id,'tool');assert.equal((await r.chat('c')).traces[0].status,'已中断');
+  await r.call('stream',{chatId:'c',messageIndex:2,content:'partial'});await r.worker.terminate();const reopened=await open();assert.equal((await reopened.chat('c')).messages.at(-1).content,'partial');
+});
+
+test('worker exit rejects pending and subsequent operations',async t=>{const {open}=await fixture(t),r=await open();await r.worker.terminate();await assert.rejects(r.listChats(),/关闭|退出/);});
+
+test('application validates checkpoint identity and sequence; live overlays do not overwrite older assistant messages',async t=>{
+  const {open}=await fixture(t,seed()),r=await open();let input;
+  const service=new DesktopApplication(r,{status:'ready',state:{},request:async(method,args)=>{input=args;return {runId:args.run.runId};},stop:async()=>{}},()=>{},()=>{});
+  const {runId}=await service.request('chat.send',{chatId:'c',modelId:'m',text:'next'});
+  const args={runId,sequence:1,run:{...input.run,status:'running'},chat:input.chat};
+  await service.host('run.checkpoint',args);await service.host('run.checkpoint',{...args,chat:{...input.chat,title:'duplicate'}});assert.equal((await r.chat('c')).title,'History');
+  await assert.rejects(service.host('run.checkpoint',{...args,sequence:3}),/乱序/);await assert.rejects(service.host('run.checkpoint',{...args,sequence:2,run:{...args.run,modelId:'other'}}),/无效/);
+  await service.event({event:'delta',runId,chatId:'c',messageIndex:2,content:'stream text'});const page=await service.request('chat.get',{id:'c'});assert.equal(page.messages.items.at(-1).content,'stream text');assert.equal((await r.chat('c')).messages.length,2);
+  await service.interrupted();assert.equal((await r.chat('c')).messages.at(-1).content,'stream text');await assert.rejects(service.host('run.checkpoint',{...args,sequence:2}),/失效/);
+});
+
+test('run pagination and concurrent configuration/start operations preserve the selected model',async t=>{
+  const input=seed();input['models.json'].push({...model,id:'other',default:false});input['runs.json']={version:1,runs:Array.from({length:110},(_,i)=>({runId:'r'+i,status:'succeeded',chatId:'c',created:i}))};
+  const {open}=await fixture(t,input),r=await open(),first=await r.listRuns(),second=await r.listRuns({cursor:first.nextCursor}),third=await r.listRuns({cursor:second.nextCursor});assert.equal(first.items.length,50);assert.equal(third.items.length,10);assert.equal(new Set([...first.items,...second.items,...third.items].map(v=>v.runId)).size,110);
+  const start=r.startRun({chatId:'c',modelId:'other',text:'go',run:{runId:'new',chatId:'c',modelId:'other',status:'pending',checkpoint:0}}),edit=r.editConfig(async data=>{data.settings.skills=[];});await Promise.all([start,edit]);assert.equal(r.publicSettings().selectedModel,'other');await r.close();const next=await open();assert.equal(next.publicSettings().selectedModel,'other');
+});
+
+test('selection and tabs restore after restart; model deletion keeps history',async t=>{const {open}=await fixture(t,seed()),r=await open();await r.call('select',{id:'c'});await r.call('saveTabs',{urls:['https://example.test/',''],active:1});await r.close();const next=await open();assert.equal(await next.call('selection'),'c');assert.equal((await next.call('tabs')).active,1);});
+
+test('Python has no application storage or encryption dependency',async()=>{for(const name of ['app.py','runtime.py','context.py','mcp_client.py'])assert.doesNotMatch(await readFile(path.join('packages/ai/dv_agent',name),'utf8'),/dataDir|atomic_write|write_text|write_bytes|from \.store|encryptedKey|secret\.encrypt|secret\.decrypt/);});
+
+test('model contextWindow defaults to 128K and validates bounds',async t=>{
+  const {open}=await fixture(t,seed()),r=await open();
+  assert.equal(r.publicSettings().models[0].contextWindow,131072);
+  const service=new DesktopApplication(r,{status:'failed',message:'offline',state:{}},()=>{},()=>{});
+  const id=await service.request('model.save',{value:{...model,id:'custom',contextWindow:65536}});
+  assert.equal(r.publicSettings().models.find(m=>m.id===id).contextWindow,65536);
+  await assert.rejects(service.request('model.save',{value:{...model,id:'bad',contextWindow:100}}),/上下文窗口/);
+});
+
+test('fresh repository seeds from defaultModelsPath without deleting seed file',async t=>{
+  const {directory}=await fixture(t);
+  const seedPath=path.resolve('dist/defaults/models.json');
+  const r=new Repository(directory,credentials,v=>v,seedPath);
+  try{
+    await r.load();
+    const models=r.publicSettings().models;
+    assert.ok(models.length>=1);
+    assert.ok(models.every(m=>m.hasKey===false));
+    assert.ok(JSON.parse(await readFile(seedPath,'utf8')).length===models.length);
+  }finally{await r.close().catch(()=>{});}
+});
+
+test('envFallback provides model keys when SQLite has none and defers to saved credentials',async t=>{
+  const {directory}=await fixture(t,seed());
+  const prevDefault=process.env.DV_AGENT_API_KEY,prevModel=process.env.DV_AGENT_MODEL_KEY_M;
+  process.env.DV_AGENT_API_KEY='env-default-key';
+  const r=new Repository(directory,credentials,v=>v,undefined,true);
+  try{
+    await r.load();
+    assert.equal(r.publicSettings().models[0].hasKey,true);
+    assert.equal(await r.secret('model','m'),'env-default-key');
+    process.env.DV_AGENT_MODEL_KEY_M='env-specific-key';
+    assert.equal(await r.secret('model','m'),'env-specific-key');
+    const service=new DesktopApplication(r,{status:'failed',message:'offline',state:{}},()=>{},()=>{});
+    await service.request('model.save',{value:{...model,key:'saved-key'}});
+    assert.equal(await r.secret('model','m'),'saved-key');
+  }finally{
+    if(prevDefault===undefined)delete process.env.DV_AGENT_API_KEY;else process.env.DV_AGENT_API_KEY=prevDefault;
+    if(prevModel===undefined)delete process.env.DV_AGENT_MODEL_KEY_M;else process.env.DV_AGENT_MODEL_KEY_M=prevModel;
+    await r.close().catch(()=>{});
+  }
+});

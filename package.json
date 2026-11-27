@@ -1,0 +1,66 @@
+{
+  "name": "dv-agent",
+  "version": "0.4.0",
+  "private": true,
+  "description": "Independent AI browser with tabs, skills and MCP",
+  "author": "DV Agent",
+  "scripts": {
+    "dev": "node scripts/dev.mjs",
+    "build": "node scripts/clean-build.mjs && tsc -p tsconfig.json && node scripts/copy-assets.mjs && node scripts/build-mcp.mjs",
+    "start": "npm run build && node scripts/start.mjs",
+    "test": "npm run build && npm run backend:test && node --test tests/backend.test.mjs tests/host.test.mjs tests/profile.test.mjs tests/repository.test.mjs tests/composer.test.mjs tests/filesystem.test.mjs",
+    "test:filesystem": "npm run build && node scripts/run-filesystem-smoke.mjs",
+    "test:desktop": "npm run build && node scripts/run-smoke.mjs",
+    "test:dev": "node --test tests/dev.test.mjs",
+    "dist:win": "npm run build && npm run backend:build && electron-builder --win nsis",
+    "pack": "npm run build && npm run backend:build && electron-builder --dir",
+    "backend:setup": "node scripts/backend-setup.mjs",
+    "backend:test": "node scripts/backend-test.mjs",
+    "backend:build": "node scripts/backend-build.mjs"
+  },
+  "main": "dist/desktop/main.js",
+  "devDependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.2",
+    "@modelcontextprotocol/server-filesystem": "2.4.1",
+    "@types/node": "^22.0.0",
+    "electron": "45.5.0",
+    "electron-builder": "26.18.0",
+    "esbuild": "0.27.0",
+    "typescript": "^5.9.3"
+  },
+  "build": {
+    "appId": "com.dvagent.browser",
+    "productName": "DV-AGENT",
+    "files": [
+      "dist/**/*",
+      "!dist/mcp/**/*",
+      "package.json"
+    ],
+    "directories": {
+      "output": "release"
+    },
+    "electronDist": "node_modules/electron/dist",
+    "win": {
+      "target": "nsis",
+      "signAndEditExecutable": false
+    },
+    "nsis": {
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true
+    },
+    "extraResources": [
+      {"from":"dist/mcp/filesystem","to":"mcp/filesystem","filter":["**/*"]},
+      {
+        "from": "build/backend/dv-agent-ai",
+        "to": "backend",
+        "filter": [
+          "**/*"
+        ]
+      }
+    ]
+  },
+  "dependencies": {
+    "dompurify": "^3.5.0",
+    "marked": "^18.3.0"
+  }
+}
