@@ -2,7 +2,7 @@ import {spawn} from 'node:child_process';
 import {createServer} from 'node:net';
 import path from 'node:path';
 import assert from 'node:assert/strict';
-import {mkdir,mkdtemp,rm} from 'node:fs/promises';
+import {mkdir,mkdtemp,readFile,rm} from 'node:fs/promises';
 await mkdir('artifacts',{recursive:true});
 const profile=await mkdtemp(path.resolve('artifacts/packaged-smoke-'));
 const portServer=createServer();
@@ -10,7 +10,8 @@ await new Promise(resolve=>portServer.listen(0,'127.0.0.1',resolve));
 const port=portServer.address().port;
 await new Promise(resolve=>portServer.close(resolve));
 const env={...process.env,DV_AGENT_SMOKE:'1',DV_AGENT_DATA_DIR:profile,DV_AGENT_PYTHON:'C:\\missing-python\\python.exe',PATH:path.join(process.env.SystemRoot||'C:\\Windows','System32')};delete env.ELECTRON_RUN_AS_NODE;
-const child=spawn(path.resolve('release/win-unpacked/DV-AGENT.exe'),[`--remote-debugging-port=${port}`],{env,windowsHide:true,stdio:'ignore'});
+const packageDirectory=path.resolve(process.argv[2]??'release/win-unpacked');
+const child=spawn(path.join(packageDirectory,'DV-AGENT.exe'),[`--remote-debugging-port=${port}`],{env,windowsHide:true,stdio:'ignore'});
 const exited=new Promise(resolve=>child.once('exit',resolve));
 let ws;
 try {
@@ -63,6 +64,13 @@ try {
   }
   assert.equal(files.status,'已连接');assert.ok(files.tools.some(t=>t.name==='write_file'));
   await invoke('mcp.toggle',{id:filesystem.id,enabled:false});
+  const skills=(await invoke('state')).builtinSkills;
+  assert.ok(skills.some(skill=>skill.id==='builtin-figma'&&!skill.error));
+  for(const file of ['SKILL.md','registration.js','scripts/server.mjs','scripts/export.js']){
+    const resource=path.join(packageDirectory,'resources','skills','builtin','figma',file);
+    const installed=path.join(profile,'skills','builtin','figma',file);
+    assert.deepEqual(await readFile(installed),await readFile(resource));
+  }
   const modelSaved=await call('Runtime.evaluate',{expression:'window.agentBrowser.invoke("model.save",{value:{name:"Packaged fixture",model:"fixture",baseURL:"https://example.test/v1",key:"packaged-fixture-key"}})',awaitPromise:true,returnByValue:true});
   assert.equal(typeof modelSaved.result.value,'string');
   const {DatabaseSync}=await import('node:sqlite');const db=new DatabaseSync(path.join(profile,'dv-agent.sqlite'),{readOnly:true});

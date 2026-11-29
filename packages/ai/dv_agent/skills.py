@@ -22,13 +22,21 @@ def read_skill(directory, file="SKILL.md"):
 
 def import_skill(directory):
     text = read_skill(directory)
-    meta = {}
-    if text.startswith("---\n") or text.startswith("---\r\n"):
-        try:
-            meta = yaml.safe_load(text.split("---", 2)[1]) or {}
-            if not isinstance(meta, dict):
-                raise ValueError()
-        except (yaml.YAMLError, ValueError):
-            raise AppError("SKILL.md 元数据格式无效") from None
+    meta, _ = parse_skill_document(text)
     root = Path(directory).resolve()
     return {"id": str(uuid.uuid4()), "directory": str(root), "name": str(meta.get("name") or root.name), "description": str(meta.get("description") or "本地技能")[:1000], "enabled": True}
+
+
+def parse_skill_document(text):
+    meta = {}
+    lines = text.splitlines(keepends=True)
+    if lines and lines[0].rstrip("\r\n") == "---":
+        try:
+            end = next(index for index in range(1, len(lines)) if lines[index].rstrip("\r\n") == "---")
+            meta = yaml.safe_load("".join(lines[1:end])) or {}
+            if not isinstance(meta, dict):
+                raise ValueError()
+        except (yaml.YAMLError, ValueError, StopIteration, RecursionError):
+            raise AppError("SKILL.md 元数据格式无效") from None
+        return meta, "".join(lines[end + 1:]).strip()
+    return meta, text.strip()

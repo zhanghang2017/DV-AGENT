@@ -1,0 +1,168 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {createFigmaReader} from '../src/defaults/skills/figma/scripts/reader.mjs';
+
+const file='https://www.figma.com/design/ABC123/运营大屏';
+const frameURL=file+'?node-id=12-34';
+const box=(x,y,width,height)=>({x,y,width,height});
+const title={id:'31:4',name:'标题',type:'TEXT',characters:'运营概况',absoluteBoundingBox:box(110,220,150,40),
+  fills:[{type:'SOLID',color:{r:1,g:0.5,b:0}}],style:{fontFamily:'Inter',fontSize:24,fontWeight:600}};
+const frame={id:'12:34',name:'运营大屏',type:'FRAME',absoluteBoundingBox:box(100,200,1920,1080),children:[
+  {id:'13:1',type:'GROUP',name:'页头',absoluteBoundingBox:box(105,210,400,100),children:[title]},
+  {id:'14:1',name:'隐藏图层',type:'RECTANGLE',visible:false},
+]};
+
+test('Figma reader lists top-level frames and reads selection in canvas-relative coordinates',async()=>{
+  const calls=[];
+  const reader=createFigmaReader({token:'test-token',fetcher:async(url,options)=>{
+    calls.push(url);
+    assert.equal(url.origin,'https://api.figma.com');
+    assert.equal(options.method,'GET');
+    assert.equal(options.redirect,'error');
+    assert.equal(options.headers['X-Figma-Token'],'test-token');
+    if(url.pathname.endsWith('/nodes'))return Response.json({name:'运营设计',nodes:{[url.searchParams.get('ids')]:{document:frame}}});
+    return Response.json({name:'运营设计',document:{children:[{name:'首页',children:[{type:'SECTION',children:[frame]}]}]}});
+  }});
+  const list=await reader.listFrames({url:file});
+  assert.equal(calls[0].pathname,'/v1/files/ABC123');
+  assert.deepEqual(list,{file:'运营设计',frames:[{id:'12:34',name:'运营大屏',page:'首页',width:1920,height:1080,
+    url:'https://www.figma.com/design/ABC123?node-id=12%3A34'}],truncated:false});
+  const result=await reader.readFrame({url:frameURL});
+  assert.equal(calls[1].searchParams.get('ids'),'12:34');
+  assert.deepEqual(result.frame.bounds,box(0,0,1920,1080));
+  assert.deepEqual(result.layers.map(layer=>[layer.id,layer.parentId,layer.depth]),[['13:1','12:34',1],['31:4','13:1',2]]);
+  assert.deepEqual(result.layers[1].bounds,box(10,20,150,40));
+  assert.equal(result.layers[1].text,'运营概况');
+  assert.deepEqual(result.layers[1].style.fills[0].color,{hex:'#ff8000',alpha:1});
+  assert.equal(result.layers[1].style.font.size,24);
+  await reader.readFrame({url:frameURL,nodeId:'I31-4;12-34'});
+  assert.equal(calls[2].searchParams.get('ids'),'I31:4;12:34');
+  assert.equal(calls[2].pathname,'/v1/files/ABC123/nodes');
+});
+
+test('Figma reader pages all visible layers in order from one bounded snapshot',async()=>{
+  const many={...frame,children:Array.from({length:200},(_,i)=>({...title,id:`31:${i}`,characters:'图'.repeat(800)}))};
+  let requests=0;
+  const reader=createFigmaReader({token:'test-token',fetcher:async()=>{
+    requests++;
+    return Response.json({nodes:{'12:34':{document:many}}});
+  }});
+  const result=await reader.readFrame({url:frameURL});
+  assert.equal(result.truncated,true);
+  assert.equal(result.layers[0].textTruncated,true);
+  const ids=[];
+  let page=result;
+  for(let i=0;i<200;i++){
+    const raw=JSON.stringify(page);
+    assert.ok(Buffer.byteLength(raw)<=5000);
+    ids.push(...JSON.parse(raw).layers.map(layer=>layer.id));
+    if(!page.nextCursor)break;
+    page=await reader.readFrame({url:frameURL,cursor:page.nextCursor});
+  }
+  assert.equal(page.truncated,false);
+  assert.deepEqual(ids,many.children.map(layer=>layer.id));
+  assert.equal(requests,1);
+  await assert.rejects(reader.readFrame({url:file+'?node-id=12-35',cursor:result.nextCursor}),/游标/);
+  await reader.readFrame({url:frameURL});
+  await assert.rejects(reader.readFrame({url:frameURL,cursor:result.nextCursor}),/游标/);
+  const oversized=createFigmaReader({token:'test-token',fetcher:async()=>new Response(' '.repeat(8*1024*1024+1))});
+  await assert.rejects(oversized.readFrame({url:frameURL}),/数据过大/);
+});
+
+test('Figma reader rejects invalid links and reports API failures without exposing upstream data',async()=>{
+  const noRequest=createFigmaReader({fetcher:()=>assert.fail('Unexpected request')});
+  await assert.rejects(noRequest.listFrames({url:'https://figma.com.example.test/design/ABC123'}),/figma.com/);
+  await assert.rejects(noRequest.readFrame({url:file}),/节点 ID/);
+  await assert.rejects(noRequest.readFrame({url:frameURL,nodeId:'../../me'}),/无效/);
+  await assert.rejects(noRequest.listFrames({url:file}),/填写/);
+  const token='test-token-never-in-output';
+  for(const [status,message] of [[401,/过期/],[403,/权限/],[404,/文件不存在/],[429,/限额/],[500,/暂时无法/]]){
+    const reader=createFigmaReader({token,fetcher:async()=>new Response(token,{status})});
+    await assert.rejects(reader.readFrame({url:frameURL}),error=>message.test(error.message)&&!error.message.includes(token));
+  }
+  const missing=createFigmaReader({token,fetcher:async()=>Response.json({nodes:{}})});
+  await assert.rejects(missing.readFrame({url:frameURL}),/未找到/);
+});
+
+test('Figma image export resolves only the selected node as a 1x PNG',async()=>{
+  const signed='https://assets.example.test/file?signature=fixture';
+  const requests=[];
+  const reader=createFigmaReader({token:'test-token',fetcher:async(url,options)=>{
+    assert.equal(url.origin,'https://api.figma.com');
+    assert.equal(url.pathname,'/v1/images/ABC123');
+    assert.equal(options.headers['X-Figma-Token'],'test-token');
+    assert.equal(url.searchParams.get('format'),'png');
+    assert.equal(url.searchParams.get('scale'),'1');
+    const id=url.searchParams.get('ids');
+    requests.push(id);
+    return Response.json({images:{[id]:id==='0:0'?null:signed}});
+  }});
+  assert.deepEqual(await reader.exportImage({url:frameURL}),{downloadUrl:signed,filename:'figma-ABC123-12-34.png'});
+  assert.equal((await reader.exportImage({url:file,nodeId:'31:4'})).filename,'figma-ABC123-31-4.png');
+  await assert.rejects(reader.exportImage({url:file,nodeId:'0:0'}),/无法渲染/);
+  await assert.rejects(reader.exportImage({url:file}),/节点 ID/);
+  assert.deepEqual(requests,['12:34','31:4','0:0']);
+  const limited=createFigmaReader({token:'test-token',fetcher:async()=>new Response(signed,{status:429})});
+  await assert.rejects(limited.exportImage({url:frameURL}),error=>/限额/.test(error.message)&&!error.message.includes(signed));
+  const scaled=[];
+  const scaledReader=createFigmaReader({token:'test-token',fetcher:async(url)=>{scaled.push(url.searchParams.get('scale'));return Response.json({images:{'12:34':signed}});}});
+  await scaledReader.exportImage({url:frameURL,scale:2});
+  assert.deepEqual(scaled,['2']);
+});
+
+test('Figma readLayout prunes tiny decorative vectors while preserving structure and image fills',async()=>{
+  const dashboard={
+    id:'12:34',name:'大屏',type:'FRAME',absoluteBoundingBox:box(0,0,1920,1080),
+    children:[
+      {id:'1:1',name:'发光背景框',type:'RECTANGLE',absoluteBoundingBox:box(20,20,400,300),fills:[{type:'IMAGE',imageRef:'img1'}]},
+      {id:'1:2',name:'小装饰点',type:'VECTOR',absoluteBoundingBox:box(10,10,8,8)},
+      {id:'1:3',name:'零透明',type:'FRAME',opacity:0,absoluteBoundingBox:box(0,0,100,100)},
+      {id:'1:4',name:'标题',type:'TEXT',characters:'实时监控',absoluteBoundingBox:box(40,30,120,32)}
+    ]
+  };
+  let requestedDepth='';
+  const reader=createFigmaReader({token:'test-token',fetcher:async(url)=>{
+    requestedDepth=url.searchParams.get('depth');
+    return Response.json({name:'大屏文件',nodes:{'12:34':{document:dashboard}}});
+  }});
+  const layout=await reader.readLayout({url:frameURL,depth:2});
+  assert.equal(requestedDepth,'2');
+  assert.equal(layout.prunedCount,1);
+  assert.deepEqual(layout.items.map(i=>i.id),['1:1','1:4']);
+  assert.equal(layout.items[0].hasImageFill,true);
+  assert.equal(layout.items[1].text,'实时监控');
+});
+
+test('Figma readFrame collapses pure vector subtrees and marks IMAGE fill asset candidates',async()=>{
+  const moduleNode={
+    id:'20:1',name:'指标模块',type:'FRAME',absoluteBoundingBox:box(100,100,400,200),
+    children:[
+      {id:'20:2',name:'图标组',type:'GROUP',absoluteBoundingBox:box(110,110,32,32),children:[{id:'20:3',name:'path1',type:'VECTOR',absoluteBoundingBox:box(110,110,32,32)},{id:'20:4',name:'path2',type:'LINE',absoluteBoundingBox:box(110,120,16,2)}]},
+      {id:'20:5',name:'底图',type:'RECTANGLE',absoluteBoundingBox:box(100,100,400,200),fills:[{type:'IMAGE',imageRef:'bg1'}]}
+    ]
+  };
+  const reader=createFigmaReader({token:'test-token',fetcher:async()=>Response.json({name:'M',nodes:{'20:1':{document:moduleNode}}})});
+  const res=await reader.readFrame({url:file,nodeId:'20:1',depth:3});
+  assert.deepEqual(res.layers.map(l=>l.id),['20:2','20:5']);
+  assert.equal(res.layers[0].vectorGroup,true);
+  assert.equal(res.layers[0].childCount,2);
+  assert.equal(res.layers[1].assetCandidate,true);
+});
+
+test('Figma renderPreview downloads and validates PNG thumbnail bytes',async()=>{
+  const pngBytes=Buffer.concat([Buffer.from([0x89,0x50,0x4e,0x47,0x0d,0x0a,0x1a,0x0a]),Buffer.from('fake-png-body')]);
+  const reader=createFigmaReader({token:'test-token',fetcher:async(url)=>{
+    if(url.pathname.startsWith('/v1/images/'))return Response.json({images:{'12:34':'https://assets.example.test/thumb.png'}});
+    return new Response(pngBytes,{status:200,headers:{'content-type':'image/png'}});
+  }});
+  const preview=await reader.renderPreview({url:frameURL,scale:0.5});
+  assert.equal(preview.mimeType,'image/png');
+  assert.equal(preview.scale,0.5);
+  assert.equal(Buffer.from(preview.data,'base64').equals(pngBytes),true);
+
+  const badReader=createFigmaReader({token:'test-token',fetcher:async(url)=>{
+    if(url.pathname.startsWith('/v1/images/'))return Response.json({images:{'12:34':'https://assets.example.test/bad.png'}});
+    return new Response('not-a-png',{status:200});
+  }});
+  await assert.rejects(badReader.renderPreview({url:frameURL}),/PNG/);
+});

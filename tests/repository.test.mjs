@@ -1,12 +1,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {mkdtemp,rm,readFile,writeFile,readdir} from 'node:fs/promises';
+import {mkdir,mkdtemp,rm,readFile,writeFile,readdir} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import path from 'node:path';
 import {DatabaseSync} from 'node:sqlite';
 import {Repository} from '../dist/desktop/repository.js';
 import {DesktopApplication} from '../dist/desktop/application.js';
 import {decodeFiles} from '../dist/desktop/data-validation.js';
+import {installBuiltinSkill,migrateImportedSkills} from '../dist/desktop/skills.js';
+import {installedSkillDirectory,packageById,packageRuntime} from '../dist/desktop/builtin-packages.js';
 
 const credentials={encrypt:async value=>Buffer.from('test:'+value).toString('base64'),decrypt:async value=>Buffer.from(value,'base64').toString().slice(5)};
 const model={id:'m',name:'Model',model:'fixture',baseURL:'https://example.test/v1'};
@@ -14,6 +16,66 @@ const chat={id:'c',title:'History',modelId:'m',messages:[{role:'user',content:'h
 async function fixture(t,seed={}){const directory=await mkdtemp(path.join(tmpdir(),'dv-sqlite-')),repositories=[];t.after(async()=>{for(const r of repositories)await r.close().catch(()=>{});await rm(directory,{recursive:true,force:true,maxRetries:10});});for(const [name,value] of Object.entries(seed))await writeFile(path.join(directory,name),typeof value==='string'?value:JSON.stringify(value));const open=async(auth=credentials)=>{const repository=new Repository(directory,auth);repositories.push(repository);await repository.load();return repository;};return {directory,open};}
 const seed=()=>({'models.json':[{...model,default:true}],'browser-v2.json':{settings:{},conversations:[structuredClone(chat)]}});
 function sql(directory,fn){const db=new DatabaseSync(path.join(directory,'dv-agent.sqlite'));try{return fn(db);}finally{db.close();}}
+
+test('built-in skill updates its shipped copy and preserves local edits',async t=>{
+  const {directory}=await fixture(t);
+  const bundled=path.join(directory,'bundled'),scripts=path.join(bundled,'scripts');
+  const installed=path.join(directory,'installed'),seedFile=path.join(bundled,'SKILL.md'),active=path.join(installed,'SKILL.md');
+  await mkdir(scripts,{recursive:true});
+  await writeFile(path.join(scripts,'server.mjs'),'// release 1');
+  await writeFile(seedFile,'release 1');
+  await installBuiltinSkill(installed,bundled);
+  assert.equal(await readFile(active,'utf8'),'release 1');
+  await writeFile(seedFile,'release 2');
+  await installBuiltinSkill(installed,bundled);
+  assert.equal(await readFile(active,'utf8'),'release 2');
+  await writeFile(active,'local edit');
+  await writeFile(path.join(scripts,'server.mjs'),'// release 3');
+  await writeFile(seedFile,'release 3');
+  await installBuiltinSkill(installed,bundled);
+  assert.equal(await readFile(active,'utf8'),'local edit');
+  assert.equal(await readFile(path.join(installed,'scripts','server.mjs'),'utf8'),'// release 3');
+});
+
+test('the built Figma package installs together and starts its application copy',async t=>{
+  const {directory}=await fixture(t);
+  const pkg=packageById('builtin-figma'),root=path.resolve('dist/defaults/skills');
+  const installed=installedSkillDirectory(directory,pkg);
+  await installBuiltinSkill(installed,path.join(root,pkg.folder));
+  for(const file of ['SKILL.md','registration.js','scripts/export.js','scripts/selection.cjs',pkg.service.entry,'scripts/THIRD-PARTY-NOTICES.txt']){
+    assert.deepEqual(await readFile(path.join(installed,file)),await readFile(path.join(root,pkg.folder,file)));
+  }
+  const {mcp:[server]}=packageRuntime({mcp:[{id:pkg.id,type:'builtin',provider:pkg.service.provider}]},process.execPath,root);
+  assert.deepEqual(server.args,[path.join(root,pkg.folder,pkg.service.entry)]);
+  assert.notEqual(server.args[0],path.join(installed,pkg.service.entry));
+});
+
+test('external skill migration preserves identity and source files and retries inaccessible skills',async t=>{
+  const {directory,open}=await fixture(t);
+  const repository=await open();
+  const source=path.join(directory,'old-guide'),missing=path.join(directory,'missing-guide');
+  await mkdir(source);await writeFile(path.join(source,'SKILL.md'),'legacy markdown');
+  await repository.editConfig(({settings})=>{
+    settings.skills=[
+      {id:'legacy',name:'Legacy',description:'Guide',directory:source,enabled:false},
+      {id:'retry',name:'Retry',description:'Guide',directory:missing,enabled:true},
+    ];
+  });
+  assert.match((await migrateImportedSkills(repository)).retry,/仍使用原目录/);
+  const [legacy,retry]=repository.publicSettings().skills;
+  assert.equal(legacy.enabled,false);assert.equal(legacy.sourceDirectory,source);
+  assert.equal(path.dirname(legacy.directory),path.join(directory,'skills','external'));
+  assert.equal(await readFile(path.join(legacy.directory,'SKILL.md'),'utf8'),'legacy markdown');
+  assert.equal(await readFile(path.join(source,'SKILL.md'),'utf8'),'legacy markdown');
+  assert.equal(retry.directory,missing);
+  const service=new DesktopApplication(repository,{status:'stopped',state:{}},()=>{},()=>{});
+  assert.equal(await service.request('skill.directory',{id:'builtin-figma',source:'builtin'}),installedSkillDirectory(directory,packageById('builtin-figma')));
+  assert.equal(await service.request('skill.directory',{id:legacy.id,source:'external'}),legacy.directory);
+  await mkdir(missing);await writeFile(path.join(missing,'SKILL.md'),'available again');
+  assert.deepEqual(Object.keys(await migrateImportedSkills(repository)),[]);
+  assert.equal(repository.publicSettings().skills[0].directory,legacy.directory);
+  assert.equal(repository.publicSettings().skills[1].sourceDirectory,missing);
+});
 
 test('v1 upgrade preserves history; pins survive checkpoints and restart and cascade on delete',async t=>{
   const {directory,open}=await fixture(t,seed());let r=await open();await r.close();
@@ -180,4 +242,43 @@ test('envFallback provides model keys when SQLite has none and defers to saved c
     if(prevModel===undefined)delete process.env.DV_AGENT_MODEL_KEY_M;else process.env.DV_AGENT_MODEL_KEY_M=prevModel;
     await r.close().catch(()=>{});
   }
+});
+
+test('toolLimits defaults to empty (50 per tool), persists via tools.limit, and validates bounds',async t=>{
+  const {open}=await fixture(t,seed()),r=await open();
+  assert.deepEqual(r.publicSettings().toolLimits,{});
+  const service=new DesktopApplication(r,{status:'failed',message:'offline',state:{}},()=>{},()=>{});
+  assert.equal(await service.request('tools.limit',{name:'browser_read',limit:80}),80);
+  assert.equal(r.publicSettings().toolLimits.browser_read,80);
+  assert.equal(r.runtimeConfig().toolLimits.browser_read,80);
+  await assert.rejects(service.request('tools.limit',{name:'browser_read',limit:0}),/工具调用上限/);
+  await assert.rejects(service.request('tools.limit',{name:'browser_read',limit:501}),/工具调用上限/);
+  await assert.rejects(service.request('tools.limit',{name:'',limit:10}),/无效工具名称/);
+  assert.equal(await service.request('tools.limit',{name:'browser_read',limit:50}),50);
+  assert.equal(r.publicSettings().toolLimits.browser_read,undefined);
+  await service.request('tools.limit',{name:'browser_click',limit:12});
+  const mcpKey='mcp:'+'a'.repeat(64);
+  await service.request('tools.limit',{name:'figma_read_frame',limit:1});
+  await service.request('tools.limit',{name:mcpKey,limit:50});
+  await r.close();
+  const reopened=await open();
+  assert.deepEqual(reopened.publicSettings().toolLimits,{browser_click:12,figma_read_frame:1,[mcpKey]:50});
+});
+
+test('MCP saves retain omitted credentials and remove the encrypted record for an empty object',async t=>{
+  const {directory,open}=await fixture(t),r=await open();
+  const service=new DesktopApplication(r,{status:'failed',message:'offline',state:{}},()=>{},()=>{});
+  const value={id:'mcp-fixture',name:'MCP fixture',type:'stdio',command:'node',args:[],enabled:false};
+  const key='mcp:'+value.id;
+  const secretRow=()=>sql(directory,db=>db.prepare('SELECT key FROM credentials WHERE key=?').get(key));
+  await service.request('mcp.save',{value:{...value,secrets:{TOKEN:'fixture-token'}}});
+  await service.request('mcp.save',{value});
+  assert.deepEqual(JSON.parse(await r.secret('mcp',value.id)),{TOKEN:'fixture-token'});
+  assert.equal(r.publicSettings().mcp[0].hasSecrets,true);
+  assert.equal(secretRow()?.key,key);
+  await service.request('mcp.save',{value:{...value,name:'Updated fixture',secrets:{}}});
+  assert.equal(await r.secret('mcp',value.id),'');
+  assert.equal(r.publicSettings().mcp[0].hasSecrets,false);
+  assert.equal(r.publicSettings().mcp[0].name,'Updated fixture');
+  assert.equal(secretRow(),undefined);
 });

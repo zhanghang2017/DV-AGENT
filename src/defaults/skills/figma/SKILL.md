@@ -1,0 +1,57 @@
+---
+name: Figma 读稿
+description: 读取设计稿的画板、图层和样式，生成拖拽搭建清单。
+command: /figma
+triggers:
+  question: '读取|读一下|查看|看看|看一下|分析|总结|列出|提取|整理|检查|介绍|讲讲|解读|有哪|有什么|是什么|什么颜色|多大|多少|怎么|如何|哪些|给我|吗[？?\s]*$|\bread\b|\blist\b|\banaly[sz]e\b|\bsummari[sz]e\b|\bwhat\b|\bwhich\b|\bhow\b'
+  subject: '设计稿|设计图|design (?:file|mockup)|读取\s*figma|read\s+(?:this\s+)?figma'
+  detail: '大屏|画板|图层|组件|按钮|样式|颜色|字号|字体|圆角|描边|阴影|填充|文字|布局|尺寸|间距|坐标|设计稿内容|frame|layer|component|button|styles?|colors?|fonts?|spacing|layout'
+  current_tab: '^(?:(?:请|帮我)\s*)?(?:读一下|读取|总结|分析|看看)(?:这个|当前)?(?:页面|设计)?[。！!\s]*$'
+  exclude: '^(?:(?:请|帮我|能否|可以|直接)\s*)*(?:打开|访问|跳转|登录|下载|导出|编辑|修改|删除|更新|open\b|visit\b|download\b|export\b)|(?:在|用)浏览器(?:中)?(?:打开|访问)|(?:不要|不用|别)\s*(?:读取|调用|使用)\s*(?:Figma|设计稿|读稿技能)|缩略图|预览|\bpreview\b'
+workflow:
+  server: builtin-figma
+  tool: figma_list_frames
+  url:
+    argument: url
+    origins: [https://www.figma.com, https://figma.com]
+    path_prefixes: [/design/, /file/]
+    missing: 请粘贴 Figma 设计链接，或打开设计稿后再发送
+  select:
+    query: node-id
+    tool: figma_read_layout
+    args: {depth: 2}
+    max_pages: 3
+  detail:
+    tool: figma_read_frame
+    intent: '图层|样式|颜色|字号|字体|圆角|描边|阴影|填充|文字|\blayers?\b|\bstyles?\b|\bcolors?\b|\bfonts?\b'
+    node_id: '(?:节点(?:\s*ID)?|node[- ]?id)\s*[:：=#]?\s*(?P<id>\d+[-:]\d+)(?![\d:-])'
+    linked_node: '^(?:(?:请|帮我|能否|可以|直接|读取|读一下|查看|看看|列出|告诉我|提取|分析|获取)\s*)*(?:这个|该|所选|选中(?:的)?|链接中(?:的)?|链接指向(?:的)?)\s*(?:模块|节点|组件|图层)\s*(?:的|有哪些|有什么)?\s*(?:内部|详细)?\s*(?:图层|样式|颜色|字号|字体|圆角|描边|阴影|填充|文字)'
+    exclude_names: '(?:(?:这张|整个|这个|该|当前)\s*)?(?:画板|大屏|设计稿|设计图|页面|全部模块|所有模块|dashboard|frame|screen|page|design)'
+    names:
+      - '(?:^|[，。！？；:：])\s*(?:(?:请|帮我|能否|可以|直接|想知道|想看|读取|读一下|查看|看看|列出|告诉我|提取|分析|获取)\s*)*(?P<name>[^，。！？；:：]{1,80}?)\s*(?:模块\s*)?(?:的|有哪些|有什么)\s*(?:内部|详细)?\s*(?:图层|样式|颜色|字号|字体|圆角|描边|阴影|填充|文字)'
+      - '\b(?:layers?|styles?|colors?|fonts?)\s+(?:of|for)\s+(?P<name>[^,.!?;:]{1,80})\s*[.!?]?\s*$'
+    node_argument: nodeId
+    items: items
+    root: frame
+    name: name
+    id: id
+  pagination:
+    argument: cursor
+    next: nextCursor
+    truncated: truncated
+---
+
+# Figma 读稿
+
+把 Figma 设计链接贴到对话里，直接问「这个设计稿有哪些组件？」。也可以发送 `/figma <链接> [问题]`。消息里的设计链接优先，省略链接时可以使用当前 Figma 设计标签页。
+
+## 工具
+
+- `figma_read_layout` 浅层读取画板的区域框架与相对坐标（`depth=2`，最多自动读取 3 页），用于整体布局概览和定位明确命名的模块。
+- `figma_render_preview` 导出画板或节点缩略图，供视觉识别跨图层叠放的业务模块边界（建议与 `figma_read_layout` 配合做“视觉 + 坐标”双校验）。
+- `figma_read_frame` 仅在用户明确要求某个模块的图层或样式时深读。可以用模块链接、节点 ID，或先在布局里按名称定位。没找到、同名或布局读取不完整时，请用户提供模块节点链接或节点 ID。
+- `figma_list_frames` 列出文件中的候选画板。向用户提供名称、所在页面和对应的斜杠命令，等待用户选择。
+
+## 回答
+
+根据本轮读取到的设计数据用中文回答用户的问题。用户没有指定问题时，按画板尺寸、组件及相对坐标、主要样式和待确认项给出拖拽搭建清单。无法确认的内容要明确指出。如果只读到了部分图层，请说明读取范围。

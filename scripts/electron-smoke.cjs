@@ -1,4 +1,4 @@
-const {app,BrowserWindow}=require('electron');
+const {app,BrowserWindow,shell}=require('electron');
 const {createServer}=require('node:http');
 const fs=require('node:fs/promises');
 const path=require('node:path');
@@ -11,12 +11,17 @@ if(process.env.DV_AGENT_SMOKE_SCALE)app.commandLine.appendSwitch('force-device-s
 const deadline=setTimeout(()=>{console.error('Desktop smoke timeout');app.exit(1);},90000);
 let server;
 const waitFor=async(fn)=>{for(let i=0;i<200;i++){if(await fn())return;await new Promise(r=>setTimeout(r,80));}throw new Error('Timed out waiting for desktop');};
-let base,modelRequests=0;
+let base,modelRequests=0,streamResponse;
+const streamPrompt='验证长回复滚动';
+const streamChunk=content=>streamResponse.write('data: '+JSON.stringify({choices:[{delta:{content}}]})+'\n\n');
 server=createServer(async(req,res)=>{
   if(req.url==='/slow'){res.writeHead(200,{'Content-Type':'text/html'});res.write('<title>Loading fixture</title>Loading');return;}
   if(req.url==='/v1/chat/completions'){
     assert.equal(req.headers.authorization,'Bearer fixture-secret-do-not-store-plain');
     let body='';for await(const chunk of req)body+=chunk;const data=JSON.parse(body);modelRequests++;
+    if(data.messages.at(-1)?.content===streamPrompt){
+      res.writeHead(200,{'Content-Type':'text/event-stream'});res.flushHeaders();streamResponse=res;return;
+    }
     const results=data.messages.filter(m=>m.role==='tool').map(m=>JSON.parse(m.content));
     const send=delta=>{res.writeHead(200,{'Content-Type':'text/event-stream'});res.end('data: '+JSON.stringify({choices:[{delta}]})+'\n\ndata: [DONE]\n\n');};
     const call=(name,args)=>send({tool_calls:[{index:0,id:'call-'+modelRequests,function:{name,arguments:JSON.stringify(args)}}]});
@@ -34,7 +39,11 @@ server.listen(0,'127.0.0.1',async()=>{
   const today=new Date();today.setHours(0,0,0,0);const yesterday=new Date(today);yesterday.setDate(yesterday.getDate()-1);
   conversations[60].title='你现在什么模型';conversations[60].updated=today.getTime();
   conversations[59].title='我的key为什么无法使用';conversations[59].updated=yesterday.getTime();
-  await fs.mkdir(app.getPath('userData'),{recursive:true});await fs.writeFile(path.join(app.getPath('userData'),'browser-v2.json'),JSON.stringify({conversations}));
+  const skillDirectory=path.join(app.getPath('userData'),'fixture-skill');
+  await fs.mkdir(skillDirectory,{recursive:true});
+  await fs.writeFile(path.join(skillDirectory,'SKILL.md'),'# Fixture skill');
+  const skills=[{id:'fixture-skill',name:'Fixture skill',description:'Confirmation test',directory:skillDirectory,enabled:false}];
+  await fs.writeFile(path.join(app.getPath('userData'),'browser-v2.json'),JSON.stringify({conversations,settings:{skills}}));
   require('../dist/desktop/main.js');
 });
 app.whenReady().then(async()=>{
@@ -122,6 +131,71 @@ app.whenReady().then(async()=>{
   await evaluate(`document.getElementById('chat-model').dispatchEvent(new KeyboardEvent('keydown',{key:'ArrowDown',bubbles:true}));document.activeElement.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true}))`);
   assert.equal(await evaluate('document.getElementById("chat-model").dataset.modelId'),model.id);
   assert.ok(!(await invoke('state')).running);
+  const typeDraft=value=>evaluate(`(()=>{const p=document.getElementById('prompt');p.focus();p.value=${JSON.stringify(value)};p.setSelectionRange(p.value.length,p.value.length);p.dispatchEvent(new Event('input'));})()`);
+  const keyDraft=(key,extra={})=>evaluate(`document.getElementById('prompt').dispatchEvent(new KeyboardEvent('keydown',${JSON.stringify({key,cancelable:true,bubbles:true,...extra})}))`);
+  const skillOptions=()=>evaluate('Array.from(document.querySelectorAll("#skill-options [role=option]"), option=>option.textContent)');
+  await typeDraft('/');
+  assert.equal(await evaluate('document.getElementById("skill-popup").hidden'),false);
+  assert.equal((await skillOptions()).length,1);
+  await keyDraft('Enter',{isComposing:true});
+  assert.equal(await keyDraft('Tab',{isComposing:true}),true);
+  assert.equal(await evaluate('document.getElementById("prompt").value'),'/');
+  await keyDraft('Escape');
+  assert.equal(await evaluate('document.getElementById("skill-popup").hidden'),true);
+  assert.equal(await evaluate('document.getElementById("prompt").value'),'/');
+  await typeDraft('/fig');
+  assert.equal(await keyDraft('Tab',{shiftKey:true}),true);
+  assert.equal(await evaluate('document.getElementById("skill-popup").hidden'),true);
+  await typeDraft('/no-matching-skill');
+  assert.equal(await keyDraft('Tab'),true);
+  assert.equal(await evaluate('document.getElementById("prompt").value'),'/no-matching-skill');
+  await typeDraft('/fig');
+  assert.equal(await keyDraft('Tab'),false);
+  assert.equal(await evaluate('document.getElementById("prompt").value'),'');
+  assert.equal(await evaluate('document.activeElement.id'),'prompt');
+  assert.equal(await evaluate('document.getElementById("selected-skill-name").textContent'),'/figma');
+  assert.equal(await evaluate('getComputedStyle(document.getElementById("selected-skill-name")).fontWeight'),'600');
+  const skillCloseLayout=()=>evaluate(`(()=>{
+    const chip=document.getElementById('selected-skill'),label=document.getElementById('selected-skill-name'),button=document.getElementById('remove-selected-skill');
+    const chipBounds=chip.getBoundingClientRect(),labelBounds=label.getBoundingClientRect(),buttonBounds=button.getBoundingClientRect();
+    const badge=getComputedStyle(button,'::before'),icon=button.querySelector('.svg-icon').getBoundingClientRect();
+    const badgeWidth=buttonBounds.width-parseFloat(badge.left)-parseFloat(badge.right);
+    const badgeHeight=buttonBounds.height-parseFloat(badge.top)-parseFloat(badge.bottom);
+    const badgeTop=buttonBounds.top+parseFloat(badge.top),badgeRight=buttonBounds.right-parseFloat(badge.right);
+    return {corner:badgeTop<chipBounds.top&&badgeTop+badgeHeight>chipBounds.top&&badgeRight>chipBounds.right,
+      circle:badgeWidth===10&&badgeHeight===10&&badge.borderRadius==='50%',hitArea:buttonBounds.width===16&&buttonBounds.height===16,
+      iconSize:icon.width,clear:labelBounds.right<=buttonBounds.left,truncated:label.scrollWidth>label.clientWidth};
+  })()`);
+  assert.deepEqual(await skillCloseLayout(),{corner:true,circle:true,hitArea:true,iconSize:8,clear:true,truncated:false});
+  assert.equal(await evaluate('document.getElementById("send").disabled'),false);
+  assert.ok(!(await invoke('state')).running);
+  await invoke('skill.toggle',{id:'fixture-skill',enabled:true});
+  await typeDraft('/Fixture');
+  await waitFor(async()=>(await skillOptions()).some(option=>option.includes('Fixture skill')));
+  await evaluate('document.querySelector("#skill-options [role=option]").click()');
+  assert.equal(await evaluate('document.getElementById("selected-skill-name").textContent'),'/Fixture skill');
+  assert.equal(await evaluate('document.getElementById("send").disabled'),true);
+  await typeDraft('/');
+  await keyDraft('ArrowDown');
+  assert.equal(await keyDraft('Tab'),false);
+  assert.equal(await evaluate('document.getElementById("selected-skill-name").textContent'),'/Fixture skill');
+  assert.ok(!(await invoke('state')).running);
+  await evaluate(`(()=>{document.getElementById('chat-form').style.width='165px';document.getElementById('selected-skill-name').textContent='/'+ 'Long skill name '.repeat(12);})()`);
+  assert.deepEqual(await skillCloseLayout(),{corner:true,circle:true,hitArea:true,iconSize:8,clear:true,truncated:true});
+  await evaluate(`document.getElementById('chat-form').style.removeProperty('width')`);
+  await typeDraft('保留这段草稿');
+  assert.equal(await evaluate(`(()=>{const button=document.getElementById('remove-selected-skill');button.focus();return document.activeElement===button&&button.tabIndex===0;})()`),true);
+  await evaluate('document.getElementById("remove-selected-skill").click()');
+  assert.equal(await evaluate('document.getElementById("selected-skill").hidden'),true);
+  assert.equal(await evaluate('document.activeElement.id'),'prompt');
+  assert.equal(await evaluate('document.getElementById("prompt").value'),'保留这段草稿');
+  await invoke('skill.toggle',{id:'fixture-skill',enabled:false});
+  await typeDraft('https://figma.com');
+  assert.equal(await evaluate('document.getElementById("skill-popup").hidden'),true);
+  await typeDraft('/');
+  await evaluate('document.getElementById("messages").dispatchEvent(new PointerEvent("pointerdown",{bubbles:true}))');
+  assert.equal(await evaluate('document.getElementById("skill-popup").hidden'),true);
+  await typeDraft('');
   await evaluate(`document.getElementById('chat-model').click();Array.from(document.querySelectorAll('[data-model-option]')).find(b=>b.dataset.modelOption===${JSON.stringify(model.id)}).click()`);
   assert.equal(await evaluate('document.querySelector("[aria-checked=true]").dataset.modelOption'),model.id);
   await evaluate(`document.getElementById('chat-model').click();document.getElementById('chat-settings').click()`);
@@ -137,8 +211,117 @@ app.whenReady().then(async()=>{
   await evaluate(`document.activeElement.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true}))`);
   for(const id of extraModels)await invoke('model.remove',{id});
   await invoke('settings',{open:true});
-  await invoke('model.remove',{id:quotedId});
+  const click=selector=>evaluate(`document.querySelector(${JSON.stringify(selector)}).click()`);
+  const clickConfig=(flag,id)=>evaluate(`[...document.querySelectorAll('[data-${flag}]')].find(b=>b.getAttribute('data-${flag}')===${JSON.stringify(id)}).click()`);
+  const dialogOpen=()=>evaluate('document.getElementById("settings-confirm").open');
+  const checkConfirmation=async(name,unchanged)=>{
+    assert.equal(await dialogOpen(),true);
+    assert.equal(await evaluate('document.activeElement.id'),'settings-confirm-cancel');
+    assert.ok((await evaluate('document.getElementById("settings-confirm-detail").textContent')).includes(name));
+    assert.equal(await unchanged(),true);
+  };
+  const exerciseConfirmation=async(open,name,unchanged)=>{
+    const openDialog=()=>waitFor(async()=>{if(!await dialogOpen())await open();return dialogOpen();});
+    await openDialog();
+    await checkConfirmation(name,unchanged);
+    await click('#settings-confirm-cancel');
+    await waitFor(async()=>!await dialogOpen());
+    assert.equal(await unchanged(),true);
+    await openDialog();
+    await checkConfirmation(name,unchanged);
+    await click('#settings-confirm-action');
+    await waitFor(async()=>!await unchanged());
+  };
+  const hasConfig=(list,id)=>async()=>(await invoke('state')).settings[list].some(item=>item.id===id);
+  async function keepEditorFocused(id,update,updated){
+    const blurCount=await evaluate(`(()=>{
+      const input=document.getElementById(${JSON.stringify(id)}),form=input.form;
+      const fixture=window.editorFixture={input,form,parent:form.parentElement,blurs:0};
+      input.value='测试草稿';input.focus();input.setSelectionRange(1,3);
+      input.addEventListener('blur',()=>fixture.blurs++,{once:true});
+      return fixture.blurs;
+    })()`);
+    assert.equal(blurCount,0);
+    await update();
+    await waitFor(()=>evaluate(updated));
+    assert.deepEqual(await evaluate(`(()=>{
+      const {input,form,parent,blurs}=window.editorFixture;
+      return [input===document.activeElement,form.parentElement===parent,blurs,input.value,input.selectionStart,input.selectionEnd];
+    })()`),[true,true,0,'测试草稿',1,3]);
+  }
+  await click('[data-section=models]');
+  await clickConfig('model-edit',model.id);
+  await keepEditorFocused('model-name',()=>invoke('model.save',{value:{...model,model:'fixture-updated'}}),
+    'document.getElementById("model-list").textContent.includes("fixture-updated")');
+  await click('[data-cancel=model-form]');
+  await invoke('model.save',{value:{...model}});
+  await exerciseConfirmation(()=>clickConfig('model-remove',quotedId),'Attribute fixture',hasConfig('models',quotedId));
   await waitFor(async()=>(await invoke('state')).settings.models.length===1);
+  await click('[data-section=skills]');
+  assert.equal(await evaluate('document.querySelector("[data-skill-service=builtin-figma]").closest(".config-card").querySelector(".badge").textContent'),'内置');
+  const external=(await invoke('state')).settings.skills.find(skill=>skill.id==='fixture-skill');
+  const builtinDirectory=path.join(app.getPath('userData'),'skills','builtin','figma');
+  assert.equal(path.dirname(external.directory),path.join(app.getPath('userData'),'skills','external'));
+  const opened=[],openPath=shell.openPath;
+  try{
+    shell.openPath=async directory=>{opened.push(directory);return '';};
+    await click('[data-skill-directory=builtin-figma]');
+    await waitFor(()=>opened.length===1);
+    await click('[data-skill-directory=fixture-skill]');
+    await waitFor(()=>opened.length===2);
+    assert.deepEqual(opened,[builtinDirectory,external.directory]);
+    for(const file of ['SKILL.md','registration.js','scripts/server.mjs','scripts/export.js'])await fs.access(path.join(builtinDirectory,file));
+    const content=await evaluate('document.getElementById("section-skills").textContent');
+    assert.ok(!content.includes(builtinDirectory)&&!content.includes(external.directory));
+    assert.equal(await evaluate('document.querySelector("#section-skills pre, #section-skills .skill-path")'),null);
+  }finally{shell.openPath=openPath;}
+  await click('[data-skill-service=builtin-figma]');
+  assert.equal(await evaluate('document.getElementById("section-mcp").hidden'),false);
+  assert.equal(await evaluate('document.getElementById("builtin-credential-form").hidden'),false);
+  await click('[data-cancel=builtin-credential-form]');
+  await click('[data-section=skills]');
+  await exerciseConfirmation(()=>clickConfig('skill-remove','fixture-skill'),'Fixture skill',hasConfig('skills','fixture-skill'));
+  assert.equal(await fs.readFile(path.join(app.getPath('userData'),'fixture-skill','SKILL.md'),'utf8'),'# Fixture skill');
+
+  await click('[data-section=mcp]');
+  const custom={id:'fixture-mcp',name:'Fixture MCP',type:'stdio',command:'node',args:[],enabled:false};
+  await invoke('mcp.save',{value:{...custom,secrets:{TOKEN:'mcp-fixture-secret'}}});
+  await waitFor(()=>evaluate('!!document.querySelector("[data-mcp-edit=fixture-mcp]")'));
+  const getMcp=async id=>(await invoke('state')).settings.mcp.find(item=>item.id===id);
+  await clickConfig('mcp-edit',custom.id);
+  await keepEditorFocused('mcp-name',()=>invoke('mcp.save',{value:{...custom,command:'node.exe'}}),
+    'document.querySelector("[data-mcp-card=fixture-mcp]").textContent.includes("node.exe")');
+  await evaluate('document.getElementById("mcp-name").value="Fixture MCP updated";document.getElementById("mcp-secrets").value="{}"');
+  const submitMcp=()=>evaluate('document.getElementById("mcp-form").requestSubmit()');
+  const mcpHasSecrets=async()=>(await getMcp(custom.id)).hasSecrets;
+  await submitMcp();
+  await checkConfirmation(custom.name,mcpHasSecrets);
+  win.webContents.debugger.attach();
+  try{
+    for(const type of ['keyDown','keyUp']){
+      await win.webContents.debugger.sendCommand('Input.dispatchKeyEvent',{type,key:'Escape',code:'Escape',windowsVirtualKeyCode:27});
+    }
+    await waitFor(async()=>!await dialogOpen());
+  }finally{win.webContents.debugger.detach();}
+  assert.equal(await mcpHasSecrets(),true);
+  assert.equal((await getMcp(custom.id)).name,custom.name);
+  assert.equal(await evaluate('document.getElementById("mcp-secrets").value'),'{}');
+  assert.equal(await evaluate('document.getElementById("mcp-name").value'),'Fixture MCP updated');
+  await exerciseConfirmation(submitMcp,custom.name,mcpHasSecrets);
+  assert.equal((await getMcp(custom.id)).name,'Fixture MCP updated');
+  await waitFor(()=>evaluate('document.getElementById("mcp-form").hidden && document.querySelector("[data-mcp-edit=fixture-mcp]").closest(".config-card").textContent.includes("Fixture MCP updated")'));
+  await exerciseConfirmation(()=>clickConfig('mcp-remove',custom.id),'Fixture MCP updated',hasConfig('mcp',custom.id));
+
+  const figmaId='builtin-figma';
+  await invoke('mcp.save',{value:{id:figmaId,type:'builtin',provider:'figma',token:'figma-fixture-token'}});
+  await invoke('mcp.toggle',{id:figmaId,enabled:true});
+  await waitFor(()=>evaluate('document.querySelector("[data-builtin-credential-edit=builtin-figma]")?.closest(".config-card").textContent.includes("已保存")'));
+  await clickConfig('builtin-credential-edit',figmaId);
+  await keepEditorFocused('builtin-token',()=>invoke('mcp.toggle',{id:figmaId,enabled:false}),
+    'document.querySelector("[data-mcp-card=builtin-figma]").textContent.includes("已停用")');
+  await exerciseConfirmation(()=>click('#builtin-credential-clear'),'停用内置 Figma 服务',async()=>(await getMcp(figmaId)).hasSecrets);
+  assert.equal((await getMcp(figmaId)).enabled,false);
+  await click('[data-section=models]');
   await evaluate('document.getElementById("chat-history").click()');
   await waitFor(()=>evaluate('!!document.querySelector("[data-history-more]")'));
   await evaluate('document.querySelector("[data-history-more]").click()');
@@ -244,6 +427,75 @@ app.whenReady().then(async()=>{
   assert.match((await invoke('chat.get',{id:(await invoke('chat.list')).items[0].id})).messages.items.at(-1).content,/Hello Agent Browser/);
   assert.equal(inspectSQL('SELECT url FROM browser_tabs WHERE position=0').url,base+'/');
   await invoke('model.test',{id:model.id});assert.equal(modelRequests,6);
+  await invoke('settings',{open:false});
+  await waitFor(()=>evaluate('document.getElementById("settings-page").hidden'));
+  const skillChatId=(await invoke('chat.list')).items[0].id;
+  const selectFigma=async()=>{await typeDraft('/fig');await keyDraft('Enter');};
+  const assertFigmaSend=async text=>{
+    await keyDraft('Enter');
+    await waitFor(async()=>{
+      const chat=await invoke('chat.get',{id:skillChatId});
+      const messages=chat.messages.items;
+      const userIndex=messages.findLastIndex(message=>message.role==='user'&&message.content===text);
+      if(userIndex<0||!messages.at(-1)?.content.includes('请粘贴 Figma 设计链接'))return false;
+      const skillCall=messages[userIndex+1]?.tool_calls?.[0]?.function;
+      assert.equal(skillCall?.name,'skill_read');
+      assert.equal(JSON.parse(skillCall.arguments).id,'builtin-figma');
+      return true;
+    });
+    await waitFor(()=>evaluate('document.getElementById("send").dataset.phase==="empty" && document.getElementById("selected-skill").hidden && !document.getElementById("prompt").value'));
+  };
+  await selectFigma();
+  await assertFigmaSend('/figma');
+  await selectFigma();
+  await typeDraft('x'.repeat(30001));await keyDraft('Enter');
+  await waitFor(()=>evaluate('document.getElementById("send").dataset.phase==="ready" && document.getElementById("toast").textContent.includes("请输入 1–30000 字的消息")'));
+  assert.equal(await evaluate('document.getElementById("prompt").value.length'),30001);
+  assert.equal(await evaluate('document.getElementById("selected-skill-name").textContent'),'/figma');
+  const question='这个画板用了哪些颜色？';
+  await typeDraft(question);
+  await assertFigmaSend(question);
+  assert.equal(modelRequests,6);
+
+  const scrollInfo=()=>evaluate(`(()=>{const box=document.getElementById('messages');return {top:box.scrollTop,gap:box.scrollHeight-box.scrollTop-box.clientHeight};})()`);
+  const matchesReply=text=>evaluate(`document.querySelector('.message.assistant:last-of-type')?.textContent.includes(${JSON.stringify(text)})`);
+  const goToHistoryChat=async id=>{
+    await evaluate('document.getElementById("chat-history").click()');
+    if(id==='history-000')await evaluate(`(()=>{const search=document.getElementById('history-search');search.value='History 0';search.dispatchEvent(new Event('input'));})()`);
+    const selector=`[data-chat="${id}"]`;
+    await waitFor(()=>evaluate(`!!document.querySelector(${JSON.stringify(selector)})`));
+    await evaluate(`document.querySelector(${JSON.stringify(selector)}).click()`);
+    await waitFor(async()=>(await invoke('state')).activeChat===id&&await evaluate('document.getElementById("history").hidden'));
+  };
+  await typeDraft(streamPrompt);await keyDraft('Enter');
+  await waitFor(()=>!!streamResponse);
+  streamChunk('流式首段\n'+ '检查长回复的滚动行为。\n'.repeat(70));
+  await waitFor(async()=>await matchesReply('流式首段')&&(await scrollInfo()).top>0&&(await scrollInfo()).gap<=1);
+  await evaluate('document.getElementById("messages").scrollTop=40');
+  streamChunk('\n阅读历史时追加。\n'+'更多流式内容。\n'.repeat(20));
+  await waitFor(()=>matchesReply('阅读历史时追加。'));
+  await evaluate('new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)))');
+  assert.equal((await scrollInfo()).top,40);
+  await evaluate(`(()=>{const box=document.getElementById('messages');box.scrollTop=box.scrollHeight;})()`);
+  streamChunk('\n回到底部后追加。\n'+'继续跟随新内容。\n'.repeat(20));
+  await waitFor(async()=>await matchesReply('回到底部后追加。')&&(await scrollInfo()).gap<=2);
+
+  await goToHistoryChat('history-000');
+  await evaluate(`(()=>{const box=document.getElementById('messages');box.scrollTop=box.scrollHeight-box.clientHeight-40;})()`);
+  const historyScroll=await scrollInfo();
+  assert.ok(historyScroll.top>0&&historyScroll.gap>1);
+  streamChunk('\n后台追加一段。');
+  await waitFor(async()=>(await invoke('chat.get',{id:skillChatId})).messages.items.at(-1)?.content?.includes('后台追加一段'));
+  await evaluate('new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)))');
+  assert.equal((await scrollInfo()).top,historyScroll.top);
+  await goToHistoryChat(skillChatId);
+  await waitFor(async()=>await matchesReply('后台追加一段')&&(await scrollInfo()).gap<=1);
+  streamChunk('\n回复结束。');streamResponse.end('data: [DONE]\n\n');
+  await waitFor(async()=>!(await invoke('state')).running&&await matchesReply('回复结束。')&&await evaluate('document.getElementById("stop").hidden'));
+  await evaluate('document.getElementById("messages").scrollTop=0');
+  await evaluate('new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)))');
+  assert.equal((await scrollInfo()).top,0);
+  assert.equal(modelRequests,7);
   await fs.writeFile('artifacts/desktop-smoke.json',JSON.stringify({passed:true,checks:['multi-tab navigation','AI sidebar','model form','encrypted key','real SSE model loop','page read/input/click','session authorization','stale element rejection','isolated guest'],modelRequests},null,2));
   console.log('Desktop smoke passed: browser, model UI, encryption, real AI loop, page tools and authorization.');
   clearTimeout(deadline);server.closeAllConnections();server.close();app.quit();

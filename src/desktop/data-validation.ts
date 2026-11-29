@@ -1,10 +1,12 @@
 import {randomUUID} from 'node:crypto';
+import {packageById} from './builtin-packages.js';
 
 export const DEFAULT_CONTEXT_WINDOW=131072;
+export const DEFAULT_MAX_TOOL_CALLS=50;
 export const FILE_NAMES=['models.json','browser-v2.json','runs.json'] as const;
 export type FileName=typeof FILE_NAMES[number];
 export type DataFiles=Record<FileName,any>;
-export const emptyData=()=>({settings:{models:[] as any[],skills:[] as any[],mcp:[] as any[],selectedModel:''},chats:[] as any[],runs:[] as any[],secrets:{} as Record<string,string>});
+export const emptyData=()=>({settings:{models:[] as any[],skills:[] as any[],mcp:[] as any[],selectedModel:'',toolLimits:{} as Record<string,number>},chats:[] as any[],runs:[] as any[],secrets:{} as Record<string,string>});
 export type Data=ReturnType<typeof emptyData>;
 const object=(v:any)=>!!v&&typeof v==='object'&&!Array.isArray(v);
 const text=(v:any)=>typeof v==='string'&&!!v.trim();
@@ -65,12 +67,23 @@ export function validateData(data:Data){
   if(!data||!object(data.settings)||![data.settings.models,data.settings.skills,data.settings.mcp,data.chats,data.runs].every(Array.isArray)||!object(data.secrets))fail();
   normalizeModels(data.settings.models);
   if(typeof data.settings.selectedModel!=='string'||data.settings.selectedModel&&!data.settings.models.some(m=>m.id===data.settings.selectedModel))fail();
+  if(data.settings.toolLimits!==undefined){
+    if(!object(data.settings.toolLimits))throw new Error('工具调用上限配置格式无效');
+    for(const [name,limit] of Object.entries(data.settings.toolLimits)){
+      if(!text(name)||name.length>200||!Number.isInteger(limit)||limit<1||limit>500)throw new Error('工具调用上限须为 1–500 之间的整数');
+    }
+  }
   if(!Object.entries(data.secrets).every(([k,v])=>/^(model|mcp):/.test(k)&&cipher(v)))fail();
   unique(data.settings.skills,'id');unique(data.settings.mcp,'id');unique(data.chats,'id');unique(data.runs,'runId');
-  for(const skill of data.settings.skills)if(!text(skill.name)||typeof skill.description!=='string'||!text(skill.directory)||typeof skill.enabled!=='boolean')fail();
+  for(const skill of data.settings.skills)if(!text(skill.name)||typeof skill.description!=='string'||!text(skill.directory)||typeof skill.enabled!=='boolean'||(skill.sourceDirectory!==undefined&&!text(skill.sourceDirectory)))fail();
   for(const server of data.settings.mcp){
     if(!text(server.name)||typeof server.enabled!=='boolean')fail();
-    if(server.type==='builtin'){if(server.id!=='builtin-filesystem'||server.provider!=='filesystem'||!text(server.directory))fail();}
+    if(server.type==='builtin'){
+      const pkg=packageById(server.id);
+      if(pkg&&server.provider===pkg.service.provider){
+        if(pkg.service.credential&&server.enabled&&!data.secrets['mcp:'+server.id])fail();
+      }else if(server.id!=='builtin-filesystem'||server.provider!=='filesystem'||!text(server.directory))fail();
+    }
     else if(server.id==='builtin-filesystem'||server.provider)fail();
     else if(server.type==='stdio'){if(!text(server.command)||!Array.isArray(server.args)||!server.args.every((a:any)=>typeof a==='string'))fail();}
     else if(server.type==='http'){

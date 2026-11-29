@@ -78,7 +78,7 @@ export class Repository {
     if(entries.length)await this.call('cleanupDone');
   }
   publicSettings(){const settings=clone(this.configuration.settings);for(const m of settings.models)m.hasKey=!!this.configuration.secrets['model:'+m.id]||(this.envFallback&&!!this.envModelKey(m.id));for(const c of settings.mcp)c.hasSecrets=!!this.configuration.secrets['mcp:'+c.id];return settings;}
-  runtimeConfig(){const {models,skills,mcp}=this.configuration.settings;return this.prepareRuntime(clone({models,skills,mcp}));}
+  runtimeConfig(){const {models,skills,mcp,toolLimits}=this.configuration.settings;return this.prepareRuntime(clone({models,skills,mcp,toolLimits:toolLimits??{}}));}
   editConfig<T>(edit:(data:Data)=>T|Promise<T>):Promise<T>{
     const operation=this.queue.catch(()=>{}).then(async()=>{const data=clone(this.configuration),result=await edit(data);
       validateData(data);

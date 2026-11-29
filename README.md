@@ -30,7 +30,7 @@ node node_modules/electron/install.js
 3. 点击“测试连接”。支持 OpenAI 兼容 Chat Completions；网页操作需要模型支持 tool calling。
 4. 打开 **AI 助手**，点击输入框右下角的模型胶囊按钮，在向上展开的菜单中切换模型；菜单显示名称、模型 ID 和当前勾选，底部可进入模型配置。选择后发送任务。网页写入及 MCP 工具调用先确认授权，可选仅此次、本次聊天会话允许或拒绝。
 
-任务绑定开始时的标签页。手动切换标签不改变目标，助手可通过工具显式切换。当前一次运行一个任务，每轮最多调用 20 次工具。停止、超时或后端退出后，不自动重放写入操作。
+任务绑定开始时的标签页。手动切换标签不改变目标，助手可通过工具显式切换。当前一次运行一个任务，每个工具每轮默认最多调用 50 次（可在 **设置 → 工具** 中为单个工具分别调整）。单次任务最多处理 100 轮模型工具请求，随后根据已有结果给出答复。停止、超时或后端退出后，不自动重放写入操作。
 
 ## 数据与模型列表
 
@@ -66,7 +66,27 @@ Key 继续使用 Electron `safeStorage` 加密；Python 运行时请求解密后
 
 官方 `@modelcontextprotocol/server-filesystem` 锁定为 2.4.1，构建时打包为独立资源，运行时不下载依赖，复用 Electron 自带的 Node 24。服务与依赖的许可说明随资源放在 `mcp/filesystem/THIRD-PARTY-NOTICES.txt`；构建脚本中的 `mcp-licenses/filesystem-LICENSE` 保留上游许可原文。本次未接入 Tavily。
 
-在 **设置 → 技能** 选择包含 `SKILL.md` 的目录。Python 读取 YAML 元数据，按需读取说明及目录内文本；每个文件不超过 100 KB，不执行技能脚本。移动目录后需重新导入。
+### Figma 读稿与图片下载
+
+在 **设置 → MCP 服务 → Figma** 填写自己的 Figma 个人访问令牌，再启用服务。请在 Figma 的账号安全设置中生成令牌并勾选 `file_content:read`。令牌在本机加密保存，仅随 API 请求发给 `api.figma.com`。清除令牌会停用服务。[Figma 令牌说明](https://developers.figma.com/docs/rest-api/personal-access-tokens/)
+
+**测试连接**检查本地 MCP 和工具发现。实际读取文件时验证 Figma 令牌和文件权限。内置服务适合个人和小范围试用，随应用打包，无需另装 Node。
+
+把 Figma Design 画板链接粘贴到 AI 助手中，例如：
+
+> 读取这个 Figma 画板：`https://www.figma.com/design/FILEKEY/运营大屏?node-id=12-34`。按画布尺寸、组件及相对坐标、样式和待确认项，给我一份拖拽搭建清单。把图表的数据源和交互规则列为待确认项。
+
+「设置 → 技能」中的 **Figma 读稿** 是内置技能。默认可以直接对设计稿提问，也可以发送 `/figma <链接> [问题]`。省略链接时使用当前 Figma 设计标签页。文件链接缺少画板节点时会列出候选画板。读稿会在模型和工具调用限额内自动分页，需要缩小范围时可以复制局部图层的链接。
+
+要导出图片，在 Figma 复制画板或图层的选中链接，粘贴到助手并说「把这个图层下载成 PNG」。授权后，图片按 1× 保存到 Windows 下载目录，可从 DV-AGENT 的下载列表打开或定位。
+
+技能共用应用数据目录下的 `skills/`，通过统一的执行器加载 `SKILL.md`。内置 Figma 包位于 `skills/builtin/figma/`，含技能说明、注册描述和 MCP 服务脚本。内置服务运行应用随附的脚本，设置中的「查看」打开应用数据目录下的包副本。应用更新未修改的 `SKILL.md` 并保留本地修改。重启应用后加载内置技能的自动触发规则。
+
+在 **设置 → 技能** 选择包含 `SKILL.md` 的目录，应用将技能和配套文件复制到 `skills/external/`。已导入的技能会在启动时迁移，原目录保留。点击「查看」会在资源管理器中打开当前使用的技能目录。Python 按需读取说明和目录内文本，每个文件不超过 100 KB，不执行技能脚本。
+
+在聊天输入框开头输入 `/`，可选择内置技能或已启用的本地技能。选中后补充问题，再发送。
+
+普通技能通过正文指导模型。需要先调用 MCP 的技能可在 `SKILL.md` 的 YAML 中声明 `workflow`。用服务 ID 或设置中唯一的服务名称填写 `server`，用工具原名填写 `tool`，可用 `args` 传固定参数。可选 `url` 声明参数名 `argument`，并按 `origins`、`path_prefixes` 筛选消息或当前标签页的链接。可选 `select` 根据 URL 的 `query` 参数选择另一个 `tool`。分页可用 `pagination.argument` 和 `pagination.next` 声明游标参数及返回字段。工作流执行沿用 MCP 授权，模型根据返回数据和技能正文作答。
 
 在 **设置 → MCP 服务** 配置 stdio 命令或 Streamable HTTP URL。参数填 JSON 字符串数组，环境变量或请求头填 JSON 字符串对象。敏感字段留空保留，填写 `{}` 清空。Python 管理连接、发现、调用和关闭；Electron 显示页面及授权提示。不提供 OAuth 或旧 SSE 配置。
 
@@ -94,4 +114,4 @@ Python 核心在 `packages/ai/dv_agent`，依赖锁定在 `packages/ai/requireme
 
 关闭应用及后端后，运行 `.\scripts\cleanup.ps1` 预览清理，增加 `-Apply` 执行。它清理构建中间产物、测试输出、旧备份、旧 designer 分区及明确的浏览器缓存；保留最新安装包、完整免安装目录、当前聊天及登录数据。执行前后比较受保护文件的 SHA-256，拒绝链接目录和未完成的提交。开发依赖环境保留。
 
-网页工具面向常见 DOM 页面，不提供 Canvas 内容识别、复杂跨域 iframe、Chrome 扩展或下载管理。
+网页工具面向常见 DOM 页面，不提供 Canvas 内容识别、复杂跨域 iframe 或 Chrome 扩展；浏览器常规下载保存至系统「下载」目录并可通过工具栏下载面板管理。

@@ -4,9 +4,17 @@ import {icon,mountIcons} from './icons.js';
 import {createComposer} from './composer.js';
 import {createModelPicker} from './model-picker.js';
 import {createToolsView} from './tools-view.js';
+import {bindDropdown} from './dropdown.js';
+import {builtinSkillStatus,createSkillPicker} from './skill-picker.js';
 mountIcons();
 const api=window.agentBrowser,$=id=>document.getElementById(id);
-const toolsView=createToolsView($('section-tools'));
+const toolsView=createToolsView($('section-tools'),async(key,limit,name)=>{
+  try{
+    const saved=await call('tools.limit',{name:key,limit});
+    toast(`${name} 单轮上限已保存为 ${saved} 次`);
+    void refresh();
+  }catch{}
+});
 const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 let currentChat=null,chatItems=[],historyCursor=null,historyExpanded=false;
 let historyQuery='',historyRevision=0,historyRequest=0,historyTimer,historyMenu='',historyLoading=false,historyLoadingMode='';
@@ -83,6 +91,34 @@ function renderContextMeter(){
 }
 let state,chatId='',section='models',modelChoice='',toastTimer,refreshing=false,refreshAgain=false;
 let windowMaximized=false,windowRevision=0;
+const messageBox=$('messages');
+const isRunningChat=()=>!!chatId&&currentChat?.id===chatId&&state?.running?.chatId===chatId;
+const isAtBottom=()=>messageBox.scrollHeight-messageBox.scrollTop-messageBox.clientHeight<=2;
+let followBottom=true,lastScrollTop=messageBox.scrollTop,bottomFrame=null;
+function readMessageScroll(){
+  const top=messageBox.scrollTop;
+  if(top!==lastScrollTop)followBottom=isAtBottom();
+  lastScrollTop=top;
+}
+function setMessageScroll(top){
+  messageBox.scrollTop=top;
+  lastScrollTop=messageBox.scrollTop;
+}
+function scrollMessagesToBottom(){
+  followBottom=true;
+  setMessageScroll(messageBox.scrollHeight);
+}
+function keepRunningChatAtBottom(){
+  if(!isRunningChat()||!followBottom||bottomFrame!==null)return;
+  bottomFrame=requestAnimationFrame(()=>{
+    bottomFrame=null;
+    readMessageScroll();
+    if(isRunningChat()&&followBottom)scrollMessagesToBottom();
+  });
+}
+messageBox.addEventListener('scroll',readMessageScroll,{passive:true});
+messageBox.addEventListener('toggle',keepRunningChatAtBottom,true);
+new ResizeObserver(keepRunningChatAtBottom).observe(messageBox);
 const modelPicker=createModelPicker({button:$('chat-model'),menu:$('model-menu'),
   select:id=>{modelChoice=id;renderComposer();},configure:()=>openSettings()});
 function renderWindow(){
@@ -99,15 +135,29 @@ $('backend-reconnect').onclick=()=>act('backend.restart');
 function toast(text){$('toast').textContent=String(text);$('toast').hidden=false;clearTimeout(toastTimer);toastTimer=setTimeout(()=>$('toast').hidden=true,6000);}
 async function call(method,args={}){try{return await api.invoke(method,args);}catch(e){toast(e.message.replace(/^Error invoking remote method '[^']+': Error: /,''));throw e;}}
 const act=(method,args={})=>call(method,args).catch(()=>{});
+let selectedSkill=null;
+const skillPicker=createSkillPicker({
+  input:$('prompt'),popup:$('skill-popup'),list:$('skill-options'),notice:$('skill-search-status'),
+  getSettings:()=>state?.side&&!state.settingsOpen&&$('history').hidden?{...state.settings,builtinSkills:state.builtinSkills}:null,
+  onSelect:item=>{
+    selectedSkill={id:item.id,command:item.command,label:item.command??`/${item.name}`};
+    $('prompt').value='';
+  },
+  onVisibilityChange:renderComposer,
+});
 const composer=createComposer({
   status:()=>({ready:state?.backend?.status==='ready',running:!!state?.running,hasModel:!!modelChoice}),
   getText:()=>$('prompt').value,setText:text=>{$('prompt').value=text;},
+  getFallbackText:()=>selectedSkill?.command??'',
   configure:()=>{openSettings();toast('请先添加模型连接');},changed:renderComposer,
   submit:async text=>{
+    const skill=selectedSkill,draft=$('prompt').value;
     const modelId=modelChoice,target=chatId||await call('chat.new');
     if(!chatId)chatId=target;
-    await call('chat.send',{chatId:target,text,modelId});
-    state=await api.invoke('state');render();void refresh();$('messages').scrollTop=$('messages').scrollHeight;
+    if(chatId===target)scrollMessagesToBottom();
+    await call('chat.send',{chatId:target,text,modelId,...(skill?{skillId:skill.id}:{})});
+    if(selectedSkill===skill&&$('prompt').value===draft)selectedSkill=null;
+    state=await api.invoke('state');render();void refresh();
   },
   stop:async()=>{await call('chat.stop');state=await api.invoke('state');render();void refresh();}
 });
@@ -115,7 +165,9 @@ function renderComposer(){
   const phase=composer.phase(),stopping=phase==='stopping',working=phase==='submitting'||stopping;
   const showStop=phase==='running'||stopping,button=$(showStop?'stop':'send');
   $('send').hidden=showStop;$('stop').hidden=!showStop;
-  $('send').disabled=phase!=='ready';$('stop').disabled=stopping||state?.backend?.status!=='ready';
+  $('send').disabled=phase!=='ready'||skillPicker.isOpen();$('stop').disabled=stopping||state?.backend?.status!=='ready';
+  $('selected-skill').hidden=!selectedSkill;
+  $('selected-skill-name').textContent=selectedSkill?.label??'';
   if(state){
     modelPicker.render(state.settings.models,modelChoice,!!state.running||phase==='submitting'||state.backend?.status!=='ready');
     if(!state.side||state.settingsOpen)modelPicker.close(false);
@@ -134,8 +186,13 @@ async function refresh(){
     else state.window={maximized:windowMaximized};
     await loadHistory();
     chatId=chatId||state.activeChat||chatItems[0]?.id||'';
-    let detail=chatId?await api.invoke('chat.get',{id:chatId}):null;
-    if(!detail&&chatId){chatId=state.activeChat||'';detail=chatId?await api.invoke('chat.get',{id:chatId}):null;}
+    let requestedChat=chatId,detail=requestedChat?await api.invoke('chat.get',{id:requestedChat}):null;
+    if(chatId!==requestedChat){refreshAgain=true;return;}
+    if(!detail&&requestedChat){
+      requestedChat=chatId=state.activeChat||'';
+      detail=requestedChat?await api.invoke('chat.get',{id:requestedChat}):null;
+      if(chatId!==requestedChat){refreshAgain=true;return;}
+    }
     if(detail&&currentChat?.id===detail.id){
       for(const key of ['messages','traces']){const latest=detail[key];latest.items=[...currentChat[key].items.filter(v=>!latest.items.some(n=>n._position===v._position)),...latest.items].sort((a,b)=>a._position-b._position);latest.nextCursor=currentChat[key].nextCursor===null?null:Math.min(currentChat[key].nextCursor,latest.nextCursor??Infinity);if(latest.nextCursor===Infinity)latest.nextCursor=null;}
     }
@@ -150,7 +207,10 @@ function render(){
   $('backend-reconnect').hidden=!['failed','stopped'].includes(state.backend?.status);
   for(const id of ['prompt','skill-import'])$(id).disabled=!ready;
   const active=state.tabs.find(t=>t.id===state.active);
-  $('tabs').innerHTML=state.tabs.map(t=>`<div class="tab ${t.id===state.active?'active':''}" role="tab" tabindex="0" aria-selected="${t.id===state.active}" data-tab="${esc(t.id)}"><span class="tab-glyph">${icon(t.loading?'loading':'globe',t.loading?'icon-spin':'')}</span><span class="tab-title">${esc(t.title)}</span><button class="tab-close" data-close-tab="${esc(t.id)}" aria-label="关闭标签页">${icon('close')}</button></div>`).join('');
+  $('tabs').innerHTML=state.tabs.map(t=>{
+    const glyph=t.loading?icon('loading','icon-spin'):t.favicon?`<img class="tab-favicon" src="${esc(t.favicon)}" alt="">`:icon('globe');
+    return `<div class="tab ${t.id===state.active?'active':''}" role="tab" tabindex="0" aria-selected="${t.id===state.active}" data-tab="${esc(t.id)}"><span class="tab-glyph">${glyph}</span><span class="tab-title">${esc(t.title)}</span><button class="tab-close" data-close-tab="${esc(t.id)}" aria-label="关闭标签页">${icon('close')}</button></div>`;
+  }).join('');
   if(document.activeElement!==$('url'))$('url').value=active?.url??'';
   $('back').disabled=!active?.back;$('forward').disabled=!active?.forward;$('reload').innerHTML=icon(active?.loading?'close':'reload');$('reload').title=active?.loading?'\u505c\u6b62\u52a0\u8f7d':'\u5237\u65b0';$('reload').setAttribute('aria-label',$('reload').title);
   document.body.classList.toggle('side',state.side);$('ai-panel').hidden=!state.side;$('ai-toggle').classList.toggle('active',state.side);
@@ -163,25 +223,56 @@ function render(){
   if(!state.settings.models.some(m=>m.id===modelChoice))modelChoice=state.settings.models.some(m=>m.id===chat?.modelId)?chat.modelId:state.settings.selectedModel;
   renderHistory();
   renderMessages();
+  if(skillPicker.isOpen())skillPicker.update();
   const busy=!!state.running;renderComposer();
+  renderDownloads();
   $('task-status').textContent=busy?`执行中 · ${state.tabs.find(t=>t.id===state.running.tabId)?.title??'目标标签'}`:'以当前标签页为任务起点';
   const permission=state.permission;$('permission').hidden=!permission;$('permission-detail').textContent=permission?.detail??'';
 }
 function renderMessages(){
-  const chat=currentChat?{...currentChat,messages:currentChat.messages.items,traces:currentChat.traces.items}:null,box=$('messages');const nearBottom=box.scrollHeight-box.scrollTop-box.clientHeight<100;
+  const chat=currentChat?{...currentChat,messages:currentChat.messages.items,traces:currentChat.traces.items}:null,box=messageBox;
+  readMessageScroll();
   if(!chat?.messages.length){box.innerHTML=`<div class="welcome"><div class="welcome-icon">${icon('sparkle')}</div><h2>你好，今天想探索什么？</h2><p>我可以和你聊聊，也可以阅读网页、<br>查找信息，或帮你完成页面上的操作。</p><button class="suggestion" data-prompt="总结当前网页的主要内容">总结当前网页<span>${icon('external')}</span></button><button class="suggestion" data-prompt="告诉我你能帮我做什么">看看你能做什么<span>${icon('external')}</span></button><button class="suggestion" data-configure>连接模型，开始对话<span>${icon('plus')}</span></button></div>`;return;}
-  box.innerHTML=(currentChat.messages.nextCursor!==null?'<button data-messages-more>加载更早消息</button>':'')+(currentChat.traces.nextCursor!==null?'<button data-traces-more>加载更早执行记录</button>':'')+chat.messages.filter(m=>m.role==='user'||m.role==='assistant'&&m.content).map(m=>`<div class="message ${m.role}">${m.role==='user'?esc(m.content):markdown(m.content)}</div>`).join('');
-  if(chat.traces.length){box.innerHTML+=`<details class="trace-group" ${state.running?.chatId===chatId?'open':''}><summary>${state.running?.chatId===chatId?'<span class="busy-dot"></span>':''}工具执行记录 · ${chat.traces.length}</summary>${chat.traces.map(t=>`<div class="trace"><b>${esc(t.name)}</b> · ${esc(t.status)}<pre>${esc(t.detail||t.target||'')}</pre></div>`).join('')}</details>`;}
-  if(nearBottom)box.scrollTop=box.scrollHeight;
+  const scrollTop=box.scrollTop,running=isRunningChat();
+  const keepAtBottom=followBottom&&(running||isAtBottom());
+  const messages=(currentChat.messages.nextCursor!==null?'<button data-messages-more>加载更早消息</button>':'')+(currentChat.traces.nextCursor!==null?'<button data-traces-more>加载更早执行记录</button>':'')+chat.messages.filter(m=>m.role==='user'||m.role==='assistant'&&m.content).map(m=>`<div class="message ${m.role}">${m.role==='user'?esc(m.content):markdown(m.content)}</div>`).join('');
+  const traces=chat.traces.length?`<details class="trace-group" ${running?'open':''}><summary>${running?'<span class="busy-dot"></span>':''}工具执行记录 · ${chat.traces.length}</summary>${chat.traces.map(t=>`<div class="trace"><b>${esc(t.name)}</b> · ${esc(t.status)}<pre>${esc(t.detail||t.target||'')}</pre></div>`).join('')}</details>`:'';
+  box.innerHTML=messages+traces;
+  if(keepAtBottom)scrollMessagesToBottom();else setMessageScroll(scrollTop);
+  keepRunningChatAtBottom();
 }
 function renderConfigs(){
-  $('model-list').innerHTML=state.settings.models.map(m=>`<article class="config-card"><div class="config-top"><h3>${esc(m.name)}</h3><span class="badge">OpenAI 兼容</span></div><p>${esc(m.model)}</p><div class="meta">${esc(m.baseURL)}<br>上下文 · ${esc(formatTokens(m.contextWindow||DEFAULT_CONTEXT_WINDOW))} · API Key · ${m.hasKey?'••••••••':'未设置'}</div><div class="config-actions"><button data-model-edit="${esc(m.id)}">编辑</button><button data-model-test="${esc(m.id)}">测试连接</button><button data-model-remove="${esc(m.id)}">移除</button></div></article>`).join('')||'<div class="empty-list">还没有模型连接<br>添加 Base URL、API Key 和模型 ID，即可开始。</div>';
-  $('skill-list').innerHTML=state.settings.skills.map(s=>`<article class="config-card"><div class="config-top"><h3>${esc(s.name)}</h3><span class="badge">${s.enabled?'已启用':'已停用'}</span></div><p>${esc(s.description)}</p><div class="meta">${esc(s.directory)}</div><div class="config-actions"><button data-skill-read="${esc(s.id)}">查看说明</button><button data-skill-toggle="${esc(s.id)}" data-enabled="${!s.enabled}">${s.enabled?'停用':'启用'}</button><button data-skill-remove="${esc(s.id)}">移除</button></div><pre id="skill-preview-${esc(s.id)}" class="skill-preview" hidden></pre></article>`).join('')||'<div class="empty-list">将熟悉的工作方法带给助手<br>导入一个包含 SKILL.md 的本地目录。</div>';
-  $('mcp-list').innerHTML=state.settings.mcp.map(m=>{
+  renderConfigCards('model-list','data-model-card',state.settings.models,m=>`<article class="config-card" data-model-card="${esc(m.id)}"><div class="config-top"><h3>${esc(m.name)}</h3><span class="badge">OpenAI 兼容</span></div><p>${esc(m.model)}</p><div class="meta">${esc(m.baseURL)}<br>上下文 · ${esc(formatTokens(m.contextWindow||DEFAULT_CONTEXT_WINDOW))} · API Key · ${m.hasKey?'••••••••':'未设置'}</div><div class="config-actions"><button data-model-edit="${esc(m.id)}">编辑</button><button data-model-test="${esc(m.id)}">测试连接</button><button data-model-remove="${esc(m.id)}">移除</button></div></article>`,'还没有模型连接<br>添加 Base URL、API Key 和模型 ID，即可开始。');
+  $('builtin-skills').innerHTML=(state.builtinSkills??[]).map(skill=>{
+    const server=state.settings.mcp.find(item=>item.id===skill.serviceId);
+    const status=builtinSkillStatus(skill,state.settings.mcp)||state.mcp.find(item=>item.id===skill.serviceId)?.status||'未连接';
+    return `<article class="config-card"><div class="config-top"><h3>${esc(skill.name)}</h3><span class="badge">内置</span></div><p>${esc(skill.description??'')}</p><div class="meta">${esc(status)}</div><div class="config-actions"><button type="button" data-skill-directory="${esc(skill.id)}" data-skill-source="builtin" title="打开技能目录">查看</button>${server?`<button type="button" data-skill-service="${esc(server.id)}" ${state.running?'disabled':''}>配置 ${esc(server.name)}</button>`:''}</div></article>`;
+  }).join('');
+  $('imported-skills').innerHTML=state.settings.skills.map(s=>{
+    const issue=Object.hasOwn(state.skillMigrationIssues??{},s.id)?state.skillMigrationIssues[s.id]:'';
+    return `<article class="config-card"><div class="config-top"><h3>${esc(s.name)}</h3><span class="badge">${s.enabled?'已启用':'已停用'}</span></div><p>${esc(s.description)}</p>${issue?`<div class="meta">${esc(issue)}</div>`:''}<div class="config-actions"><button type="button" data-skill-directory="${esc(s.id)}" title="打开技能目录">查看</button><button data-skill-toggle="${esc(s.id)}" data-enabled="${!s.enabled}">${s.enabled?'停用':'启用'}</button><button data-skill-remove="${esc(s.id)}">移除</button></div></article>`;
+  }).join('');
+  renderConfigCards('mcp-list','data-mcp-card',state.settings.mcp,m=>{
     const status=state.mcp.find(x=>x.id===m.id),builtin=m.type==='builtin',busy=!!state.running;
     const tools=status?.tools??[];
-    return `<article class="config-card"><div class="config-top"><h3>${esc(m.name)}</h3><span class="badge">${builtin?'内置 · Filesystem':m.type==='stdio'?'本地 stdio':'Streamable HTTP'}</span></div><p>${m.enabled?esc(status?.status||'未连接'):'已停用'} · ${tools.length} 个工具</p><div class="meta">${esc(builtin?m.directory:m.command||m.url)}${builtin?'':`<br>敏感配置 · ${m.hasSecrets?'••••••••':'未设置'}`}</div>${builtin?'<p class="field-hint">AI 仅可在此工作目录内读取和写入文件，无需 API Key。</p>':''}${tools.length?`<details><summary>查看 ${tools.length} 个工具</summary><p>${tools.map(t=>esc(t.name)).join(' · ')}</p></details>`:''}<div class="config-actions">${builtin?`<button data-filesystem-choose ${busy?'disabled':''}>选择目录</button><button data-filesystem-open>打开目录</button>`:`<button data-mcp-edit="${esc(m.id)}" ${busy?'disabled':''}>编辑</button>`}<button data-mcp-test="${esc(m.id)}" ${busy?'disabled':''}>测试连接</button><button data-mcp-toggle="${esc(m.id)}" data-enabled="${!m.enabled}" ${busy?'disabled':''}>${m.enabled?'停用':'启用'}</button>${builtin?'':`<button data-mcp-remove="${esc(m.id)}" ${busy?'disabled':''}>移除</button>`}</div></article>`;
-  }).join('')||'<div class="empty-list">连接你的工具与服务<br>支持本地 stdio 和远程 Streamable HTTP。</div>';
+    if(m.package){
+      const disabled=busy?'disabled':'';
+      const label=m.package.credentialLabel;
+      return `<article class="config-card" data-mcp-card="${esc(m.id)}">
+        <div class="config-top"><h3>${esc(m.name)}</h3><span class="badge">内置 MCP</span></div>
+        <p>${m.enabled?esc(status?.status||'未连接'):'已停用'} · ${tools.length} 个工具</p>
+        ${label?`<div class="meta">${esc(label)} · ${m.hasSecrets?'已保存':'未设置'}</div>`:''}
+        ${m.package.description?`<p class="field-hint">${esc(m.package.description)}</p>`:''}
+        ${tools.length?`<details><summary>查看工具</summary><p>${tools.map(t=>esc(t.name)).join(' · ')}</p></details>`:''}
+        <div class="config-actions">
+          ${label?`<button data-builtin-credential-edit="${esc(m.id)}" ${disabled}>配置令牌</button>`:''}
+          <button data-mcp-test="${esc(m.id)}" ${disabled}>测试连接</button>
+          <button data-mcp-toggle="${esc(m.id)}" data-enabled="${!m.enabled}" ${busy||(label&&!m.hasSecrets)?'disabled':''}>${m.enabled?'停用':'启用'}</button>
+        </div>
+      </article>`;
+    }
+    return `<article class="config-card" data-mcp-card="${esc(m.id)}"><div class="config-top"><h3>${esc(m.name)}</h3><span class="badge">${builtin?'内置 · Filesystem':m.type==='stdio'?'本地 stdio':'Streamable HTTP'}</span></div><p>${m.enabled?esc(status?.status||'未连接'):'已停用'} · ${tools.length} 个工具</p><div class="meta">${esc(builtin?m.directory:m.command||m.url)}${builtin?'':`<br>敏感配置 · ${m.hasSecrets?'••••••••':'未设置'}`}</div>${builtin?'<p class="field-hint">AI 仅可在此工作目录内读取和写入文件，无需 API Key。</p>':''}${tools.length?`<details><summary>查看 ${tools.length} 个工具</summary><p>${tools.map(t=>esc(t.name)).join(' · ')}</p></details>`:''}<div class="config-actions">${builtin?`<button data-filesystem-choose ${busy?'disabled':''}>选择目录</button><button data-filesystem-open>打开目录</button>`:`<button data-mcp-edit="${esc(m.id)}" ${busy?'disabled':''}>编辑</button>`}<button data-mcp-test="${esc(m.id)}" ${busy?'disabled':''}>测试连接</button><button data-mcp-toggle="${esc(m.id)}" data-enabled="${!m.enabled}" ${busy?'disabled':''}>${m.enabled?'停用':'启用'}</button>${builtin?'':`<button data-mcp-remove="${esc(m.id)}" ${busy?'disabled':''}>移除</button>`}</div></article>`;
+  },'连接你的工具与服务<br>支持本地 stdio 和远程 Streamable HTTP。');
   renderTools();
 }
 function renderTools(){
@@ -193,40 +284,200 @@ function renderTools(){
     if(!cfg?.enabled)continue;
     if(m.status!=='已连接')pendingMcp.push(`${cfg.name}（${m.status||'未连接'}）`);
     for(const t of m.tools??[]){
-      mcpTools.push({name:t.name,description:t.description||t.name,sourceType:'mcp',sourceLabel:`MCP · ${cfg.name}`});
+      mcpTools.push({name:t.name,limitKey:t.limitKey,description:t.description||t.name,sourceType:'mcp',sourceLabel:`MCP · ${cfg.name}`});
     }
   }
   const allTools=[...(state.builtinTools??[]),...mcpTools];
-  toolsView.render(allTools,pendingMcp);
+  toolsView.render(allTools,pendingMcp,state.settings.toolLimits??{});
 }
 function openSettings(part='models'){section=part;act('settings',{open:true});}
-function editModel(id){const m=state.settings.models.find(m=>m.id===id);$('model-form').hidden=false;$('model-id').value=m?.id??'';$('model-name').value=m?.name??'';$('model-base').value=m?.baseURL??'';$('model-name-id').value=m?.model??'';$('model-context').value=m?.contextWindow??DEFAULT_CONTEXT_WINDOW;$('model-key').value='';$('model-key').placeholder=m?.hasKey?'已保存 · 留空保留':'输入 API Key（可选）';$('model-form-title').textContent=m?'编辑模型':'添加模型';$('model-form').scrollIntoView({behavior:'smooth',block:'start'});$('model-name').focus();}
+const settingsConfirm=$('settings-confirm');
+let settingsConfirmationPending=false;
+async function confirmSettingsChange(title,detail,label,action){
+  if(settingsConfirmationPending)return;
+  settingsConfirmationPending=true;
+  try{
+    $('settings-confirm-title').textContent=title;
+    $('settings-confirm-detail').textContent=detail;
+    $('settings-confirm-action').textContent=label;
+    settingsConfirm.returnValue='cancel';
+    settingsConfirm.showModal();
+    await new Promise(resolve=>settingsConfirm.addEventListener('close',resolve,{once:true}));
+    if(settingsConfirm.returnValue==='confirm')await action();
+  }finally{
+    settingsConfirmationPending=false;
+  }
+}
+const settingsRemovals=[
+  {flag:'modelRemove',list:'models',method:'model.remove',title:'移除模型？',
+    effect:'将移除此模型的连接配置和应用内保存的 API Key。对话历史会保留。'},
+  {flag:'skillRemove',list:'skills',method:'skill.remove',title:'移除技能？',
+    effect:'将取消导入此技能。本地技能目录和文件会保留。'},
+  {flag:'mcpRemove',list:'mcp',method:'mcp.remove',title:'移除 MCP 服务？',
+    effect:'将移除此服务的连接配置和保存的凭据。'}
+];
+const inlineEditors={
+  'model-form':{section:'section-models',list:'model-list',attr:'data-model-card'},
+  'mcp-form':{section:'section-mcp',list:'mcp-list',attr:'data-mcp-card'},
+  'builtin-credential-form':{section:'section-mcp',list:'mcp-list',attr:'data-mcp-card'}
+};
+const configCardMarkup=new WeakMap();
+
+function renderConfigCards(listId,attr,items,renderCard,emptyMessage){
+  const list=$(listId);
+  const slots=new Map([...list.children].map(slot=>[slot.firstElementChild?.getAttribute(attr),slot]));
+  const cards=items.length?items.map(item=>[item.id,renderCard(item)]):[[null,`<div class="empty-list">${emptyMessage}</div>`]];
+  let position=list.firstElementChild;
+  for(const [id,markup] of cards){
+    const existing=slots.get(id),slot=existing??document.createElement('div');
+    slots.delete(id);
+    if(configCardMarkup.get(slot)!==markup){
+      const template=document.createElement('template');
+      template.innerHTML=markup;
+      const card=template.content.firstElementChild,previous=slot.firstElementChild;
+      if(previous){
+        const details=card.querySelector('details');
+        if(details)details.open=previous.querySelector('details')?.open??false;
+        previous.replaceWith(card);
+      }else slot.append(card);
+      configCardMarkup.set(slot,markup);
+    }
+    if(!existing)list.insertBefore(slot,position);
+    // moveBefore keeps a focused editor mounted when a saved configuration changes order.
+    else if(slot!==position)list.moveBefore(slot,position);
+    position=slot.nextElementSibling;
+  }
+  for(const slot of slots.values()){
+    for(const form of slot.querySelectorAll('form.editor'))placeEditor(form.id);
+    slot.remove();
+  }
+}
+function placeEditor(formId,id=''){
+  const cfg=inlineEditors[formId],form=$(formId),list=$(cfg.list),section=$(cfg.section);
+  const slot=id?[...list.children].find(el=>el.firstElementChild?.getAttribute(cfg.attr)===id):null;
+  const parent=slot??section;
+  if(form.parentElement!==parent)parent.appendChild(form);
+}
+function editModel(id){const m=state.settings.models.find(m=>m.id===id);$('model-form').hidden=false;$('model-id').value=m?.id??'';$('model-name').value=m?.name??'';$('model-base').value=m?.baseURL??'';$('model-name-id').value=m?.model??'';$('model-context').value=m?.contextWindow??DEFAULT_CONTEXT_WINDOW;$('model-key').value='';$('model-key').placeholder=m?.hasKey?'已保存 · 留空保留':'输入 API Key（可选）';$('model-form-title').textContent=m?'编辑模型':'添加模型';placeEditor('model-form',m?.id);$('model-form').scrollIntoView({behavior:'smooth',block:'nearest'});$('model-name').focus();}
+const mcpTypePicker=bindDropdown($('mcp-type-trigger'),$('mcp-type-menu'),option=>{$('mcp-type').value=option.dataset.value;mcpType();});
 function mcpType(){const http=$('mcp-type').value==='http';$('mcp-http').hidden=!http;$('mcp-stdio').hidden=http;}
-function editMCP(id){const m=state.settings.mcp.find(m=>m.id===id);$('mcp-form').hidden=false;$('mcp-id').value=m?.id??'';$('mcp-name').value=m?.name??'';$('mcp-type').value=m?.type??'stdio';$('mcp-command').value=m?.command??'';$('mcp-args').value=JSON.stringify(m?.args??[],null,2);$('mcp-url').value=m?.url??'';$('mcp-secrets').value='';$('mcp-enabled').checked=m?.enabled??false;mcpType();$('mcp-form').scrollIntoView({behavior:'smooth',block:'start'});$('mcp-name').focus();}
+function editMCP(id){const m=state.settings.mcp.find(m=>m.id===id);$('builtin-credential-form').hidden=true;$('builtin-credential-form').reset();placeEditor('builtin-credential-form');$('mcp-form').hidden=false;$('mcp-id').value=m?.id??'';$('mcp-name').value=m?.name??'';$('mcp-type').value=m?.type??'stdio';mcpTypePicker.close();mcpTypePicker.setValue($('mcp-type').value);$('mcp-command').value=m?.command??'';$('mcp-args').value=JSON.stringify(m?.args??[],null,2);$('mcp-url').value=m?.url??'';$('mcp-secrets').value='';$('mcp-enabled').checked=m?.enabled??false;mcpType();placeEditor('mcp-form',m?.id);$('mcp-form').scrollIntoView({behavior:'smooth',block:'nearest'});$('mcp-name').focus();}
+function editBuiltinCredential(id){
+  const server=state.settings.mcp.find(service=>service.id===id);
+  if(!server?.package?.credentialLabel)return;
+  const form=$('builtin-credential-form');
+  $('mcp-form').hidden=true;
+  placeEditor('mcp-form');
+  mcpTypePicker.close();
+  form.reset();
+  form.dataset.serverId=server.id;
+  $('builtin-credential-title').textContent='配置 '+server.name;
+  $('builtin-credential-label').textContent=server.package.credentialLabel;
+  $('builtin-credential-hint').textContent=server.package.credentialHint??'';
+  $('builtin-credential-clear').disabled=!server.hasSecrets;
+  form.hidden=false;
+  placeEditor('builtin-credential-form',server.id);
+  form.scrollIntoView({behavior:'smooth',block:'nearest'});
+  $('builtin-token').focus();
+}
+async function saveBuiltinCredential(server,token){
+  const form=$('builtin-credential-form');
+  const buttons=[...form.querySelectorAll('button:not(:disabled)')];
+  buttons.forEach(button=>{button.disabled=true;});
+  try{
+    await call('mcp.save',{value:{id:server.id,type:'builtin',provider:server.provider,token}});
+    form.reset();
+    form.hidden=true;
+    placeEditor('builtin-credential-form');
+    toast(token?`${server.name} 令牌已保存`:`${server.name} 令牌已清除，服务已停用`);
+    await refresh();
+  }catch{}finally{buttons.forEach(button=>{button.disabled=false;});}
+}
 $('new-tab').onclick=()=>act('tab.new');$('tabs').onclick=e=>{const close=e.target.closest('[data-close-tab]');if(close)act('tab.close',{id:close.dataset.closeTab});else{const t=e.target.closest('[data-tab]');if(t)act('tab.select',{id:t.dataset.tab});}};
+$('tabs').oncontextmenu=e=>{const t=e.target.closest('[data-tab]');if(!t)return;e.preventDefault();void act('tab.menu',{id:t.dataset.tab});};
 $('tabs').onkeydown=e=>{if(e.key==='Enter'||e.key===' ')e.target.closest('[data-tab]')?.click();};
 document.querySelectorAll('[data-window]').forEach(b=>b.onclick=()=>act('window',{action:b.dataset.window}));
 $('navigate').onsubmit=e=>{e.preventDefault();$('url').blur();act('navigate',{url:$('url').value});};
 $('search-form').onsubmit=e=>{e.preventDefault();act('navigate',{url:$('search').value});};
-$('back').onclick=()=>act('navigation',{action:'back'});$('forward').onclick=()=>act('navigation',{action:'forward'});$('reload').onclick=()=>act('navigation',{action:state.tabs.find(t=>t.id===state.active)?.loading?'stop':'reload'});$('retry').onclick=()=>act('navigation',{action:'reload'});
+$('back').onclick=()=>act('navigation',{action:'back'});$('forward').onclick=()=>act('navigation',{action:'forward'});$('reload').onclick=()=>act('navigation',{action:state.tabs.find(t=>t.id===state.active)?.loading?'stop':'reload'});$('reload').oncontextmenu=e=>{e.preventDefault();void act('navigation.menu');};$('retry').onclick=()=>act('navigation',{action:'reload'});
 $('ai-toggle').onclick=()=>act('side',{open:!state.side});$('start-ai').onclick=()=>act('side',{open:true});$('ai-close').onclick=()=>act('side',{open:false});
 $('settings-toggle').onclick=()=>state.settingsOpen?act('settings',{open:false}):openSettings();$('settings-close').onclick=()=>act('settings',{open:false});
 document.querySelectorAll('[data-section]').forEach(b=>b.onclick=()=>{section=b.dataset.section;render();});document.querySelectorAll('[data-open]').forEach(b=>b.onclick=()=>act('navigate',{url:b.dataset.open}));
-$('model-add').onclick=()=>editModel();$('mcp-add').onclick=()=>editMCP();$('mcp-type').onchange=mcpType;
-document.querySelectorAll('[data-cancel]').forEach(b=>b.onclick=()=>{$(b.dataset.cancel).hidden=true;$(b.dataset.cancel).reset();});
-$('model-form').onsubmit=async e=>{e.preventDefault();const id=$('model-id').value;const value={id,name:$('model-name').value,baseURL:$('model-base').value,model:$('model-name-id').value,contextWindow:Number($('model-context').value||DEFAULT_CONTEXT_WINDOW)};if($('model-key').value||!id)value.key=$('model-key').value;try{modelChoice=await call('model.save',{value});$('model-form').hidden=true;$('model-form').reset();toast('模型配置已保存');void refresh();}catch{}};
-$('mcp-form').onsubmit=async e=>{e.preventDefault();try{const value={id:$('mcp-id').value,name:$('mcp-name').value,type:$('mcp-type').value,command:$('mcp-command').value,args:JSON.parse($('mcp-args').value||'[]'),url:$('mcp-url').value,enabled:$('mcp-enabled').checked};if($('mcp-secrets').value.trim())value.secrets=JSON.parse($('mcp-secrets').value);await call('mcp.save',{value});$('mcp-form').hidden=true;$('mcp-form').reset();toast('MCP 配置已保存');}catch(e){toast(e.message);}};
+$('model-add').onclick=()=>editModel();$('mcp-add').onclick=()=>editMCP();
+document.querySelectorAll('[data-cancel]').forEach(b=>b.onclick=()=>{const id=b.dataset.cancel;$(id).hidden=true;$(id).reset();if(id in inlineEditors)placeEditor(id);if(id==='mcp-form'){mcpTypePicker.close();mcpTypePicker.setValue('stdio');mcpType();}});
+$('model-form').onsubmit=async e=>{e.preventDefault();const id=$('model-id').value;const value={id,name:$('model-name').value,baseURL:$('model-base').value,model:$('model-name-id').value,contextWindow:Number($('model-context').value||DEFAULT_CONTEXT_WINDOW)};if($('model-key').value||!id)value.key=$('model-key').value;try{modelChoice=await call('model.save',{value});$('model-form').hidden=true;$('model-form').reset();placeEditor('model-form');toast('模型配置已保存');void refresh();}catch{}};
+$('mcp-form').onsubmit=async e=>{
+  e.preventDefault();
+  try{
+    const value={id:$('mcp-id').value,name:$('mcp-name').value,type:$('mcp-type').value,command:$('mcp-command').value,
+      args:JSON.parse($('mcp-args').value||'[]'),url:$('mcp-url').value,enabled:$('mcp-enabled').checked};
+    const input=$('mcp-secrets').value.trim();
+    if(input)value.secrets=JSON.parse(input);
+    const save=async()=>{
+      await call('mcp.save',{value});
+      $('mcp-form').hidden=true;
+      $('mcp-form').reset();
+      placeEditor('mcp-form');
+      mcpTypePicker.close();
+      mcpTypePicker.setValue('stdio');
+      mcpType();
+      toast('MCP 配置已保存');
+    };
+    const service=state.settings.mcp.find(m=>m.id===value.id);
+    const secrets=value.secrets;
+    if(service?.hasSecrets&&secrets&&typeof secrets==='object'&&!Array.isArray(secrets)&&!Object.keys(secrets).length){
+      await confirmSettingsChange('清空 MCP 凭据？',`「${service.name}」保存的环境变量或 HTTP 请求头将被清除，表单中的其他修改也会保存。`,'清空并保存',save);
+    }else await save();
+  }catch(error){toast(error.message);}
+};
+const credentialServer=()=>state.settings.mcp.find(server=>server.id===$('builtin-credential-form').dataset.serverId);
+$('builtin-credential-form').onsubmit=e=>{
+  e.preventDefault();
+  const token=$('builtin-token').value.trim(),server=credentialServer();
+  if(server&&token)void saveBuiltinCredential(server,token);
+};
+$('builtin-credential-clear').onclick=()=>{
+  const server=credentialServer();
+  if(server)void confirmSettingsChange(`清除 ${server.name} 令牌？`,`将清除本地保存的令牌，并停用内置 ${server.name} 服务。`,'清除令牌',()=>saveBuiltinCredential(server,''));
+};
 $('skill-import').onclick=()=>act('skill.import');
+const DOWNLOAD_RING_C=75.4;
+function renderDownloads(){
+  const list=state?.downloads??[],picker=$('downloads-picker');
+  picker.hidden=!list.length;
+  $('downloads-toggle').setAttribute('aria-expanded',String(!!state?.downloadsOpen));
+  if(!list.length){$('downloads-ring').hidden=true;$('downloads-dot').hidden=true;return;}
+  const progressing=list.filter(item=>item.state==='progressing'),active=progressing.length>0;
+  const totalBytes=progressing.reduce((sum,item)=>sum+(item.totalBytes>0?item.totalBytes:0),0);
+  const receivedBytes=progressing.reduce((sum,item)=>sum+(item.totalBytes>0?item.receivedBytes:0),0);
+  const hasKnownRing=active&&totalBytes>0;
+  $('downloads-ring').hidden=!hasKnownRing;
+  if(hasKnownRing){const ratio=Math.max(0,Math.min(1,receivedBytes/totalBytes));$('downloads-ring-fill').style.strokeDashoffset=(DOWNLOAD_RING_C*(1-ratio)).toFixed(2);}
+  $('downloads-dot').hidden=!(active&&!hasKnownRing);
+}
+$('downloads-toggle').onclick=()=>{const rect=$('downloads-toggle').getBoundingClientRect();void act('downloads.toggle',{open:!state?.downloadsOpen,anchorRight:Math.round(rect.right)});};
+document.addEventListener('pointerdown',e=>{if(state?.downloadsOpen&&!e.target.closest('.downloads-picker'))void act('downloads.toggle',{open:false});});
+document.addEventListener('keydown',e=>{if(e.key==='Escape'&&!settingsConfirm.open&&state?.downloadsOpen){void act('downloads.toggle',{open:false});$('downloads-toggle').focus();}});
 document.addEventListener('click',async e=>{const b=e.target.closest('button');if(!b)return;const d=b.dataset;
   if(b.hasAttribute('data-filesystem-choose')||b.hasAttribute('data-filesystem-open')){
     b.disabled=true;try{await call(b.hasAttribute('data-filesystem-choose')?'filesystem.choose':'filesystem.open');await refresh();}catch{}finally{b.disabled=false;}return;
   }
-  if(d.modelEdit)editModel(d.modelEdit);if(d.mcpEdit)editMCP(d.mcpEdit);
-  if(d.skillRead){try{const text=await call('skill.read',{id:d.skillRead});const preview=$('skill-preview-'+d.skillRead);preview.textContent=text;preview.hidden=!preview.hidden;}catch{}}
-  for(const [key,method] of [['modelRemove','model.remove'],['skillRemove','skill.remove'],['mcpRemove','mcp.remove']])if(d[key])await act(method,{id:d[key]});
+  if(d.modelEdit)editModel(d.modelEdit);if(d.mcpEdit)editMCP(d.mcpEdit);if(d.builtinCredentialEdit)editBuiltinCredential(d.builtinCredentialEdit);
+  if(d.skillService){
+    const server=state.settings.mcp.find(item=>item.id===d.skillService);
+    section='mcp';render();
+    if(server?.package?.credentialLabel&&!server.hasSecrets)editBuiltinCredential(server.id);
+  }
+  if(d.skillDirectory)await act('skill.openDirectory',{id:d.skillDirectory,source:d.skillSource??'external'});
+  const removal=settingsRemovals.find(({flag})=>d[flag]);
+  if(removal){
+    const id=d[removal.flag],item=state.settings[removal.list].find(config=>config.id===id);
+    if(item)await confirmSettingsChange(removal.title,`「${item.name}」${removal.effect}`,'确认移除',()=>act(removal.method,{id}));
+    return;
+  }
   for(const [key,method] of [['skillToggle','skill.toggle'],['mcpToggle','mcp.toggle']])if(d[key])await act(method,{id:d[key],enabled:d.enabled==='true'});
   if(d.modelTest||d.mcpTest){b.disabled=true;toast('正在测试连接…');try{const result=await call(d.modelTest?'model.test':'mcp.test',{id:d.modelTest||d.mcpTest});toast('连接成功'+(typeof result==='string'?'：'+result:''));}catch{}finally{b.disabled=false;}}
-  if(d.chat){await selectChat(d.chat);modelChoice=currentChat?.modelId??'';showHistory(false);render();$('messages').scrollTop=$('messages').scrollHeight;}
+  if(d.chat){await selectChat(d.chat);modelChoice=currentChat?.modelId??'';showHistory(false);render();scrollMessagesToBottom();}
   if(d.historyMenu){historyMenu=historyMenu===d.historyMenu?'':d.historyMenu;renderHistory();const row=[...document.querySelectorAll('[data-history-menu]')].find(b=>b.dataset.historyMenu===d.historyMenu);(row?.closest('.history-item').querySelector('[role="menuitem"]')??row)?.focus();}
   if(d.pinChat){try{await call('chat.pin',{id:d.pinChat,pinned:d.pinned==='true'});await resetHistory();}catch{}}
   if(d.deleteChat){const id=d.deleteChat;historyMenu='';renderHistory();const dialog=$('history-delete');dialog.returnValue='';dialog.showModal();dialog.addEventListener('close',async()=>{if(dialog.returnValue!=='delete')return;try{await call('chat.remove',{id});if(chatId===id){chatId='';currentChat=null;}await resetHistory();await refresh();}catch{}},{once:true});}
@@ -244,11 +495,36 @@ $('history-search').oninput=()=>{clearTimeout(historyTimer);historyQuery=$('hist
 document.addEventListener('click',e=>{if(historyMenu&&!e.target.closest('.history-item')){historyMenu='';renderHistory();}});
 document.addEventListener('keydown',e=>{const menu=e.target.closest('.history-menu');if(menu&&['ArrowDown','ArrowUp','Home','End'].includes(e.key)){e.preventDefault();const items=[...menu.querySelectorAll('button:not(:disabled)')],index=items.indexOf(document.activeElement);items[e.key==='Home'?0:e.key==='End'?items.length-1:(index+(e.key==='ArrowDown'?1:-1)+items.length)%items.length]?.focus();}});
 document.addEventListener('keydown',e=>{if(e.key==='Escape'&&!$('history').hidden&&!$('history-delete').open){if(historyMenu){const id=historyMenu;historyMenu='';renderHistory();[...document.querySelectorAll('[data-history-menu]')].find(b=>b.dataset.historyMenu===id)?.focus();}else showHistory(false);}});
-$('prompt').oninput=renderComposer;
-$('chat-form').onsubmit=async e=>{e.preventDefault();try{await composer.send();}catch{}};
-$('prompt').onkeydown=e=>{if(e.key==='Enter'&&!e.shiftKey&&!e.isComposing){e.preventDefault();$('chat-form').requestSubmit();}};
+$('prompt').oninput=()=>{
+  const command=$('prompt').value.trimStart().match(/^\/\S+(?=\s)/)?.[0].toLowerCase();
+  if(command&&state?.builtinSkills?.some(skill=>skill.id!==selectedSkill?.id&&skill.command.toLowerCase()===command))selectedSkill=null;
+  skillPicker.update();renderComposer();
+};
+$('remove-selected-skill').onclick=()=>{selectedSkill=null;renderComposer();$('prompt').focus();};
+$('chat-form').onsubmit=async e=>{e.preventDefault();if(skillPicker.isOpen())return;try{await composer.send();}catch{}};
+$('prompt').onkeydown=e=>{
+  if(skillPicker.handleKey(e))return;
+  if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();$('chat-form').requestSubmit();}
+};
 $('stop').onclick=async()=>{try{await composer.stop();}catch{}};
-api.onEvent(event=>{if(event.type==='window-state'){windowRevision++;windowMaximized=!!event.maximized;if(state)state.window={maximized:windowMaximized};renderWindow();}else if(event.type==='error')toast(event.message);else if(event.type==='focus-address'){$('url').focus();$('url').select();}else if(event.type==='delta'){const chat=currentChat?.id===event.chatId?currentChat:null;const last=chat?.messages.items.at(-1);if(last?.role==='assistant'&&last._position===event.messageIndex){last.content=event.content;if(chatId===chat.id){const box=$('messages'),nodes=box.querySelectorAll('.message.assistant'),node=nodes.length?nodes[nodes.length-1]:null;if(node){const nearBottom=box.scrollHeight-box.scrollTop-box.clientHeight<100;node.innerHTML=markdown(last.content);if(nearBottom)box.scrollTop=box.scrollHeight;}else renderMessages();renderContextMeter();}}else void refresh();}else void refresh();});
+api.onEvent(event=>{
+  if(event.type==='window-state'){
+    windowRevision++;windowMaximized=!!event.maximized;
+    if(state)state.window={maximized:windowMaximized};
+    renderWindow();
+  }else if(event.type==='error')toast(event.message);
+  else if(event.type==='focus-address'){$('url').focus();$('url').select();}
+  else if(event.type==='delta'){
+    if(event.chatId!==chatId)return;
+    const last=currentChat?.id===chatId?currentChat.messages.items.at(-1):null;
+    if(last?.role!=='assistant'||last._position!==event.messageIndex){void refresh();return;}
+    last.content=event.content;
+    const node=Array.from(messageBox.querySelectorAll('.message.assistant')).at(-1);
+    if(node){readMessageScroll();node.innerHTML=markdown(last.content);keepRunningChatAtBottom();}
+    else renderMessages();
+    renderContextMeter();
+  }else void refresh();
+});
 await refresh();
 if(state.development){
   const restored=await call('dev.restore');

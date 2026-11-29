@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {DesktopHost} from '../dist/desktop/host.js';
+import {address} from '../dist/desktop/tabs.js';
 import {bounded} from '../dist/desktop/control.js';
 
 const tabs=()=>({get:id=>{if(id!=='t')throw new Error('closed');return {id,revision:1,view:{webContents:{getURL:()=> 'https://example.test',executeJavaScriptInIsolatedWorld:async()=>({done:true})}}};}});
@@ -12,6 +13,18 @@ test('host rejects unknown and stale run ids and disallows unregistered capabili
   await assert.rejects(host.execute('authorization.request',{runId:'r',scope:'mcp:disabled'}),/未启用/);
   host.finish('r');
   await assert.rejects(host.execute('browser.run',{runId:'r',name:'browser_read',args:{}}),/失效/);
+});
+test('browser_tabs keeps all tab metadata while excluding large UI favicons',async()=>{
+  const metadata=[
+    {id:'t',title:'Dashboard',url:'https://example.test',error:'',loading:false,back:true,forward:false},
+    {id:'second',title:'Design',url:'https://example.test/design',error:'',loading:true,back:false,forward:false}
+  ];
+  const state=metadata.map(tab=>({...tab,favicon:'data:image/png;base64,'+'A'.repeat(40000)}));
+  const host=new DesktopHost({...tabs(),state:()=>state},()=>{},()=>{},()=>false);
+  host.register({runId:'tabs-run',chatId:'c',tabId:'t'});
+  const response=await host.execute('browser.run',{runId:'tabs-run',name:'browser_tabs',args:{}});
+  assert.deepEqual(JSON.parse(JSON.stringify(response).slice(0,30000)),{tabId:'t',result:metadata});
+  assert.equal(state.filter(tab=>tab.favicon).length,2);
 });
 test('session permission is revoked on backend reset and abort clears pending authorization',async()=>{
   const host=new DesktopHost(tabs(),()=>{},()=>{},()=>true);
@@ -39,6 +52,67 @@ test('changing an MCP directory revokes its grant without clearing other permiss
   assert.ok(host.permission);host.answer(host.permission.id,'deny');await assert.rejects(next,/拒绝/);
   host.finish('r');
 });
+
+test('Figma download permission is separate from reading and uses a single-use ticket',async()=>{
+  let saves=0;
+  const host=new DesktopHost(tabs(),()=>{},()=>{},id=>id==='builtin-figma',{
+    directory:()=> 'C:/Downloads',save:async()=>{saves++;return true;},
+  });
+  const runId='figma-run';
+  host.register({runId,chatId:'figma-chat',tabId:'t'});
+  const read=()=>host.execute('authorization.request',{runId,scope:'mcp:builtin-figma'});
+  const tool={runId,server:'builtin-figma',tool:'figma_download_image'};
+  const authorize=()=>host.execute('mcp.effect.prepare',{...tool,input:{url:'https://www.figma.com/design/ABC123/Frame?node-id=12-34'}});
+  const save=ticket=>host.execute('mcp.effect.complete',{...tool,ticket,result:{structuredContent:{
+    downloadUrl:'https://assets.example.test/signed',filename:'figma-ABC123-12-34.png'
+  }}});
+  const reading=read();host.answer(host.permission.id,'session');await reading;
+  const denied=authorize();
+  assert.equal(host.permission.scope,'mcp-effect:builtin-figma:figma_download_image');
+  assert.match(host.permission.detail,/12:34[\s\S]*C:\/Downloads/);
+  host.answer(host.permission.id,'deny');await assert.rejects(denied,/拒绝/);
+  await assert.rejects(save('unused'),/尚未授权/);
+  assert.equal(saves,0);
+  const approved=authorize();host.answer(host.permission.id,'session');
+  const ticket=await approved;
+  assert.equal(await save(ticket),true);
+  await assert.rejects(save(ticket),/尚未授权/);
+  assert.equal(saves,1);
+  host.revokeMcp('builtin-figma');
+  const nextRead=read();assert.ok(host.permission);host.answer(host.permission.id,'once');await nextRead;
+  const nextDownload=authorize();assert.ok(host.permission);host.answer(host.permission.id,'deny');await assert.rejects(nextDownload,/拒绝/);
+});
+
+test('a second package registers PNG effects and keeps tickets bound to its tool and task',async()=>{
+  const {packageRuntime}=await import('../dist/desktop/builtin-packages.js');
+  const effect={prepare:args=>'Export '+args.page,transfer:result=>({url:result.asset,filename:'report.png'})};
+  const pkg={id:'reports',folder:'reports',skill:{name:'Reports',command:'/reports',tools:['read_report']},
+    service:{name:'Reports',provider:'reports',entry:'scripts/server.mjs',effects:{render_report:effect,other:effect}}};
+  const registry=[pkg],saved=[];
+  const {mcp:[server]}=packageRuntime({mcp:[{id:pkg.id,type:'builtin',provider:pkg.service.provider}]},process.execPath,'packages',registry);
+  assert.deepEqual(server.effectTools,['render_report','other']);
+  const host=new DesktopHost(tabs(),()=>{},()=>{},id=>id===pkg.id,{
+    directory:()=> 'C:/Downloads',save:async(url,filename,signal)=>{
+      assert.equal(signal.aborted,false);saved.push(url);return {filename,path:'C:/Downloads/'+filename};
+    }
+  },registry);
+  const identity={runId:'first',server:pkg.id,tool:'render_report'};
+  host.register({runId:identity.runId,chatId:'chat',tabId:'t'});
+  const prepare=()=>host.execute('mcp.effect.prepare',{...identity,input:{page:'overview'}});
+  const prepareCall=prepare();
+  assert.match(host.permission.detail,/Export overview/);
+  host.answer(host.permission.id,'once');
+  const ticket=await prepareCall;
+  const result={asset:'https://reports.example.test/asset?private=fixture'};
+  await assert.rejects(host.execute('mcp.effect.complete',{...identity,tool:'other',ticket,result}),/尚未授权/);
+  assert.deepEqual(await host.execute('mcp.effect.complete',{...identity,ticket,result}),{filename:'report.png',path:'C:/Downloads/report.png'});
+  assert.deepEqual(saved,[result.asset]);
+  const pending=prepare();host.answer(host.permission.id,'once');
+  const cancelled=await pending;
+  host.finish(identity.runId);
+  host.register({runId:'next',chatId:'chat',tabId:'t'});
+  await assert.rejects(host.execute('mcp.effect.complete',{...identity,runId:'next',ticket:cancelled,result}),/尚未授权/);
+});
 test('cross-origin redirect during browser_navigate requires re-authorization',async()=>{
   const tab={id:'t',url:'https://start.test/page',revision:1,view:{webContents:{getURL:()=>tab.url}}};
   const mockTabs={
@@ -53,4 +127,90 @@ test('cross-origin redirect during browser_navigate requires re-authorization',a
   const res=await host.execute('browser.run',{runId:'r',name:'browser_navigate',args:{url:'https://start.test/page'}});
   assert.deepEqual(scopes,['web:https://start.test','web:https://redirected.test']);
   assert.equal(res.result.url,'https://redirected.test/secret');
+});
+
+function searchFixture({landingURL,loadError}={}){
+  const pages=new Map([['original','https://example.test/']]);
+  const navigations=[];
+  const host=new DesktopHost({
+    get(id){
+      assert.ok(pages.has(id));
+      return {id,view:{webContents:{getURL:()=>pages.get(id)}}};
+    },
+    create(){pages.set('results','');return 'results';},
+    async navigate(id,url){
+      navigations.push(url);
+      if(loadError)throw loadError;
+      pages.set(id,landingURL??url);
+    },
+  },()=>{},()=>{},()=>false);
+  host.register({runId:'search-run',chatId:'chat',tabId:'original'});
+  const search=args=>host.execute('browser.run',{runId:'search-run',name:'browser_search',args});
+  return {host,pages,navigations,search};
+}
+
+test('browser_search encodes keywords, opens a new tab only after approval and binds the result',async()=>{
+  const {host,pages,navigations,search}=searchFixture();
+  const query='电子 文档 & API';
+  const href='https://www.bing.com/search?q=%E7%94%B5%E5%AD%90%20%E6%96%87%E6%A1%A3%20%26%20API';
+  assert.equal(address(query),href);
+  const pending=search({query:` ${query} `});
+  assert.equal(host.permission.scope,'web:https://www.bing.com');
+  assert.ok(host.permission.detail.includes(query));
+  assert.deepEqual([...pages.keys()],['original']);
+  assert.deepEqual(navigations,[]);
+  host.answer(host.permission.id,'session');
+  assert.deepEqual(await pending,{result:{tabId:'results',url:href},tabId:'results'});
+  assert.equal(pages.get('original'),'https://example.test/');
+
+  const urlQuery='https://example.test/?a=1&b=2';
+  const result=await search({query:urlQuery});
+  assert.equal(new URL(result.result.url).origin,'https://www.bing.com');
+  assert.equal(new URL(result.result.url).searchParams.get('q'),urlQuery);
+});
+
+test('browser_search leaves the original tab on invalid input, denial or cancellation before navigation',async()=>{
+  const {host,pages,navigations,search}=searchFixture();
+  for(const args of [{},{query:42},{query:'  '}])await assert.rejects(search(args),/请输入搜索词/);
+  assert.equal(host.permission,undefined);
+  const denied=search({query:'Electron'});
+  host.answer(host.permission.id,'deny');
+  await assert.rejects(denied,/拒绝/);
+  const cancelled=search({query:'Electron'});
+  host.cancel('search-run');
+  await assert.rejects(cancelled);
+  assert.equal(host.permission,undefined);
+  assert.equal(host.active.target.tabId,'original');
+  assert.deepEqual([...pages.keys()],['original']);
+  assert.deepEqual(navigations,[]);
+});
+
+test('browser_search binds the redirected result only after the destination is authorized',async()=>{
+  const landingURL='https://redirected.test/results';
+  for(const choice of ['deny','once']){
+    const {host,search}=searchFixture({landingURL});
+    const pending=search({query:'Electron'});
+    host.answer(host.permission.id,'once');
+    await new Promise(resolve=>setImmediate(resolve));
+    assert.equal(host.permission.scope,'web:https://redirected.test');
+    assert.equal(host.active.target.tabId,'original');
+    host.answer(host.permission.id,choice);
+    if(choice==='deny'){
+      await assert.rejects(pending,/拒绝/);
+      assert.equal(host.active.target.tabId,'original');
+    }else{
+      assert.deepEqual(await pending,{result:{tabId:'results',url:landingURL},tabId:'results'});
+    }
+  }
+});
+
+test('browser_search keeps the original target when the results fail to load',async()=>{
+  const loadError=new Error('页面加载失败');
+  for(const options of [{loadError},{landingURL:''}]){
+    const {host,search}=searchFixture(options);
+    const pending=search({query:'Electron'});
+    host.answer(host.permission.id,'once');
+    await assert.rejects(pending,/页面加载失败|搜索结果页未加载/);
+    assert.equal(host.active.target.tabId,'original');
+  }
 });

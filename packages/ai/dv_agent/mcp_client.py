@@ -12,6 +12,11 @@ from mcp.client.streamable_http import streamablehttp_client
 from .errors import AppError
 
 
+def tool_limit_key(server_id, name):
+    identity = json.dumps([server_id, name], ensure_ascii=True, separators=(",", ":"))
+    return "mcp:" + hashlib.sha256(identity.encode()).hexdigest()
+
+
 class MCPManager:
     def __init__(self, config, changed):
         self.execution_config, self.changed = config, changed
@@ -22,6 +27,25 @@ class MCPManager:
         if not config:
             raise AppError("MCP 配置不存在")
         return config
+
+    def workflow_server(self, reference):
+        configs = self.execution_config.settings["mcp"]
+        exact = next((config for config in configs if config["id"] == reference), None)
+        if exact:
+            return exact
+        names = [config for config in configs if config["name"] == reference]
+        if len(names) > 1:
+            raise AppError(f"MCP 服务名称重复，请使用服务 ID：{reference}")
+        if not names:
+            raise AppError(f"MCP 服务未配置：{reference}")
+        return names[0]
+
+    async def require_enabled(self, config):
+        if config.get("enabled"):
+            return
+        if config.get("credentialLabel") and not await self.execution_config.secret("mcp:" + config["id"]):
+            raise AppError(f'请在设置 → MCP 服务中配置{config["credentialLabel"]}并启用服务')
+        raise AppError(f'请在设置 → MCP 服务中启用 {config["name"]}')
 
     async def connect(self, server_id):
         config = self.config(server_id)
@@ -36,18 +60,22 @@ class MCPManager:
     async def _own_connection(self, config, record):
         server_id = config["id"]
         try:
-            builtin = config.get("provider") == "filesystem"
-            secrets = {} if builtin else json.loads(await self.execution_config.secret("mcp:" + server_id) or "{}")
+            runtime_env = config.get("runtimeEnv")
+            credential_keys = config.get("credentialKeys")
+            secrets = json.loads(await self.execution_config.secret("mcp:" + server_id) or "{}") if credential_keys != [] else {}
+            if credential_keys is not None:
+                secrets = {key: secrets.get(key, "") for key in credential_keys}
             async with AsyncExitStack() as stack:
                 if config["type"] == "stdio":
-                    if builtin and not os.path.isdir(config["directory"]):
+                    directory = config.get("requiredDirectory")
+                    if directory is not None and not os.path.isdir(directory):
                         raise AppError("工作目录不存在，请重新选择目录")
                     env = {**os.environ, **secrets}
-                    if builtin:
-                        env.update(config.get("runtimeEnv", {}))
+                    if runtime_env:
+                        env.update(runtime_env)
                         env.pop("NODE_OPTIONS", None)
                         env.pop("NODE_PATH", None)
-                    transport = stdio_client(StdioServerParameters(command=config["command"], args=config.get("args", []), env=env if builtin or secrets else None))
+                    transport = stdio_client(StdioServerParameters(command=config["command"], args=config.get("args", []), env=env if runtime_env or secrets else None))
                     read, write = await stack.enter_async_context(transport)
                 else:
                     read, write, _ = await stack.enter_async_context(streamablehttp_client(config["url"], headers=secrets, timeout=timedelta(seconds=30)))
@@ -69,7 +97,7 @@ class MCPManager:
         except asyncio.CancelledError:
             pass
         except Exception:
-            self.statuses[server_id] = "连接失败：请检查工作目录或内置服务资源" if config.get("provider") == "filesystem" else "连接失败"
+            self.statuses[server_id] = "连接失败：请检查工作目录或内置服务资源" if config.get("requiredDirectory") else "连接失败"
             if not record["ready"].done():
                 record["ready"].set_exception(AppError("MCP 连接失败，请检查服务配置与凭据", "MCP_CONNECTION"))
         finally:
@@ -101,12 +129,13 @@ class MCPManager:
                 continue
             for i, tool in enumerate(record["tools"]):
                 alias = "mcp_" + hashlib.sha256(config["id"].encode()).hexdigest()[:12] + "_" + str(i)
-                entries.append({"server": config["id"], "original": tool["name"], "definition": {"type": "function", "function": {
+                entries.append({"server": config["id"], "original": tool["name"], "limitKey": tool_limit_key(config["id"], tool["name"]), "definition": {"type": "function", "function": {
                     "name": alias, "description": (config["name"] + ": " + tool.get("description", tool["name"]))[:2000], "parameters": tool["inputSchema"]}}})
         return entries
 
     async def call(self, server_id, name, args):
-        if not self.config(server_id).get("enabled"):
+        config = self.config(server_id)
+        if not config.get("enabled"):
             raise AppError("MCP 已停用")
         record = self.connections.get(server_id)
         if not record or not record["session"]:
@@ -114,15 +143,19 @@ class MCPManager:
         try:
             async with asyncio.timeout(30):
                 result = await record["session"].call_tool(name, args)
-                return result.model_dump(by_alias=True, exclude_none=True)
         except asyncio.CancelledError:
             raise
         except Exception:
             raise AppError("MCP 工具失败或超时，结果未知，请核实后再操作", "MCP_TOOL_ERROR") from None
+        if config.get("raiseToolErrors") and result.isError:
+            detail = next((part.text for part in result.content if part.type == "text"), "MCP 工具执行失败")
+            raise AppError(detail, "MCP_TOOL_ERROR")
+        return result.model_dump(by_alias=True, exclude_none=True)
 
     def state(self):
         return [{"id": config["id"], "status": self.statuses.get(config["id"], "未连接"), "tools": [
-            {"name": tool["name"], "description": tool.get("description", "")} for tool in self.connections.get(config["id"], {}).get("tools", [])
+            {"name": tool["name"], "description": tool.get("description", ""), "limitKey": tool_limit_key(config["id"], tool["name"])}
+            for tool in self.connections.get(config["id"], {}).get("tools", [])
         ]} for config in self.execution_config.settings["mcp"]]
 
     async def close(self):

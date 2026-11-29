@@ -5,11 +5,23 @@ import path from 'node:path';
 
 export async function buildMcp(){
   const root=fileURLToPath(new URL('../',import.meta.url));
-  const output=path.join(root,'dist/mcp/filesystem');
-  await mkdir(output,{recursive:true});
+  const filesystem=await bundle(root,'dist/mcp/filesystem','node_modules/@modelcontextprotocol/server-filesystem/dist/index.js');
   const sourcePackage=JSON.parse(await readFile(path.join(root,'node_modules/@modelcontextprotocol/server-filesystem/package.json'),'utf8'));
-  await writeFile(path.join(output,'package.json'),JSON.stringify({name:sourcePackage.name,version:sourcePackage.version,type:'module'}));
-  const result=await build({absWorkingDir:root,entryPoints:[path.join(root,'node_modules/@modelcontextprotocol/server-filesystem/dist/index.js')],outfile:path.join(output,'server.mjs'),bundle:true,platform:'node',format:'esm',target:'node24',metafile:true,banner:{js:"import {createRequire as __createRequire} from 'node:module';const require=__createRequire(import.meta.url);"},legalComments:'eof'});
+  await writeFile(path.join(filesystem,'package.json'),JSON.stringify({name:sourcePackage.name,version:sourcePackage.version,type:'module'}));
+  const skills='src/defaults/skills';
+  for(const folder of await readdir(path.join(root,skills),{withFileTypes:true})){
+    if(!folder.isDirectory())continue;
+    const entry=path.posix.join(skills,folder.name,'scripts/server.mjs');
+    if(await readFile(path.join(root,entry)).then(()=>true,error=>{if(error.code==='ENOENT')return false;throw error;})){
+      await bundle(root,path.posix.join('dist/defaults/skills',folder.name,'scripts'),entry);
+    }
+  }
+}
+
+async function bundle(root,directory,entry){
+  const output=path.join(root,directory);
+  await mkdir(output,{recursive:true});
+  const result=await build({absWorkingDir:root,entryPoints:[path.join(root,entry)],outfile:path.join(output,'server.mjs'),bundle:true,platform:'node',format:'esm',target:'node24',metafile:true,banner:{js:"import {createRequire as __createRequire} from 'node:module';const require=__createRequire(import.meta.url);"},legalComments:'eof'});
   const packages=new Set();
   for(const input of Object.keys(result.metafile.inputs)){
     let directory=path.dirname(path.resolve(root,input));
@@ -28,5 +40,6 @@ export async function buildMcp(){
     if(pkg.name==='@modelcontextprotocol/server-filesystem')notices.push(await readFile(path.join(root,'scripts/mcp-licenses/filesystem-LICENSE'),'utf8'));
   }
   await writeFile(path.join(output,'THIRD-PARTY-NOTICES.txt'),notices.join('\n\n----------------\n\n'));
+  return output;
 }
 if(process.argv[1]&&path.resolve(process.argv[1])===fileURLToPath(import.meta.url))await buildMcp();

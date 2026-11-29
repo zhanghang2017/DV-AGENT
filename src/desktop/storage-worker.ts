@@ -12,12 +12,13 @@ const run=(sql:string,...args:any[])=>db.prepare(sql).run(...args);
 function transaction<T>(fn:()=>T):T{db.exec('BEGIN IMMEDIATE');try{const result=fn();db.exec('COMMIT');return result;}catch(error){db.exec('ROLLBACK');throw error;}}
 function meta(key:string,fallback:any=null){return parse(get('SELECT body FROM metadata WHERE key=?',key))??fallback;}
 function setMeta(key:string,value:any){run('INSERT INTO metadata VALUES (?,?) ON CONFLICT(key) DO UPDATE SET body=excluded.body',key,JSON.stringify(value));}
-function config(){const data=emptyData();for(const [key,table] of [['models','models'],['skills','skills'],['mcp','mcp_servers']] as const)data.settings[key]=all(`SELECT body FROM ${table} ORDER BY position`).map(parse);data.settings.selectedModel=meta('selectedModel','');data.secrets=Object.fromEntries(all('SELECT key,body FROM credentials').map(r=>[r.key,JSON.parse(r.body)]));return data;}
+function config(){const data=emptyData();for(const [key,table] of [['models','models'],['skills','skills'],['mcp','mcp_servers']] as const)data.settings[key]=all(`SELECT body FROM ${table} ORDER BY position`).map(parse);data.settings.selectedModel=meta('selectedModel','');data.settings.toolLimits=meta('toolLimits',{});data.secrets=Object.fromEntries(all('SELECT key,body FROM credentials').map(r=>[r.key,JSON.parse(r.body)]));return data;}
 function saveConfig(data:Data){
   for(const [key,table] of [['models','models'],['skills','skills'],['mcp','mcp_servers']] as const){const entries=data.settings[key];for(const row of all(`SELECT id FROM ${table}`))if(!entries.some(v=>v.id===row.id))run(`DELETE FROM ${table} WHERE id=?`,row.id);entries.forEach((v,i)=>run(`INSERT INTO ${table} VALUES (?,?,?) ON CONFLICT(id) DO UPDATE SET position=excluded.position,body=excluded.body WHERE position<>excluded.position OR body<>excluded.body`,v.id,i,JSON.stringify(v)));}
   for(const row of all('SELECT key FROM credentials'))if(!(row.key in data.secrets))run('DELETE FROM credentials WHERE key=?',row.key);
   for(const [key,value] of Object.entries(data.secrets))run('INSERT INTO credentials VALUES (?,?) ON CONFLICT(key) DO UPDATE SET body=excluded.body WHERE body<>excluded.body',key,JSON.stringify(value));
   setMeta('selectedModel',data.settings.selectedModel);
+  setMeta('toolLimits',data.settings.toolLimits??{});
 }
 function chat(id:string){const value=parse(get('SELECT body FROM conversations WHERE id=?',id));return value?{...value,messages:all('SELECT body FROM messages WHERE chat_id=? ORDER BY position',id).map(parse),traces:all('SELECT body FROM traces WHERE chat_id=? ORDER BY position',id).map(parse)}:null;}
 function saveRows(table:'messages'|'traces',id:string,values:any[]){

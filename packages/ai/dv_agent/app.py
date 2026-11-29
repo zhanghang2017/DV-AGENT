@@ -6,6 +6,7 @@ from .model import ModelClient
 from .mcp_client import MCPManager
 from .runtime import TaskRuntime
 from .skills import import_skill, read_skill
+from .skill_workflow import load_skill
 from .context import ExecutionConfig
 
 
@@ -37,7 +38,8 @@ class Application:
             await self.peer.event(event, **payload)
 
     def snapshot(self):
-        return copy.deepcopy({"mcp": self.mcp.state(), "running": self.runtime.running})
+        return copy.deepcopy({"mcp": self.mcp.state(), "running": self.runtime.running,
+                              "builtinSkills": [skill.summary() for skill in self.runtime.builtin_skills.values()]})
 
     def idle(self):
         if self.runtime.running:
@@ -67,7 +69,11 @@ class Application:
             self.config = ExecutionConfig({"models": [], "skills": [], "mcp": []}, self.peer.request)
             self.model = ModelClient()
             self.mcp = MCPManager(self.config, self.changed)
-            self.runtime = TaskRuntime(self.config, self.model, self.mcp, self.peer.request, self.event, self.changed, args["browserTools"])
+            builtin_skills = await asyncio.to_thread(
+                lambda: {record["id"]: load_skill(record) for record in args.get("builtinSkills", [])}
+            )
+            self.runtime = TaskRuntime(self.config, self.model, self.mcp, self.peer.request, self.event, self.changed,
+                                       args["browserTools"], builtin_skills)
             self.restore_mcp = args.get("restoreMcp", True)
             self.ready = True
             await self.configure(args["config"])
@@ -106,12 +112,18 @@ class Application:
             await self.mcp.connect(args["id"])
             return next(state for state in self.mcp.state() if state["id"] == args["id"])
         if method == "skill.inspect":
-            return await asyncio.to_thread(import_skill, args["directory"])
-        if method == "skill.read":
-            skill = next((s for s in self.config.settings["skills"] if s["id"] == args.get("id")), None)
-            if not skill:
-                raise AppError("技能不存在")
-            return await asyncio.to_thread(read_skill, skill["directory"])
+            def inspect():
+                record = import_skill(args["directory"])
+                load_skill(record).require_valid()
+                return record
+            return await asyncio.to_thread(inspect)
+        if method in ("skill.read", "skill.prepare"):
+            record = self.runtime.skill_record(args.get("id"), require_enabled=method == "skill.prepare")
+            if method == "skill.read":
+                return await asyncio.to_thread(read_skill, record["directory"])
+            skill = await asyncio.to_thread(load_skill, record)
+            skill.require_valid()
+            return {"id": record["id"], "text": skill.text}
         raise AppError("未知后端方法", "METHOD_NOT_FOUND")
 
     async def close(self):

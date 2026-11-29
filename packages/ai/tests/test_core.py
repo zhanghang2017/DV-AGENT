@@ -231,5 +231,199 @@ class CompactTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(history), 3)
 
 
+class FigmaRoutingTests(unittest.TestCase):
+    template = Path(__file__).resolve().parents[3] / "src/defaults/skills/figma"
+
+    def load_skill(self, directory):
+        from dv_agent.skill_workflow import load_skill
+        return load_skill({"id": "builtin-figma", "builtin": True, "name": "Figma 读稿", "command": "/figma",
+                           "directory": str(directory), "policy": {"server": "builtin-figma",
+                           "tools": ["figma_read_layout", "figma_read_frame", "figma_list_frames"]}})
+
+    def test_figma_routes_design_questions_and_explicit_commands(self):
+        from dv_agent.errors import AppError
+        from dv_agent.skill_workflow import matches_skill, workflow_call
+        skill = self.load_skill(self.template)
+        self.assertFalse(skill.error)
+        def route(text, url):
+            if matches_skill(skill, text, url):
+                try:
+                    return workflow_call(skill.workflow, text, url).args["url"]
+                except AppError:
+                    return ""
+
+        frame = "https://www.figma.com/design/ABC123/Dashboard?node-id=1-2&m=dev"
+        other = "https://figma.com/file/DEF456"
+        self.assertEqual(route("这个设计稿有哪些组件？ [设计稿](" + frame.replace("&", r"\&") + ")", other), frame)
+        self.assertEqual(route("读取 " + frame + "，总结一下这个画板", None), frame)
+        encoded = frame.replace("Dashboard", "%E3%80%8A%E9%A6%96%E9%A1%B5%E3%80%8B")
+        self.assertEqual(route("/figma " + encoded + "。列出布局", other), encoded)
+        self.assertEqual(route("主按钮是什么颜色？", frame), frame)
+        self.assertEqual(route("主按钮是蓝色吗？", frame), frame)
+        self.assertEqual(route("设计稿内容 " + frame, None), frame)
+        self.assertEqual(route("/FIGMA " + other + " 列出布局", frame), other)
+        self.assertEqual(route("/figma", frame), frame)
+        self.assertEqual(route("/figma", "https://example.com"), "")
+        self.assertEqual(route("看看这个设计稿", None), "")
+        self.assertEqual(route("/figma https://figma.com.example.org/design/ABC", frame), "")
+        self.assertIsNone(route("帮我打开 " + frame, None))
+        self.assertIsNone(route("请下载这个画板 " + frame, None))
+        self.assertIsNone(route("怎么配置模型？", frame))
+        self.assertEqual(workflow_call(skill.workflow, frame, None).tool, "figma_read_layout")
+        self.assertEqual(workflow_call(skill.workflow, other, None).tool, "figma_list_frames")
+
+    def test_figma_layout_and_detail_intents_select_the_same_tools_across_entry_points(self):
+        from dv_agent.skill_workflow import matches_skill, workflow_call, workflow_targets
+        skill = self.load_skill(self.template)
+        frame = "https://www.figma.com/design/ABC123/Dashboard?node-id=1-2&m=dev"
+        for text in (f"{frame} 帮我读取布局信息", f"/figma {frame} 帮我读取布局信息"):
+            self.assertTrue(matches_skill(skill, text, None))
+            call = workflow_call(skill.workflow, text, None)
+            self.assertEqual((call.tool, call.max_pages, call.args), ("figma_read_layout", 3, {"url": frame, "depth": 2}))
+        self.assertFalse(matches_skill(skill, f"读取大屏 {frame} 并导出缩略图预览", None))
+        self.assertFalse(matches_skill(skill, f"/figma {frame} 导出缩略图预览", None))
+        self.assertTrue(matches_skill(skill, f"{frame} 顶部导航的字体", None))
+        self.assertEqual(workflow_call(skill.workflow, "读取这个画板的样式", frame).target_name, None)
+        self.assertEqual(workflow_call(skill.workflow, "读取这个模块的样式", frame).tool, "figma_read_frame")
+        direct = workflow_call(skill.workflow, "读取节点 ID 12-34 的图层和样式", frame)
+        self.assertEqual((direct.tool, direct.args), ("figma_read_frame", {"url": frame, "nodeId": "12-34"}))
+        lookup = workflow_call(skill.workflow, f"[设计稿]({frame}) 帮我读取「顶部导航」的样式", None)
+        self.assertEqual((lookup.tool, lookup.target_name), ("figma_read_layout", "顶部导航"))
+        self.assertEqual(workflow_targets(lookup.lookup, "Ｆｏｏ  Bar", [{"items": [{"name": "foo bar", "id": "1"}]}]), {"1"})
+
+    def test_markdown_controls_commands_rules_and_tools(self):
+        from dv_agent.skill_workflow import matches_skill, workflow_call
+        original = (self.template / "SKILL.md").read_text(encoding="utf-8")
+        with tempfile.TemporaryDirectory() as directory:
+            file = Path(directory) / "SKILL.md"
+            text = original.replace("command: /figma", "command: /review").replace("读取|读一下", "核阅|读一下")
+            text = text.replace("tool: figma_read_layout", "tool: figma_list_frames")
+            file.write_text(text, encoding="utf-8")
+            skill = self.load_skill(directory)
+            frame = "https://www.figma.com/design/ABC?node-id=1-2"
+            self.assertTrue(matches_skill(skill, "/review", frame))
+            self.assertFalse(matches_skill(skill, "/figma", frame))
+            self.assertTrue(matches_skill(skill, "核阅 " + frame, None))
+            call = workflow_call(skill.workflow, "", frame)
+            self.assertEqual((call.tool, call.args), ("figma_list_frames", {"url": frame, "depth": 2}))
+            self.assertEqual(skill.text, text)
+            file.write_text(text.replace("    tool: figma_list_frames", "    tool: figma_download_image"), encoding="utf-8")
+            skill = self.load_skill(directory)
+            self.assertIn("不可用", skill.error)
+            self.assertIn("figma_download_image", skill.text)
+            self.assertTrue(matches_skill(skill, "/review", frame))
+
+
+class ToolLimitTests(unittest.IsolatedAsyncioTestCase):
+    async def test_agent_executor_honors_per_tool_limits(self):
+        from dv_agent.runtime import AgentExecutor, RunContext, ToolRegistry
+        from dv_agent.context import ExecutionConfig
+
+        step = 0
+        check = self.assertEqual
+        class FakeModel:
+            async def complete(self, config, key, messages, tools, delta):
+                nonlocal step
+                step += 1
+                if step == 1:
+                    return {'role': 'assistant', 'content': '', 'tool_calls': [
+                        {'id': 'c1', 'type': 'function', 'function': {'name': 'ping', 'arguments': '{}'}},
+                        {'id': 'c2', 'type': 'function', 'function': {'name': 'ping', 'arguments': '{}'}},
+                        {'id': 'c3', 'type': 'function', 'function': {'name': 'ping', 'arguments': '{}'}},
+                        {'id': 'c4', 'type': 'function', 'function': {'name': 'pong', 'arguments': '{}'}},
+                    ]}
+                check([tool['function']['name'] for tool in tools], ['pong'])
+                return {'role': 'assistant', 'content': 'done'}
+
+        class FakeRuntime:
+            def __init__(self):
+                self.config = ExecutionConfig({'skills': [], 'mcp': [], 'toolLimits': {'ping': 2}}, lambda *_: None)
+                self.model = FakeModel()
+            async def checkpoint(self): pass
+            async def event(self, *args, **kwargs): pass
+
+        registry = ToolRegistry()
+        counts = {'ping': 0, 'pong': 0}
+        async def ping(_args):
+            counts['ping'] += 1
+            return {'ok': True}
+        async def pong(_args):
+            counts['pong'] += 1
+            return {'ok': True}
+        registry.register({'type': 'function', 'function': {'name': 'ping', 'parameters': {'type': 'object', 'properties': {}}}}, ping)
+        registry.register({'type': 'function', 'function': {'name': 'pong', 'parameters': {'type': 'object', 'properties': {}}}}, pong)
+
+        chat = {'id': 'c1', 'messages': [{'role': 'user', 'content': 'go'}], 'traces': []}
+        run = {'runId': 'r1', 'tabId': 't1'}
+        context = RunContext(run, chat, {'contextWindow': 131072}, '', registry, FakeRuntime())
+        await AgentExecutor().execute(context)
+        self.assertEqual(counts['ping'], 2)
+        self.assertEqual(counts['pong'], 1)
+        self.assertTrue(any('ping 已达到本轮 2 次调用上限' in m.get('content', '') for m in chat['messages'] if m['role'] == 'tool'))
+
+    async def test_model_cannot_keep_repeating_exhausted_tools_or_exceed_round_budget(self):
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock, patch
+        from dv_agent.runtime import AgentExecutor, RunContext, ToolRegistry, TOOL_LIMIT_NOTICE
+
+        for limit, rounds, expected_calls in [(1, 100, 1), (50, 2, 2)]:
+            with self.subTest(limit=limit, rounds=rounds):
+                handler = AsyncMock(return_value={'ok': True})
+                tools = ToolRegistry()
+                tools.register({'type': 'function', 'function': {'name': 'ping'}}, handler)
+                visible_tools = []
+
+                async def complete(config, key, messages, definitions, delta):
+                    visible_tools.append([item['function']['name'] for item in definitions])
+                    self.assertLessEqual(len(visible_tools), 3)
+                    return {'role': 'assistant', 'content': '', 'tool_calls': [
+                        {'id': f'call-{len(visible_tools)}', 'type': 'function', 'function': {'name': 'ping', 'arguments': '{}'}}
+                    ]}
+
+                runtime = SimpleNamespace(config=SimpleNamespace(settings={'skills': [], 'toolLimits': {'ping': limit}}),
+                                          model=SimpleNamespace(complete=complete), checkpoint=AsyncMock())
+                chat = {'id': 'chat', 'messages': [{'role': 'user', 'content': 'go'}], 'traces': []}
+                context = RunContext({'runId': 'run', 'tabId': 'tab'}, chat, {}, '', tools, runtime)
+                with patch('dv_agent.runtime.MAX_TOOL_ROUNDS', rounds):
+                    await AgentExecutor().execute(context)
+                self.assertEqual(handler.await_count, expected_calls)
+                self.assertEqual(visible_tools, [['ping'], [] if limit == 1 else ['ping'], []])
+                self.assertEqual(chat['messages'][-1], {'role': 'assistant', 'content': TOOL_LIMIT_NOTICE})
+                self.assertEqual(sum(message['role'] == 'tool' for message in chat['messages']), 2)
+
+    def test_mcp_limit_keys_distinguish_same_named_tools_and_fall_back_to_legacy(self):
+        from types import SimpleNamespace
+        from dv_agent.mcp_client import MCPManager
+        from dv_agent.runtime import ToolRegistry
+
+        configs = [{'id': server_id, 'enabled': True, 'name': server_id} for server_id in ('first', 'second')]
+        manager = MCPManager(SimpleNamespace(settings={'mcp': configs}), None)
+        manager.connections = {config['id']: {'session': object(), 'tools': [{'name': 'shared', 'inputSchema': {}}]}
+                               for config in configs}
+        registry = ToolRegistry()
+        entries = manager.tools()
+        keys = [state['tools'][0]['limitKey'] for state in manager.state()]
+        self.assertEqual(keys, [entry['limitKey'] for entry in entries])
+        self.assertNotEqual(*keys)
+        aliases = [entry['definition']['function']['name'] for entry in entries]
+        for entry in entries:
+            registry.register(entry['definition'], None, entry['limitKey'], entry['original'])
+        limits = {'toolLimits': {'shared': 8, keys[0]: 50}}
+        self.assertEqual([registry.limit(limits, alias) for alias in aliases], [50, 8])
+
+    def test_extract_mcp_images_strips_base64_and_builds_image_url_parts(self):
+        from dv_agent.runtime import _extract_mcp_images
+
+        raw = {
+            'content': [
+                {'type': 'text', 'text': '{"nodeId":"12:34"}'},
+                {'type': 'image', 'mimeType': 'image/png', 'data': 'AAAA'},
+            ]
+        }
+        sanitized, images = _extract_mcp_images(raw)
+        self.assertEqual(sanitized['_attachedImages'], 1)
+        self.assertEqual(sanitized['content'], [{'type': 'text', 'text': '{"nodeId":"12:34"}'}])
+        self.assertEqual(images, [{'type': 'image_url', 'image_url': {'url': 'data:image/png;base64,AAAA'}}])
+
 if __name__ == '__main__':
     unittest.main()

@@ -2,10 +2,11 @@ import {spawn, type ChildProcessWithoutNullStreams} from 'node:child_process';
 import {existsSync} from 'node:fs';
 import path from 'node:path';
 import {randomUUID} from 'node:crypto';
+import {builtinSkillRecords} from './builtin-packages.js';
 
 export const PROTOCOL_VERSION=2;
 const MAX_FRAME=16*1024*1024;
-const emptyState=()=>({mcp:[],running:null});
+const emptyState=()=>({mcp:[],builtinSkills:[],running:null});
 export class BackendBridge {
   state:any=emptyState();
   status:'starting'|'ready'|'failed'|'stopped'='stopped';
@@ -57,7 +58,7 @@ export class BackendBridge {
             this.pending.delete(message.id);clearTimeout(pending.timer);
             message.error?pending.reject(new Error(String(message.error.message||'AI 后端操作失败'))):pending.resolve(message.result);
           }else if(message.type==='event'){
-            if(message.event==='state')this.state={...emptyState(),mcp:message.state.mcp??[],running:message.state.running??null};
+            if(message.event==='state')this.state={...emptyState(),...message.state};
             this.options.event({...message,type:message.event});
           }else{
             if(typeof message.id!=='string'||typeof message.method!=='string'||++inFlight>128)throw new Error();
@@ -73,7 +74,8 @@ export class BackendBridge {
     child.on('error',()=>this.fail('无法启动 AI 后端，请检查运行环境',generation));
     child.on('exit',()=>{if(generation===this.generation&&this.status!=='stopped')this.fail('AI 后端已退出，任务已中断，请重新连接',generation);});
     try {
-      const result=await this.request('initialize',{protocol:PROTOCOL_VERSION,config:this.options.config?.()??{models:[],skills:[],mcp:[]},browserTools:this.options.tools,restoreMcp:this.options.restoreMcp??true},15000);
+      const builtinSkills=builtinSkillRecords(this.options.profile);
+      const result=await this.request('initialize',{protocol:PROTOCOL_VERSION,config:this.options.config?.()??{models:[],skills:[],mcp:[]},browserTools:this.options.tools,restoreMcp:this.options.restoreMcp??true,builtinSkills},15000);
       if(result.protocol!==PROTOCOL_VERSION)throw new Error('AI 通信协议版本不匹配');
       this.state=result.state;this.change('ready');
     }catch(error){this.fail(error instanceof Error?error.message:'AI 后端初始化失败',generation);child.kill();throw error;}

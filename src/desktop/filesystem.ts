@@ -22,7 +22,8 @@ export async function initializeFilesystem(repository:Repository){
   });
 }
 export function filesystemRuntime(config:any,executable:string,resources:string){
-  return {...config,mcp:config.mcp.map((server:any)=>server.type==='builtin'?{
-    ...server,type:'stdio',command:executable,args:[path.join(resources,'server.mjs'),'--confine-roots','--',server.directory],runtimeEnv:{ELECTRON_RUN_AS_NODE:'1'}
+  return {...config,mcp:config.mcp.map((server:any)=>server.provider==='filesystem'?{
+    ...server,type:'stdio',command:executable,args:[path.join(resources,'server.mjs'),'--confine-roots','--',server.directory],
+    runtimeEnv:{ELECTRON_RUN_AS_NODE:'1'},credentialKeys:[],requiredDirectory:server.directory
   }:server)};
 }

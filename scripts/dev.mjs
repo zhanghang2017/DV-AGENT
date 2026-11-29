@@ -29,7 +29,7 @@ async function files(directory,accept){
 }
 async function snapshot(){
   const groups=await Promise.all([
-    files('src',file=>file.endsWith('.ts')),
+    files('src',file=>file.endsWith('.ts')||(file.startsWith(path.join('src','defaults')+path.sep)&&/\.(?:md|mjs|cjs|json|cts)$/.test(file))),
     files('src/ui',()=>true),
     files('packages/ai',file=>file.endsWith('.py'))
   ]);
@@ -61,9 +61,11 @@ async function compile(){
   return true;
 }
 async function assets(){
-  await buildMcp();
   await rm('dist/ui',{recursive:true,force:true,maxRetries:5,retryDelay:100});
   await cp('src/ui','dist/ui',{recursive:true});
+  await mkdir('dist/defaults',{recursive:true});
+  await cp('src/defaults','dist/defaults',{recursive:true,filter:file=>!/\.(?:ts|cts)$/.test(file)});
+  await buildMcp();
   await mkdir('dist/ui/vendor',{recursive:true});
   await cp('node_modules/marked/lib/marked.esm.js','dist/ui/vendor/marked.esm.js');
   await cp('node_modules/dompurify/dist/purify.es.mjs','dist/ui/vendor/purify.es.mjs');

@@ -8,7 +8,7 @@
     "dev": "node scripts/dev.mjs",
     "build": "node scripts/clean-build.mjs && tsc -p tsconfig.json && node scripts/copy-assets.mjs && node scripts/build-mcp.mjs",
     "start": "npm run build && node scripts/start.mjs",
-    "test": "npm run build && npm run backend:test && node --test tests/backend.test.mjs tests/host.test.mjs tests/profile.test.mjs tests/repository.test.mjs tests/composer.test.mjs tests/filesystem.test.mjs",
+    "test": "npm run build && npm run backend:test && node --test tests/backend.test.mjs tests/host.test.mjs tests/profile.test.mjs tests/repository.test.mjs tests/composer.test.mjs tests/filesystem.test.mjs tests/figma.test.mjs tests/downloads.test.mjs tests/tabs-favicon.test.mjs tests/tabs-shortcut.test.mjs",
     "test:filesystem": "npm run build && node scripts/run-filesystem-smoke.mjs",
     "test:desktop": "npm run build && node scripts/run-smoke.mjs",
     "test:dev": "node --test tests/dev.test.mjs",
@@ -34,6 +34,7 @@
     "files": [
       "dist/**/*",
       "!dist/mcp/**/*",
+      "!dist/defaults/skills/*/scripts/server.mjs",
       "package.json"
     ],
     "directories": {
@@ -50,6 +51,7 @@
     },
     "extraResources": [
       {"from":"dist/mcp/filesystem","to":"mcp/filesystem","filter":["**/*"]},
+      {"from":"dist/defaults/skills","to":"skills/builtin","filter":["**/*"]},
       {
         "from": "build/backend/dv-agent-ai",
         "to": "backend",

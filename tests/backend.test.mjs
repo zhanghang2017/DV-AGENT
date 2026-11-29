@@ -3,26 +3,32 @@ import assert from 'node:assert/strict';
 import {mkdtemp,rm,writeFile,readFile,mkdir} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import path from 'node:path';
+import {pathToFileURL} from 'node:url';
 import {createServer} from 'node:http';
 import {spawn} from 'node:child_process';
 import {Repository} from '../dist/desktop/repository.js';
 import {DesktopApplication} from '../dist/desktop/application.js';
 import {BackendBridge} from '../dist/desktop/backend.js';
 import {DesktopHost} from '../dist/desktop/host.js';
+import {DownloadManager} from '../dist/desktop/downloads.js';
 import {browserTools} from '../dist/desktop/browser-tools.js';
 import electron from 'electron';
 import {createHash} from 'node:crypto';
 import {filesystemRuntime,initializeFilesystem,FILESYSTEM_ID} from '../dist/desktop/filesystem.js';
+import {packageRuntime,initializePackageServices} from '../dist/desktop/builtin-packages.js';
+import {figmaPackage} from '../dist/defaults/skills/figma/registration.js';
+
+const FIGMA_ID=figmaPackage.id;
 
 const wait=async(fn)=>{for(let i=0;i<400;i++){if(await fn())return;await new Promise(resolve=>setTimeout(resolve,25));}throw new Error('Backend test timed out');};
 const sse=(res,delta)=>{res.writeHead(200,{'Content-Type':'text/event-stream'});res.end('data: '+JSON.stringify({choices:[{delta}]})+'\r\n\r\ndata: [DONE]\r\n\r\n');};
 async function http(t,handler){const server=createServer(handler);await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));t.after(()=>{server.closeAllConnections();server.close();});return 'http://127.0.0.1:'+server.address().port;}
-async function fixture(t,options={},prepareRuntime){
+async function fixture(t,options={},prepareRuntime,downloads){
   const directory=await mkdtemp(path.join(tmpdir(),'dv-python-test-'));
   let mutations=0;
   const tabs={active:'first',get(id='first'){assert.equal(id,'first');return {id:'first',revision:1,view:{webContents:{getURL:()=> 'https://example.test/',executeJavaScriptInIsolatedWorld:async()=>{mutations++;return true;}}}};}};
   let bridge;
-  const host=new DesktopHost(tabs,()=>{},(runId,waiting)=>{if(bridge.status==='ready')void bridge.request('run.permission',{runId,waiting}).catch(()=>{});},id=>repository.publicSettings().mcp.some(c=>c.id===id&&c.enabled));
+  const host=new DesktopHost(tabs,()=>{},(runId,waiting)=>{if(bridge.status==='ready')void bridge.request('run.permission',{runId,waiting}).catch(()=>{});},id=>repository.publicSettings().mcp.some(c=>c.id===id&&c.enabled),downloads);
   const hostCall=async(method,args)=>{
     if(method==='secret.encrypt')return Buffer.from('fixture:'+args.value).toString('base64');
     if(method==='secret.decrypt'){const value=Buffer.from(args.value,'base64').toString();if(!value.startsWith('fixture:'))throw new Error('Invalid test cipher');return value.slice(8);}
@@ -77,6 +83,235 @@ test('Python invokes bundled Filesystem only after permission and saves a browse
   assert.equal(f.transport.state.mcp.find(s=>s.id===FILESYSTEM_ID).status,'未连接');
 });
 
+test('bundled Figma reads and downloads with a private token, reconnects on rotation and stops on clear',async t=>{
+  let preload,downloadsDir,downloads;
+  const signed='https://assets.example.test/export.png?signature=private-fixture';
+  const png=Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAABklEQVR4nGNgSDnFkIK1AAAAB0lEQVTxHwADwAIs+ittyAAAAABJRU5ErkJggg==','base64');
+  const bundle=path.resolve('dist/defaults/skills');
+  const f=await fixture(t,{},config=>{
+    const runtime=packageRuntime(config,electron,bundle);
+    const figma=runtime.mcp.find(server=>server.id===FIGMA_ID);
+    if(figma)figma.args.unshift('--import',preload);
+    return runtime;
+  },{
+    directory:()=>downloadsDir,
+    save:(url,filename,signal)=>downloads.savePng(url,filename,signal,async(asset,options)=>{
+      assert.equal(asset.href,signed);
+      assert.equal(options.headers,undefined);
+      return new Response(png);
+    }),
+  });
+  downloadsDir=path.join(f.directory,'downloads');
+  downloads=new DownloadManager(()=>downloadsDir,()=>{},async()=>'',()=>{});
+  const mock=path.join(f.directory,'figma-fixture.mjs');
+  const exportAudit=path.join(f.directory,'export-audit.txt');
+  preload=pathToFileURL(mock).href;
+  const first='figma-fixture-first-private-token',second='figma-fixture-second-private-token';
+  await writeFile(mock,`import {appendFileSync} from 'node:fs';
+  globalThis.fetch=async(url,options)=>{
+    const token=options.headers['X-Figma-Token'];
+    const name=token===${JSON.stringify(first)}?'Fixture first':token===${JSON.stringify(second)}?'Fixture second':'';
+    if(url.origin!=='https://api.figma.com'||!name)return new Response(null,{status:401});
+    if(url.pathname==='/v1/images/ABC123'){
+      appendFileSync(${JSON.stringify(exportAudit)},'export\\n');
+      return Response.json({images:{'12:34':${JSON.stringify(signed)}}});
+    }
+    if(url.pathname==='/v1/files/PRIVATE/nodes')return new Response(null,{status:403});
+    if(url.pathname==='/v1/files/ABC123')return Response.json({name,document:{children:[
+      {name:'Overview',children:[{id:'12:34',name:'Dashboard',type:'FRAME'}]}
+    ]}});
+    if(url.pathname!=='/v1/files/ABC123/nodes')return new Response(null,{status:404});
+    const nodeId=url.searchParams.get('ids');
+    if(nodeId==='12:35'){
+      const children=Array.from({length:url.searchParams.has('depth')?150:50},(_,index)=>({id:'31:'+index,name:index===0?'顶部导航':'Layer '+index,type:'TEXT',characters:'text '.repeat(60)}));
+      return Response.json({name,nodes:{'12:35':{document:{id:'12:35',name:'Large',type:'FRAME',children}}}});
+    }
+    if(['12:36','12:37','12:38'].includes(nodeId)){
+      const navigation=(id,name='顶部导航')=>({id,name,type:'FRAME',children:[]});
+      const children=nodeId==='12:36'?[navigation('31:111')]:nodeId==='12:37'?[navigation('31:111'),navigation('31:112')]:[navigation('31:112','相似导航')];
+      return Response.json({name,nodes:{[nodeId]:{document:{id:nodeId,name:'Dashboard',type:'FRAME',children}}}});
+    }
+    if(nodeId==='31:111')return Response.json({name,nodes:{[nodeId]:{document:{id:nodeId,name:'顶部导航',type:'FRAME',children:[]}}}});
+    return Response.json({name,nodes:{'12:34':{document:{id:'12:34',name:'Dashboard',type:'FRAME',absoluteBoundingBox:{x:200,y:300,width:1920,height:1080}}}}});
+  };`);
+  await initializePackageServices(f.repository);
+  await f.repository.editConfig(data=>{data.settings.mcp[0].name='Figma（只读）';});
+  await initializePackageServices(f.repository);
+  const initial=f.repository.publicSettings().mcp;
+  assert.equal(initial[0].name,'Figma');
+  assert.deepEqual(initial.map(server=>[server.id,server.enabled,server.hasSecrets]),[[FIGMA_ID,false,false]]);
+  await assert.rejects(f.bridge.request('mcp.toggle',{id:FIGMA_ID,enabled:true}),/填写/);
+  await assert.rejects(f.bridge.request('mcp.remove',{id:FIGMA_ID}),/停用/);
+  await assert.rejects(f.bridge.request('mcp.save',{value:{id:FIGMA_ID,type:'stdio',name:'Override',command:'node'}}),/内置/);
+  const save=token=>f.bridge.request('mcp.save',{value:{id:FIGMA_ID,type:'builtin',provider:'figma',token}});
+  await save(first);
+  const connection=await f.bridge.request('mcp.test',{id:FIGMA_ID});
+  const toolNames=connection.tools.map(tool=>tool.name);
+  assert.deepEqual(toolNames,['figma_list_frames','figma_read_layout','figma_render_preview','figma_read_frame','figma_download_image']);
+  await f.bridge.request('mcp.toggle',{id:FIGMA_ID,enabled:true});
+  await wait(()=>f.transport.state.mcp.find(server=>server.id===FIGMA_ID)?.status==='已连接');
+  const readLimitKey=f.transport.state.mcp.find(server=>server.id===FIGMA_ID).tools.find(tool=>tool.name==='figma_read_frame').limitKey;
+  const layoutLimitKey=f.transport.state.mcp.find(server=>server.id===FIGMA_ID).tools.find(tool=>tool.name==='figma_read_layout').limitKey;
+  assert.match(readLimitKey,/^mcp:[a-f0-9]{64}$/);
+  const prefix='mcp_'+createHash('sha256').update(FIGMA_ID).digest('hex').slice(0,12);
+  const base=await http(t,async(req,res)=>{
+    let raw='';for await(const chunk of req)raw+=chunk;
+    assert.ok(!raw.includes(first)&&!raw.includes(second)&&!raw.includes('private-fixture'));
+    const data=JSON.parse(raw),start=data.messages.findLastIndex(message=>message.role==='user');
+    const last=data.messages.at(-1);
+    if(data.messages[0].content.includes('技能工作流助手')){
+      assert.equal(data.tools,undefined);
+      const toolMessages=data.messages.slice(start+1).filter(message=>message.role==='tool');
+      const [skillMessage,...pages]=toolMessages.map(message=>JSON.parse(message.content));
+      assert.match(skillMessage.text,/Figma 读稿/);
+      if(data.messages[start].content.startsWith('/review '))assert.match(skillMessage.text,/本地读稿规则/);
+      assert.ok(pages.length);
+      if(pages[0].frames){
+        assert.equal(pages[0].frames[0].url,'https://www.figma.com/design/ABC123?node-id=12%3A34');
+      }else if(data.messages[start].content.endsWith('只读一页')){
+        assert.equal(pages.length,1);
+        assert.ok(pages[0].nextCursor);
+        assert.match(data.messages[0].content,/工具调用上限/);
+      }else if(pages[0].items&&pages.at(-1).nextCursor){
+        assert.equal(pages.length,3);
+        assert.match(data.messages[0].content,/只读取了部分内容/);
+        if(data.messages[start].content.includes('顶部导航'))assert.match(data.messages[0].content,/无法确认目标唯一/);
+      }else if(pages.at(-1).layers){
+        assert.equal(pages.at(-1).frame.id,'31:111');
+      }else if(data.messages[start].content.includes('顶部导航')){
+        assert.match(data.messages[0].content,/多个同名节点|未找到该名称的节点/);
+      }
+      return sse(res,{content:'读稿完成',tool_calls:[{index:0,id:'no-fallback',function:{name:'browser_open',arguments:'{}'}}]});
+    }
+    const deniedExport=data.messages[start].content==='拒绝下载大屏画板';
+    const download=deniedExport||data.messages[start].content==='下载大屏画板';
+    const limited=data.messages[start].content==='验证 MCP 工具上限';
+    const alias=prefix+'_'+toolNames.indexOf(download?'figma_download_image':'figma_read_frame');
+    if(last.role!=='tool'){
+      assert.ok(data.tools.some(tool=>tool.function.name===alias));
+      const toolCall=index=>({index,id:`figma-${start}-${index}`,function:{name:alias,arguments:'{"url":"https://www.figma.com/design/ABC123/Dashboard?node-id=12-34"}'}});
+      sse(res,{tool_calls:limited?[toolCall(0),toolCall(1)]:[toolCall(0)]});
+    }else if(limited){
+      assert.ok(data.tools.every(tool=>tool.function.name!==alias));
+      assert.match(JSON.parse(last.content).error,/1 次调用上限/);
+      sse(res,{content:'已限制为一次'});
+    }else if(download){
+      const result=JSON.parse(last.content);
+      if(deniedExport){
+        assert.match(result.error,/拒绝/);
+        return sse(res,{content:'下载未获授权'});
+      }
+      assert.deepEqual(result,{filename:'figma-ABC123-12-34.png',path:path.join(downloadsDir,'figma-ABC123-12-34.png')});
+      sse(res,{content:'已下载 PNG'});
+    }else{
+      const result=JSON.parse(JSON.parse(last.content).content[0].text);
+      assert.equal(result.frame.bounds.width,1920);
+      sse(res,{content:result.file});
+    }
+  });
+  const ids=await configure(f.bridge,base);
+  for(const [expected,choice] of [['Fixture first','session'],['Fixture second','once']]){
+    if(choice==='once'){
+      await save(second);
+      await wait(()=>f.transport.state.mcp.find(server=>server.id===FIGMA_ID)?.status==='已连接');
+    }
+    await f.bridge.request('chat.send',{...ids,text:'读取大屏画板',tabId:'first'});
+    await wait(()=>f.host.permission);
+    assert.equal(f.host.permission.scope,'mcp:'+FIGMA_ID);
+    f.host.answer(f.host.permission.id,choice);
+    await wait(async()=>(await inspect(f.bridge)).runs[0]?.status==='succeeded');
+    assert.equal((await f.repository.chat(ids.chatId)).messages.at(-1).content,expected);
+  }
+  const file='https://www.figma.com/design/ABC123/Dashboard';
+  const large=file+'?node-id=12-35';
+  const runSkill=async({text,tabUrl,skillId,choice,expected})=>{
+    const chatId=await f.bridge.request('chat.new');
+    const {runId}=await f.bridge.request('chat.send',{...ids,chatId,text,tabId:'first',tabUrl,skillId});
+    let previousPermission;
+    for(const answer of [].concat(choice??[])){
+      await wait(()=>f.host.permission&&f.host.permission.id!==previousPermission);
+      assert.equal(f.host.permission.scope,'mcp:'+FIGMA_ID);
+      previousPermission=f.host.permission.id;
+      f.host.answer(previousPermission,answer);
+    }
+    await wait(async()=>['succeeded','failed'].includes((await f.bridge.request('run.get',{runId}))?.status));
+    const {messages,traces}=await f.repository.chat(chatId);
+    assert.match(messages.at(-1).content,expected);
+    assert.equal(messages.at(-1).tool_calls,undefined);
+    assert.ok(traces.every(trace=>['skill_read','figma_read_layout','figma_read_frame','figma_list_frames'].includes(trace.name)));
+    return traces.filter(trace=>trace.name!=='skill_read');
+  };
+  const names=traces=>traces.map(trace=>trace.name);
+  for(const input of [{text:large+' 帮我读取布局信息'},{text:'/figma '+large+' 帮我读取布局信息'},
+    {text:large+' 帮我读取布局信息',skillId:FIGMA_ID},{text:'/figma',tabUrl:large}]){
+    assert.deepEqual(names(await runSkill({...input,choice:'once',expected:/读稿完成/})),Array(3).fill('figma_read_layout'));
+  }
+  assert.deepEqual(names(await runSkill({text:'/figma '+file,choice:'once',expected:/读稿完成/})),['figma_list_frames']);
+  const detailText=' 帮我读取顶部导航的样式';
+  for(const entry of [{},{skillId:FIGMA_ID}]){
+    assert.deepEqual(names(await runSkill({...entry,text:file+'?node-id=12-36'+detailText,choice:['once','once'],expected:/读稿完成/})),['figma_read_layout','figma_read_frame']);
+  }
+  for(const nodeId of ['12-37','12-38','12-35']){
+    const traces=await runSkill({text:file+'?node-id='+nodeId+detailText,choice:'once',expected:/读稿完成/});
+    assert.deepEqual(names(traces),Array(nodeId==='12-35'?3:1).fill('figma_read_layout'));
+  }
+  assert.deepEqual(names(await runSkill({text:file+'?node-id=31-111 读取这个模块的图层和样式',choice:'once',expected:/读稿完成/})),['figma_read_frame']);
+  await f.bridge.request('tools.limit',{name:layoutLimitKey,limit:1});
+  const limitedTraces=await runSkill({text:'读取 '+large+'，只读一页',choice:'once',expected:/读稿完成/});
+  assert.deepEqual(names(limitedTraces),['figma_read_layout']);
+  await f.bridge.request('tools.limit',{name:layoutLimitKey,limit:50});
+  await f.bridge.request('tools.limit',{name:readLimitKey,limit:1});
+  const limitedChat=await f.bridge.request('chat.new');
+  const limitedRun=await f.bridge.request('chat.send',{...ids,chatId:limitedChat,text:'验证 MCP 工具上限',tabId:'first'});
+  await wait(()=>f.host.permission);
+  f.host.answer(f.host.permission.id,'once');
+  await wait(async()=>(await f.bridge.request('run.get',{runId:limitedRun.runId}))?.status==='succeeded');
+  assert.equal((await f.repository.chat(limitedChat)).messages.at(-1).content,'已限制为一次');
+  await f.bridge.request('tools.limit',{name:readLimitKey,limit:50});
+  assert.deepEqual(await runSkill({text:'/figma',expected:/粘贴 Figma/}),[]);
+  assert.equal((await runSkill({text:'/figma '+large,choice:'deny',expected:/拒绝/}))[0].status,'失败');
+  await runSkill({text:'/figma https://www.figma.com/design/PRIVATE?node-id=1-2',choice:'once',expected:/file_content:read/});
+  const deniedChat=await f.bridge.request('chat.new');
+  const denied=await f.bridge.request('chat.send',{...ids,chatId:deniedChat,text:'拒绝下载大屏画板',tabId:'first'});
+  await wait(()=>f.host.permission);
+  f.host.answer(f.host.permission.id,'deny');
+  await wait(async()=>!f.bridge.busy&&(await f.bridge.request('run.get',{runId:denied.runId}))?.status==='succeeded');
+  assert.equal((await f.repository.chat(deniedChat)).messages.at(-1).content,'下载未获授权');
+  await assert.rejects(readFile(exportAudit),{code:'ENOENT'});
+  assert.equal(downloads.list().length,0);
+  const {runId}=await f.bridge.request('chat.send',{...ids,text:'下载大屏画板',tabId:'first',skillId:FIGMA_ID});
+  await wait(()=>f.host.permission);
+  assert.equal(f.host.permission.scope,'mcp-effect:'+FIGMA_ID+':figma_download_image');
+  assert.ok(f.host.permission.detail.includes(downloadsDir));
+  assert.equal(downloads.list().length,0);
+  f.host.answer(f.host.permission.id,'once');
+  await wait(async()=>(await f.bridge.request('run.get',{runId}))?.status==='succeeded');
+  const [download]=downloads.list();
+  assert.equal(download.state,'completed');
+  assert.deepEqual(await readFile(download.savePath),png);
+  assert.equal(await readFile(exportAudit,'utf8'),'export\n');
+  assert.equal((await f.repository.chat(ids.chatId)).messages.at(-1).content,'已下载 PNG');
+  const state=JSON.stringify(await inspect(f.bridge));
+  assert.ok(!state.includes(first)&&!state.includes(second)&&!state.includes('private-fixture'));
+  assert.ok(!(await readFile(path.join(f.directory,'dv-agent.sqlite'))).includes(Buffer.from(second)));
+  const manifest=(await f.bridge.snapshot()).builtinSkills[0];
+  const skillFile=path.join(manifest.directory,'SKILL.md');
+  const edited=(await readFile(skillFile,'utf8')).replace('command: /figma','command: /review')+'\n本地读稿规则\n';
+  await writeFile(skillFile,edited);
+  await f.bridge.stop();await f.bridge.start();
+  assert.equal((await f.bridge.snapshot()).builtinSkills[0].command,'/review');
+  assert.equal((await f.bridge.request('skill.read',{id:FIGMA_ID,source:'builtin'})).replaceAll('\r\n','\n'),edited.replaceAll('\r\n','\n'));
+  await runSkill({text:'/review '+large,choice:'once',expected:/读稿完成/});
+  await f.bridge.request('mcp.toggle',{id:FIGMA_ID,enabled:false});
+  assert.deepEqual(await runSkill({text:'/review '+large,expected:/启用 Figma/}),[]);
+  await save('');
+  const cleared=f.repository.publicSettings().mcp[0];
+  assert.equal(cleared.enabled,false);assert.equal(cleared.hasSecrets,false);
+  assert.equal(await f.repository.secret('mcp',FIGMA_ID),'');
+  assert.equal(f.transport.state.mcp.find(server=>server.id===FIGMA_ID).status,'未连接');
+  assert.deepEqual(await runSkill({text:'/review '+large,expected:/个人访问令牌/}),[]);
+});
+
 test('NDJSON handles fragmented UTF-8 and out-of-order responses; timeout and exit reject pending requests',async t=>{
   const {bridge}=await fixture(t,{command:[process.execPath,path.resolve('tests/backend-fixture.cjs')]});
   const [first,second]=await Promise.all([bridge.request('echo',{text:'你好',delay:15}),bridge.request('echo',{text:'世界'})]);
@@ -103,6 +338,50 @@ test('Python agent streams Chinese, uses original tab, requests permission and p
   assert.equal(f.repository.publicSettings().selectedModel,ids.modelId);assert.equal(await f.repository.secret('model',ids.modelId),'fixture-key');
   assert.equal((await readFile(path.join(f.directory,'dv-agent.sqlite'))).includes(Buffer.from('fixture-key')),false);
   await f.bridge.stop();await f.bridge.start();assert.equal((await inspect(f.bridge)).runs[0].runId,result.runId);assert.equal((await inspect(f.bridge)).settings.models[0].hasKey,true);
+});
+
+test('Python agent can search and read the results tab after Bing permission',async t=>{
+  const f=await fixture(t);
+  const getOriginal=f.tabs.get;
+  const resultTab={id:'results',revision:1,url:'',view:{webContents:{
+    getURL:()=>resultTab.url,
+    executeJavaScriptInIsolatedWorld:async()=>({url:resultTab.url,text:'Electron 官方文档'}),
+  }}};
+  let tabCreated=false;
+  Object.assign(f.tabs,{
+    create(){tabCreated=true;return resultTab.id;},
+    get(id){return id===resultTab.id?resultTab:getOriginal(id);},
+    async navigate(id,url){assert.equal(id,resultTab.id);resultTab.url=url;},
+  });
+  const query='Electron 官方文档';
+  const base=await http(t,async(req,res)=>{
+    let raw='';for await(const chunk of req)raw+=chunk;
+    const data=JSON.parse(raw);
+    const results=data.messages.filter(message=>message.role==='tool').map(message=>JSON.parse(message.content));
+    const call=(name,args)=>sse(res,{tool_calls:[{index:0,id:name,function:{name,arguments:JSON.stringify(args)}}]});
+    if(!results.length){
+      const definition=data.tools.find(tool=>tool.function.name==='browser_search');
+      assert.deepEqual(definition.function.parameters.required,['query']);
+      call('browser_search',{query});
+    }else if(results.length===1){
+      assert.equal(results[0].tabId,resultTab.id);
+      assert.equal(new URL(results[0].url).searchParams.get('q'),query);
+      call('browser_read',{});
+    }else{
+      assert.equal(results[1].url,resultTab.url);
+      assert.equal(results[1].text,query);
+      sse(res,{content:'已读取搜索结果'});
+    }
+  });
+  const ids=await configure(f.bridge,base);
+  await f.bridge.request('chat.send',{...ids,text:'帮我查 Electron 的官方文档',tabId:'first'});
+  await wait(()=>f.host.permission);
+  assert.equal(f.host.permission.scope,'web:https://www.bing.com');
+  assert.equal(tabCreated,false);
+  f.host.answer(f.host.permission.id,'once');
+  await wait(async()=>(await inspect(f.bridge)).runs[0]?.status==='succeeded');
+  assert.equal(tabCreated,true);
+  assert.equal((await inspect(f.bridge)).chats[0].messages.at(-1).content,'已读取搜索结果');
 });
 
 test('denial and cancellation prevent browser mutations and clear authorization',async t=>{
@@ -139,6 +418,111 @@ test('restart after hard exit recovers interrupted run and does not replay brows
   f.bridge.child.kill();await wait(async()=>f.bridge.status==='failed');assert.equal(f.host.permission,undefined);
   await f.bridge.start();assert.equal((await inspect(f.bridge)).runs[0].runId,run.runId);assert.equal((await inspect(f.bridge)).runs[0].status,'interrupted');assert.equal(f.mutations(),0);
   assert.ok((await inspect(f.bridge)).chats[0].messages.some(m=>m.role==='tool'&&m.tool_call_id==='write'));
+});
+
+test('an explicitly selected local skill is loaded before the first model request, by ID',async t=>{
+  const f=await fixture(t);
+  const importGuide=async(folder,contents)=>{
+    const directory=path.join(f.directory,folder);
+    await mkdir(directory);
+    const file=path.join(directory,'SKILL.md');
+    await writeFile(file,'---\nname: Same guide\n---\n'+contents);
+    await writeFile(path.join(directory,'notes.txt'),'Extra resource');
+    const id=await f.bridge.request('skill.import',{directory});
+    const registered=f.repository.publicSettings().skills.find(skill=>skill.id===id);
+    assert.equal(registered.sourceDirectory,directory);
+    assert.equal(path.dirname(registered.directory),path.join(f.directory,'skills','external'));
+    assert.equal(await readFile(path.join(registered.directory,'notes.txt'),'utf8'),'Extra resource');
+    await assert.rejects(f.bridge.request('skill.import',{directory}),/已导入/);
+    return {id,file,copy:path.join(registered.directory,'SKILL.md')};
+  };
+  const other=await importGuide('other','Wrong skill text');
+  const selected=await importGuide('selected','Correct skill text');
+  let requests=0;
+  const base=await http(t,async(req,res)=>{
+    let raw='';for await(const chunk of req)raw+=chunk;
+    requests++;
+    assert.ok(!raw.includes('Wrong skill text'));
+    const {messages}=JSON.parse(raw),payload=messages.at(-1),call=messages.at(-2).tool_calls[0];
+    assert.equal(call.function.name,'skill_read');
+    assert.equal(JSON.parse(call.function.arguments).id,selected.id);
+    assert.equal(payload.tool_call_id,call.id);
+    assert.match(JSON.parse(payload.content).text,/Correct skill text/);
+    sse(res,{content:'技能已应用'});
+  });
+  const ids=await configure(f.bridge,base);
+  const input={...ids,text:'按照所选技能处理这个设计稿',tabId:'first',tabUrl:'https://www.figma.com/design/ABC123/Example?node-id=1-2'};
+  const {runId}=await f.bridge.request('chat.send',{...input,skillId:selected.id});
+  await wait(async()=>(await f.bridge.request('run.get',{runId}))?.status==='succeeded');
+  const chat=await f.repository.chat(ids.chatId);
+  assert.equal(chat.messages.at(-1).content,'技能已应用');
+  assert.deepEqual(chat.traces.map(trace=>trace.name),['skill_read']);
+  await f.bridge.request('skill.toggle',{id:selected.id,enabled:false});
+  await assert.rejects(f.bridge.request('chat.send',{...input,skillId:selected.id}),/已停用/);
+  await f.bridge.request('skill.remove',{id:selected.id});
+  await assert.rejects(f.bridge.request('chat.send',{...input,skillId:selected.id}),/已移除/);
+  await rm(other.copy);
+  await assert.rejects(f.bridge.request('chat.send',{...input,skillId:other.id}),/无法读取/);
+  assert.match(await readFile(other.file,'utf8'),/Wrong skill text/);
+  assert.equal(requests,1);
+  assert.deepEqual((await f.repository.chat(ids.chatId)).messages,chat.messages);
+});
+
+test('an imported SKILL.md workflow runs an existing MCP with authorization',async t=>{
+  const f=await fixture(t);
+  const directory=path.join(f.directory,'workflow-skill');
+  for(const folder of ['references','scripts'])await mkdir(path.join(directory,folder),{recursive:true});
+  await writeFile(path.join(directory,'references','guide.md'),'Resource fixture');
+  await writeFile(path.join(directory,'scripts','main.py'),'raise RuntimeError("This resource must never run")');
+  const manifest=path.join(directory,'SKILL.md');
+  await writeFile(manifest,'---\nname: Invalid workflow\nworkflow: echo\n---\nInvalid workflow.');
+  await assert.rejects(f.bridge.request('skill.import',{directory}),/workflow.*无效/);
+  await writeFile(manifest,[
+    '---','name: Echo workflow','workflow:','  server: Local Echo','  tool: echo',
+    '  args: {text: declarative fixture}','---','Summarize the echo result.'
+  ].join('\n'));
+  const skillId=await f.bridge.request('skill.import',{directory});
+  const copy=await f.bridge.request('skill.directory',{id:skillId});
+  assert.match(await readFile(path.join(copy,'references','guide.md'),'utf8'),/Resource fixture/);
+  assert.match(await readFile(path.join(copy,'scripts','main.py'),'utf8'),/must never run/);
+  const serverId=await f.bridge.request('mcp.save',{value:{name:'Local Echo',type:'stdio',enabled:false,
+    command:process.execPath,args:[path.resolve('tests/mcp-fixture.cjs')]}});
+  let completions=0;
+  const base=await http(t,async(req,res)=>{
+    let raw='';for await(const chunk of req)raw+=chunk;
+    const {messages,tools}=JSON.parse(raw);
+    completions++;
+    assert.equal(tools,undefined);
+    const results=messages.filter(message=>message.role==='tool');
+    assert.equal(JSON.parse(results[0].content).text,'Summarize the echo result.');
+    assert.equal(JSON.parse(results[1].content),'fixture:declarative fixture');
+    sse(res,{content:'工作流完成'});
+  });
+  const ids=await configure(f.bridge,base);
+  const send=async()=>{
+    const chatId=await f.bridge.request('chat.new');
+    const {runId}=await f.bridge.request('chat.send',{...ids,chatId,skillId,text:'执行所选技能',tabId:'first'});
+    return {chatId,runId};
+  };
+  const finish=async({chatId,runId},status)=>{
+    await wait(async()=>!f.bridge.busy&&(await f.bridge.request('run.get',{runId}))?.status===status);
+    return f.repository.chat(chatId);
+  };
+  assert.match((await finish(await send(),'failed')).messages.at(-1).content,/启用 Local Echo/);
+  await f.bridge.request('mcp.toggle',{id:serverId,enabled:true});
+  const denied=await send();
+  await wait(()=>f.host.permission);
+  assert.equal(f.host.permission.scope,'mcp:'+serverId);
+  f.host.answer(f.host.permission.id,'deny');
+  assert.match((await finish(denied,'failed')).messages.at(-1).content,/拒绝/);
+  assert.equal(completions,0);
+  const accepted=await send();
+  await wait(()=>f.host.permission);
+  f.host.answer(f.host.permission.id,'once');
+  const chat=await finish(accepted,'succeeded');
+  assert.equal(chat.messages.at(-1).content,'工作流完成');
+  assert.deepEqual(chat.traces.map(trace=>trace.name),['skill_read','echo']);
+  assert.equal(completions,1);
 });
 
 test('Python skill reader and real stdio/HTTP MCP work through the runtime',async t=>{

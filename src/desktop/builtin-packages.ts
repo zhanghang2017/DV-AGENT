@@ -1,0 +1,76 @@
+import {randomUUID} from 'node:crypto';
+import path from 'node:path';
+import {figmaPackage} from '../defaults/skills/figma/registration.js';
+import type {Repository} from './repository.js';
+
+export interface PngToolEffect {
+  prepare(args:Record<string,unknown>):string;
+  transfer(result:unknown):{url:string;filename:string};
+}
+
+export interface BuiltinSkillPackage {
+  id:string;
+  folder:string;
+  skill:{name:string;command:string;tools:readonly string[]};
+  service:{
+    name:string;
+    provider:string;
+    entry:string;
+    description?:string;
+    credential?:{key:string;label:string;hint?:string;normalize(value:unknown):string};
+    effects?:Readonly<Record<string,PngToolEffect>>;
+  };
+}
+
+export const builtinPackages:readonly BuiltinSkillPackage[]=[figmaPackage];
+export const packageById=(id:string)=>builtinPackages.find(pkg=>pkg.id===id);
+export const installedSkillDirectory=(profile:string,pkg:BuiltinSkillPackage)=>path.join(profile,'skills','builtin',pkg.folder);
+
+export function builtinSkillRecords(profile:string){
+  return builtinPackages.map(pkg=>({
+    id:pkg.id,builtin:true,directory:installedSkillDirectory(profile,pkg),
+    name:pkg.skill.name,command:pkg.skill.command,
+    serviceId:pkg.id,requiresCredentials:!!pkg.service.credential,
+    policy:{server:pkg.id,tools:pkg.skill.tools},
+  }));
+}
+
+export function builtinServiceDetails(id:string){
+  const service=packageById(id)?.service;
+  return service&&{description:service.description,credentialLabel:service.credential?.label,credentialHint:service.credential?.hint};
+}
+
+export async function initializePackageServices(repository:Repository){
+  const servers=repository.publicSettings().mcp;
+  if(builtinPackages.every(pkg=>servers.some(server=>server.id===pkg.id&&server.provider===pkg.service.provider&&server.name===pkg.service.name)))return;
+  await repository.editConfig(data=>{
+    for(const pkg of builtinPackages){
+      const {id,service}=pkg;
+      const existing=data.settings.mcp.find(server=>server.id===id);
+      if(existing?.provider===service.provider){existing.name=service.name;continue;}
+      if(existing){
+        existing.id=randomUUID();
+        const oldKey='mcp:'+id;
+        if(data.secrets[oldKey])data.secrets['mcp:'+existing.id]=data.secrets[oldKey];
+        delete data.secrets[oldKey];
+      }
+      data.settings.mcp.push({id,name:service.name,type:'builtin',provider:service.provider,enabled:false});
+    }
+  });
+}
+
+export function packageRuntime(config:any,executable:string,resources:string,packages=builtinPackages){
+  return {...config,mcp:config.mcp.map((server:any)=>{
+    const pkg=packages.find(pkg=>pkg.id===server.id);
+    if(server.type!=='builtin'||!pkg||server.provider!==pkg.service.provider)return server;
+    const {entry,credential,effects}=pkg.service;
+    return {
+      ...server,type:'stdio',command:executable,args:[path.join(resources,pkg.folder,entry)],
+      runtimeEnv:{ELECTRON_RUN_AS_NODE:'1'},
+      credentialKeys:credential?[credential.key]:[],
+      credentialLabel:credential?.label,
+      effectTools:Object.keys(effects??{}),
+      raiseToolErrors:true,
+    };
+  })};
+}

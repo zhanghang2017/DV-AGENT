@@ -1,8 +1,11 @@
 import {randomUUID} from 'node:crypto';
+import path from 'node:path';
 import {BackendBridge} from './backend.js';
 import {Repository,clone,now,activeStatuses} from './repository.js';
 import {normalizeModels} from './data-validation.js';
 import {FILESYSTEM_ID,filesystemDirectory} from './filesystem.js';
+import {builtinServiceDetails,builtinSkillRecords,installedSkillDirectory,packageById} from './builtin-packages.js';
+import {copyImportedSkill,installBuiltinSkills,migrateImportedSkills,sameSkillSource} from './skills.js';
 
 export class DesktopApplication {
   private active?:{runId:string;chatId:string;modelId:string;sequence:number};
@@ -14,14 +17,36 @@ export class DesktopApplication {
   private interrupting?:Promise<void>;
   private checkpoints:Promise<unknown>=Promise.resolve();
   private ending='';
-  constructor(readonly repository:Repository,readonly backend:BackendBridge,private changed:()=>void,private reset:()=>void,private mcpChanged:(id:string)=>void=()=>{}){}
-  async snapshot(){return {settings:this.repository.publicSettings(),mcp:this.backend.state.mcp??[],running:this.active?await this.repository.run(this.active.runId):null,activeChat:await this.repository.call('selection')};}
+  private starting?:Promise<void>;
+  private incompleteBuiltinSkills=new Set<string>();
+  private skillMigrationIssues:Record<string,string>={};
+  constructor(readonly repository:Repository,readonly backend:BackendBridge,private changed:()=>void,private reset:()=>void,
+    private mcpChanged:(id:string)=>void=()=>{},private builtinSkillRoot=path.join(__dirname,'../defaults/skills')){}
+  async snapshot(){
+    const settings=this.repository.publicSettings();
+    settings.mcp=settings.mcp.map(server=>({...server,package:server.type==='builtin'?builtinServiceDetails(server.id):undefined}));
+    const loaded=this.backend.state.builtinSkills??[];
+    const builtinSkills=builtinSkillRecords(this.repository.directory).map(({id,name,command,serviceId,requiresCredentials})=>{
+      const skill=loaded.find((item:any)=>item.id===id)??{id,name,command,serviceId,requiresCredentials,error:'未加载'};
+      return this.incompleteBuiltinSkills.has(id)?{...skill,error:'无法完整安装技能包'}:skill;
+    });
+    return {settings,builtinSkills,skillMigrationIssues:this.skillMigrationIssues,mcp:this.backend.state.mcp??[],
+      running:this.active?await this.repository.run(this.active.runId):null,activeChat:await this.repository.call('selection')};
+  }
   async chatPage(args:any){const value=await this.repository.call('chatPage',args);if(value&&this.stream?.chatId===value.id){const item=value.messages.items.find((m:any)=>m._position===this.stream.messageIndex);if(item)item.content=this.stream.content;else if(args.messageBefore===undefined)value.messages.items.push({role:'assistant',content:this.stream.content,_id:`stream:${this.stream.runId}:${this.stream.messageIndex}`,_position:this.stream.messageIndex});}return value;}
   get status(){return this.backend.status;}
   get busy(){return !!this.active||this.startPending;}
   get message(){return this.streamError||this.backend.message;}
   get child(){return this.backend.child;}
-  async start(){await this.interrupting;await this.repository.flush();this.streamError='';await this.backend.start();}
+  start(){
+    return this.starting??=this.launch().finally(()=>{this.starting=undefined;});
+  }
+  private async launch(){
+    await this.interrupting;await this.repository.flush();this.streamError='';
+    this.incompleteBuiltinSkills=await installBuiltinSkills(this.repository.directory,this.builtinSkillRoot);
+    this.skillMigrationIssues=await migrateImportedSkills(this.repository);
+    await this.backend.start();
+  }
   async stop(){await this.backend.stop();await this.interrupted();}
   private ready(){if(this.streamError)throw new Error(this.streamError);if(this.backend.status!=='ready')throw new Error(this.backend.message||'AI 后端尚未就绪');}
   private storageFailed(error:Error){this.streamError=error.message;this.reset();this.active=undefined;this.changed();setTimeout(()=>{void this.stop().catch(()=>{});},0);}
@@ -77,17 +102,33 @@ export class DesktopApplication {
     if(method==='chat.get')return this.chatPage(args);
     if(method==='chat.select'){await this.repository.call('select',args);this.changed();return true;}
     if(method==='run.get')return this.repository.run(args.runId);
+    if(method==='skill.directory'){
+      if(args.source==='builtin'){
+        const pkg=packageById(args.id);
+        if(!pkg)throw new Error('内置技能不存在');
+        return installedSkillDirectory(this.repository.directory,pkg);
+      }
+      const skill=this.repository.publicSettings().skills.find(item=>item.id===args.id);
+      if(!skill)throw new Error('技能不存在');
+      return skill.directory;
+    }
     if(method==='chat.send'||method==='run.start'){
       this.ready();this.idle();this.startPending=true;
       try{
         const runId=randomUUID();
         if(typeof args.text!=='string'||!args.text.trim()||args.text.length>30000)throw new Error('请输入 1–30000 字的消息');
         if(args.kind&&args.kind!=='agent')throw new Error('未知任务执行类型');
-        const model=this.repository.publicSettings().models.find(m=>m.id===args.modelId);
+        const settings=this.repository.publicSettings();
+        const model=settings.models.find(m=>m.id===args.modelId);
         if(!model)throw new Error('模型不存在');
+        let selectedSkill:{id:string;text:string}|undefined;
+        if(args.skillId!==undefined){
+          selectedSkill=await this.backend.request('skill.prepare',{id:args.skillId});
+        }
         const run={runId,kind:args.kind??'agent',chatId:args.chatId,modelId:args.modelId,tabId:args.tabId??'',status:'pending',created:now(),updated:now(),checkpoint:0};
         const chat=await this.repository.startRun({...args,run});
-        const input=clone({run,chat,model,config:{skills:this.repository.publicSettings().skills,mcp:this.repository.publicSettings().mcp}});
+        const {skills,mcp,toolLimits}=this.repository.runtimeConfig();
+        const input=clone({run,chat,model,tabUrl:args.tabUrl,selectedSkill,config:{skills,mcp,toolLimits}});
         this.active={runId,chatId:args.chatId,modelId:args.modelId,sequence:0};this.changed();
         try{return await this.backend.request('run.start',input,timeout);}catch(error){void this.backend.request('chat.stop').catch(()=>{});await this.interrupted();throw error;}
       }finally{this.startPending=false;}
@@ -96,9 +137,28 @@ export class DesktopApplication {
     if(method==='run.permission'){if(args.runId!==this.active?.runId)return true;return this.backend.request(method,args,timeout);}
     if(['model.test','mcp.test','skill.read'].includes(method)){this.ready();if(method==='mcp.test')this.idle();return this.backend.request(method,args,timeout);}
     if(method==='skill.import'){
-      this.ready();this.idle();const skill=await this.backend.request('skill.inspect',args);
-      await this.repository.editConfig(data=>{this.idle();if(data.settings.skills.some(s=>s.directory===skill.directory))throw new Error('此技能已导入');data.settings.skills.push(skill);});
-      this.changed();await this.sync();return skill.id;
+      this.ready();this.idle();this.startPending=true;
+      try{
+        const skill=await this.backend.request('skill.inspect',args);
+        if(this.repository.publicSettings().skills.some(item=>
+          sameSkillSource(item.directory,skill.directory)||item.sourceDirectory&&sameSkillSource(item.sourceDirectory,skill.directory)
+        ))throw new Error('此技能已导入');
+        const directory=await copyImportedSkill(this.repository.directory,skill);
+        await this.repository.editConfig(({settings})=>{settings.skills.push({...skill,sourceDirectory:skill.directory,directory});});
+        this.changed();await this.sync();return skill.id;
+      }finally{this.startPending=false;}
+    }
+    if(method==='tools.limit'){
+      const name=typeof args.name==='string'?args.name.trim():'';
+      const limit=Number(args.limit);
+      if(!name||name.length>200)throw new Error('无效工具名称');
+      if(!Number.isInteger(limit)||limit<1||limit>500)throw new Error('工具调用上限须为 1–500 之间的整数');
+      await this.repository.editConfig(data=>{
+        const next={...(data.settings.toolLimits??{})};
+        if(limit===50&&!/^mcp:[a-f0-9]{64}$/.test(name))delete next[name];else next[name]=limit;
+        data.settings.toolLimits=next;
+      });
+      this.changed();await this.sync();return limit;
     }
     const crud=new Set(['model.save','model.remove','chat.new','chat.remove','skill.toggle','skill.remove','mcp.save','mcp.toggle','mcp.remove']);
     if(!crud.has(method))return this.backend.request(method,args,timeout);
@@ -121,22 +181,50 @@ export class DesktopApplication {
       if(method==='mcp.save'){
         const v=args.value??{},config:any={id:v.id||randomUUID(),name:v.name,type:v.type,enabled:!!v.enabled};
         if(v.type==='builtin'){
+          const pkg=packageById(v.id);
+          if(pkg){
+            const server=settings.mcp.find(c=>c.id===pkg.id);
+            if(v.provider!==pkg.service.provider||server?.provider!==pkg.service.provider)throw new Error('无效内置服务');
+            if('token' in v){
+              const credential=pkg.service.credential;
+              if(!credential)throw new Error('此服务无需凭据');
+              const token=credential.normalize(v.token);
+              await putSecret('mcp:'+pkg.id,token?JSON.stringify({[credential.key]:token}):'');
+              if(!token)server.enabled=false;
+              this.idle();
+            }
+            return pkg.id;
+          }
           if(v.id!==FILESYSTEM_ID||v.provider!=='filesystem'||!settings.mcp.some(c=>c.id===FILESYSTEM_ID))throw new Error('无效内置服务');
           const directory=await filesystemDirectory(v.directory);this.idle();
           settings.mcp=settings.mcp.map(c=>c.id===FILESYSTEM_ID?{id:FILESYSTEM_ID,name:'本地文件',type:'builtin',provider:'filesystem',directory,enabled:config.enabled}:c);
           return FILESYSTEM_ID;
         }
-        if(v.id===FILESYSTEM_ID||v.provider)throw new Error('内置服务不能改为自定义服务');
+        if(v.id===FILESYSTEM_ID||packageById(v.id)||v.provider)throw new Error('内置服务不能改为自定义服务');
         if(typeof config.id!=='string'||config.id.length>100||typeof config.name!=='string'||!config.name.trim())throw new Error('请填写有效的 MCP 服务名称');config.name=config.name.trim();
         if(v.type==='stdio'){if(typeof v.command!=='string'||!v.command.trim()||!Array.isArray(v.args??[])||!(v.args??[]).every((a:any)=>typeof a==='string'))throw new Error('请填写命令，参数须为字符串数组');Object.assign(config,{command:v.command.trim(),args:v.args??[]});}
         else if(v.type==='http'){if(typeof v.url!=='string')throw new Error('请输入 HTTP(S) MCP 地址');let url;try{url=new URL(v.url);}catch{throw new Error('请输入 HTTP(S) MCP 地址');}if(!['http:','https:'].includes(url.protocol)||url.username||url.password)throw new Error('请输入 HTTP(S) MCP 地址');config.url=v.url;}
         else throw new Error('无效 MCP 类型');
-        if('secrets' in v){if(!v.secrets||typeof v.secrets!=='object'||Array.isArray(v.secrets)||!Object.values(v.secrets).every(s=>typeof s==='string'))throw new Error('环境变量/请求头须为字符串对象');await putSecret('mcp:'+config.id,JSON.stringify(v.secrets));}
+        if('secrets' in v){
+          const secrets=v.secrets;
+          if(!secrets||typeof secrets!=='object'||Array.isArray(secrets)||!Object.values(secrets).every(s=>typeof s==='string')){
+            throw new Error('环境变量/请求头须为字符串对象');
+          }
+          await putSecret('mcp:'+config.id,Object.keys(secrets).length?JSON.stringify(secrets):'');
+        }
         settings.mcp=settings.mcp.filter(c=>c.id!==config.id).concat(config);return config.id;
       }
       const server=settings.mcp.find(c=>c.id===args.id);if(!server)throw new Error('MCP 配置不存在');
       if(method==='mcp.remove'){if(server.type==='builtin')throw new Error('内置服务请使用停用');settings.mcp=settings.mcp.filter(c=>c.id!==args.id);delete data.secrets['mcp:'+args.id];}
-      else {if(server.type==='builtin'&&args.enabled){await filesystemDirectory(server.directory);this.idle();}server.enabled=!!args.enabled;}return true;
+      else {
+        if(server.type==='builtin'&&args.enabled){
+          if(server.provider==='filesystem')await filesystemDirectory(server.directory);
+          const credential=packageById(server.id)?.service.credential;
+          if(credential&&!data.secrets['mcp:'+server.id])throw new Error('请先填写 '+credential.label);
+          this.idle();
+        }
+        server.enabled=!!args.enabled;
+      }return true;
     });
     if(method.startsWith('mcp.'))this.mcpChanged(method==='mcp.save'?result:args.id);
     this.changed();if(!method.startsWith('chat.'))await this.sync(method.startsWith('mcp.')?[method==='mcp.save'?result:args.id]:[]);return result;
