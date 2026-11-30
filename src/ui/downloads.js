@@ -1,8 +1,8 @@
+import {escapeHTML as esc} from './html.js';
 import {icon} from './icons.js';
 
 const api=window.agentBrowser;
 const $=id=>document.getElementById(id);
-const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 function formatBytes(bytes){
   if(!bytes)return '0 B';
   const units=['B','KB','MB','GB'];let i=0,v=bytes;

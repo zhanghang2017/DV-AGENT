@@ -78,9 +78,12 @@ const methods:Record<string,(args:any)=>any>={
       CREATE TABLE browser_tabs(position INTEGER PRIMARY KEY,url TEXT NOT NULL);
       PRAGMA user_version=1;`);});}
     if(version<2)transaction(()=>{db.exec('CREATE TABLE conversation_pins(chat_id TEXT PRIMARY KEY REFERENCES conversations(id) ON DELETE CASCADE,pinned INTEGER NOT NULL DEFAULT 1 CHECK(pinned=1)); PRAGMA user_version=2;');});
-    check();return {initialized:meta('initialized',false)};
+    const credentialStorageVersion=meta('credentialStorageVersion',0);
+    if(![0,1,2].includes(credentialStorageVersion))throw new Error('凭据存储版本高于当前程序支持版本');
+    check();return {initialized:meta('initialized',false),credentialStorageVersion};
   },
-  initialize(args){return transaction(()=>{if(meta('initialized',false))throw new Error('数据库已经初始化');saveConfig(args.data);args.data.chats.forEach(saveChat);args.data.runs.forEach(saveRun);saveTabs(args.tabs);if(digest(exportData())!==digest(args.data)||digest(tabs())!==digest(args.tabs))throw new Error('迁移内容校验失败');check(true);setMeta('activeChat',get('SELECT id FROM conversations ORDER BY updated DESC,id DESC LIMIT 1')?.id??'');setMeta('pendingCleanup',args.cleanup);setMeta('initialized',true);});},
+  initialize(args){return transaction(()=>{if(meta('initialized',false))throw new Error('数据库已经初始化');saveConfig(args.data);args.data.chats.forEach(saveChat);args.data.runs.forEach(saveRun);saveTabs(args.tabs);if(digest(exportData())!==digest(args.data)||digest(tabs())!==digest(args.tabs))throw new Error('迁移内容校验失败');check(true);setMeta('activeChat',get('SELECT id FROM conversations ORDER BY updated DESC,id DESC LIMIT 1')?.id??'');setMeta('pendingCleanup',args.cleanup);setMeta('credentialStorageVersion',2);setMeta('initialized',true);});},
+  migrateCredentials(args){return transaction(()=>{if(![0,1].includes(meta('credentialStorageVersion',0)))throw new Error('凭据已迁移');saveConfig(args);setMeta('credentialStorageVersion',2);});},
   cleanup:()=>meta('pendingCleanup',[]),cleanupDone:()=>transaction(()=>setMeta('pendingCleanup',[])),
   config:()=>config(),saveConfig:args=>transaction(()=>saveConfig(args)),
   recover:()=>recover(),tabs:()=>tabs(),saveTabs:args=>transaction(()=>saveTabs(args)),

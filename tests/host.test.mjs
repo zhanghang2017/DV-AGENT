@@ -129,6 +129,33 @@ test('cross-origin redirect during browser_navigate requires re-authorization',a
   assert.equal(res.result.url,'https://redirected.test/secret');
 });
 
+test('figma readOutline formats compact tree and filters by query and region',async()=>{
+  const {createFigmaReader}=await import('../dist/defaults/skills/figma/scripts/reader.mjs');
+  const doc={
+    id:'1:1',name:'Page',type:'FRAME',absoluteBoundingBox:{x:0,y:0,width:1440,height:900},
+    children:[
+      {id:'1:2',name:'Header',type:'FRAME',absoluteBoundingBox:{x:0,y:0,width:1440,height:80},children:[
+        {id:'1:3',name:'LoginBtn',type:'TEXT',characters:'登录',absoluteBoundingBox:{x:1300,y:20,width:80,height:32}}
+      ]},
+      {id:'1:4',name:'Sidebar',type:'FRAME',absoluteBoundingBox:{x:0,y:80,width:240,height:820},children:[
+        {id:'1:5',name:'MenuLabel',type:'TEXT',characters:'概览',absoluteBoundingBox:{x:20,y:100,width:100,height:24}}
+      ]}
+    ]
+  };
+  const fetcher=async()=>new Response(JSON.stringify({name:'App',nodes:{'1:1':{document:doc}}}),{status:200});
+  const reader=createFigmaReader({token:'tok',fetcher});
+  const full=await reader.readOutline({url:'https://www.figma.com/design/ABC123/App?node-id=1-1'});
+  assert.match(full.outline,/\[1:2\] FRAME "Header"/);
+  assert.match(full.outline,/  \[1:3\] TEXT "LoginBtn" .* text:"登录"/);
+  const byQuery=await reader.readOutline({url:'https://www.figma.com/design/ABC123/App?node-id=1-1',query:'登录'});
+  assert.match(byQuery.outline,/\[1:2\] FRAME "Header"/);
+  assert.match(byQuery.outline,/\[1:3\] TEXT "LoginBtn"/);
+  assert.doesNotMatch(byQuery.outline,/Sidebar/);
+  const byRegion=await reader.readOutline({url:'https://www.figma.com/design/ABC123/App?node-id=1-1',region:{x:0,y:80,width:300,height:200}});
+  assert.match(byRegion.outline,/\[1:4\] FRAME "Sidebar"/);
+  assert.doesNotMatch(byRegion.outline,/LoginBtn/);
+});
+
 function searchFixture({landingURL,loadError}={}){
   const pages=new Map([['original','https://example.test/']]);
   const navigations=[];
@@ -213,4 +240,45 @@ test('browser_search keeps the original target when the results fail to load',as
     await assert.rejects(pending,/页面加载失败|搜索结果页未加载/);
     assert.equal(host.active.target.tabId,'original');
   }
+});
+
+test('browser_eval executes JavaScript in main world with origin authorization and validation',async()=>{
+  const calls=[];
+  const tab={id:'t',revision:1,view:{webContents:{
+    getURL:()=> 'https://designer.test/app',
+    executeJavaScript:async(code,userGesture)=>{
+      calls.push({code,userGesture});
+      if(code.includes('throwBoom'))return {ok:false,error:'boom'};
+      return {ok:true,value:{sdk:'__DVSDK__',count:2}};
+    },
+  }}};
+  const host=new DesktopHost({get:()=>tab},()=>{},()=>{},()=>false);
+  host.register({runId:'eval-run',chatId:'c',tabId:'t'});
+
+  for(const bad of [{},{script:''},{script:'   '},{script:'a'.repeat(20001)}]){
+    await assert.rejects(host.execute('browser.run',{runId:'eval-run',name:'browser_eval',args:bad}),/JavaScript/);
+    assert.equal(host.permission,undefined);
+  }
+
+  const exprPending=host.execute('browser.run',{runId:'eval-run',name:'browser_eval',args:{script:'window.__DVSDK__.getState()'}});
+  assert.equal(host.permission.scope,'web:https://designer.test');
+  assert.match(host.permission.detail,/browser_eval/);
+  host.answer(host.permission.id,'once');
+  assert.deepEqual(await exprPending,{tabId:'t',result:{value:{sdk:'__DVSDK__',count:2}}});
+  assert.equal(calls[0].userGesture,true);
+  assert.match(calls[0].code,/return \(window\.__DVSDK__\.getState\(\)\);/);
+
+  const stmtPending=host.execute('browser.run',{runId:'eval-run',name:'browser_eval',args:{script:'console.log(1); return 42;'}});
+  host.answer(host.permission.id,'once');
+  await stmtPending;
+  assert.doesNotMatch(calls[1].code,/return \(console\.log/);
+
+  const errPending=host.execute('browser.run',{runId:'eval-run',name:'browser_eval',args:{script:'throwBoom()'}});
+  host.answer(host.permission.id,'once');
+  await assert.rejects(errPending,/boom/);
+
+  const stalePending=host.execute('browser.run',{runId:'eval-run',name:'browser_eval',args:{script:'1+1'}});
+  tab.revision=2;
+  host.answer(host.permission.id,'once');
+  await assert.rejects(stalePending,/页面已变化/);
 });

@@ -44,6 +44,7 @@ server.listen(0,'127.0.0.1',async()=>{
   await fs.writeFile(path.join(skillDirectory,'SKILL.md'),'# Fixture skill');
   const skills=[{id:'fixture-skill',name:'Fixture skill',description:'Confirmation test',directory:skillDirectory,enabled:false}];
   await fs.writeFile(path.join(app.getPath('userData'),'browser-v2.json'),JSON.stringify({conversations,settings:{skills}}));
+  await fs.writeFile(path.join(app.getPath('userData'),'models.json'),'[]');
   require('../dist/desktop/main.js');
 });
 app.whenReady().then(async()=>{
@@ -58,6 +59,30 @@ app.whenReady().then(async()=>{
   // Exercise native window events as well as clicks inside SVG geometry.
   await fs.mkdir('artifacts',{recursive:true});
   const scale=process.env.DV_AGENT_SMOKE_SCALE==='1.5'?'150':'100';
+  if(process.env.DV_AGENT_TOOLBAR_SMOKE_ONLY){
+    win.showInactive();
+    await waitFor(()=>evaluate('!!document.querySelector("#settings-toggle [data-icon-name=moreVertical]")'));
+    assert.equal(await evaluate('document.getElementById("downloads-picker").hidden'),false);
+    assert.deepEqual(await evaluate('["downloads-toggle","settings-toggle"].map(id=>{const e=document.getElementById(id),s=getComputedStyle(e),svg=e.querySelector(".svg-icon");return [e.offsetWidth,e.offsetHeight,getComputedStyle(svg).width,s.color];})'),[[32,32,'18px','rgb(75, 79, 82)'],[32,32,'18px','rgb(75, 79, 82)']]);
+    await screenshot('artifacts/browser-toolbar.png');
+    await evaluate('document.getElementById("downloads-toggle").click()');
+    await waitFor(async()=>(await invoke('state')).downloadsOpen);
+    const overlay=win.contentView.children.find(view=>view.webContents?.getURL().endsWith('downloads.html'));
+    await waitFor(()=>overlay.webContents.executeJavaScript('document.querySelector(".download-empty")?.textContent==="暂无下载记录"'));
+    await evaluate('document.dispatchEvent(new KeyboardEvent("keydown",{key:"Escape",bubbles:true}))');
+    await waitFor(async()=>!(await invoke('state')).downloadsOpen);
+    assert.equal(await evaluate('document.activeElement.id'),'downloads-toggle');
+    await evaluate('document.getElementById("settings-toggle").click()');
+    await waitFor(async()=>(await invoke('state')).settingsOpen);
+    await waitFor(()=>evaluate('!document.getElementById("settings-page").hidden'));
+    await evaluate('document.getElementById("settings-toggle").click()');
+    await waitFor(async()=>!(await invoke('state')).settingsOpen);
+    await invoke('download.clear');
+    assert.equal(await evaluate('document.getElementById("downloads-picker").hidden'),false);
+    console.log('Toolbar desktop smoke passed: icon sizes, persistent download entry, empty menu, Escape focus and settings toggle.');
+    clearTimeout(deadline);server.close();app.exit(0);return;
+  }
+  if(!process.env.DV_AGENT_CREDENTIAL_SMOKE_ONLY){
   const windowIcon=()=>evaluate('document.querySelector("[data-window=maximize] svg").dataset.iconName');
   win.showInactive();await waitFor(()=>evaluate('!!document.querySelector("[data-window=maximize] svg")'));
   assert.equal((await invoke('state')).window.maximized,false);assert.equal(await windowIcon(),'maximize');
@@ -86,6 +111,7 @@ app.whenReady().then(async()=>{
   assert.equal(await evaluate('getComputedStyle(document.querySelector("[data-window=maximize]")).webkitAppRegion'),'no-drag');
   assert.equal(await evaluate('document.querySelectorAll("[data-icon]").length'),0);
   if(scale==='100')win.hide();
+  }else win.showInactive();
   await invoke('side',{open:true});await invoke('settings',{open:true});
   await waitFor(()=>evaluate('document.getElementById("send").dataset.phase==="empty"'));
   assert.equal(await evaluate('document.getElementById("send").disabled'),true);
@@ -107,6 +133,54 @@ app.whenReady().then(async()=>{
   assert.ok(inspectSQL('SELECT body FROM credentials WHERE key=?','model:'+model.id).body);
   assert.equal(inspectSQL('SELECT body FROM credentials WHERE key=?','model:'+model.id).body.includes('fixture-secret-do-not-store-plain'),false);
   assert.equal((await fs.readdir(app.getPath('userData'))).includes('models.json'),false);
+  const clickModelEdit=id=>evaluate(`Array.from(document.querySelectorAll('[data-model-edit]')).find(b=>b.dataset.modelEdit===${JSON.stringify(id)}).click()`);
+  await waitFor(()=>evaluate(`Array.from(document.querySelectorAll('[data-model-edit]')).some(b=>b.dataset.modelEdit===${JSON.stringify(model.id)})`));
+  await clickModelEdit(model.id);
+  await waitFor(()=>evaluate(`document.getElementById('model-key').value==='fixture-secret-do-not-store-plain'&&!document.getElementById('model-key').disabled`));
+  assert.equal(await evaluate("document.getElementById('model-key').type"),'text');
+  await screenshot('artifacts/credential-model-editor.png');
+  await evaluate("document.querySelector('[data-cancel=\"model-form\"]').click()");
+  assert.equal(await evaluate("document.getElementById('model-key').value"),'');
+  process.env.DV_AGENT_MODEL_KEY_ENV_FIXTURE='environment-key-fixture';
+  await invoke('model.save',{value:{id:'env-fixture',name:'Environment model',baseURL:base+'/v1',model:'fixture'}});
+  await waitFor(()=>evaluate("!!document.querySelector('[data-model-edit=\"env-fixture\"]')"));
+  await clickModelEdit('env-fixture');
+  await waitFor(()=>evaluate("document.getElementById('model-key').value==='environment-key-fixture'"));
+  await evaluate("document.getElementById('model-name').value='Renamed environment model';document.getElementById('model-form').requestSubmit()");
+  await waitFor(()=>evaluate("document.getElementById('model-form').hidden"));
+  assert.equal(inspectSQL('SELECT body FROM credentials WHERE key=?','model:env-fixture'),undefined);
+  await invoke('model.remove',{id:'env-fixture'});delete process.env.DV_AGENT_MODEL_KEY_ENV_FIXTURE;
+  for(const [id,type,secrets] of [['credential-stdio','stdio',{TOKEN:'visible-stdio-token'}],['credential-http','http',{Authorization:'Bearer visible-http-token'}]]){
+    await invoke('mcp.save',{value:{id,name:id,type,command:'node',args:[],url:base+'/mcp',enabled:false,secrets}});
+    await evaluate("document.querySelector('[data-section=\"mcp\"]').click()");
+    await waitFor(()=>evaluate(`!!document.querySelector('[data-mcp-edit="${id}"]')`));
+    await evaluate(`document.querySelector('[data-mcp-edit="${id}"]').click()`);
+    await waitFor(()=>evaluate("document.getElementById('mcp-secrets').value!==''&&!document.getElementById('mcp-secrets').disabled"));
+    assert.deepEqual(JSON.parse(await evaluate("document.getElementById('mcp-secrets').value")),secrets);
+    await evaluate("document.getElementById('mcp-secrets').value=JSON.stringify({TOKEN:'updated-token'});document.getElementById('mcp-form').requestSubmit()");
+    await waitFor(()=>evaluate("document.getElementById('mcp-form').hidden"));
+    assert.deepEqual(await invoke('mcp.secrets.get',{id}),{TOKEN:'updated-token'});
+    assert.equal(inspectSQL('SELECT body FROM credentials WHERE key=?','mcp:'+id).body.includes('updated-token'),false);
+    await invoke('mcp.remove',{id});
+  }
+  await invoke('mcp.save',{value:{id:'builtin-figma',type:'builtin',provider:'figma',token:'visible-figma-token'}});
+  await waitFor(()=>evaluate("!!document.querySelector('[data-builtin-credential-edit=\"builtin-figma\"]')"));
+  await evaluate("document.querySelector('[data-builtin-credential-edit=\"builtin-figma\"]').click()");
+  await waitFor(()=>evaluate("document.getElementById('builtin-token').value==='visible-figma-token'&&!document.getElementById('builtin-token').disabled"));
+  assert.equal(await evaluate("document.getElementById('builtin-token').type"),'text');
+  await screenshot('artifacts/credential-figma-editor.png');
+  await evaluate("document.getElementById('settings-close').click()");
+  assert.equal(await evaluate("document.getElementById('builtin-token').value"),'');
+  const downloadsView=win.contentView.children.find(view=>view.webContents?.getURL().endsWith('downloads.html'));
+  await assert.rejects(downloadsView.webContents.executeJavaScript("window.agentBrowser.invoke('mcp.secrets.get',{id:'builtin-figma'})"),/Untrusted caller/);
+  await invoke('mcp.save',{value:{id:'builtin-figma',type:'builtin',provider:'figma',token:''}});
+  if(process.env.DV_AGENT_CREDENTIAL_SMOKE_ONLY){
+    console.log('Credential desktop smoke passed: plaintext model/MCP editors, encrypted storage, environment fallback, cleanup and trusted caller checks.');
+    clearTimeout(deadline);server.closeAllConnections();server.close();app.quit();return;
+  }
+  await invoke('settings',{open:true});
+  await waitFor(()=>evaluate("!document.getElementById('settings-page').hidden"));
+  await evaluate("document.querySelector('[data-section=\"models\"]').click()");
   const quotedId='fixture" data-injected="yes';
   await invoke('model.save',{value:{id:quotedId,name:'Attribute fixture',baseURL:base+'/v1',model:'fixture'}});
   await waitFor(()=>evaluate(`Array.from(document.querySelectorAll('[data-model-edit]')).some(b=>b.dataset.modelEdit===${JSON.stringify(quotedId)})`));
@@ -197,7 +271,7 @@ app.whenReady().then(async()=>{
   assert.equal(await evaluate('document.getElementById("skill-popup").hidden'),true);
   await typeDraft('');
   await evaluate(`document.getElementById('chat-model').click();Array.from(document.querySelectorAll('[data-model-option]')).find(b=>b.dataset.modelOption===${JSON.stringify(model.id)}).click()`);
-  assert.equal(await evaluate('document.querySelector("[aria-checked=true]").dataset.modelOption'),model.id);
+  assert.equal(await evaluate('document.querySelector("[data-model-option][aria-checked=true]").dataset.modelOption'),model.id);
   await evaluate(`document.getElementById('chat-model').click();document.getElementById('chat-settings').click()`);
   await waitFor(async()=>(await invoke('state')).settingsOpen);
   const extraModels=[];
@@ -211,6 +285,7 @@ app.whenReady().then(async()=>{
   await evaluate(`document.activeElement.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true}))`);
   for(const id of extraModels)await invoke('model.remove',{id});
   await invoke('settings',{open:true});
+  await waitFor(()=>evaluate('!document.getElementById("settings-page").hidden'));
   const click=selector=>evaluate(`document.querySelector(${JSON.stringify(selector)}).click()`);
   const clickConfig=(flag,id)=>evaluate(`[...document.querySelectorAll('[data-${flag}]')].find(b=>b.getAttribute('data-${flag}')===${JSON.stringify(id)}).click()`);
   const dialogOpen=()=>evaluate('document.getElementById("settings-confirm").open');
@@ -234,6 +309,7 @@ app.whenReady().then(async()=>{
   };
   const hasConfig=(list,id)=>async()=>(await invoke('state')).settings[list].some(item=>item.id===id);
   async function keepEditorFocused(id,update,updated){
+    await waitFor(()=>evaluate(`!document.getElementById(${JSON.stringify(id)}).form.querySelector('[type="submit"]').disabled`));
     const blurCount=await evaluate(`(()=>{
       const input=document.getElementById(${JSON.stringify(id)}),form=input.form;
       const fixture=window.editorFixture={input,form,parent:form.parentElement,blurs:0};

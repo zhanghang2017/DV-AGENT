@@ -154,6 +154,9 @@ button .svg-icon{vertical-align:middle}
 .settings-group-label:first-of-type{margin-top:0}
 .badge.mcp{background:#e7f0fa;color:#2b5c8f}
 .downloads-picker{position:relative;flex-shrink:0}
+#downloads-toggle,#settings-toggle{width:32px;min-width:32px;height:32px;padding:0;flex-shrink:0;color:#4b4f52;border-radius:6px}
+#downloads-toggle:hover,#settings-toggle:hover{background:#eef2f3}
+#downloads-toggle>.svg-icon,#settings-toggle>.svg-icon{width:18px;height:18px;stroke-width:2}
 #downloads-toggle{position:relative}
 #downloads-toggle[aria-expanded=true]{background:#eef2f3}
 .downloads-ring{position:absolute;inset:1.5px;width:calc(100% - 3px);height:calc(100% - 3px);transform:rotate(-90deg);pointer-events:none}

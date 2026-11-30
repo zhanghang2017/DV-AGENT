@@ -5,8 +5,10 @@ export {FigmaError} from './selection.cjs';
 const API_ORIGIN='https://api.figma.com';
 const MAX_RESPONSE_BYTES=8*1024*1024;
 const MAX_PREVIEW_BYTES=4*1024*1024;
-const MAX_LAYERS=120;
-const PAGE_BYTES=5000;
+const MAX_LAYERS=200;
+const PAGE_BYTES=20000;
+const OUTLINE_BYTES=24000;
+const OUTLINE_MAX_LINES=600;
 const PNG_MAGIC=Buffer.from([0x89,0x50,0x4e,0x47,0x0d,0x0a,0x1a,0x0a]);
 const VECTOR_TYPES=new Set(['VECTOR','LINE','STAR','POLYGON','BOOLEAN_OPERATION']);
 const LAYOUT_CONTAINERS=new Set(['FRAME','GROUP','SECTION','COMPONENT','COMPONENT_SET','INSTANCE']);
@@ -147,52 +149,75 @@ export function createFigmaReader({token,fetcher=fetch}){
     return {file:short(data.name),frames,truncated};
   }
 
-  async function readLayout({url,nodeId,depth=2,cursor}={}){
+  async function readOutline({url,nodeId,depth=6,query,region,cursor}={}){
     const {fileKey,selection}=parseLink(url);
     const id=normalizeNodeId(nodeId??selection);
-    const parsedDepth=Math.min(4,Math.max(1,Math.trunc(Number(depth)||2)));
+    const parsedDepth=Math.min(8,Math.max(1,Math.trunc(Number(depth)||6)));
+    const normalizedQuery=typeof query==='string'&&query.trim()?query.trim().toLowerCase():'';
+    const parsedRegion=region&&typeof region==='object'&&[region.x,region.y,region.width,region.height].every(Number.isFinite)&&region.width>0&&region.height>0
+      ?{x:Number(region.x),y:Number(region.y),width:Number(region.width),height:Number(region.height)}:null;
     let start=0;
     if(cursor!==undefined){
       const match=typeof cursor==='string'&&/^([a-f\d-]{36}):(\d{1,8})$/.exec(cursor);
-      if(!match||snapshot?.mode!=='layout'||snapshot?.key!==match[1]||snapshot.fileKey!==fileKey||snapshot.id!==id||snapshot.depth!==parsedDepth){
-        throw new FigmaError('Figma 分页游标已失效，请重新读取布局');
+      if(!match||snapshot?.mode!=='outline'||snapshot?.key!==match[1]||snapshot.fileKey!==fileKey||snapshot.id!==id||snapshot.depth!==parsedDepth||snapshot.query!==normalizedQuery||JSON.stringify(snapshot.region)!==JSON.stringify(parsedRegion)){
+        throw new FigmaError('Figma 分页游标已失效，请重新读取大纲');
       }
       start=Number(match[2]);
     }else{
       const data=await get('/v1/files/'+fileKey+'/nodes',{ids:id,depth:String(parsedDepth)});
       const node=data?.nodes?.[id]?.document;
       if(!node)throw new FigmaError('未找到指定的 Figma 节点，请检查画板链接或节点 ID');
-      snapshot={mode:'layout',key:randomUUID(),fileKey,id,depth:parsedDepth,file:short(data.name),node};
+      snapshot={mode:'outline',key:randomUUID(),fileKey,id,depth:parsedDepth,query:normalizedQuery,region:parsedRegion,file:short(data.name),node};
     }
     const {key,file,node}=snapshot;
     const origin=node.absoluteBoundingBox;
     const frame=compact({id:node.id,name:short(node.name),type:node.type,bounds:bounds(node,origin)});
+    const hasFilter=!!(normalizedQuery||parsedRegion);
+    const keepIds=hasFilter?new Set():null;
+    if(hasFilter){
+      const intersects=(box,reg)=>!!box&&box.x<reg.x+reg.width&&box.x+box.width>reg.x&&box.y<reg.y+reg.height&&box.y+box.height>reg.y;
+      const mark=(n,d)=>{
+        if(!isVisibleRenderable(n))return false;
+        const box=bounds(n,origin);
+        const matchQ=!normalizedQuery||(n.name||'').toLowerCase().includes(normalizedQuery)||(n.type==='TEXT'&&(n.characters||'').toLowerCase().includes(normalizedQuery));
+        const matchR=!parsedRegion||intersects(box,parsedRegion);
+        let childHit=false;
+        if(d<parsedDepth&&Array.isArray(n.children)&&!isPureVectorSubtree(n)){
+          for(const c of n.children)if(mark(c,d+1))childHit=true;
+        }
+        const hit=(matchQ&&matchR)||childHit;
+        if(hit)keepIds.add(n.id);
+        return hit;
+      };
+      mark(node,0);
+    }
+    const lines=[];
     const items=[];
-    let prunedCount=0;
-    let bytes=Buffer.byteLength(JSON.stringify({file,frame,items,prunedCount:999,truncated:true,nextCursor:key+':00000000'}));
+    let bytes=Buffer.byteLength(JSON.stringify({file,frame,outline:'',items:[],lineCount:999,truncated:true,nextCursor:key+':00000000'}));
     let index=0;
-    for(const {child,parentId,depth:d} of visibleLayers(node,{pruneVectors:false})){
+    for(const {child,depth:d,vectorGroup} of visibleLayers(node,{pruneVectors:true})){
+      if(keepIds&&!keepIds.has(child.id))continue;
+      if(index<start){index++;continue;}
       const box=bounds(child,origin);
       const imageFill=hasVisibleImageFill(child);
-      const keep=LAYOUT_CONTAINERS.has(child.type)||child.type==='TEXT'||imageFill||(box&&box.width>=40&&box.height>=40);
-      if(!keep){prunedCount++;continue;}
-      if(index<start){index++;continue;}
-      const item=compact({
-        id:child.id,parentId,depth:d,name:short(child.name),type:child.type,bounds:box,
-        childCount:Array.isArray(child.children)&&child.children.length?child.children.length:undefined,
-        hasImageFill:imageFill?true:undefined,
-        text:child.type==='TEXT'?short(child.characters,120):undefined,
-      });
-      bytes+=Buffer.byteLength(JSON.stringify(item))+1;
-      if(items.length>=MAX_LAYERS||bytes>PAGE_BYTES){
-        if(!items.length)throw new FigmaError('Figma 布局数据过大，请减小 depth 参数');
-        return compact({file,frame,items,prunedCount:prunedCount||undefined,truncated:true,nextCursor:key+':'+index});
+      const label=JSON.stringify(short(child.name,80)||'');
+      const coords=box?` (${box.x},${box.y} ${box.width}x${box.height})`:'';
+      const tags=(imageFill?' [img]':'')+(vectorGroup?` [vector×${child.children?.length||1}]`:'');
+      const text=child.type==='TEXT'&&child.characters?` text:${JSON.stringify(short(child.characters,100))}`:'';
+      const line=`${'  '.repeat(d-1)}[${child.id}] ${child.type} ${label}${coords}${tags}${text}`;
+      const item={id:child.id,name:short(child.name,80)||''};
+      const delta=Buffer.byteLength(line)+1+Buffer.byteLength(JSON.stringify(item))+1;
+      if(lines.length>=OUTLINE_MAX_LINES||bytes+delta>OUTLINE_BYTES){
+        if(!lines.length)throw new FigmaError('Figma 大纲数据过大，请减小 depth 或使用 query/region 过滤');
+        return compact({file,frame,outline:lines.join('\n'),items,lineCount:lines.length,truncated:true,nextCursor:key+':'+index});
       }
+      lines.push(line);
       items.push(item);
+      bytes+=delta;
       index++;
     }
-    if(start&&start>=index)throw new FigmaError('Figma 分页游标无效，请重新读取布局');
-    return compact({file,frame,items,prunedCount:prunedCount||undefined,truncated:false});
+    if(start&&start>=index)throw new FigmaError('Figma 分页游标无效，请重新读取大纲');
+    return compact({file,frame,outline:lines.join('\n'),items,lineCount:lines.length,truncated:false});
   }
 
   async function readFrame({url,nodeId,cursor,depth}){
@@ -278,7 +303,7 @@ export function createFigmaReader({token,fetcher=fetch}){
     return {downloadUrl,filename:`figma-${fileKey.slice(0,12)}-${id.replaceAll(':','-').replaceAll(';','-').slice(0,100)}.png`};
   }
 
-  return {listFrames,readLayout,readFrame,renderPreview,exportImage};
+  return {listFrames,readOutline,readFrame,renderPreview,exportImage};
 }
 
 function* visibleLayers(root,{pruneVectors=false}={}){

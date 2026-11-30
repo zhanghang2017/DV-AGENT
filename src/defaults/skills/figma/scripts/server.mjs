@@ -6,8 +6,8 @@ import {createFigmaReader,FigmaError} from './reader.mjs';
 const descriptions=[
   {name:'figma_list_frames',description:'列出 Figma Design 文件中的页面和顶层画板。文件链接没有 node-id 时先列出候选。',
     inputSchema:{type:'object',properties:{url:{type:'string',description:'Figma Design 文件链接'}},required:['url'],additionalProperties:false}},
-  {name:'figma_read_layout',description:'浅层读取大屏或画板的顶层区域布局与相对坐标（已剪枝微小装饰节点），用于与缩略图结合做模块划分。',
-    inputSchema:{type:'object',properties:{url:{type:'string',description:'Figma Design 文件或画板链接'},nodeId:{type:'string',description:'节点 ID；省略时使用链接中的 node-id'},depth:{type:'integer',minimum:1,maximum:4,description:'读取深度（1-4，默认 2）'},cursor:{type:'string',description:'上一页的 nextCursor，首页省略'}},required:['url'],additionalProperties:false}},
+  {name:'figma_outline',description:'以紧凑树形大纲读取画板或模块层级结构（单次可返回数百图层），支持按名称/文本关键字（query）或坐标区域（region）过滤定位目标节点 ID。',
+    inputSchema:{type:'object',properties:{url:{type:'string',description:'Figma Design 文件或画板链接'},nodeId:{type:'string',description:'节点 ID；省略时使用链接中的 node-id'},depth:{type:'integer',minimum:1,maximum:8,description:'读取深度（1-8，默认 6）'},query:{type:'string',description:'可选：按图层名称或文本内容关键字过滤'},region:{type:'object',properties:{x:{type:'number'},y:{type:'number'},width:{type:'number'},height:{type:'number'}},required:['x','y','width','height'],additionalProperties:false,description:'可选：按相对画板坐标区域过滤'},cursor:{type:'string',description:'上一页的 nextCursor，首页省略'}},required:['url'],additionalProperties:false}},
   {name:'figma_render_preview',description:'导出画板或模块的缩略图给模型进行视觉核对，用于识别跨图层叠放的业务模块边界。',
     inputSchema:{type:'object',properties:{url:{type:'string',description:'Figma Design 文件或画板链接'},nodeId:{type:'string',description:'节点 ID；省略时使用链接中的 node-id'},scale:{type:'number',minimum:0.25,maximum:2,description:'缩放比例（0.25-2，默认 0.5）'}},required:['url'],additionalProperties:false}},
   {name:'figma_read_frame',description:'读取指定画板或局部模块的布局、相对坐标、文字、样式与图片资源候选（已自动折叠纯装饰矢量子树）。有 nextCursor 时用相同链接、节点和该游标读取下一页。',
@@ -24,7 +24,7 @@ server.setRequestHandler(CallToolRequestSchema,async({params})=>{
     const args=params.arguments??{};
     let result;
     if(params.name==='figma_list_frames')result=await reader.listFrames(args);
-    else if(params.name==='figma_read_layout')result=await reader.readLayout(args);
+    else if(params.name==='figma_outline')result=await reader.readOutline(args);
     else if(params.name==='figma_render_preview'){
       const preview=await reader.renderPreview(args);
       const {data,mimeType,...meta}=preview;

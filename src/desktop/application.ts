@@ -96,6 +96,18 @@ export class DesktopApplication {
   }
   async request(method:string,args:any={},timeout?:number):Promise<any>{
     if(method==='state')return this.snapshot();
+    if(method==='model.key.get'||method==='mcp.secrets.get'){
+      if(typeof args.id!=='string'||!args.id||args.id.length>100)throw new Error('无效 ID');
+      const kind=method==='model.key.get'?'model':'mcp',settings=this.repository.publicSettings();
+      if(!(kind==='model'?settings.models:settings.mcp).some(item=>item.id===args.id))throw new Error(kind==='model'?'模型不存在':'MCP 配置不存在');
+      const value=await this.repository.secret(kind,args.id);
+      if(kind==='model')return value;
+      try{
+        const secrets=JSON.parse(value||'{}');
+        if(!secrets||typeof secrets!=='object'||Array.isArray(secrets)||!Object.values(secrets).every(item=>typeof item==='string'))throw new Error();
+        return secrets;
+      }catch{throw new Error('MCP 凭据格式无效，请重新填写');}
+    }
     if(method==='run.list')return this.repository.listRuns(args);
     if(method==='chat.list')return this.repository.listChats(args);
     if(method==='chat.pin'){await this.repository.call('pin',args);this.changed();return true;}

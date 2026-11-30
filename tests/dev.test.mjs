@@ -30,6 +30,8 @@ test('development supervisor refreshes UI, restarts only changed services and sh
   try{
     for(const name of ['src','scripts','packages'])await cp(path.join(root,name),path.join(fixture,name),{recursive:true,filter:file=>!file.includes('__pycache__')});
     for(const name of ['package.json','tsconfig.json'])await cp(path.join(root,name),path.join(fixture,name));
+    await mkdir(path.join(fixture,'data'),{recursive:true});
+    await writeFile(path.join(fixture,'data/models.json'),'[]');
     await symlink(path.join(root,'node_modules'),path.join(fixture,'node_modules'),'junction');
     const mainFile=path.join(fixture,'src/desktop/main.ts');
     const originalMain=await readFile(mainFile,'utf8');

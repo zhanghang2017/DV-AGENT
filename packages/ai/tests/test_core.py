@@ -238,7 +238,7 @@ class FigmaRoutingTests(unittest.TestCase):
         from dv_agent.skill_workflow import load_skill
         return load_skill({"id": "builtin-figma", "builtin": True, "name": "Figma 读稿", "command": "/figma",
                            "directory": str(directory), "policy": {"server": "builtin-figma",
-                           "tools": ["figma_read_layout", "figma_read_frame", "figma_list_frames"]}})
+                           "tools": ["figma_outline", "figma_read_frame", "figma_list_frames"]}})
 
     def test_figma_routes_design_questions_and_explicit_commands(self):
         from dv_agent.errors import AppError
@@ -269,7 +269,7 @@ class FigmaRoutingTests(unittest.TestCase):
         self.assertIsNone(route("帮我打开 " + frame, None))
         self.assertIsNone(route("请下载这个画板 " + frame, None))
         self.assertIsNone(route("怎么配置模型？", frame))
-        self.assertEqual(workflow_call(skill.workflow, frame, None).tool, "figma_read_layout")
+        self.assertEqual(workflow_call(skill.workflow, frame, None).tool, "figma_outline")
         self.assertEqual(workflow_call(skill.workflow, other, None).tool, "figma_list_frames")
 
     def test_figma_layout_and_detail_intents_select_the_same_tools_across_entry_points(self):
@@ -279,7 +279,7 @@ class FigmaRoutingTests(unittest.TestCase):
         for text in (f"{frame} 帮我读取布局信息", f"/figma {frame} 帮我读取布局信息"):
             self.assertTrue(matches_skill(skill, text, None))
             call = workflow_call(skill.workflow, text, None)
-            self.assertEqual((call.tool, call.max_pages, call.args), ("figma_read_layout", 3, {"url": frame, "depth": 2}))
+            self.assertEqual((call.tool, call.max_pages, call.args), ("figma_outline", 3, {"url": frame, "depth": 6}))
         self.assertFalse(matches_skill(skill, f"读取大屏 {frame} 并导出缩略图预览", None))
         self.assertFalse(matches_skill(skill, f"/figma {frame} 导出缩略图预览", None))
         self.assertTrue(matches_skill(skill, f"{frame} 顶部导航的字体", None))
@@ -288,7 +288,7 @@ class FigmaRoutingTests(unittest.TestCase):
         direct = workflow_call(skill.workflow, "读取节点 ID 12-34 的图层和样式", frame)
         self.assertEqual((direct.tool, direct.args), ("figma_read_frame", {"url": frame, "nodeId": "12-34"}))
         lookup = workflow_call(skill.workflow, f"[设计稿]({frame}) 帮我读取「顶部导航」的样式", None)
-        self.assertEqual((lookup.tool, lookup.target_name), ("figma_read_layout", "顶部导航"))
+        self.assertEqual((lookup.tool, lookup.target_name), ("figma_outline", "顶部导航"))
         self.assertEqual(workflow_targets(lookup.lookup, "Ｆｏｏ  Bar", [{"items": [{"name": "foo bar", "id": "1"}]}]), {"1"})
 
     def test_markdown_controls_commands_rules_and_tools(self):
@@ -297,7 +297,7 @@ class FigmaRoutingTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             file = Path(directory) / "SKILL.md"
             text = original.replace("command: /figma", "command: /review").replace("读取|读一下", "核阅|读一下")
-            text = text.replace("tool: figma_read_layout", "tool: figma_list_frames")
+            text = text.replace("tool: figma_outline", "tool: figma_list_frames")
             file.write_text(text, encoding="utf-8")
             skill = self.load_skill(directory)
             frame = "https://www.figma.com/design/ABC?node-id=1-2"
@@ -305,7 +305,7 @@ class FigmaRoutingTests(unittest.TestCase):
             self.assertFalse(matches_skill(skill, "/figma", frame))
             self.assertTrue(matches_skill(skill, "核阅 " + frame, None))
             call = workflow_call(skill.workflow, "", frame)
-            self.assertEqual((call.tool, call.args), ("figma_list_frames", {"url": frame, "depth": 2}))
+            self.assertEqual((call.tool, call.args), ("figma_list_frames", {"url": frame, "depth": 6}))
             self.assertEqual(skill.text, text)
             file.write_text(text.replace("    tool: figma_list_frames", "    tool: figma_download_image"), encoding="utf-8")
             skill = self.load_skill(directory)

@@ -125,6 +125,10 @@ app.whenReady().then(async()=>{
     const trusted=(event.sender===win.webContents&&event.senderFrame===win.webContents.mainFrame)||(event.sender===downloadsView.webContents&&event.senderFrame===downloadsView.webContents.mainFrame);
     if(!trusted)throw new Error('Untrusted caller');
     if(!args||typeof args!=='object'||Array.isArray(args))throw new Error('无效参数');
+    if(method==='model.key.get'||method==='mcp.secrets.get'){
+      if(event.sender!==win.webContents||event.senderFrame!==win.webContents.mainFrame)throw new Error('Untrusted caller');
+      return service.request(method,args);
+    }
     if(method==='dev.restore'&&development)return dev?.restore()??null;
     if(method==='dev.ready'&&development)return dev?.rendererReady()??false;
     if(dev?.updating&&['chat.send','run.start','backend.restart'].includes(method))throw new Error('开发代码正在更新，请稍后重试');

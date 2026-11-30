@@ -14,11 +14,13 @@ import {DownloadManager} from '../dist/desktop/downloads.js';
 import {browserTools} from '../dist/desktop/browser-tools.js';
 import electron from 'electron';
 import {createHash} from 'node:crypto';
+import {DatabaseSync} from 'node:sqlite';
 import {filesystemRuntime,initializeFilesystem,FILESYSTEM_ID} from '../dist/desktop/filesystem.js';
 import {packageRuntime,initializePackageServices} from '../dist/desktop/builtin-packages.js';
 import {figmaPackage} from '../dist/defaults/skills/figma/registration.js';
 
 const FIGMA_ID=figmaPackage.id;
+function storedCredential(directory,key){const db=new DatabaseSync(path.join(directory,'dv-agent.sqlite'));try{return JSON.parse(db.prepare('SELECT body FROM credentials WHERE key=?').get(key).body);}finally{db.close();}}
 
 const wait=async(fn)=>{for(let i=0;i<400;i++){if(await fn())return;await new Promise(resolve=>setTimeout(resolve,25));}throw new Error('Backend test timed out');};
 const sse=(res,delta)=>{res.writeHead(200,{'Content-Type':'text/event-stream'});res.end('data: '+JSON.stringify({choices:[{delta}]})+'\r\n\r\ndata: [DONE]\r\n\r\n');};
@@ -73,11 +75,13 @@ test('Python invokes bundled Filesystem only after permission and saves a browse
   await assert.rejects(f.bridge.request('mcp.toggle',{id:FILESYSTEM_ID,enabled:false}),/停止/);
   f.host.answer(f.host.permission.id,'deny');
   await wait(async()=>(await inspect(f.bridge)).runs[0]?.status==='succeeded');
+  await wait(()=>!f.bridge.busy);
   await assert.rejects(readFile(report));
   requests=0;
   await f.bridge.request('chat.send',{...ids,text:'Read and save again',tabId:'first'});
   await wait(()=>f.host.permission);f.host.answer(f.host.permission.id,'session');
   await wait(async()=>(await inspect(f.bridge)).runs[0]?.status==='succeeded');
+  await wait(()=>!f.bridge.busy);
   assert.match(await readFile(report,'utf8'),/Browser report/);
   await f.bridge.request('mcp.toggle',{id:FILESYSTEM_ID,enabled:false});
   assert.equal(f.transport.state.mcp.find(s=>s.id===FILESYSTEM_ID).status,'未连接');
@@ -123,7 +127,7 @@ test('bundled Figma reads and downloads with a private token, reconnects on rota
     if(url.pathname!=='/v1/files/ABC123/nodes')return new Response(null,{status:404});
     const nodeId=url.searchParams.get('ids');
     if(nodeId==='12:35'){
-      const children=Array.from({length:url.searchParams.has('depth')?150:50},(_,index)=>({id:'31:'+index,name:index===0?'顶部导航':'Layer '+index,type:'TEXT',characters:'text '.repeat(60)}));
+      const children=Array.from({length:url.searchParams.has('depth')?600:50},(_,index)=>({id:'31:'+index,name:index===0?'顶部导航':'Layer '+index,type:'TEXT',characters:'text '.repeat(60)}));
       return Response.json({name,nodes:{'12:35':{document:{id:'12:35',name:'Large',type:'FRAME',children}}}});
     }
     if(['12:36','12:37','12:38'].includes(nodeId)){
@@ -147,11 +151,11 @@ test('bundled Figma reads and downloads with a private token, reconnects on rota
   await save(first);
   const connection=await f.bridge.request('mcp.test',{id:FIGMA_ID});
   const toolNames=connection.tools.map(tool=>tool.name);
-  assert.deepEqual(toolNames,['figma_list_frames','figma_read_layout','figma_render_preview','figma_read_frame','figma_download_image']);
+  assert.deepEqual(toolNames,['figma_list_frames','figma_outline','figma_render_preview','figma_read_frame','figma_download_image']);
   await f.bridge.request('mcp.toggle',{id:FIGMA_ID,enabled:true});
   await wait(()=>f.transport.state.mcp.find(server=>server.id===FIGMA_ID)?.status==='已连接');
   const readLimitKey=f.transport.state.mcp.find(server=>server.id===FIGMA_ID).tools.find(tool=>tool.name==='figma_read_frame').limitKey;
-  const layoutLimitKey=f.transport.state.mcp.find(server=>server.id===FIGMA_ID).tools.find(tool=>tool.name==='figma_read_layout').limitKey;
+  const layoutLimitKey=f.transport.state.mcp.find(server=>server.id===FIGMA_ID).tools.find(tool=>tool.name==='figma_outline').limitKey;
   assert.match(readLimitKey,/^mcp:[a-f0-9]{64}$/);
   const prefix='mcp_'+createHash('sha256').update(FIGMA_ID).digest('hex').slice(0,12);
   const base=await http(t,async(req,res)=>{
@@ -221,6 +225,7 @@ test('bundled Figma reads and downloads with a private token, reconnects on rota
     f.host.answer(f.host.permission.id,choice);
     await wait(async()=>(await inspect(f.bridge)).runs[0]?.status==='succeeded');
     assert.equal((await f.repository.chat(ids.chatId)).messages.at(-1).content,expected);
+    await wait(()=>!f.bridge.busy);
   }
   const file='https://www.figma.com/design/ABC123/Dashboard';
   const large=file+'?node-id=12-35';
@@ -235,30 +240,31 @@ test('bundled Figma reads and downloads with a private token, reconnects on rota
       f.host.answer(previousPermission,answer);
     }
     await wait(async()=>['succeeded','failed'].includes((await f.bridge.request('run.get',{runId}))?.status));
+    await wait(()=>!f.bridge.busy);
     const {messages,traces}=await f.repository.chat(chatId);
     assert.match(messages.at(-1).content,expected);
     assert.equal(messages.at(-1).tool_calls,undefined);
-    assert.ok(traces.every(trace=>['skill_read','figma_read_layout','figma_read_frame','figma_list_frames'].includes(trace.name)));
+    assert.ok(traces.every(trace=>['skill_read','figma_outline','figma_read_frame','figma_list_frames'].includes(trace.name)));
     return traces.filter(trace=>trace.name!=='skill_read');
   };
   const names=traces=>traces.map(trace=>trace.name);
   for(const input of [{text:large+' 帮我读取布局信息'},{text:'/figma '+large+' 帮我读取布局信息'},
     {text:large+' 帮我读取布局信息',skillId:FIGMA_ID},{text:'/figma',tabUrl:large}]){
-    assert.deepEqual(names(await runSkill({...input,choice:'once',expected:/读稿完成/})),Array(3).fill('figma_read_layout'));
+    assert.deepEqual(names(await runSkill({...input,choice:'once',expected:/读稿完成/})),Array(3).fill('figma_outline'));
   }
   assert.deepEqual(names(await runSkill({text:'/figma '+file,choice:'once',expected:/读稿完成/})),['figma_list_frames']);
   const detailText=' 帮我读取顶部导航的样式';
   for(const entry of [{},{skillId:FIGMA_ID}]){
-    assert.deepEqual(names(await runSkill({...entry,text:file+'?node-id=12-36'+detailText,choice:['once','once'],expected:/读稿完成/})),['figma_read_layout','figma_read_frame']);
+    assert.deepEqual(names(await runSkill({...entry,text:file+'?node-id=12-36'+detailText,choice:['once','once'],expected:/读稿完成/})),['figma_outline','figma_read_frame']);
   }
   for(const nodeId of ['12-37','12-38','12-35']){
     const traces=await runSkill({text:file+'?node-id='+nodeId+detailText,choice:'once',expected:/读稿完成/});
-    assert.deepEqual(names(traces),Array(nodeId==='12-35'?3:1).fill('figma_read_layout'));
+    assert.deepEqual(names(traces),Array(nodeId==='12-35'?3:1).fill('figma_outline'));
   }
   assert.deepEqual(names(await runSkill({text:file+'?node-id=31-111 读取这个模块的图层和样式',choice:'once',expected:/读稿完成/})),['figma_read_frame']);
   await f.bridge.request('tools.limit',{name:layoutLimitKey,limit:1});
   const limitedTraces=await runSkill({text:'读取 '+large+'，只读一页',choice:'once',expected:/读稿完成/});
-  assert.deepEqual(names(limitedTraces),['figma_read_layout']);
+  assert.deepEqual(names(limitedTraces),['figma_outline']);
   await f.bridge.request('tools.limit',{name:layoutLimitKey,limit:50});
   await f.bridge.request('tools.limit',{name:readLimitKey,limit:1});
   const limitedChat=await f.bridge.request('chat.new');
@@ -293,7 +299,9 @@ test('bundled Figma reads and downloads with a private token, reconnects on rota
   assert.equal((await f.repository.chat(ids.chatId)).messages.at(-1).content,'已下载 PNG');
   const state=JSON.stringify(await inspect(f.bridge));
   assert.ok(!state.includes(first)&&!state.includes(second)&&!state.includes('private-fixture'));
-  assert.ok(!(await readFile(path.join(f.directory,'dv-agent.sqlite'))).includes(Buffer.from(second)));
+  const figmaCipher=storedCredential(f.directory,'mcp:'+FIGMA_ID);
+  assert.ok(!figmaCipher.includes(second));
+  assert.deepEqual(await f.bridge.request('mcp.secrets.get',{id:FIGMA_ID}),{FIGMA_ACCESS_TOKEN:second});
   const manifest=(await f.bridge.snapshot()).builtinSkills[0];
   const skillFile=path.join(manifest.directory,'SKILL.md');
   const edited=(await readFile(skillFile,'utf8')).replace('command: /figma','command: /review')+'\n本地读稿规则\n';
@@ -336,7 +344,8 @@ test('Python agent streams Chinese, uses original tab, requests permission and p
   await wait(async()=>(await inspect(f.bridge)).runs[0]?.status==='succeeded');
   assert.equal(f.mutations(),2);assert.equal(requests,3);assert.equal((await inspect(f.bridge)).chats[0].messages.at(-1).content,'完成：你好');
   assert.equal(f.repository.publicSettings().selectedModel,ids.modelId);assert.equal(await f.repository.secret('model',ids.modelId),'fixture-key');
-  assert.equal((await readFile(path.join(f.directory,'dv-agent.sqlite'))).includes(Buffer.from('fixture-key')),false);
+  assert.ok(!storedCredential(f.directory,'model:'+ids.modelId).includes('fixture-key'));
+  assert.equal(await f.bridge.request('model.key.get',{id:ids.modelId}),'fixture-key');
   await f.bridge.stop();await f.bridge.start();assert.equal((await inspect(f.bridge)).runs[0].runId,result.runId);assert.equal((await inspect(f.bridge)).settings.models[0].hasKey,true);
 });
 
@@ -457,6 +466,7 @@ test('an explicitly selected local skill is loaded before the first model reques
   const chat=await f.repository.chat(ids.chatId);
   assert.equal(chat.messages.at(-1).content,'技能已应用');
   assert.deepEqual(chat.traces.map(trace=>trace.name),['skill_read']);
+  await wait(()=>!f.bridge.busy);
   await f.bridge.request('skill.toggle',{id:selected.id,enabled:false});
   await assert.rejects(f.bridge.request('chat.send',{...input,skillId:selected.id}),/已停用/);
   await f.bridge.request('skill.remove',{id:selected.id});

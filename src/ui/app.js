@@ -1,3 +1,4 @@
+import {escapeHTML as esc} from './html.js';
 import { marked } from './vendor/marked.esm.js';
 import DOMPurify from './vendor/purify.es.mjs';
 import {icon,mountIcons} from './icons.js';
@@ -6,6 +7,7 @@ import {createModelPicker} from './model-picker.js';
 import {createToolsView} from './tools-view.js';
 import {bindDropdown} from './dropdown.js';
 import {builtinSkillStatus,createSkillPicker} from './skill-picker.js';
+import {createCredentialEditor} from './credential-editor.js';
 mountIcons();
 const api=window.agentBrowser,$=id=>document.getElementById(id);
 const toolsView=createToolsView($('section-tools'),async(key,limit,name)=>{
@@ -15,14 +17,8 @@ const toolsView=createToolsView($('section-tools'),async(key,limit,name)=>{
     void refresh();
   }catch{}
 });
-const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 let currentChat=null,chatItems=[],historyCursor=null,historyExpanded=false;
 let historyQuery='',historyRevision=0,historyRequest=0,historyTimer,historyMenu='',historyLoading=false,historyLoadingMode='';
-$('history').setAttribute('aria-label','历史对话');
-$('history-back').setAttribute('aria-label','返回聊天');
-$('history-search').placeholder='搜索';$('history-search').setAttribute('aria-label','搜索历史对话标题');
-$('history-delete-title').textContent='删除对话？';$('history-delete-text').textContent='这将删除该对话及其执行记录，无法恢复。';
-$('history-delete-cancel').textContent='取消';$('history-delete-confirm').textContent='删除';
 const pinIcon=icon('pin');
 function historyGroup(chat){
   if(chat.pinned)return '置顶';
@@ -216,6 +212,7 @@ function render(){
   document.body.classList.toggle('side',state.side);$('ai-panel').hidden=!state.side;$('ai-toggle').classList.toggle('active',state.side);
   $('new-page').hidden=!!active?.url||state.settingsOpen;$('page-error').hidden=!active?.error||state.settingsOpen;$('page-error-text').textContent=active?.error??'';
   $('settings-page').hidden=!state.settingsOpen;
+  if(!state.settingsOpen)closeCredentialEditors();
   for(const id of ['models','skills','mcp','tools','browser'])$('section-'+id).hidden=id!==section;
   document.querySelectorAll('[data-section]').forEach(e=>e.classList.toggle('selected',e.dataset.section===section));
   renderConfigs();
@@ -322,6 +319,28 @@ const inlineEditors={
   'builtin-credential-form':{section:'section-mcp',list:'mcp-list',attr:'data-mcp-card'}
 };
 const configCardMarkup=new WeakMap();
+const credentialEditors={};
+for(const [formId,inputId,read] of [
+  ['model-form','model-key',id=>call('model.key.get',{id})],
+  ['mcp-form','mcp-secrets',async id=>{const secrets=await call('mcp.secrets.get',{id});return Object.keys(secrets).length?JSON.stringify(secrets,null,2):'';}],
+  ['builtin-credential-form','builtin-token',async id=>{
+    const server=state.settings.mcp.find(item=>item.id===id),key=server?.package?.credentialKey;
+    const secrets=await call('mcp.secrets.get',{id});return secrets[key]??'';
+  }],
+]){
+  const form=$(formId),status=document.createElement('p');
+  status.className='field-hint';status.setAttribute('role','status');
+  form.insertBefore(status,form.querySelector('.form-actions'));
+  credentialEditors[formId]=createCredentialEditor({input:$(inputId),submit:form.querySelector('[type="submit"]'),status,read});
+}
+function closeCredentialEditor(id){
+  const form=$(id);
+  form.hidden=true;form.reset();credentialEditors[id].reset();placeEditor(id);
+  if(id==='mcp-form'){mcpTypePicker.close();mcpTypePicker.setValue('stdio');mcpType();}
+}
+function closeCredentialEditors(){
+  for(const id of Object.keys(credentialEditors))if(!$(id).hidden)closeCredentialEditor(id);
+}
 
 function renderConfigCards(listId,attr,items,renderCard,emptyMessage){
   const list=$(listId);
@@ -358,18 +377,15 @@ function placeEditor(formId,id=''){
   const parent=slot??section;
   if(form.parentElement!==parent)parent.appendChild(form);
 }
-function editModel(id){const m=state.settings.models.find(m=>m.id===id);$('model-form').hidden=false;$('model-id').value=m?.id??'';$('model-name').value=m?.name??'';$('model-base').value=m?.baseURL??'';$('model-name-id').value=m?.model??'';$('model-context').value=m?.contextWindow??DEFAULT_CONTEXT_WINDOW;$('model-key').value='';$('model-key').placeholder=m?.hasKey?'已保存 · 留空保留':'输入 API Key（可选）';$('model-form-title').textContent=m?'编辑模型':'添加模型';placeEditor('model-form',m?.id);$('model-form').scrollIntoView({behavior:'smooth',block:'nearest'});$('model-name').focus();}
+function editModel(id){closeCredentialEditors();const m=state.settings.models.find(m=>m.id===id);$('model-form').hidden=false;$('model-id').value=m?.id??'';$('model-name').value=m?.name??'';$('model-base').value=m?.baseURL??'';$('model-name-id').value=m?.model??'';$('model-context').value=m?.contextWindow??DEFAULT_CONTEXT_WINDOW;$('model-key').placeholder='输入 API Key（可选）';$('model-form-title').textContent=m?'编辑模型':'添加模型';placeEditor('model-form',m?.id);void credentialEditors['model-form'].load(m?.id);$('model-form').scrollIntoView({behavior:'smooth',block:'nearest'});$('model-name').focus();}
 const mcpTypePicker=bindDropdown($('mcp-type-trigger'),$('mcp-type-menu'),option=>{$('mcp-type').value=option.dataset.value;mcpType();});
 function mcpType(){const http=$('mcp-type').value==='http';$('mcp-http').hidden=!http;$('mcp-stdio').hidden=http;}
-function editMCP(id){const m=state.settings.mcp.find(m=>m.id===id);$('builtin-credential-form').hidden=true;$('builtin-credential-form').reset();placeEditor('builtin-credential-form');$('mcp-form').hidden=false;$('mcp-id').value=m?.id??'';$('mcp-name').value=m?.name??'';$('mcp-type').value=m?.type??'stdio';mcpTypePicker.close();mcpTypePicker.setValue($('mcp-type').value);$('mcp-command').value=m?.command??'';$('mcp-args').value=JSON.stringify(m?.args??[],null,2);$('mcp-url').value=m?.url??'';$('mcp-secrets').value='';$('mcp-enabled').checked=m?.enabled??false;mcpType();placeEditor('mcp-form',m?.id);$('mcp-form').scrollIntoView({behavior:'smooth',block:'nearest'});$('mcp-name').focus();}
+function editMCP(id){closeCredentialEditors();const m=state.settings.mcp.find(m=>m.id===id);$('mcp-form').hidden=false;$('mcp-id').value=m?.id??'';$('mcp-name').value=m?.name??'';$('mcp-type').value=m?.type??'stdio';mcpTypePicker.close();mcpTypePicker.setValue($('mcp-type').value);$('mcp-command').value=m?.command??'';$('mcp-args').value=JSON.stringify(m?.args??[],null,2);$('mcp-url').value=m?.url??'';$('mcp-enabled').checked=m?.enabled??false;mcpType();placeEditor('mcp-form',m?.id);void credentialEditors['mcp-form'].load(m?.id);$('mcp-form').scrollIntoView({behavior:'smooth',block:'nearest'});$('mcp-name').focus();}
 function editBuiltinCredential(id){
   const server=state.settings.mcp.find(service=>service.id===id);
   if(!server?.package?.credentialLabel)return;
+  closeCredentialEditors();
   const form=$('builtin-credential-form');
-  $('mcp-form').hidden=true;
-  placeEditor('mcp-form');
-  mcpTypePicker.close();
-  form.reset();
   form.dataset.serverId=server.id;
   $('builtin-credential-title').textContent='配置 '+server.name;
   $('builtin-credential-label').textContent=server.package.credentialLabel;
@@ -378,7 +394,7 @@ function editBuiltinCredential(id){
   form.hidden=false;
   placeEditor('builtin-credential-form',server.id);
   form.scrollIntoView({behavior:'smooth',block:'nearest'});
-  $('builtin-token').focus();
+  void credentialEditors['builtin-credential-form'].load(server.id);
 }
 async function saveBuiltinCredential(server,token){
   const form=$('builtin-credential-form');
@@ -386,9 +402,7 @@ async function saveBuiltinCredential(server,token){
   buttons.forEach(button=>{button.disabled=true;});
   try{
     await call('mcp.save',{value:{id:server.id,type:'builtin',provider:server.provider,token}});
-    form.reset();
-    form.hidden=true;
-    placeEditor('builtin-credential-form');
+    closeCredentialEditor('builtin-credential-form');
     toast(token?`${server.name} 令牌已保存`:`${server.name} 令牌已清除，服务已停用`);
     await refresh();
   }catch{}finally{buttons.forEach(button=>{button.disabled=false;});}
@@ -401,26 +415,22 @@ $('navigate').onsubmit=e=>{e.preventDefault();$('url').blur();act('navigate',{ur
 $('search-form').onsubmit=e=>{e.preventDefault();act('navigate',{url:$('search').value});};
 $('back').onclick=()=>act('navigation',{action:'back'});$('forward').onclick=()=>act('navigation',{action:'forward'});$('reload').onclick=()=>act('navigation',{action:state.tabs.find(t=>t.id===state.active)?.loading?'stop':'reload'});$('reload').oncontextmenu=e=>{e.preventDefault();void act('navigation.menu');};$('retry').onclick=()=>act('navigation',{action:'reload'});
 $('ai-toggle').onclick=()=>act('side',{open:!state.side});$('start-ai').onclick=()=>act('side',{open:true});$('ai-close').onclick=()=>act('side',{open:false});
-$('settings-toggle').onclick=()=>state.settingsOpen?act('settings',{open:false}):openSettings();$('settings-close').onclick=()=>act('settings',{open:false});
-document.querySelectorAll('[data-section]').forEach(b=>b.onclick=()=>{section=b.dataset.section;render();});document.querySelectorAll('[data-open]').forEach(b=>b.onclick=()=>act('navigate',{url:b.dataset.open}));
+$('settings-toggle').onclick=()=>{if(state.settingsOpen){closeCredentialEditors();return act('settings',{open:false});}return openSettings();};$('settings-close').onclick=()=>{closeCredentialEditors();return act('settings',{open:false});};
+document.querySelectorAll('[data-section]').forEach(b=>b.onclick=()=>{closeCredentialEditors();section=b.dataset.section;render();});document.querySelectorAll('[data-open]').forEach(b=>b.onclick=()=>act('navigate',{url:b.dataset.open}));
 $('model-add').onclick=()=>editModel();$('mcp-add').onclick=()=>editMCP();
-document.querySelectorAll('[data-cancel]').forEach(b=>b.onclick=()=>{const id=b.dataset.cancel;$(id).hidden=true;$(id).reset();if(id in inlineEditors)placeEditor(id);if(id==='mcp-form'){mcpTypePicker.close();mcpTypePicker.setValue('stdio');mcpType();}});
-$('model-form').onsubmit=async e=>{e.preventDefault();const id=$('model-id').value;const value={id,name:$('model-name').value,baseURL:$('model-base').value,model:$('model-name-id').value,contextWindow:Number($('model-context').value||DEFAULT_CONTEXT_WINDOW)};if($('model-key').value||!id)value.key=$('model-key').value;try{modelChoice=await call('model.save',{value});$('model-form').hidden=true;$('model-form').reset();placeEditor('model-form');toast('模型配置已保存');void refresh();}catch{}};
+document.querySelectorAll('[data-cancel]').forEach(b=>b.onclick=()=>{closeCredentialEditor(b.dataset.cancel);});
+$('model-form').onsubmit=async e=>{e.preventDefault();const editor=credentialEditors['model-form'];if(editor.loading)return;const id=$('model-id').value;const value={id,name:$('model-name').value,baseURL:$('model-base').value,model:$('model-name-id').value,contextWindow:Number($('model-context').value||DEFAULT_CONTEXT_WINDOW)};if(!id||editor.changed&&$('model-key').value)value.key=$('model-key').value;try{modelChoice=await call('model.save',{value});closeCredentialEditor('model-form');toast('模型配置已保存');void refresh();}catch{}};
 $('mcp-form').onsubmit=async e=>{
   e.preventDefault();
+  if(credentialEditors['mcp-form'].loading)return;
   try{
     const value={id:$('mcp-id').value,name:$('mcp-name').value,type:$('mcp-type').value,command:$('mcp-command').value,
       args:JSON.parse($('mcp-args').value||'[]'),url:$('mcp-url').value,enabled:$('mcp-enabled').checked};
     const input=$('mcp-secrets').value.trim();
-    if(input)value.secrets=JSON.parse(input);
+    if(input&&credentialEditors['mcp-form'].changed)value.secrets=JSON.parse(input);
     const save=async()=>{
       await call('mcp.save',{value});
-      $('mcp-form').hidden=true;
-      $('mcp-form').reset();
-      placeEditor('mcp-form');
-      mcpTypePicker.close();
-      mcpTypePicker.setValue('stdio');
-      mcpType();
+      closeCredentialEditor('mcp-form');
       toast('MCP 配置已保存');
     };
     const service=state.settings.mcp.find(m=>m.id===value.id);
@@ -433,6 +443,7 @@ $('mcp-form').onsubmit=async e=>{
 const credentialServer=()=>state.settings.mcp.find(server=>server.id===$('builtin-credential-form').dataset.serverId);
 $('builtin-credential-form').onsubmit=e=>{
   e.preventDefault();
+  if(credentialEditors['builtin-credential-form'].loading)return;
   const token=$('builtin-token').value.trim(),server=credentialServer();
   if(server&&token)void saveBuiltinCredential(server,token);
 };
@@ -443,8 +454,7 @@ $('builtin-credential-clear').onclick=()=>{
 $('skill-import').onclick=()=>act('skill.import');
 const DOWNLOAD_RING_C=75.4;
 function renderDownloads(){
-  const list=state?.downloads??[],picker=$('downloads-picker');
-  picker.hidden=!list.length;
+  const list=state?.downloads??[];
   $('downloads-toggle').setAttribute('aria-expanded',String(!!state?.downloadsOpen));
   if(!list.length){$('downloads-ring').hidden=true;$('downloads-dot').hidden=true;return;}
   const progressing=list.filter(item=>item.state==='progressing'),active=progressing.length>0;

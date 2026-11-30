@@ -1,6 +1,6 @@
+import {escapeHTML as escape} from './html.js';
 import {icon} from './icons.js';
 
-const escape=value=>String(value??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 
 export function createModelPicker({button,menu,select,configure}){
   const list=menu.querySelector('.model-options'),settings=menu.querySelector('#chat-settings');

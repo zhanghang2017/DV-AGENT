@@ -8,7 +8,7 @@ import {Repository} from '../dist/desktop/repository.js';
 import {DesktopApplication} from '../dist/desktop/application.js';
 import {decodeFiles} from '../dist/desktop/data-validation.js';
 import {installBuiltinSkill,migrateImportedSkills} from '../dist/desktop/skills.js';
-import {installedSkillDirectory,packageById,packageRuntime} from '../dist/desktop/builtin-packages.js';
+import {installedSkillDirectory,packageById,packageRuntime,initializePackageServices} from '../dist/desktop/builtin-packages.js';
 
 const credentials={encrypt:async value=>Buffer.from('test:'+value).toString('base64'),decrypt:async value=>Buffer.from(value,'base64').toString().slice(5)};
 const model={id:'m',name:'Model',model:'fixture',baseURL:'https://example.test/v1'};
@@ -16,6 +16,116 @@ const chat={id:'c',title:'History',modelId:'m',messages:[{role:'user',content:'h
 async function fixture(t,seed={}){const directory=await mkdtemp(path.join(tmpdir(),'dv-sqlite-')),repositories=[];t.after(async()=>{for(const r of repositories)await r.close().catch(()=>{});await rm(directory,{recursive:true,force:true,maxRetries:10});});for(const [name,value] of Object.entries(seed))await writeFile(path.join(directory,name),typeof value==='string'?value:JSON.stringify(value));const open=async(auth=credentials)=>{const repository=new Repository(directory,auth);repositories.push(repository);await repository.load();return repository;};return {directory,open};}
 const seed=()=>({'models.json':[{...model,default:true}],'browser-v2.json':{settings:{},conversations:[structuredClone(chat)]}});
 function sql(directory,fn){const db=new DatabaseSync(path.join(directory,'dv-agent.sqlite'));try{return fn(db);}finally{db.close();}}
+const noCrypto={encrypt:async()=>{throw new Error('encryption unavailable');},decrypt:async()=>{throw new Error('decryption unavailable');}};
+const figmaServer={id:'builtin-figma',name:'Figma',type:'builtin',provider:'figma',enabled:true};
+const otherServer={id:'other',name:'Fixture',type:'stdio',command:'node',args:[],enabled:false};
+const storedSecret=(directory,key)=>sql(directory,db=>{const row=db.prepare('SELECT body FROM credentials WHERE key=?').get(key);return row?JSON.parse(row.body):undefined;});
+const storageVersion=directory=>sql(directory,db=>{const row=db.prepare("SELECT body FROM metadata WHERE key='credentialStorageVersion'").get();return row?JSON.parse(row.body):undefined;});
+async function legacyDatabase(t,version=0){
+  const f=await fixture(t,seed()),r=await f.open();await r.close();
+  const values={'model:m':'legacy-key','mcp:builtin-figma':JSON.stringify({FIGMA_ACCESS_TOKEN:'legacy-token'}),'mcp:other':await credentials.encrypt(JSON.stringify({TOKEN:'other-token'}))};
+  if(version===0)for(const key of ['model:m','mcp:builtin-figma'])values[key]=await credentials.encrypt(values[key]);
+  sql(f.directory,db=>{
+    if(version===0)db.prepare("DELETE FROM metadata WHERE key='credentialStorageVersion'").run();
+    else db.prepare("UPDATE metadata SET body=? WHERE key='credentialStorageVersion'").run(JSON.stringify(version));
+    for(const [index,server] of [figmaServer,otherServer].entries())db.prepare('INSERT INTO mcp_servers VALUES (?,?,?)').run(server.id,index,JSON.stringify(server));
+    for(const [key,value] of Object.entries(values))db.prepare('INSERT INTO credentials VALUES (?,?)').run(key,JSON.stringify(value));
+  });
+  return {...f,values};
+}
+
+test('offline credential editors reveal all model and MCP values while snapshots stay private and storage stays encrypted',async t=>{
+  const {directory,open}=await fixture(t),r=await open();
+  await initializePackageServices(r);
+  const service=new DesktopApplication(r,{status:'failed',message:'offline',state:{}},()=>{},()=>{});
+  await service.request('model.save',{value:{...model,key:'fixture-key'}});
+  await service.request('mcp.save',{value:{...figmaServer,token:' fixture-token '}});
+  for(const value of [otherServer,{id:'http',name:'HTTP',type:'http',url:'https://example.test/mcp',enabled:false}]){
+    const secrets=value.type==='stdio'?{TOKEN:'stdio-token',EXTRA:'extra-value'}:{Authorization:'Bearer http-token'};
+    await service.request('mcp.save',{value:{...value,secrets}});
+    assert.deepEqual(await service.request('mcp.secrets.get',{id:value.id}),secrets);
+    assert.equal(storedSecret(directory,'mcp:'+value.id),await credentials.encrypt(JSON.stringify(secrets)));
+    await service.request('mcp.save',{value});
+    assert.deepEqual(await service.request('mcp.secrets.get',{id:value.id}),secrets);
+  }
+  assert.equal(await service.request('model.key.get',{id:'m'}),'fixture-key');
+  assert.deepEqual(await service.request('mcp.secrets.get',{id:'builtin-figma'}),{FIGMA_ACCESS_TOKEN:'fixture-token'});
+  assert.equal(storedSecret(directory,'model:m'),await credentials.encrypt('fixture-key'));
+  assert.equal(storedSecret(directory,'mcp:builtin-figma'),await credentials.encrypt(JSON.stringify({FIGMA_ACCESS_TOKEN:'fixture-token'})));
+  assert.equal(storageVersion(directory),2);
+  assert.doesNotMatch(JSON.stringify(await service.snapshot()),/fixture-key|fixture-token|stdio-token|http-token|extra-value/);
+  await service.request('model.save',{value:{...model,name:'Renamed'}});
+  await r.close();const reopened=await open();
+  assert.equal(await reopened.secret('model','m'),'fixture-key');
+  const next=new DesktopApplication(reopened,{status:'failed',message:'offline',state:{}},()=>{},()=>{});
+  await next.request('mcp.toggle',{id:'builtin-figma',enabled:true});
+  await next.request('mcp.save',{value:{...figmaServer,token:''}});
+  assert.equal(reopened.publicSettings().mcp.find(s=>s.id==='builtin-figma').enabled,false);
+  assert.deepEqual(await next.request('mcp.secrets.get',{id:'builtin-figma'}),{});
+  await next.request('model.save',{value:{...model,key:''}});
+  assert.equal(await next.request('model.key.get',{id:'m'}),'');
+  assert.equal(storedSecret(directory,'model:m'),undefined);
+  for(const method of ['model.key.get','mcp.secrets.get']){
+    for(const id of ['missing',null,{},''])await assert.rejects(next.request(method,{id}));
+  }
+});
+
+test('legacy encrypted SQLite credentials retain exact ciphertext without requiring crypto during upgrade',async t=>{
+  const {directory,open,values}=await legacyDatabase(t),r=await open(noCrypto);
+  for(const [key,value] of Object.entries(values))assert.equal(storedSecret(directory,key),value);
+  assert.equal(storageVersion(directory),2);assert.deepEqual(await r.chat('c'),chat);
+  await r.close();const reopened=await open();
+  assert.equal(await reopened.secret('model','m'),'legacy-key');
+  assert.deepEqual(JSON.parse(await reopened.secret('mcp','builtin-figma')),{FIGMA_ACCESS_TOKEN:'legacy-token'});
+});
+
+test('version 1 plaintext credentials are re-encrypted once and other MCP ciphertext is preserved',async t=>{
+  const {directory,open,values}=await legacyDatabase(t,1),r=await open();
+  assert.equal(storedSecret(directory,'model:m'),await credentials.encrypt('legacy-key'));
+  assert.equal(storedSecret(directory,'mcp:builtin-figma'),await credentials.encrypt(values['mcp:builtin-figma']));
+  assert.equal(storedSecret(directory,'mcp:other'),values['mcp:other']);
+  assert.equal(storageVersion(directory),2);assert.equal(await r.secret('model','m'),'legacy-key');
+  await r.close();const reopened=await open({...credentials,encrypt:noCrypto.encrypt});
+  assert.deepEqual(JSON.parse(await reopened.secret('mcp','builtin-figma')),{FIGMA_ACCESS_TOKEN:'legacy-token'});
+});
+
+test('plaintext migration preserves all original values on encryption or transaction failure and can retry',async t=>{
+  const {directory,open,values}=await legacyDatabase(t,1);
+  let encrypted=0;
+  await assert.rejects(open({...credentials,encrypt:async value=>{if(++encrypted===2)throw new Error('encryption failed');return credentials.encrypt(value);}}),/encryption failed/);
+  const unchanged=()=>{for(const [key,value] of Object.entries(values))assert.equal(storedSecret(directory,key),value);assert.equal(storageVersion(directory),1);};
+  unchanged();
+  sql(directory,db=>db.exec("CREATE TRIGGER fail_credentials BEFORE INSERT ON metadata WHEN NEW.key='credentialStorageVersion' BEGIN SELECT RAISE(ABORT,'migration write failed'); END"));
+  await assert.rejects(open(),/migration write failed/);unchanged();
+  sql(directory,db=>db.exec('DROP TRIGGER fail_credentials'));
+  const r=await open();assert.equal(storageVersion(directory),2);assert.equal(await r.secret('model','m'),'legacy-key');
+});
+
+test('JSON import encrypts plaintext model overrides and preserves all MCP ciphertext',async t=>{
+  const input=seed();input['models.json'][0]={...model,key:'imported-key',encryptedKey:await credentials.encrypt('old-key')};
+  input['browser-v2.json'].settings.mcp=[figmaServer,otherServer];
+  const secrets={'mcp:builtin-figma':await credentials.encrypt(JSON.stringify({FIGMA_ACCESS_TOKEN:'imported-token'})),'mcp:other':await credentials.encrypt(JSON.stringify({TOKEN:'other-token'}))};
+  input['browser-v2.json'].secrets=secrets;
+  const {directory,open}=await fixture(t,input);
+  await assert.rejects(open(noCrypto),/encryption unavailable/);
+  assert.deepEqual(JSON.parse(await readFile(path.join(directory,'browser-v2.json'),'utf8')).secrets,secrets);
+  const r=await open({...credentials,decrypt:noCrypto.decrypt});
+  assert.equal(storedSecret(directory,'model:m'),await credentials.encrypt('imported-key'));
+  for(const [key,value] of Object.entries(secrets))assert.equal(storedSecret(directory,key),value);
+  assert.equal((await readdir(directory)).filter(n=>n.endsWith('.json')).length,0);
+});
+
+test('MCP credential reads reject malformed decrypted data and crypto errors without returning the payload',async t=>{
+  const {open}=await fixture(t),r=await open();
+  await r.editConfig(data=>{data.settings.mcp.push(otherServer);});
+  const service=new DesktopApplication(r,{status:'failed',message:'offline',state:{}},()=>{},()=>{});
+  for(const raw of ['secret-invalid-json','null','[]','{"TOKEN":123}']){
+    await r.editConfig(async data=>{data.secrets['mcp:other']=await credentials.encrypt(raw);});
+    await assert.rejects(service.request('mcp.secrets.get',{id:'other'}),error=>!error.message.includes(raw));
+  }
+  const fail=new DesktopApplication({publicSettings:()=>({models:[model]}),secret:noCrypto.decrypt},{status:'failed',message:'offline',state:{}},()=>{},()=>{});
+  await assert.rejects(fail.request('model.key.get',{id:'m'}),/decryption unavailable/);
+});
 
 test('built-in skill updates its shipped copy and preserves local edits',async t=>{
   const {directory}=await fixture(t);

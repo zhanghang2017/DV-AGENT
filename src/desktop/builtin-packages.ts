@@ -37,7 +37,7 @@ export function builtinSkillRecords(profile:string){
 
 export function builtinServiceDetails(id:string){
   const service=packageById(id)?.service;
-  return service&&{description:service.description,credentialLabel:service.credential?.label,credentialHint:service.credential?.hint};
+  return service&&{description:service.description,credentialLabel:service.credential?.label,credentialKey:service.credential?.key,credentialHint:service.credential?.hint};
 }
 
 export async function initializePackageServices(repository:Repository){

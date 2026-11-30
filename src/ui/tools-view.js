@@ -1,6 +1,6 @@
+import {escapeHTML as escape} from './html.js';
 import {bindDropdown} from './dropdown.js';
 
-const escape=value=>String(value??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 
 export function createToolsView(root,onSaveLimit=()=>{}){
   const find=id=>root.querySelector(`#${id}`);

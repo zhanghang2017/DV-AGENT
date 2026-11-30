@@ -50,7 +50,7 @@ Electron 在专用 Worker 中使用内置 `node:sqlite`，启用 WAL、FULL 同�
 
 迁移后通过应用设置管理模型及凭据，编辑或重新创建 JSON 不再更新已初始化的数据库。迁移后的目录不要再使用旧版程序打开。
 
-Key 继续使用 Electron `safeStorage` 加密；Python 运行时请求解密后的真实 Key，不访问数据库。界面只返回 `hasKey` / `hasSecrets`。聊天和工具结果为本地明文，未提供整库加密。更换 Windows 用户后可能需要重新填写凭据。数据目录不进入安装包，测试使用隔离目录。
+所有模型 API Key 和 MCP 凭据（包括内置 Figma 令牌、自定义 MCP 环境变量和 HTTP 请求头）均使用 Electron `safeStorage` 加密保存在本机 SQLite 中。打开编辑表单时自动显示完整明文，可查看、复制和修改；关闭或取消编辑会清空表单中的凭据。普通设置快照仅返回 `hasKey` / `hasSecrets`，编辑时由主窗口单独请求解密后的凭据，无需 AI 后端在线。Python 运行时请求真实凭据，不访问数据库。上一版明文存储的模型 Key 和 Figma 令牌会在启动时重新加密，凭据与存储版本通过同一事务更新；失败时停止加载并保留原数据。聊天和工具结果为本地明文，未提供整库加密。更换 Windows 用户后可能需要重新填写凭据。数据目录不进入安装包，测试使用隔离目录。
 
 任务检查点在 SQLite 事务提交后确认。流式文字约每 500 毫秒批量保存，强制退出可能丢失未提交的尾部。启动时将未完成任务标记中断并补充未知工具结果，不重放网页写入操作。
 
@@ -68,7 +68,7 @@ Key 继续使用 Electron `safeStorage` 加密；Python 运行时请求解密后
 
 ### Figma 读稿与图片下载
 
-在 **设置 → MCP 服务 → Figma** 填写自己的 Figma 个人访问令牌，再启用服务。请在 Figma 的账号安全设置中生成令牌并勾选 `file_content:read`。令牌在本机加密保存，仅随 API 请求发给 `api.figma.com`。清除令牌会停用服务。[Figma 令牌说明](https://developers.figma.com/docs/rest-api/personal-access-tokens/)
+在 **设置 → MCP 服务 → Figma** 填写自己的 Figma 个人访问令牌，再启用服务。请在 Figma 的账号安全设置中生成令牌并勾选 `file_content:read`。令牌在本机加密保存，打开“配置令牌”时显示完整明文，仅随 API 请求发给 `api.figma.com`。清除令牌会停用服务。[Figma 令牌说明](https://developers.figma.com/docs/rest-api/personal-access-tokens/)
 
 **测试连接**检查本地 MCP 和工具发现。实际读取文件时验证 Figma 令牌和文件权限。内置服务适合个人和小范围试用，随应用打包，无需另装 Node。
 

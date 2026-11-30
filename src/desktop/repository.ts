@@ -45,8 +45,20 @@ export class Repository {
     this.worker.on('error',()=>this.failed(new Error('数据库进程异常退出，请重启应用')));
     this.worker.on('exit',()=>this.failed(new Error('数据库已关闭，请重启应用')));
     try{
-      const {initialized}=await this.call('open');
+      const {initialized,credentialStorageVersion}=await this.call('open');
       if(!initialized)await this.migrate();
+      else if(credentialStorageVersion<2){
+        const data:Data=await this.call('config');
+        if(credentialStorageVersion===1){
+          // Version 1 stored only model keys and the built-in Figma token as plaintext.
+          for(const [key,value] of Object.entries(data.secrets)){
+            const plaintext=key.startsWith('model:')||key==='mcp:builtin-figma'&&data.settings.mcp.some(server=>server.id==='builtin-figma'&&server.type==='builtin'&&server.provider==='figma');
+            if(value&&plaintext)data.secrets[key]=await this.credentials.encrypt(value);
+          }
+        }
+        validateData(data);
+        await this.call('migrateCredentials',data);
+      }
       await this.cleanup();await this.call('recover');this.configuration=await this.call('config');
     }catch(error){await this.worker.terminate();this.worker=undefined;throw error;}
   }
@@ -66,6 +78,7 @@ export class Repository {
     const data=decodeFiles(files,true),tabs=read('tabs.json',{urls:[],active:0});
     if(!tabs||!Array.isArray(tabs.urls)||!tabs.urls.every((v:any)=>typeof v==='string')||!Number.isInteger(tabs.active))throw new Error('标签恢复数据无效；原文件已保留');
     for(let i=0;i<files['models.json'].length;i++){const entry=files['models.json'][i];if('key' in entry){const key='model:'+data.settings.models[i].id;if(entry.key)data.secrets[key]=await this.credentials.encrypt(entry.key);else delete data.secrets[key];}}
+    validateData(data);
     const cleanup=[...sources].map(([name,raw])=>({name,hash:createHash('sha256').update(raw).digest('hex')}));
     await this.call('initialize',{data,tabs,cleanup});
   }

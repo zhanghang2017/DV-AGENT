@@ -18,8 +18,8 @@ workflow:
     missing: 请粘贴 Figma 设计链接，或打开设计稿后再发送
   select:
     query: node-id
-    tool: figma_read_layout
-    args: {depth: 2}
+    tool: figma_outline
+    args: {depth: 6}
     max_pages: 3
   detail:
     tool: figma_read_frame
@@ -47,9 +47,9 @@ workflow:
 
 ## 工具
 
-- `figma_read_layout` 浅层读取画板的区域框架与相对坐标（`depth=2`，最多自动读取 3 页），用于整体布局概览和定位明确命名的模块。
-- `figma_render_preview` 导出画板或节点缩略图，供视觉识别跨图层叠放的业务模块边界（建议与 `figma_read_layout` 配合做“视觉 + 坐标”双校验）。
-- `figma_read_frame` 仅在用户明确要求某个模块的图层或样式时深读。可以用模块链接、节点 ID，或先在布局里按名称定位。没找到、同名或布局读取不完整时，请用户提供模块节点链接或节点 ID。
+- `figma_outline` 以紧凑树形大纲读取画板或模块层级（默认 `depth=6`，支持 `query` 关键字搜索与 `region` 区域过滤），用于一次看清数百图层的结构并定位目标 `nodeId`。
+- `figma_render_preview` 导出画板或节点缩略图，供视觉识别跨图层叠放的业务模块边界（建议与 `figma_outline` 配合做“视觉 + 坐标”双校验）。
+- `figma_read_frame` 仅在锁定具体局部模块 `nodeId` 后用于精读详细样式与属性。可以用模块链接、节点 ID，或先在 `figma_outline` 里按名称/区域定位。
 - `figma_list_frames` 列出文件中的候选画板。向用户提供名称、所在页面和对应的斜杠命令，等待用户选择。
 
 ## 回答

@@ -54,7 +54,7 @@ test('Figma reader pages all visible layers in order from one bounded snapshot',
   let page=result;
   for(let i=0;i<200;i++){
     const raw=JSON.stringify(page);
-    assert.ok(Buffer.byteLength(raw)<=5000);
+    assert.ok(Buffer.byteLength(raw)<=20000);
     ids.push(...JSON.parse(raw).layers.map(layer=>layer.id));
     if(!page.nextCursor)break;
     page=await reader.readFrame({url:frameURL,cursor:page.nextCursor});
@@ -110,7 +110,7 @@ test('Figma image export resolves only the selected node as a 1x PNG',async()=>{
   assert.deepEqual(scaled,['2']);
 });
 
-test('Figma readLayout prunes tiny decorative vectors while preserving structure and image fills',async()=>{
+test('Figma readOutline preserves visible structure, image markers and text',async()=>{
   const dashboard={
     id:'12:34',name:'大屏',type:'FRAME',absoluteBoundingBox:box(0,0,1920,1080),
     children:[
@@ -125,12 +125,12 @@ test('Figma readLayout prunes tiny decorative vectors while preserving structure
     requestedDepth=url.searchParams.get('depth');
     return Response.json({name:'大屏文件',nodes:{'12:34':{document:dashboard}}});
   }});
-  const layout=await reader.readLayout({url:frameURL,depth:2});
+  const layout=await reader.readOutline({url:frameURL,depth:2});
   assert.equal(requestedDepth,'2');
-  assert.equal(layout.prunedCount,1);
-  assert.deepEqual(layout.items.map(i=>i.id),['1:1','1:4']);
-  assert.equal(layout.items[0].hasImageFill,true);
-  assert.equal(layout.items[1].text,'实时监控');
+  assert.deepEqual(layout.items.map(i=>i.id),['1:1','1:2','1:4']);
+  assert.match(layout.outline,/发光背景框.*\[img\]/);
+  assert.match(layout.outline,/text:"实时监控"/);
+  assert.doesNotMatch(layout.outline,/零透明/);
 });
 
 test('Figma readFrame collapses pure vector subtrees and marks IMAGE fill asset candidates',async()=>{
