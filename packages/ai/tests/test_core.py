@@ -86,6 +86,70 @@ class ModelTests(unittest.IsolatedAsyncioTestCase):
         finally:
             await model.close()
 
+    async def test_stream_completion_markers_and_truncation(self):
+        def event(choice):
+            return f'data: {json.dumps({"choices": [choice]})}\n\n'
+
+        content = event({'delta': {'content': 'partial reply'}})
+        tool = event({'delta': {'tool_calls': [
+            {'index': 0, 'id': 'call', 'function': {'name': 'browser_read', 'arguments': '{}'}}
+        ]}})
+        for ending, error in (
+            ('data: [DONE]', None),
+            (event({'finish_reason': 'stop'}).rstrip(), None),
+            (tool + event({'finish_reason': 'tool_calls'}), None),
+            ('', 'MODEL_STREAM_INCOMPLETE'),
+            (tool, 'MODEL_STREAM_INCOMPLETE'),
+            (tool + event({'finish_reason': 'length'}) + 'data: [DONE]\n\n', 'MODEL_OUTPUT_TRUNCATED'),
+        ):
+            with self.subTest(ending=ending):
+                model = ModelClient()
+                await model.close()
+                model.client = httpx.AsyncClient(transport=httpx.MockTransport(lambda _: httpx.Response(
+                    200, headers={'Content-Type': 'text/event-stream'}, content=content + ending
+                )))
+                deltas = []
+
+                async def delta(text):
+                    deltas.append(text)
+
+                try:
+                    args = ({'model': 'fixture', 'baseURL': 'https://example.test'}, '', [], [], delta)
+                    if error:
+                        with self.assertRaises(AppError) as caught:
+                            await model.complete(*args)
+                        self.assertEqual(caught.exception.code, error)
+                    else:
+                        result = await model.complete(*args)
+                        self.assertEqual(result['content'], 'partial reply')
+                        self.assertEqual(bool(result.get('tool_calls')), tool in ending)
+                    self.assertEqual(deltas, ['partial reply'])
+                finally:
+                    await model.close()
+
+    async def test_json_response_keeps_compatibility_and_reports_length_limit(self):
+        model = ModelClient()
+        await model.close()
+        finish_reason = None
+        model.client = httpx.AsyncClient(transport=httpx.MockTransport(lambda _: httpx.Response(200, json={
+            'choices': [{'message': {'content': 'reply'}, 'finish_reason': finish_reason}],
+        })))
+        deltas = []
+
+        async def delta(text):
+            deltas.append(text)
+
+        try:
+            args = ({'model': 'fixture', 'baseURL': 'https://example.test'}, '', [], [], delta)
+            self.assertEqual((await model.complete(*args))['content'], 'reply')
+            finish_reason = 'length'
+            with self.assertRaises(AppError) as caught:
+                await model.complete(*args)
+            self.assertEqual(caught.exception.code, 'MODEL_OUTPUT_TRUNCATED')
+            self.assertEqual(deltas, ['reply', 'reply'])
+        finally:
+            await model.close()
+
 
 class SkillsTests(unittest.TestCase):
     def test_metadata_traversal_binary_and_size_limits(self):

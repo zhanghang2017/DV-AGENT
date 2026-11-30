@@ -29,7 +29,7 @@ class ModelClient:
         await self.client.aclose()
 
     async def complete(self, config, key, messages, tools, delta):
-        content, calls = "", {}
+        content, calls, finish_reason = "", {}, None
 
         async def add(part):
             nonlocal content
@@ -45,6 +45,16 @@ class ModelClient:
                 function = item.get("function") or {}
                 call["function"]["name"] += function.get("name") or ""
                 call["function"]["arguments"] += function.get("arguments") or ""
+
+        async def read_event(value):
+            nonlocal finish_reason
+            body = json.loads(value)
+            if body.get("error"):
+                raise AppError("模型流返回错误", "MODEL_STREAM_ERROR")
+            for choice in body.get("choices") or []:
+                await add(choice.get("delta") or {})
+                if choice.get("finish_reason") is not None:
+                    finish_reason = choice["finish_reason"]
 
         payload = {"model": config["model"], "messages": messages, "stream": True}
         if tools:
@@ -66,28 +76,30 @@ class ModelClient:
                     if "application/json" in response.headers.get("content-type", ""):
                         body = json.loads(await response.aread())
                         choices = body.get("choices") or []
-                        message = (choices[0] if choices else {}).get("message") or {}
+                        choice = choices[0] if choices else {}
+                        finish_reason = choice.get("finish_reason")
+                        message = choice.get("message") or {}
                         await add({**message, "tool_calls": [{**call, "index": i} for i, call in enumerate(message.get("tool_calls") or [])]})
                     else:
-                        data = []
+                        data, done = [], False
                         async for line in response.aiter_lines():
                             if line.startswith("data:"):
                                 data.append(line[5:].lstrip())
                             elif not line and data:
                                 value, data = "\n".join(data), []
                                 if value == "[DONE]":
+                                    done = True
                                     break
-                                body = json.loads(value)
-                                if body.get("error"):
-                                    raise AppError("模型流返回错误", "MODEL_STREAM_ERROR")
-                                for choice in body.get("choices") or []:
-                                    await add(choice.get("delta") or {})
-                        if data and "\n".join(data) != "[DONE]":
-                            body = json.loads("\n".join(data))
-                            if body.get("error"):
-                                raise AppError("模型流返回错误", "MODEL_STREAM_ERROR")
-                            for choice in body.get("choices") or []:
-                                await add(choice.get("delta") or {})
+                                await read_event(value)
+                        if data:
+                            value = "\n".join(data)
+                            done = value == "[DONE]"
+                            if not done:
+                                await read_event(value)
+                        if not done and finish_reason not in ("stop", "tool_calls", "function_call", "length"):
+                            raise AppError("模型连接提前结束，回复未完成", "MODEL_STREAM_INCOMPLETE")
+                    if finish_reason == "length":
+                        raise AppError("回复达到模型的输出长度上限，内容已截断", "MODEL_OUTPUT_TRUNCATED")
         except (httpx.HTTPError, TimeoutError):
             raise AppError("模型连接失败或超时，请检查网络与服务地址", "MODEL_NETWORK_ERROR") from None
         except (ValueError, TypeError, KeyError):

@@ -349,6 +349,25 @@ test('Python agent streams Chinese, uses original tab, requests permission and p
   await f.bridge.stop();await f.bridge.start();assert.equal((await inspect(f.bridge)).runs[0].runId,result.runId);assert.equal((await inspect(f.bridge)).settings.models[0].hasKey,true);
 });
 
+test('an incomplete model stream saves the partial reply without running its tool calls',async t=>{
+  const base=await http(t,async(req,res)=>{
+    for await(const _ of req){}
+    res.writeHead(200,{'Content-Type':'text/event-stream'});
+    const delta={content:'半截回复',tool_calls:[{index:0,id:'incomplete',function:{name:'browser_scroll',arguments:'{"pixels":10}'}}]};
+    res.end('data: '+JSON.stringify({choices:[{delta}]})+'\n\n');
+  });
+  const f=await fixture(t),ids=await configure(f.bridge,base);
+  const {runId}=await f.bridge.request('chat.send',{...ids,text:'检查提前断流',tabId:'first'});
+  await wait(()=>!f.bridge.busy);
+  assert.equal((await f.repository.run(runId)).status,'failed');
+  const chat=await f.repository.chat(ids.chatId);
+  assert.equal(chat.messages.at(-2).content,'半截回复');
+  assert.match(chat.messages.at(-1).content,/连接提前结束，回复未完成/);
+  assert.equal(chat.traces.length,0);
+  assert.equal(f.host.permission,undefined);
+  assert.equal(f.mutations(),0);
+});
+
 test('Python agent can search and read the results tab after Bing permission',async t=>{
   const f=await fixture(t);
   const getOriginal=f.tabs.get;

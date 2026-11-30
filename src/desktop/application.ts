@@ -11,6 +11,7 @@ export class DesktopApplication {
   private active?:{runId:string;chatId:string;modelId:string;sequence:number};
   private startPending=false;
   private stream?:any;
+  private pendingStream?:any;
   private streamTimer?:NodeJS.Timeout;
   private streamError='';
   private completed=new Map<string,number>();
@@ -33,7 +34,16 @@ export class DesktopApplication {
     return {settings,builtinSkills,skillMigrationIssues:this.skillMigrationIssues,mcp:this.backend.state.mcp??[],
       running:this.active?await this.repository.run(this.active.runId):null,activeChat:await this.repository.call('selection')};
   }
-  async chatPage(args:any){const value=await this.repository.call('chatPage',args);if(value&&this.stream?.chatId===value.id){const item=value.messages.items.find((m:any)=>m._position===this.stream.messageIndex);if(item)item.content=this.stream.content;else if(args.messageBefore===undefined)value.messages.items.push({role:'assistant',content:this.stream.content,_id:`stream:${this.stream.runId}:${this.stream.messageIndex}`,_position:this.stream.messageIndex});}return value;}
+  async chatPage(args:any){
+    const value=await this.repository.call('chatPage',args),stream=this.stream;
+    if(value&&stream?.chatId===value.id&&args.messageBefore===undefined){
+      const item=value.messages.items.find((m:any)=>m._position===stream.messageIndex);
+      if(item)item.content=stream.content;
+      else value.messages.items.push({role:'assistant',content:stream.content,_id:`stream:${stream.runId}:${stream.messageIndex}`,_position:stream.messageIndex});
+      value.streaming={runId:stream.runId,messageIndex:stream.messageIndex};
+    }
+    return value;
+  }
   get status(){return this.backend.status;}
   get busy(){return !!this.active||this.startPending;}
   get message(){return this.streamError||this.backend.message;}
@@ -55,17 +65,17 @@ export class DesktopApplication {
   async event(event:any){
     if(event.event==='state'&&!event.state?.running&&this.active?.runId===this.ending){this.active=undefined;this.ending='';this.changed();}
     if(event.event!=='delta'||event.runId!==this.active?.runId||event.chatId!==this.active?.chatId||typeof event.content!=='string')return;
-    this.stream=clone(event);this.changed();
+    this.pendingStream=this.stream=clone(event);
     if(!this.streamTimer)this.streamTimer=setTimeout(()=>{this.streamTimer=undefined;void this.flushStream().catch(error=>this.storageFailed(error));},500);
   }
   private async flushStream(){
     if(this.streamTimer){clearTimeout(this.streamTimer);this.streamTimer=undefined;}
-    const stream=this.stream;this.stream=undefined;
+    const stream=this.pendingStream;this.pendingStream=undefined;
     if(stream&&stream.runId===this.active?.runId)await this.repository.call('stream',stream);
   }
   interrupted():Promise<void>{
     if(this.interrupting)return this.interrupting;
-    this.reset();const flushing=this.flushStream();this.active=undefined;this.ending='';
+    this.reset();const flushing=this.flushStream();this.stream=undefined;this.active=undefined;this.ending='';
     this.interrupting=(async()=>{await flushing;await this.repository.call('recover');this.changed();})().finally(()=>{this.interrupting=undefined;});
     return this.interrupting;
   }
@@ -88,8 +98,9 @@ export class DesktopApplication {
     if(!a||a.runId!==args.runId){if(this.completed.get(args.runId)===args.sequence)return {sequence:args.sequence};throw new Error('任务已失效');}
     if(args.sequence===a.sequence)return {sequence:a.sequence};
     if(!Number.isInteger(args.sequence)||args.sequence!==a.sequence+1||args.chat?.id!==a.chatId||args.run?.runId!==a.runId||args.run?.chatId!==a.chatId||args.run?.modelId!==a.modelId||!Array.isArray(args.chat.messages)||!Array.isArray(args.chat.traces)||!['running','waiting_permission','succeeded','failed','cancelled'].includes(args.run.status))throw new Error('任务检查点无效或乱序');
-    if(this.streamTimer)clearTimeout(this.streamTimer);this.streamTimer=undefined;this.stream=undefined;
+    if(this.streamTimer)clearTimeout(this.streamTimer);this.streamTimer=undefined;this.pendingStream=undefined;
     try{await this.repository.checkpoint(args);}catch(error){this.storageFailed(error as Error);throw error;}
+    this.stream=undefined;
     a.sequence=args.sequence;
     if(!activeStatuses.includes(args.run.status)){this.completed.set(a.runId,a.sequence);if(this.completed.size>128)this.completed.delete(this.completed.keys().next().value!);}
     this.changed();return {sequence:args.sequence};

@@ -291,13 +291,19 @@ test('restart repairs interrupted tools without replaying operations and preserv
 test('worker exit rejects pending and subsequent operations',async t=>{const {open}=await fixture(t),r=await open();await r.worker.terminate();await assert.rejects(r.listChats(),/关闭|退出/);});
 
 test('application validates checkpoint identity and sequence; live overlays do not overwrite older assistant messages',async t=>{
-  const {open}=await fixture(t,seed()),r=await open();let input;
-  const service=new DesktopApplication(r,{status:'ready',state:{},request:async(method,args)=>{input=args;return {runId:args.run.runId};},stop:async()=>{}},()=>{},()=>{});
+  const {open}=await fixture(t,seed()),r=await open();let input,changes=0;
+  const service=new DesktopApplication(r,{status:'ready',state:{},request:async(method,args)=>{input=args;return {runId:args.run.runId};},stop:async()=>{}},()=>{changes++;},()=>{});
   const {runId}=await service.request('chat.send',{chatId:'c',modelId:'m',text:'next'});
   const args={runId,sequence:1,run:{...input.run,status:'running'},chat:input.chat};
   await service.host('run.checkpoint',args);await service.host('run.checkpoint',{...args,chat:{...input.chat,title:'duplicate'}});assert.equal((await r.chat('c')).title,'History');
   await assert.rejects(service.host('run.checkpoint',{...args,sequence:3}),/乱序/);await assert.rejects(service.host('run.checkpoint',{...args,sequence:2,run:{...args.run,modelId:'other'}}),/无效/);
-  await service.event({event:'delta',runId,chatId:'c',messageIndex:2,content:'stream text'});const page=await service.request('chat.get',{id:'c'});assert.equal(page.messages.items.at(-1).content,'stream text');assert.equal((await r.chat('c')).messages.length,2);
+  const beforeDelta=changes;
+  await service.event({event:'delta',runId,chatId:'c',messageIndex:2,content:'stream text'});
+  const page=await service.request('chat.get',{id:'c'});
+  assert.equal(changes,beforeDelta);
+  assert.deepEqual(page.streaming,{runId,messageIndex:2});
+  assert.equal(page.messages.items.at(-1).content,'stream text');
+  assert.equal((await r.chat('c')).messages.length,2);
   await service.interrupted();assert.equal((await r.chat('c')).messages.at(-1).content,'stream text');await assert.rejects(service.host('run.checkpoint',{...args,sequence:2}),/失效/);
 });
 

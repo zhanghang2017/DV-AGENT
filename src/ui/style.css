@@ -145,7 +145,8 @@ button .svg-icon{vertical-align:middle}
 .composer #send[data-phase=submitting],.composer #stop[data-phase=stopping]{background:#e4eeea;color:#548572}
 .composer #stop{background:#edf2ef;color:#456b59}
 .composer #stop:hover:enabled{background:#dce8e1}
-.composer #stop[data-phase=running] .svg-icon{width:14px;height:14px;fill:currentColor;stroke:none}
+.composer #stop[data-phase=running] .svg-icon{width:14px;height:14px;fill:currentColor;stroke:none;transform-origin:center;animation:stop-square-pulse 1.2s ease-in-out infinite}
+@keyframes stop-square-pulse{0%,100%{transform:scale(.82);opacity:.78;filter:drop-shadow(0 0 0 #347e6800)}50%{transform:scale(1.12);opacity:1;filter:drop-shadow(0 0 5px #347e6866)}}
 #new-tab{flex:0 0 30px;width:30px;min-width:30px;height:33px;align-self:flex-end;padding:0;margin:0 3px;border-radius:8px;color:#667482;transition:background .14s,color .14s,transform .14s}
 #new-tab .svg-icon{width:17px;height:17px;stroke-width:1.8}
 #new-tab:hover{background:#dce3e9;color:#34495a}
@@ -183,7 +184,12 @@ html.downloads-overlay .downloads-menu{position:static;margin:6px 14px 18px;widt
 .download-actions button:hover{background:#eef3f0}
 .imported-skills{display:contents}
 .composer{position:relative}
-.messages{overflow-anchor:none}
+.messages{overflow-anchor:none;scrollbar-gutter:stable}
+.message-phase{display:flex;align-items:center;margin:10px 0 16px;color:#647563;font-size:12px}
+@media(prefers-reduced-motion:reduce){.message-phase .busy-dot{animation:none}}
+.trace>summary{color:#273343;padding-block:2px;overflow-wrap:anywhere}
+.trace>summary::marker{color:#75877e}
+.trace>summary:focus-visible{outline:2px solid #6aa69d;outline-offset:2px}
 .skill-popup{position:absolute;z-index:5;left:0;right:0;bottom:calc(100% + 6px);border:1px solid #dce5df;border-radius:12px;background:#fff;box-shadow:0 8px 24px #263b2a1f;padding:5px}
 #skill-options{max-height:min(250px,35vh);overflow:auto}
 .skill-option{display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:center;gap:3px 8px;padding:7px 9px;border-radius:7px;cursor:pointer}
@@ -198,4 +204,4 @@ html.downloads-overlay .downloads-menu{position:static;margin:6px 14px 18px;widt
 #remove-selected-skill .svg-icon{position:relative;width:8px;height:8px}
 #remove-selected-skill:hover::before{background:#dce9e2}
 .config-list .editor{margin:4px 0 8px}
-@media(prefers-reduced-motion:reduce){.composer #send,.composer #stop,#new-tab{transition:none}.composer #send:active:enabled,.composer #stop:active:enabled,#new-tab:active{transform:none}}
+@media(prefers-reduced-motion:reduce){.composer #send,.composer #stop,#new-tab{transition:none}.composer #send:active:enabled,.composer #stop:active:enabled,#new-tab:active{transform:none}.composer #stop[data-phase=running] .svg-icon{animation:none}}

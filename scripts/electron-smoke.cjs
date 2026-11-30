@@ -1,4 +1,4 @@
-const {app,BrowserWindow,shell}=require('electron');
+const {app,BrowserWindow,ipcMain,shell}=require('electron');
 const {createServer}=require('node:http');
 const fs=require('node:fs/promises');
 const path=require('node:path');
@@ -11,15 +11,23 @@ if(process.env.DV_AGENT_SMOKE_SCALE)app.commandLine.appendSwitch('force-device-s
 const deadline=setTimeout(()=>{console.error('Desktop smoke timeout');app.exit(1);},90000);
 let server;
 const waitFor=async(fn)=>{for(let i=0;i<200;i++){if(await fn())return;await new Promise(r=>setTimeout(r,80));}throw new Error('Timed out waiting for desktop');};
-let base,modelRequests=0,streamResponse;
+let base,modelRequests=0,streamResponse,holdChatPage,holdBrowserRead,holdModelReply;
 const streamPrompt='验证长回复滚动';
+const truncatePrompt='验证流式回复截断';
+const cancelPrompt='验证主动停止流式回复';
 const streamChunk=content=>streamResponse.write('data: '+JSON.stringify({choices:[{delta:{content}}]})+'\n\n');
+function holdNext(){
+  let capture,release;
+  const captured=new Promise(resolve=>{capture=resolve;});
+  const released=new Promise(resolve=>{release=resolve;});
+  return {captured,capture,release,released};
+}
 server=createServer(async(req,res)=>{
   if(req.url==='/slow'){res.writeHead(200,{'Content-Type':'text/html'});res.write('<title>Loading fixture</title>Loading');return;}
   if(req.url==='/v1/chat/completions'){
     assert.equal(req.headers.authorization,'Bearer fixture-secret-do-not-store-plain');
     let body='';for await(const chunk of req)body+=chunk;const data=JSON.parse(body);modelRequests++;
-    if(data.messages.at(-1)?.content===streamPrompt){
+    if([streamPrompt,truncatePrompt,cancelPrompt].includes(data.messages.at(-1)?.content)){
       res.writeHead(200,{'Content-Type':'text/event-stream'});res.flushHeaders();streamResponse=res;return;
     }
     const results=data.messages.filter(m=>m.role==='tool').map(m=>JSON.parse(m.content));
@@ -29,7 +37,16 @@ server=createServer(async(req,res)=>{
     else if(results.length===1)call('browser_input',{ref:results[0].elements.find(e=>e.tag==='input').ref,text:'Agent Browser'});
     else if(results.length===2)call('browser_click',{ref:results[0].elements.find(e=>e.tag==='button').ref});
     else if(results.length===3)call('browser_read',{});
-    else {assert.match(results[3].text,/Hello Agent Browser/);send({content:'已完成输入和点击，页面显示 **Hello Agent Browser**。'});}return;
+    else {
+      assert.match(results[3].text,/Hello Agent Browser/);
+      if(holdModelReply){
+        const hold=holdModelReply;
+        holdModelReply=null;
+        hold.capture();
+        await hold.released;
+      }
+      send({content:'已完成输入和点击，页面显示 **Hello Agent Browser**。'});
+    }return;
   }
   res.setHeader('Content-Type','text/html; charset=utf-8');res.end('<title>Browser fixture</title><style>body{font:18px Segoe UI;padding:80px;color:#345d50;background:#f6faf8}input,button{font:inherit;padding:12px;border:1px solid #bacfc3;border-radius:8px;background:white}button{background:#387b62;color:white}</style><h1>Browser automation fixture</h1><p>Read, type, click. A real page controlled by the assistant.</p><input aria-label="Name"><button onclick="document.querySelector(\'output\').textContent=\'Hello \'+document.querySelector(\'input\').value">Greet</button><p><output></output></p>');
 });
@@ -45,6 +62,28 @@ server.listen(0,'127.0.0.1',async()=>{
   const skills=[{id:'fixture-skill',name:'Fixture skill',description:'Confirmation test',directory:skillDirectory,enabled:false}];
   await fs.writeFile(path.join(app.getPath('userData'),'browser-v2.json'),JSON.stringify({conversations,settings:{skills}}));
   await fs.writeFile(path.join(app.getPath('userData'),'models.json'),'[]');
+  const register=ipcMain.handle.bind(ipcMain);
+  ipcMain.handle=(channel,handler)=>{
+    if(channel!=='app:invoke')return register(channel,handler);
+    return register(channel,async(event,method,args)=>{
+      const hold=method==='chat.get'&&holdChatPage?.id===args.id?holdChatPage:null;
+      if(hold)holdChatPage=null;
+      const result=await handler(event,method,args);
+      if(hold){hold.capture(result);await hold.released;}
+      return result;
+    });
+  };
+  const {BrowserTools}=require('../dist/desktop/browser-tools.js');
+  const run=BrowserTools.prototype.run;
+  BrowserTools.prototype.run=async function(name,...args){
+    if(name==='browser_read'&&holdBrowserRead){
+      const hold=holdBrowserRead;
+      holdBrowserRead=null;
+      hold.capture();
+      await hold.released;
+    }
+    return run.call(this,name,...args);
+  };
   require('../dist/desktop/main.js');
 });
 app.whenReady().then(async()=>{
@@ -54,8 +93,27 @@ app.whenReady().then(async()=>{
   win.webContents.setBackgroundThrottling(false);
   const screenshot=async file=>{try{await win.webContents.capturePage(undefined,{stayHidden:true,stayAwake:true});await new Promise(r=>setTimeout(r,350));await fs.writeFile(file,(await win.webContents.capturePage(undefined,{stayHidden:true,stayAwake:true})).toPNG());}catch(error){throw new Error(`Screenshot failed: ${file}`,{cause:error});}};
   const invoke=(method,args={})=>evaluate(`window.agentBrowser.invoke(${JSON.stringify(method)},${JSON.stringify(args)})`);
+  const typeDraft=value=>evaluate(`(()=>{const p=document.getElementById('prompt');p.focus();p.value=${JSON.stringify(value)};p.setSelectionRange(p.value.length,p.value.length);p.dispatchEvent(new Event('input'));})()`);
+  const keyDraft=(key,extra={})=>evaluate(`document.getElementById('prompt').dispatchEvent(new KeyboardEvent('keydown',${JSON.stringify({key,cancelable:true,bubbles:true,...extra})}))`);
+  const click=selector=>evaluate(`document.querySelector(${JSON.stringify(selector)}).click()`);
+  const phaseText=()=>evaluate(`(()=>{const node=document.querySelector('.message-phase');return node?.hidden?'':node?.textContent;})()`);
   await waitFor(async()=>{const s=await invoke('state');if(s.backend.status==='failed')throw new Error(s.backend.message);return s.backend.status==='ready';});
   assert.equal(await evaluate('typeof require'),'undefined');
+  if(process.argv.includes('--streaming')){
+    await invoke('model.save',{value:{name:'Local test model',baseURL:base+'/v1',model:'fixture',key:'fixture-secret-do-not-store-plain'}});
+    await invoke('side',{open:true});
+    await invoke('navigate',{url:base});
+    await waitFor(()=>evaluate('!document.getElementById("ai-panel").hidden'));
+    const setupRead=holdBrowserRead=holdNext();
+    await typeDraft('输入名字并点击问候');await keyDraft('Enter');
+    await verifyToolPhases(setupRead);
+    await approveAndVerifyToolCompletion();
+    await waitFor(async()=>!(await invoke('state')).running&&await evaluate('document.querySelector(".message-list").textContent.includes("Hello Agent Browser")'));
+    await verifyStreaming((await invoke('state')).activeChat);
+    assert.equal(modelRequests,8);
+    console.log('Desktop streaming smoke passed: tool result disclosure, scroll, stale snapshots, task phases, truncation and cancellation.');
+    clearTimeout(deadline);server.closeAllConnections();server.close();app.quit();return;
+  }
   // Exercise native window events as well as clicks inside SVG geometry.
   await fs.mkdir('artifacts',{recursive:true});
   const scale=process.env.DV_AGENT_SMOKE_SCALE==='1.5'?'150':'100';
@@ -205,8 +263,6 @@ app.whenReady().then(async()=>{
   await evaluate(`document.getElementById('chat-model').dispatchEvent(new KeyboardEvent('keydown',{key:'ArrowDown',bubbles:true}));document.activeElement.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true}))`);
   assert.equal(await evaluate('document.getElementById("chat-model").dataset.modelId'),model.id);
   assert.ok(!(await invoke('state')).running);
-  const typeDraft=value=>evaluate(`(()=>{const p=document.getElementById('prompt');p.focus();p.value=${JSON.stringify(value)};p.setSelectionRange(p.value.length,p.value.length);p.dispatchEvent(new Event('input'));})()`);
-  const keyDraft=(key,extra={})=>evaluate(`document.getElementById('prompt').dispatchEvent(new KeyboardEvent('keydown',${JSON.stringify({key,cancelable:true,bubbles:true,...extra})}))`);
   const skillOptions=()=>evaluate('Array.from(document.querySelectorAll("#skill-options [role=option]"), option=>option.textContent)');
   await typeDraft('/');
   assert.equal(await evaluate('document.getElementById("skill-popup").hidden'),false);
@@ -286,7 +342,6 @@ app.whenReady().then(async()=>{
   for(const id of extraModels)await invoke('model.remove',{id});
   await invoke('settings',{open:true});
   await waitFor(()=>evaluate('!document.getElementById("settings-page").hidden'));
-  const click=selector=>evaluate(`document.querySelector(${JSON.stringify(selector)}).click()`);
   const clickConfig=(flag,id)=>evaluate(`[...document.querySelectorAll('[data-${flag}]')].find(b=>b.getAttribute('data-${flag}')===${JSON.stringify(id)}).click()`);
   const dialogOpen=()=>evaluate('document.getElementById("settings-confirm").open');
   const checkConfirmation=async(name,unchanged)=>{
@@ -433,7 +488,7 @@ app.whenReady().then(async()=>{
   await evaluate('document.querySelector("[data-history-more]").click()');
   await waitFor(()=>evaluate('document.querySelectorAll("[data-chat]").length===60'));
   await evaluate(`document.querySelector('[data-chat="history-000"]').click()`);
-  await waitFor(()=>evaluate('!!document.querySelector("[data-messages-more]")'));
+  await waitFor(()=>evaluate('!!document.querySelector("[data-messages-more]:not([hidden])")'));
   assert.equal(await evaluate('document.querySelectorAll(".message").length'),100);
   await evaluate('document.querySelector("[data-messages-more]").click()');
   await waitFor(()=>evaluate('document.querySelectorAll(".message").length===200'));
@@ -458,13 +513,14 @@ app.whenReady().then(async()=>{
   await invoke('navigate',{url:base});
   assert.equal(guest.getLastWebPreferences().nodeIntegration,false);assert.equal(await guest.executeJavaScript('typeof window.agentBrowser'),'undefined');
   // Exercise the real UI, model SSE loop, page snapshot references and permission buttons.
+  const firstRead=holdBrowserRead=holdNext();
   await evaluate(`document.getElementById('prompt').value='输入名字并点击问候';document.getElementById('prompt').dispatchEvent(new Event('input'))`);
   assert.equal(await evaluate('document.getElementById("send").dataset.phase'),'ready');
   assert.equal(await evaluate('document.querySelector("#send svg").dataset.iconName'),'send');
   await screenshot(`artifacts/composer-ready-${scale}.png`);
   const submitting=await evaluate(`document.getElementById('chat-form').requestSubmit();document.getElementById('chat-form').requestSubmit();const b=document.getElementById('send');document.getElementById('prompt').value='下一条草稿';document.getElementById('prompt').dispatchEvent(new Event('input'));({phase:b.dataset.phase,disabled:b.disabled,busy:b.getAttribute('aria-busy')})`);
   assert.deepEqual(submitting,{phase:'submitting',disabled:true,busy:'true'});
-  await waitFor(async()=>!!(await invoke('state')).permission);
+  await verifyToolPhases(firstRead);
   await waitFor(()=>evaluate('!document.getElementById("stop").hidden && document.getElementById("stop").dataset.phase==="running"'));
   assert.equal(await evaluate('document.getElementById("stop").getAttribute("aria-label")'),'停止生成');
   assert.equal(await evaluate('document.getElementById("prompt").value'),'下一条草稿');
@@ -473,7 +529,7 @@ app.whenReady().then(async()=>{
   assert.equal(await evaluate('document.getElementById("model-menu").hidden'),true);
   await screenshot(`artifacts/composer-running-${scale}.png`);
   assert.equal(await guest.executeJavaScript('document.querySelector("input").value'),'');
-  await evaluate(`document.querySelector('[data-permit="session"]').click()`);
+  await approveAndVerifyToolCompletion();
   await waitFor(async()=>{const s=await invoke('state');const list=await invoke('chat.list');const c=list.items[0]?await invoke('chat.get',{id:list.items[0].id}):null;return !s.running&&c?.messages.items.at(-1)?.content?.includes('Hello Agent Browser');});
   assert.equal(await guest.executeJavaScript('document.querySelector("output").textContent'),'Hello Agent Browser');
   assert.equal(modelRequests,5);
@@ -532,47 +588,130 @@ app.whenReady().then(async()=>{
   await typeDraft(question);
   await assertFigmaSend(question);
   assert.equal(modelRequests,6);
-
-  const scrollInfo=()=>evaluate(`(()=>{const box=document.getElementById('messages');return {top:box.scrollTop,gap:box.scrollHeight-box.scrollTop-box.clientHeight};})()`);
-  const matchesReply=text=>evaluate(`document.querySelector('.message.assistant:last-of-type')?.textContent.includes(${JSON.stringify(text)})`);
-  const goToHistoryChat=async id=>{
-    await evaluate('document.getElementById("chat-history").click()');
-    if(id==='history-000')await evaluate(`(()=>{const search=document.getElementById('history-search');search.value='History 0';search.dispatchEvent(new Event('input'));})()`);
-    const selector=`[data-chat="${id}"]`;
-    await waitFor(()=>evaluate(`!!document.querySelector(${JSON.stringify(selector)})`));
-    await evaluate(`document.querySelector(${JSON.stringify(selector)}).click()`);
-    await waitFor(async()=>(await invoke('state')).activeChat===id&&await evaluate('document.getElementById("history").hidden'));
-  };
-  await typeDraft(streamPrompt);await keyDraft('Enter');
-  await waitFor(()=>!!streamResponse);
-  streamChunk('流式首段\n'+ '检查长回复的滚动行为。\n'.repeat(70));
-  await waitFor(async()=>await matchesReply('流式首段')&&(await scrollInfo()).top>0&&(await scrollInfo()).gap<=1);
-  await evaluate('document.getElementById("messages").scrollTop=40');
-  streamChunk('\n阅读历史时追加。\n'+'更多流式内容。\n'.repeat(20));
-  await waitFor(()=>matchesReply('阅读历史时追加。'));
-  await evaluate('new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)))');
-  assert.equal((await scrollInfo()).top,40);
-  await evaluate(`(()=>{const box=document.getElementById('messages');box.scrollTop=box.scrollHeight;})()`);
-  streamChunk('\n回到底部后追加。\n'+'继续跟随新内容。\n'.repeat(20));
-  await waitFor(async()=>await matchesReply('回到底部后追加。')&&(await scrollInfo()).gap<=2);
-
-  await goToHistoryChat('history-000');
-  await evaluate(`(()=>{const box=document.getElementById('messages');box.scrollTop=box.scrollHeight-box.clientHeight-40;})()`);
-  const historyScroll=await scrollInfo();
-  assert.ok(historyScroll.top>0&&historyScroll.gap>1);
-  streamChunk('\n后台追加一段。');
-  await waitFor(async()=>(await invoke('chat.get',{id:skillChatId})).messages.items.at(-1)?.content?.includes('后台追加一段'));
-  await evaluate('new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)))');
-  assert.equal((await scrollInfo()).top,historyScroll.top);
-  await goToHistoryChat(skillChatId);
-  await waitFor(async()=>await matchesReply('后台追加一段')&&(await scrollInfo()).gap<=1);
-  streamChunk('\n回复结束。');streamResponse.end('data: [DONE]\n\n');
-  await waitFor(async()=>!(await invoke('state')).running&&await matchesReply('回复结束。')&&await evaluate('document.getElementById("stop").hidden'));
-  await evaluate('document.getElementById("messages").scrollTop=0');
-  await evaluate('new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)))');
-  assert.equal((await scrollInfo()).top,0);
-  assert.equal(modelRequests,7);
-  await fs.writeFile('artifacts/desktop-smoke.json',JSON.stringify({passed:true,checks:['multi-tab navigation','AI sidebar','model form','encrypted key','real SSE model loop','page read/input/click','session authorization','stale element rejection','isolated guest'],modelRequests},null,2));
+  await verifyStreaming(skillChatId);
+  assert.equal(modelRequests,9);
+  await fs.writeFile('artifacts/desktop-smoke.json',JSON.stringify({passed:true,checks:['multi-tab navigation','AI sidebar','model form','encrypted key','real SSE model loop','page read/input/click','session authorization','stale element rejection','isolated guest','streaming scroll and phases'],modelRequests},null,2));
   console.log('Desktop smoke passed: browser, model UI, encryption, real AI loop, page tools and authorization.');
   clearTimeout(deadline);server.closeAllConnections();server.close();app.quit();
+
+  async function verifyToolPhases(read){
+    await read.captured;
+    try{
+      await waitFor(async()=>await phaseText()==='正在执行工具');
+      await click('.trace-group summary');
+    }finally{read.release();}
+    await waitFor(async()=>!!(await invoke('state')).permission);
+    await waitFor(async()=>await phaseText()==='等待授权');
+    assert.equal(await evaluate('document.querySelector(".trace-group").open'),false);
+  }
+
+  async function approveAndVerifyToolCompletion(){
+    const reply=holdModelReply=holdNext();
+    await click('[data-permit=session]');
+    await reply.captured;
+    try{
+      await waitFor(async()=>await phaseText()==='等待模型回复');
+    }finally{reply.release();}
+  }
+
+  async function verifyStreaming(chatId){
+    const scrollInfo=()=>evaluate(`(()=>{const box=document.getElementById('messages');return {top:box.scrollTop,gap:box.scrollHeight-box.scrollTop-box.clientHeight};})()`);
+    const matchesReply=text=>evaluate(`document.querySelector('.message.assistant:last-of-type')?.textContent.includes(${JSON.stringify(text)})`);
+    const traceStates=()=>evaluate(`[...document.querySelectorAll('.trace')].map(row=>({open:row.open,visible:row.lastElementChild.checkVisibility()}))`);
+    const goToHistoryChat=async id=>{
+      await evaluate('document.getElementById("chat-history").click()');
+      if(id==='history-000')await evaluate(`(()=>{const search=document.getElementById('history-search');search.value='History 0';search.dispatchEvent(new Event('input'));})()`);
+      const selector=`[data-chat="${id}"]`;
+      await waitFor(()=>evaluate(`!!document.querySelector(${JSON.stringify(selector)})`));
+      await evaluate(`document.querySelector(${JSON.stringify(selector)}).click()`);
+      await waitFor(async()=>(await invoke('state')).activeChat===id&&await evaluate('document.getElementById("history").hidden'));
+    };
+    if(!await evaluate('document.querySelector(".trace-group").open'))await click('.trace-group > summary');
+    const closedTraces=await traceStates();
+    assert.ok(closedTraces.length>=2);
+    assert.ok(closedTraces.every(row=>!row.open&&!row.visible));
+    await click('.trace:first-child > summary');
+    assert.deepEqual(await traceStates(),[{open:true,visible:true},...closedTraces.slice(1)]);
+    await click('.trace:nth-child(2) > summary');
+    assert.deepEqual((await traceStates()).slice(0,2),[{open:true,visible:true},{open:true,visible:true}]);
+    await click('.trace:nth-child(2) > summary');
+    await click('.trace-group > summary');
+    await typeDraft(streamPrompt);await keyDraft('Enter');
+    await waitFor(()=>!!streamResponse);
+    await waitFor(async()=>await phaseText()==='等待模型回复');
+    streamChunk('流式首段\n'+ '检查长回复的滚动行为。\n'.repeat(70));
+    await waitFor(async()=>await matchesReply('流式首段')&&(await scrollInfo()).top>0&&(await scrollInfo()).gap<=1);
+    await waitFor(async()=>await phaseText()==='正在生成');
+    const older=holdChatPage={id:chatId,...holdNext()};
+    win.webContents.send('app:event',{type:'state'});
+    const oldPage=await older.captured;
+    assert.match(oldPage.messages.items.at(-1).content,/流式首段/);
+    oldPage.traces.items[0].detail='延迟快照已应用';
+    try{
+      for(let i=0;i<25;i++)streamChunk(`\n小片段 ${i} **加粗**\n`);
+      await waitFor(async()=>await matchesReply('小片段 24')&&(await scrollInfo()).gap<=2);
+    }finally{older.release();}
+    await waitFor(()=>evaluate('document.querySelector(".trace-list").textContent.includes("延迟快照已应用")'));
+    assert.equal(await matchesReply('小片段 24'),true);
+    assert.equal(await evaluate("document.querySelector('.message.assistant:last-of-type strong')?.textContent"),'加粗');
+    assert.equal(await evaluate('document.querySelector(".trace-group").open'),false);
+    await click('.trace-group > summary');
+    assert.deepEqual(await traceStates(),[{open:true,visible:true},...closedTraces.slice(1)]);
+    await click('.trace-group > summary');
+    await evaluate('document.getElementById("messages").scrollTop=40');
+    streamChunk('\n阅读历史时追加。\n'+'更多流式内容。\n'.repeat(20));
+    await waitFor(()=>matchesReply('阅读历史时追加。'));
+    await evaluate('new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)))');
+    assert.equal((await scrollInfo()).top,40);
+    await evaluate(`(()=>{const box=document.getElementById('messages');box.scrollTop=box.scrollHeight;})()`);
+    streamChunk('\n回到底部后追加。\n'+'继续跟随新内容。\n'.repeat(20));
+    await waitFor(async()=>await matchesReply('回到底部后追加。')&&(await scrollInfo()).gap<=2);
+
+    await goToHistoryChat('history-000');
+    await waitFor(async()=>await phaseText()==='');
+    await waitFor(()=>evaluate('document.querySelectorAll(".trace").length===100'));
+    await click('.trace-group > summary');
+    await click('.trace:first-child > summary');
+    await click('[data-traces-more]');
+    await waitFor(()=>evaluate('document.querySelectorAll(".trace").length===200'));
+    const pagedTraces=await traceStates();
+    assert.deepEqual(pagedTraces.flatMap((row,index)=>row.open||row.visible?[index]:[]),[100]);
+    assert.deepEqual(pagedTraces[100],{open:true,visible:true});
+    await click('.trace-group > summary');
+    await evaluate(`(()=>{const box=document.getElementById('messages');box.scrollTop=box.scrollHeight-box.clientHeight-40;})()`);
+    const historyScroll=await scrollInfo();
+    assert.ok(historyScroll.top>0&&historyScroll.gap>1);
+    streamChunk('\n后台追加一段。');
+    await waitFor(async()=>(await invoke('chat.get',{id:chatId})).messages.items.at(-1)?.content?.includes('后台追加一段'));
+    await evaluate('new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)))');
+    assert.equal((await scrollInfo()).top,historyScroll.top);
+    await goToHistoryChat(chatId);
+    await waitFor(async()=>await matchesReply('后台追加一段')&&(await scrollInfo()).gap<=1);
+    assert.ok((await traceStates()).every(row=>!row.open));
+    streamChunk('\n回复结束。');streamResponse.end('data: [DONE]\n\n');
+    await waitFor(async()=>!(await invoke('state')).running&&await matchesReply('回复结束。')&&await evaluate('document.getElementById("stop").hidden'));
+    await waitFor(async()=>await phaseText()==='');
+    await evaluate('document.getElementById("messages").scrollTop=0');
+    await evaluate('new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)))');
+    assert.equal((await scrollInfo()).top,0);
+    streamResponse=null;
+    await typeDraft(truncatePrompt);await keyDraft('Enter');
+    await waitFor(()=>!!streamResponse);
+    streamChunk('达到上限前的正文');
+    streamResponse.end('data: {"choices":[{"finish_reason":"length"}]}\n\ndata: [DONE]\n\n');
+    await waitFor(async()=>!(await invoke('state')).running&&await matchesReply('内容已截断'));
+    assert.equal((await invoke('run.list')).items[0].status,'failed');
+    await goToHistoryChat('history-000');
+    await goToHistoryChat(chatId);
+    await waitFor(()=>evaluate(`['达到上限前的正文','内容已截断'].every(text=>document.querySelector('.message-list').textContent.includes(text))`));
+
+    streamResponse=null;
+    await typeDraft(cancelPrompt);await keyDraft('Enter');
+    await waitFor(()=>!!streamResponse);
+    streamChunk('停止前的正文');
+    await waitFor(async()=>await matchesReply('停止前的正文')&&await phaseText()==='正在生成');
+    await click('#stop');
+    await waitFor(async()=>!(await invoke('state')).running&&await matchesReply('已停止')&&await phaseText()==='');
+    assert.equal((await invoke('run.list')).items[0].status,'cancelled');
+  }
 }).catch(error=>{console.error(error);clearTimeout(deadline);server?.closeAllConnections();server?.close();app.exit(1);});
