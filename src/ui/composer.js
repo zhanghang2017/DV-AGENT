@@ -1,5 +1,5 @@
 // Keep request locks independent of asynchronous application state events.
-export function createComposer({status,getText,getFallbackText=()=>'',setText,submit,stop,configure,changed}){
+export function createComposer({status,getText,getFallbackText=()=>'',hasAttachments=()=>false,setText,submit,stop,configure,changed}){
   let submitting=false,stopping=false;
   const phase=()=>{
     if(stopping)return 'stopping';
@@ -7,7 +7,7 @@ export function createComposer({status,getText,getFallbackText=()=>'',setText,su
     const current=status();
     if(current.running)return 'running';
     if(!current.ready)return 'offline';
-    return getText().trim()||getFallbackText()?'ready':'empty';
+    return getText().trim()||getFallbackText()||hasAttachments()?'ready':'empty';
   };
   return {
     phase,

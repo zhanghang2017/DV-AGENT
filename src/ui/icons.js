@@ -32,6 +32,8 @@ const paths={
   moreVertical:'<g fill="currentColor" stroke="none"><circle cx="12" cy="5" r="1.8"/><circle cx="12" cy="12" r="1.8"/><circle cx="12" cy="19" r="1.8"/></g>',
   download:'<path d="M12 3v11m0 0-4-4m4 4 4-4M5 14v6h14v-6"/>',
   folder:'<path d="M3 6a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/>',
+  shield:'<path d="M12 3 5 6v6c0 4.5 3 7.8 7 9 4-1.2 7-4.5 7-9V6l-7-3Z"/>',
+  shieldAlert:'<path d="M12 3 5 6v6c0 4.5 3 7.8 7 9 4-1.2 7-4.5 7-9V6l-7-3Z"/><path d="M12 8.5v4.5M12 16h.01"/>',
   loading:'<path d="M21 12a9 9 0 1 1-9-9"/>'
 };
 export function icon(name,className=''){

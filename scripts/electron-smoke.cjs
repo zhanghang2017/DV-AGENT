@@ -1,4 +1,4 @@
-const {app,BrowserWindow,ipcMain,shell}=require('electron');
+const {app,BrowserWindow,ipcMain,shell,clipboard,ClipboardItem,nativeImage}=require('electron');
 const {createServer}=require('node:http');
 const fs=require('node:fs/promises');
 const path=require('node:path');
@@ -12,6 +12,8 @@ const deadline=setTimeout(()=>{console.error('Desktop smoke timeout');app.exit(1
 let server;
 const waitFor=async(fn)=>{for(let i=0;i<200;i++){if(await fn())return;await new Promise(r=>setTimeout(r,80));}throw new Error('Timed out waiting for desktop');};
 let base,modelRequests=0,streamResponse,holdChatPage,holdBrowserRead,holdModelReply;
+let imageIds=[],failImageSend=false,clipboardBackup;
+const restoreClipboard=async()=>{if(clipboardBackup){const saved=clipboardBackup;clipboardBackup=undefined;if(saved.length)await clipboard.write(saved);else clipboard.clear();}};
 const streamPrompt='验证长回复滚动';
 const truncatePrompt='验证流式回复截断';
 const cancelPrompt='验证主动停止流式回复';
@@ -27,6 +29,31 @@ server=createServer(async(req,res)=>{
   if(req.url==='/v1/chat/completions'){
     assert.equal(req.headers.authorization,'Bearer fixture-secret-do-not-store-plain');
     let body='';for await(const chunk of req)body+=chunk;const data=JSON.parse(body);modelRequests++;
+    if(process.argv.includes('--images')){
+      const parts=data.messages.flatMap(message=>Array.isArray(message.content)?message.content:[]);
+      const pictures=parts.filter(part=>part.type==='image_url');
+      const send=delta=>{res.writeHead(200,{'Content-Type':'text/event-stream'});res.end('data: '+JSON.stringify({choices:[{delta}]})+'\n\ndata: [DONE]\n\n');};
+      assert.ok(data.messages.every(message=>!message.attachments));
+      if(modelRequests<=2)assert.equal(pictures.length,5);
+      if(modelRequests===1||modelRequests===3){
+        if(modelRequests===3)assert.equal(pictures.length,0);
+        send({tool_calls:[{index:0,id:'image-call-'+modelRequests,function:{name:'readImage',arguments:JSON.stringify({source:{type:'attachment',id:imageIds[0]}})}}]});
+      }else{
+        if(modelRequests===4)assert.equal(pictures.length,1);
+        send({content:modelRequests===2?'image batch inspected':'historical image inspected'});
+      }
+      return;
+    }
+    if(process.argv.includes('--compact')&&data.messages[0]?.content.includes('上下文压缩助手')){
+      res.writeHead(200,{'Content-Type':'text/event-stream'});
+      res.end('data: '+JSON.stringify({choices:[{delta:{content:'fixture manual summary'}}]})+'\n\ndata: [DONE]\n\n');return;
+    }
+    if(process.argv.includes('--compact')){
+      assert.ok(data.messages.some(message=>message.content?.includes('fixture manual summary')));
+      assert.equal(data.messages.at(-1).content,'continue after compact');
+      res.writeHead(200,{'Content-Type':'text/event-stream'});
+      res.end('data: '+JSON.stringify({choices:[{delta:{content:'continued from saved summary'}}]})+'\n\ndata: [DONE]\n\n');return;
+    }
     if([streamPrompt,truncatePrompt,cancelPrompt].includes(data.messages.at(-1)?.content)){
       res.writeHead(200,{'Content-Type':'text/event-stream'});res.flushHeaders();streamResponse=res;return;
     }
@@ -54,6 +81,7 @@ server.listen(0,'127.0.0.1',async()=>{
   base='http://127.0.0.1:'+server.address().port;
   const conversations=Array.from({length:61},(_,i)=>({id:'history-'+String(i).padStart(3,'0'),title:'History '+i,modelId:'',updated:i,messages:i===0?Array.from({length:205},(_,j)=>({role:'user',content:'history-message-'+j})):[],traces:i===0?Array.from({length:205},(_,j)=>({id:'trace-'+j,status:'done',name:'history-tool-'+j,detail:''})):[]}));
   const today=new Date();today.setHours(0,0,0,0);const yesterday=new Date(today);yesterday.setDate(yesterday.getDate()-1);
+  if(process.argv.includes('--compact'))conversations[1].messages=[{role:'user',content:'compact old request'},{role:'assistant',content:'compact old answer'},{role:'user',content:'compact latest request'}];
   conversations[60].title='你现在什么模型';conversations[60].updated=today.getTime();
   conversations[59].title='我的key为什么无法使用';conversations[59].updated=yesterday.getTime();
   const skillDirectory=path.join(app.getPath('userData'),'fixture-skill');
@@ -66,6 +94,7 @@ server.listen(0,'127.0.0.1',async()=>{
   ipcMain.handle=(channel,handler)=>{
     if(channel!=='app:invoke')return register(channel,handler);
     return register(channel,async(event,method,args)=>{
+      if(method==='chat.send'&&failImageSend){failImageSend=false;throw new Error('fixture send failure');}
       const hold=method==='chat.get'&&holdChatPage?.id===args.id?holdChatPage:null;
       if(hold)holdChatPage=null;
       const result=await handler(event,method,args);
@@ -96,9 +125,147 @@ app.whenReady().then(async()=>{
   const typeDraft=value=>evaluate(`(()=>{const p=document.getElementById('prompt');p.focus();p.value=${JSON.stringify(value)};p.setSelectionRange(p.value.length,p.value.length);p.dispatchEvent(new Event('input'));})()`);
   const keyDraft=(key,extra={})=>evaluate(`document.getElementById('prompt').dispatchEvent(new KeyboardEvent('keydown',${JSON.stringify({key,cancelable:true,bubbles:true,...extra})}))`);
   const click=selector=>evaluate(`document.querySelector(${JSON.stringify(selector)}).click()`);
-  const phaseText=()=>evaluate(`(()=>{const node=document.querySelector('.message-phase');return node?.hidden?'':node?.textContent;})()`);
+  const phaseText=()=>evaluate(`(()=>{const node=document.querySelector('.message-phase');return node?.hidden?'':node?.querySelector('.phase-label')?.textContent;})()`);
   await waitFor(async()=>{const s=await invoke('state');if(s.backend.status==='failed')throw new Error(s.backend.message);return s.backend.status==='ready';});
   assert.equal(await evaluate('typeof require'),'undefined');
+  if(process.argv.includes('--images')){
+    await invoke('model.save',{value:{name:'Image fixture',baseURL:base+'/v1',model:'fixture',key:'fixture-secret-do-not-store-plain'}});
+    await invoke('side',{open:true});
+    const chatId=await invoke('chat.new');await invoke('chat.select',{id:chatId});win.webContents.reload();
+    await waitFor(()=>evaluate('document.getElementById("image-attachments")&&!document.getElementById("prompt").disabled').catch(()=>false));
+    // Exercise the system clipboard path, then multiple File items in a mixed paste.
+    const png=nativeImage.createFromBitmap(Buffer.from([0,0,255,255]),{width:1,height:1}).toPNG().toString('base64');
+    clipboardBackup=await Promise.all((await clipboard.read()).map(async item=>new ClipboardItem(Object.fromEntries(await Promise.all(item.types.map(async type=>[type,await item.getType(type)]))))));
+    await clipboard.write([new ClipboardItem({'image/png':new Blob([Buffer.from(png,'base64')],{type:'image/png'})})]);
+    win.show();win.focus();win.webContents.focus();
+    await evaluate(`document.getElementById('prompt').addEventListener('paste',e=>{window.imagePasteDiagnostic={types:[...e.clipboardData.types],files:[...e.clipboardData.files].map(f=>({name:f.name,size:f.size,type:f.type}))};},{once:true});document.getElementById('prompt').focus();new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)))`);
+    assert.equal(await clipboard.has('image/png'),true);
+    const point=await evaluate(`(()=>{const r=document.getElementById('prompt').getBoundingClientRect();return {x:Math.round(r.x+20),y:Math.round(r.y+20)};})()`);
+    win.webContents.sendInputEvent({type:'mouseDown',...point,button:'left',clickCount:1});win.webContents.sendInputEvent({type:'mouseUp',...point,button:'left',clickCount:1});
+    await waitFor(()=>evaluate('document.activeElement.id==="prompt"'));
+    win.webContents.paste();
+    await waitFor(()=>evaluate('document.querySelectorAll("#image-attachments .image-attachment").length===1')).catch(async error=>{console.error('Image paste diagnostic',await evaluate('({paste:window.imagePasteDiagnostic,toast:document.getElementById("toast").textContent,pending:document.getElementById("image-attachments").textContent})'));throw error;});
+    const paste=async(count,text='')=>evaluate(`(()=>{const dt=new DataTransfer();const bytes=Uint8Array.from(atob(${JSON.stringify(png)}),c=>c.charCodeAt(0));for(let i=0;i<${count};i++)dt.items.add(new File([bytes],'paste-'+i+'.png',{type:'image/png'}));dt.setData('text/plain',${JSON.stringify(text)});document.getElementById('prompt').dispatchEvent(new ClipboardEvent('paste',{clipboardData:dt,bubbles:true,cancelable:true}));})()`);
+    await paste(4,'mixed caption');
+    await waitFor(()=>evaluate('document.querySelectorAll("#image-attachments .image-attachment").length===5&&!document.getElementById("send").disabled'));
+    assert.equal(await evaluate('document.getElementById("prompt").value'),'mixed caption');
+    await paste(1);assert.equal(await evaluate('document.querySelectorAll("#image-attachments .image-attachment").length'),5);
+    await click('#image-attachments .image-attachment>button');
+    await waitFor(()=>evaluate('document.querySelector(".image-preview").open'));await click('.image-preview>button');
+    // Send only pictures; fail once at validation to verify the draft remains.
+    await typeDraft('');
+    // IDs are available in the staged metadata sidecars, never in image binary logs.
+    const imageRoot=path.join(app.getPath('userData'),'chat-images');
+    const folders=await fs.readdir(imageRoot);
+    const staged=(await Promise.all((await fs.readdir(path.join(imageRoot,folders[0]))).filter(file=>file.endsWith('.json')).map(async file=>JSON.parse(await fs.readFile(path.join(imageRoot,folders[0],file),'utf8')))));
+    imageIds=staged.map(image=>image.id);assert.equal(imageIds.length,5);
+    failImageSend=true;await keyDraft('Enter');
+    await waitFor(()=>evaluate('document.getElementById("toast").textContent.includes("fixture send failure")&&!document.getElementById("send").disabled'));
+    assert.equal(await evaluate('document.querySelectorAll("#image-attachments .image-attachment").length'),5);assert.equal(modelRequests,0);
+    await keyDraft('Enter');
+    await waitFor(async()=>!(await invoke('state')).running&&await evaluate('document.getElementById("messages").textContent.includes("image batch inspected")'));
+    assert.equal(modelRequests,2);
+    let page=await invoke('chat.get',{id:chatId});assert.equal(page.messages.items[0].content,'');assert.equal(page.messages.items[0].attachments.length,5);
+    assert.equal(await evaluate('document.querySelectorAll("#image-attachments .image-attachment").length'),0);
+    assert.equal(await evaluate('document.querySelectorAll(".message-images img").length'),5);
+    assert.ok(!JSON.stringify(page).includes('base64'));
+    win.webContents.reload();
+    await waitFor(()=>evaluate('document.querySelectorAll(".message-images img").length===5&&!document.getElementById("prompt").disabled').catch(()=>false));
+    await typeDraft('look at the earlier image again');await keyDraft('Enter');
+    await waitFor(async()=>!(await invoke('state')).running&&await evaluate('document.getElementById("messages").textContent.includes("historical image inspected")'));
+    assert.equal(modelRequests,4);
+    // Real Chromium decode: JPEG, GIF first frame, WebP and proportional downsize.
+    const jpeg=nativeImage.createFromBuffer(Buffer.from(png,'base64')).toJPEG(90).toString('base64');
+    const gif='R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7';
+    for(const [name,data] of [['jpeg',jpeg],['gif',gif]])assert.equal((await invoke('image.stage',{chatId,data,name})).width,1);
+    const webp=await evaluate(`(()=>{const c=document.createElement('canvas');c.width=2;c.height=1;return c.toDataURL('image/webp').split(',')[1];})()`);
+    assert.equal((await invoke('image.stage',{chatId,data:webp,name:'webp'})).mimeType,'image/webp');
+    const wide=await evaluate(`(()=>{const c=document.createElement('canvas');c.width=4096;c.height=64;return c.toDataURL('image/png').split(',')[1];})()`);
+    const scaled=await invoke('image.stage',{chatId,data:wide,name:'wide'});assert.equal(scaled.width,4096);assert.equal(scaled.modelWidth,2048);assert.equal(scaled.modelHeight,32);
+    const thumb=await invoke('image.preview',{chatId,id:scaled.id}),large=await invoke('image.preview',{chatId,id:scaled.id,fullSize:true});
+    assert.equal(nativeImage.createFromDataURL(thumb.url).getSize().width,320);assert.equal(nativeImage.createFromDataURL(large.url).getSize().width,2048);
+    await invoke('chat.remove',{id:chatId});assert.deepEqual(await fs.readdir(imageRoot),[]);
+    await restoreClipboard();
+    console.log('Image smoke passed: native paste, mixed multi-image paste, preview, pure-image send, vision requests, readImage, reload, all formats, resize and deletion');
+    clearTimeout(deadline);server.closeAllConnections();server.close();app.quit();return;
+  }
+  if(process.argv.includes('--compact')){
+    await invoke('model.save',{value:{name:'Compact fixture',baseURL:base+'/v1',model:'fixture',key:'fixture-secret-do-not-store-plain'}});
+    await invoke('side',{open:true});
+    await invoke('chat.select',{id:'history-000'});
+    win.webContents.reload();
+    await waitFor(()=>evaluate('document.getElementById("messages")?.textContent.includes("history-message-204")&&!document.getElementById("compact-context")?.disabled').catch(()=>false));
+    const before=await invoke('chat.get',{id:'history-000'});
+    await click('#compact-context');
+    await waitFor(async()=>(await invoke('chat.get',{id:'history-000'})).compact?.summary==='fixture manual summary');
+    const after=await invoke('chat.get',{id:'history-000'});
+    assert.deepEqual(after.messages,before.messages);assert.deepEqual(after.traces,before.traces);
+    await invoke('chat.select',{id:'history-001'});
+    win.webContents.reload();
+    await waitFor(()=>evaluate('document.getElementById("messages")?.textContent.includes("compact latest request")&&!document.getElementById("compact-context")?.disabled').catch(()=>false));
+    await typeDraft('/compact');await keyDraft('Enter');
+    await waitFor(async()=>(await invoke('chat.get',{id:'history-001'})).compact?.summary==='fixture manual summary');
+    assert.equal((await invoke('chat.get',{id:'history-001'})).messages.items.length,3);
+    assert.equal(modelRequests,2);
+    await waitFor(()=>evaluate('document.getElementById("prompt").value===""'));
+    await typeDraft('continue after compact');await keyDraft('Enter');
+    await waitFor(async()=>!(await invoke('state')).running&&await evaluate('document.getElementById("messages").textContent.includes("continued from saved summary")'));
+    assert.equal(modelRequests,3);
+    assert.equal((await invoke('chat.get',{id:'history-001'})).messages.items.length,5);
+    win.webContents.reload();
+    await waitFor(()=>evaluate('document.getElementById("context-meter")?.title.includes("已压缩")').catch(()=>false));
+    assert.equal((await invoke('chat.get',{id:'history-001'})).compact.upto,2);
+    console.log('Manual compaction smoke passed: button, /compact, original history, summary persistence, renderer reload');
+    clearTimeout(deadline);server.closeAllConnections();server.close();app.quit();return;
+  }
+  if(process.argv.includes('--timing')){
+    await invoke('model.save',{value:{name:'Timing fixture',baseURL:base+'/v1',model:'fixture',key:'fixture-secret-do-not-store-plain'}});
+    await invoke('side',{open:true});await invoke('navigate',{url:base});
+    const read=holdBrowserRead=holdNext();
+    await typeDraft('输入名字并点击问候');await keyDraft('Enter');await read.captured;
+    await waitFor(()=>evaluate('!document.querySelector(".phase-timing").hidden'));
+    const activeBefore=(await invoke('state')).running.timing.elapsedMs;
+    await new Promise(resolve=>setTimeout(resolve,1200));
+    assert.ok((await invoke('state')).running.timing.elapsedMs>=activeBefore+1000);
+    read.release();
+    await waitFor(async()=>(await invoke('state')).running?.status==='waiting_permission');
+    await waitFor(()=>evaluate('document.querySelector(".phase-timing").textContent.includes("等待授权")'));
+    const paused=(await invoke('state')).running.timing.elapsedMs;
+    const pausedLabel=await evaluate('document.querySelector(".phase-timing").textContent');
+    await new Promise(resolve=>setTimeout(resolve,1400));
+    assert.equal((await invoke('state')).running.timing.elapsedMs,paused);
+    assert.equal(await evaluate('document.querySelector(".phase-timing").textContent'),pausedLabel);
+    await click('[data-permit=session]');
+    await waitFor(async()=>!(await invoke('state')).running);
+    await waitFor(()=>evaluate('document.querySelectorAll(".message .response-timing:not([hidden])").length===1'));
+    await waitFor(()=>evaluate('/\\d+\\.\\d 秒/.test(document.querySelector(".message .response-timing").textContent)'));
+    const firstFooter=await evaluate('document.querySelector(".message .response-timing").textContent');
+    assert.match(firstFooter,/^回答用时 /);
+    const chatId=(await invoke('state')).activeChat;
+    const firstPage=await invoke('chat.get',{id:chatId});
+    assert.equal(firstPage.messages.items.filter(message=>message.responseTiming).length,1);
+    await typeDraft(streamPrompt);await keyDraft('Enter');await waitFor(()=>!!streamResponse);
+    streamChunk('流式计时验证\n'+ '检查滚动位置和正文节点。\n'.repeat(70));
+    await waitFor(()=>evaluate('document.querySelectorAll(".message .response-timing:not([hidden])").length===2'));
+    await evaluate('window.__timingBody=document.querySelector(".message.assistant:last-of-type .message-body").firstElementChild;document.getElementById("messages").scrollTop=40');
+    await new Promise(resolve=>setTimeout(resolve,100));
+    const scrollTop=await evaluate('document.getElementById("messages").scrollTop');
+    await new Promise(resolve=>setTimeout(resolve,1200));
+    assert.equal(await evaluate('window.__timingBody===document.querySelector(".message.assistant:last-of-type .message-body").firstElementChild'),true);
+    assert.equal(await evaluate('document.getElementById("messages").scrollTop'),scrollTop);
+    streamResponse.end('data: [DONE]\n\n');
+    await waitFor(async()=>!(await invoke('state')).running);
+    await waitFor(()=>evaluate('document.querySelectorAll(".message .response-timing:not([hidden])").length===2'));
+    await waitFor(()=>evaluate('/\\d+\\.\\d 秒/.test([...document.querySelectorAll(".message .response-timing:not([hidden])")].at(-1).textContent)'));
+    const labels=await evaluate('[...document.querySelectorAll(".message .response-timing:not([hidden])")].map(node=>node.textContent)');
+    assert.equal(labels[0],firstFooter);
+    await screenshot('artifacts/response-timing.png');
+    win.webContents.reload();
+    await waitFor(()=>evaluate('!!window.agentBrowser&&document.querySelectorAll(".message .response-timing:not([hidden])").length===2').catch(()=>false));
+    assert.deepEqual(await evaluate('[...document.querySelectorAll(".message .response-timing:not([hidden])")].map(node=>node.textContent)'),labels);
+    console.log('Response timing smoke passed: live updates, permission pause, final footer, consecutive turns, unchanged body/scroll, history reload');
+    await invoke('window',{action:'close'});clearTimeout(deadline);server.close();return;
+  }
   if(process.argv.includes('--streaming')){
     await invoke('model.save',{value:{name:'Local test model',baseURL:base+'/v1',model:'fixture',key:'fixture-secret-do-not-store-plain'}});
     await invoke('side',{open:true});
@@ -714,4 +881,4 @@ app.whenReady().then(async()=>{
     await waitFor(async()=>!(await invoke('state')).running&&await matchesReply('已停止')&&await phaseText()==='');
     assert.equal((await invoke('run.list')).items[0].status,'cancelled');
   }
-}).catch(error=>{console.error(error);clearTimeout(deadline);server?.closeAllConnections();server?.close();app.exit(1);});
+}).catch(async error=>{console.error(error);await restoreClipboard().catch(()=>{});clearTimeout(deadline);server?.closeAllConnections();server?.close();app.exit(1);});

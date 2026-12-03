@@ -166,3 +166,22 @@ test('Figma renderPreview downloads and validates PNG thumbnail bytes',async()=>
   }});
   await assert.rejects(badReader.renderPreview({url:frameURL}),/PNG/);
 });
+
+test('Figma reader preserves interleaved outline and frame cursors and skips empty children truncation',async()=>{
+  const many={...frame,children:Array.from({length:200},(_,i)=>({...title,id:`41:${i}`,characters:'文'.repeat(600)}))};
+  const reader=createFigmaReader({token:'test-token',fetcher:async(url)=>{
+    if(url.pathname==='/v1/files/ABC123')return Response.json({name:'File',document:{children:[{id:'0:1',name:'EmptyPage',type:'CANVAS'}]}});
+    return Response.json({name:'File',nodes:{'12:34':{document:many}}});
+  }});
+  const emptyList=await reader.listFrames({url:file});
+  assert.equal(emptyList.truncated,false);
+
+  const outline1=await reader.readOutline({url:frameURL});
+  assert.equal(outline1.truncated,true);
+  const frame1=await reader.readFrame({url:frameURL});
+  assert.equal(frame1.truncated,true);
+  const outline2=await reader.readOutline({url:frameURL,cursor:outline1.nextCursor});
+  assert.ok(outline2.lineCount>0);
+  const frame2=await reader.readFrame({url:frameURL,cursor:frame1.nextCursor});
+  assert.ok(frame2.layers.length>0);
+});

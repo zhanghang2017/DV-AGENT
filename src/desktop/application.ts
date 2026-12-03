@@ -2,10 +2,11 @@ import {randomUUID} from 'node:crypto';
 import path from 'node:path';
 import {BackendBridge} from './backend.js';
 import {Repository,clone,now,activeStatuses} from './repository.js';
-import {normalizeModels} from './data-validation.js';
+import {normalizeModels,normalizeExecutionLimits} from './data-validation.js';
 import {FILESYSTEM_ID,filesystemDirectory} from './filesystem.js';
 import {builtinServiceDetails,builtinSkillRecords,installedSkillDirectory,packageById} from './builtin-packages.js';
 import {copyImportedSkill,installBuiltinSkills,migrateImportedSkills,sameSkillSource} from './skills.js';
+import {ChatImages,MAX_CHAT_IMAGES} from './chat-images.js';
 
 export class DesktopApplication {
   private active?:{runId:string;chatId:string;modelId:string;sequence:number};
@@ -18,11 +19,13 @@ export class DesktopApplication {
   private interrupting?:Promise<void>;
   private checkpoints:Promise<unknown>=Promise.resolve();
   private ending='';
+  private stateEnded='';
+  private liveTiming?:{runId:string;elapsedMs:number;anchor:number;status:string};
   private starting?:Promise<void>;
   private incompleteBuiltinSkills=new Set<string>();
   private skillMigrationIssues:Record<string,string>={};
   constructor(readonly repository:Repository,readonly backend:BackendBridge,private changed:()=>void,private reset:()=>void,
-    private mcpChanged:(id:string)=>void=()=>{},private builtinSkillRoot=path.join(__dirname,'../defaults/skills')){}
+    private mcpChanged:(id:string)=>void=()=>{},private builtinSkillRoot=path.join(__dirname,'../defaults/skills'),private images?:ChatImages){}
   async snapshot(){
     const settings=this.repository.publicSettings();
     settings.mcp=settings.mcp.map(server=>({...server,package:server.type==='builtin'?builtinServiceDetails(server.id):undefined}));
@@ -31,11 +34,20 @@ export class DesktopApplication {
       const skill=loaded.find((item:any)=>item.id===id)??{id,name,command,serviceId,requiresCredentials,error:'未加载'};
       return this.incompleteBuiltinSkills.has(id)?{...skill,error:'无法完整安装技能包'}:skill;
     });
+    const running=this.active?await this.repository.run(this.active.runId):null;
+    if(running&&this.liveTiming&&running.runId===this.liveTiming.runId){
+      const timing=this.liveTiming!;
+      running.timing={elapsedMs:Math.floor(timing.elapsedMs+(['pending','running'].includes(timing.status)?Math.max(0,performance.now()-timing.anchor):0)),sampledAt:Date.now()};
+    }
     return {settings,builtinSkills,skillMigrationIssues:this.skillMigrationIssues,mcp:this.backend.state.mcp??[],
-      running:this.active?await this.repository.run(this.active.runId):null,activeChat:await this.repository.call('selection')};
+      running,activeChat:await this.repository.call('selection')};
   }
   async chatPage(args:any){
     const value=await this.repository.call('chatPage',args),stream=this.stream;
+    if(value){
+      const execution=await this.repository.call('latestExecution',{chatId:value.id});
+      if(execution)value.execution={runId:execution.runId,status:execution.status,stopReason:execution.stopReason,metrics:execution.metrics,taskState:execution.taskState,modelRequests:execution.modelRequests,executionLimits:execution.executionLimits};
+    }
     if(value&&stream?.chatId===value.id&&args.messageBefore===undefined){
       const item=value.messages.items.find((m:any)=>m._position===stream.messageIndex);
       if(item)item.content=stream.content;
@@ -63,7 +75,10 @@ export class DesktopApplication {
   private idle(){if(this.active||this.startPending)throw new Error('请先停止任务');}
   private async sync(reconnect:string[]=[]){if(this.backend.status==='ready')try{await this.backend.request('config.update',{config:this.repository.runtimeConfig(),reconnect});}catch{await this.backend.stop();await this.interrupted();throw new Error('配置已保存，但 AI 后端同步失败，请重新连接');}}
   async event(event:any){
-    if(event.event==='state'&&!event.state?.running&&this.active?.runId===this.ending){this.active=undefined;this.ending='';this.changed();}
+    if(event.event==='state'&&!event.state?.running&&this.active){
+      if(this.active.runId===this.ending){this.active=undefined;this.ending='';this.stateEnded='';this.changed();}
+      else this.stateEnded=this.active.runId;
+    }
     if(event.event!=='delta'||event.runId!==this.active?.runId||event.chatId!==this.active?.chatId||typeof event.content!=='string')return;
     this.pendingStream=this.stream=clone(event);
     if(!this.streamTimer)this.streamTimer=setTimeout(()=>{this.streamTimer=undefined;void this.flushStream().catch(error=>this.storageFailed(error));},500);
@@ -75,12 +90,18 @@ export class DesktopApplication {
   }
   interrupted():Promise<void>{
     if(this.interrupting)return this.interrupting;
-    this.reset();const flushing=this.flushStream();this.stream=undefined;this.active=undefined;this.ending='';
+    this.reset();const flushing=this.flushStream();this.stream=undefined;this.active=undefined;this.ending='';this.stateEnded='';
     this.interrupting=(async()=>{await flushing;await this.repository.call('recover');this.changed();})().finally(()=>{this.interrupting=undefined;});
     return this.interrupting;
   }
   async host(method:string,args:any){
-    if(method==='run.end'){if(this.active?.runId===args.runId)this.ending=args.runId;return true;}
+    if(method==='run.end'){
+      if(this.active?.runId===args.runId){
+        if(this.stateEnded===args.runId){this.active=undefined;this.ending='';this.stateEnded='';this.changed();}
+        else this.ending=args.runId;
+      }
+      return true;
+    }
     if(method==='credential.model'){
       if(!this.repository.publicSettings().models.some(m=>m.id===args.id))throw new Error('模型不存在');
       return this.repository.secret('model',args.id);
@@ -99,7 +120,9 @@ export class DesktopApplication {
     if(args.sequence===a.sequence)return {sequence:a.sequence};
     if(!Number.isInteger(args.sequence)||args.sequence!==a.sequence+1||args.chat?.id!==a.chatId||args.run?.runId!==a.runId||args.run?.chatId!==a.chatId||args.run?.modelId!==a.modelId||!Array.isArray(args.chat.messages)||!Array.isArray(args.chat.traces)||!['running','waiting_permission','succeeded','failed','cancelled'].includes(args.run.status))throw new Error('任务检查点无效或乱序');
     if(this.streamTimer)clearTimeout(this.streamTimer);this.streamTimer=undefined;this.pendingStream=undefined;
+    const timingAnchor=performance.now();
     try{await this.repository.checkpoint(args);}catch(error){this.storageFailed(error as Error);throw error;}
+    if(Number.isFinite(args.run.timing?.elapsedMs))this.liveTiming={runId:a.runId,elapsedMs:args.run.timing.elapsedMs,anchor:timingAnchor,status:args.run.status};
     this.stream=undefined;
     a.sequence=args.sequence;
     if(!activeStatuses.includes(args.run.status)){this.completed.set(a.runId,a.sequence);if(this.completed.size>128)this.completed.delete(this.completed.keys().next().value!);}
@@ -107,6 +130,13 @@ export class DesktopApplication {
   }
   async request(method:string,args:any={},timeout?:number):Promise<any>{
     if(method==='state')return this.snapshot();
+    if(method==='image.stage'||method==='image.preview'){
+      if(!this.images)throw new Error('图片功能未配置');
+      if(!await this.repository.call('chatPage',{id:args.chatId}))throw new Error('对话不存在');
+      if(method==='image.stage')return this.images.stage(args.chatId,args.data,args.name);
+      if(args.fullSize!==undefined&&typeof args.fullSize!=='boolean')throw new Error('无效预览参数');
+      return this.images.preview(args.chatId,args.id,args.fullSize??false);
+    }
     if(method==='model.key.get'||method==='mcp.secrets.get'){
       if(typeof args.id!=='string'||!args.id||args.id.length>100)throw new Error('无效 ID');
       const kind=method==='model.key.get'?'model':'mcp',settings=this.repository.publicSettings();
@@ -125,6 +155,18 @@ export class DesktopApplication {
     if(method==='chat.get')return this.chatPage(args);
     if(method==='chat.select'){await this.repository.call('select',args);this.changed();return true;}
     if(method==='run.get')return this.repository.run(args.runId);
+    if(method==='chat.compact'){
+      this.ready();this.idle();this.startPending=true;
+      try{
+        const chat=await this.repository.chat(args.chatId);
+        if(!chat)throw new Error('对话不存在');
+        const model=this.repository.publicSettings().models.find(m=>m.id===(args.modelId??chat.modelId));
+        if(!model)throw new Error('请先配置模型');
+        const result=await this.backend.request('chat.compact',{chat,model},100000);
+        await this.repository.call('compactChat',{id:chat.id,...result});
+        this.changed();return result;
+      }finally{this.startPending=false;}
+    }
     if(method==='skill.directory'){
       if(args.source==='builtin'){
         const pkg=packageById(args.id);
@@ -139,7 +181,12 @@ export class DesktopApplication {
       this.ready();this.idle();this.startPending=true;
       try{
         const runId=randomUUID();
-        if(typeof args.text!=='string'||!args.text.trim()||args.text.length>30000)throw new Error('请输入 1–30000 字的消息');
+        if(typeof args.text!=='string'||args.text.length>30000)throw new Error('消息不能超过 30000 字');
+        const ids=args.attachmentIds??[];
+        if(!Array.isArray(ids)||ids.length>MAX_CHAT_IMAGES||new Set(ids).size!==ids.length||!ids.every(id=>typeof id==='string'))throw new Error('每条消息最多 5 张不同图片');
+        if(!args.text.trim()&&!ids.length)throw new Error('请输入消息或粘贴图片');
+        if(ids.length&&!this.images)throw new Error('图片功能未配置');
+        const attachments=await Promise.all(ids.map(id=>this.images!.meta(args.chatId,id)));
         if(args.kind&&args.kind!=='agent')throw new Error('未知任务执行类型');
         const settings=this.repository.publicSettings();
         const model=settings.models.find(m=>m.id===args.modelId);
@@ -148,10 +195,14 @@ export class DesktopApplication {
         if(args.skillId!==undefined){
           selectedSkill=await this.backend.request('skill.prepare',{id:args.skillId});
         }
-        const run={runId,kind:args.kind??'agent',chatId:args.chatId,modelId:args.modelId,tabId:args.tabId??'',status:'pending',created:now(),updated:now(),checkpoint:0};
-        const chat=await this.repository.startRun({...args,run});
-        const {skills,mcp,toolLimits}=this.repository.runtimeConfig();
-        const input=clone({run,chat,model,tabUrl:args.tabUrl,selectedSkill,config:{skills,mcp,toolLimits}});
+        const created=now();
+        const run={runId,kind:args.kind??'agent',chatId:args.chatId,modelId:args.modelId,tabId:args.tabId??'',status:'pending',created,updated:created,checkpoint:0,timing:{elapsedMs:0,sampledAt:created}};
+        this.liveTiming={runId,elapsedMs:0,anchor:performance.now(),status:'pending'};
+        const chat=await this.repository.startRun({...args,attachments,run});
+        const previousTaskState=await this.repository.call('previousTaskState',{chatId:args.chatId});
+        const {skills,mcp,toolLimits,executionLimits}=this.repository.runtimeConfig();
+        run.timing.elapsedMs=Math.floor(Math.max(0,performance.now()-this.liveTiming.anchor));
+        const input=clone({run,chat,model,tabUrl:args.tabUrl,selectedSkill,previousTaskState,config:{skills,mcp,toolLimits,executionLimits}});
         this.active={runId,chatId:args.chatId,modelId:args.modelId,sequence:0};this.changed();
         try{return await this.backend.request('run.start',input,timeout);}catch(error){void this.backend.request('chat.stop').catch(()=>{});await this.interrupted();throw error;}
       }finally{this.startPending=false;}
@@ -163,12 +214,17 @@ export class DesktopApplication {
       this.ready();this.idle();this.startPending=true;
       try{
         const skill=await this.backend.request('skill.inspect',args);
-        if(this.repository.publicSettings().skills.some(item=>
+        const existing=this.repository.publicSettings().skills.find(item=>
           sameSkillSource(item.directory,skill.directory)||item.sourceDirectory&&sameSkillSource(item.sourceDirectory,skill.directory)
-        ))throw new Error('此技能已导入');
-        const directory=await copyImportedSkill(this.repository.directory,skill);
-        await this.repository.editConfig(({settings})=>{settings.skills.push({...skill,sourceDirectory:skill.directory,directory});});
-        this.changed();await this.sync();return skill.id;
+        );
+        const imported={...skill,id:existing?.id??skill.id,enabled:existing?.enabled??skill.enabled};
+        const directory=await copyImportedSkill(this.repository.directory,imported);
+        await this.repository.editConfig(({settings})=>{
+          const record={...imported,sourceDirectory:skill.directory,directory};
+          const index=settings.skills.findIndex(item=>item.id===imported.id);
+          if(index<0)settings.skills.push(record);else settings.skills[index]=record;
+        });
+        this.changed();await this.sync();return imported.id;
       }finally{this.startPending=false;}
     }
     if(method==='tools.limit'){
@@ -183,12 +239,17 @@ export class DesktopApplication {
       });
       this.changed();await this.sync();return limit;
     }
+    if(method==='execution.limits'){
+      const limits=normalizeExecutionLimits(args.value);
+      await this.repository.editConfig(data=>{data.settings.executionLimits=limits;});
+      this.changed();await this.sync();return limits;
+    }
     const crud=new Set(['model.save','model.remove','chat.new','chat.remove','skill.toggle','skill.remove','mcp.save','mcp.toggle','mcp.remove']);
     if(!crud.has(method))return this.backend.request(method,args,timeout);
     if(method.startsWith('mcp.')||method.startsWith('skill.')||method==='model.remove')this.idle();
     if(method==='chat.remove'&&(this.startPending||args.id===this.active?.chatId))throw new Error('请先停止任务');
     if(method==='chat.new'){const id=randomUUID();await this.repository.call('newChat',{id,title:'新对话',modelId:this.repository.publicSettings().selectedModel,messages:[],traces:[],updated:now()});this.changed();return id;}
-    if(method==='chat.remove'){await this.repository.call('removeChat',args);this.changed();return true;}
+    if(method==='chat.remove'){await this.repository.call('removeChat',args);await this.images?.removeChat(args.id);this.changed();return true;}
     const result=await this.repository.editConfig(async data=>{
       const settings=data.settings;
       const putSecret=async(key:string,value:string)=>{if(value)data.secrets[key]=await this.repository.credentials.encrypt(value);else delete data.secrets[key];};

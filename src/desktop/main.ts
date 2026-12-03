@@ -1,4 +1,6 @@
 import {app,BrowserWindow,Menu,WebContentsView,ipcMain,session,dialog,safeStorage,shell} from 'electron';
+import {ChatImages} from './chat-images.js';
+import {decodeChatImage} from './image-codec.js';
 import path from 'node:path';
 import {mkdirSync,existsSync,readFileSync} from 'node:fs';
 import {Repository} from './repository.js';
@@ -47,6 +49,7 @@ app.whenReady().then(async()=>{
   },config=>packageRuntime(filesystemRuntime(config,process.execPath,path.join(mcpResources,'filesystem')),
     process.execPath,skillResources),path.join(__dirname,'../defaults/models.json'),true);
   await repository.load();
+  const images=new ChatImages(path.join(profile,'chat-images'),bytes=>decodeChatImage(win.webContents,bytes));
   await initializeFilesystem(repository);
   await initializePackageServices(repository);
   repository.onFailure=error=>{host?.reset();void backend?.stop().catch(()=>{});dialog.showErrorBox("Storage unavailable",error.message);};
@@ -81,10 +84,11 @@ app.whenReady().then(async()=>{
     host?.forget(id);
     if(host?.active?.target.tabId===id){host.cancel(host.active.runId);void backend.request('chat.stop').catch(()=>{});}
   },error=>dialog.showErrorBox('Tab save failed',error.message),()=>{if(downloadsOpen)win.contentView.addChildView(downloadsView);},()=>{if(downloadsOpen)setDownloadsOpen(false);});
+  tabs.selectionChanged=()=>{void host?.clearImages();};
   host=new DesktopHost(tabs,()=>emit(),(runId,waiting)=>{if(backend?.status==='ready')void backend.request('run.permission',{runId,waiting}).catch(()=>{});},
     id=>!!repository.publicSettings().mcp.some((config:any)=>config.id===id&&config.enabled),{
       directory:()=>app.getPath('downloads'),save:(url,filename,signal)=>downloads.savePng(url,filename,signal)
-    });
+    },undefined,()=>repository.publicSettings().approvalMode==='full_access',path.join(profile,'screenshots'),images);
   backend=new BackendBridge({root,profile,packaged:app.isPackaged,resources:process.resourcesPath,tools:browserTools,
     config:()=>repository.runtimeConfig(),
     event:event=>{void service.event(event).catch(()=>{});emit(event);},
@@ -95,10 +99,12 @@ app.whenReady().then(async()=>{
       if(method==='run.end')await service.host(method,args);
       return result;
     }});
-  service=new DesktopApplication(repository,backend,()=>emit(),()=>host.reset(),id=>host.revokeMcp(id),skillResources);
+  service=new DesktopApplication(repository,backend,()=>emit(),()=>host.reset(),id=>host.revokeMcp(id),skillResources,images);
   const builtinTools=[
-    ...browserTools.map(t=>({name:t.function.name,description:t.function.description,sourceType:'builtin',sourceLabel:'内置 · 浏览器'})),
-    {name:'skill_read',description:'按需读取已启用技能的 SKILL.md 或目录内文本资源',sourceType:'builtin',sourceLabel:'内置 · 技能'}
+    ...browserTools.map(t=>({name:t.function.name,description:t.function.description,sourceType:'builtin',sourceLabel:t.function.name==='readImage'?'内置 · 图片':'内置 · 浏览器'})),
+    {name:'skill_read',description:'按需读取已启用技能的 SKILL.md 或目录内文本资源',sourceType:'builtin',sourceLabel:'内置 · 技能'},
+    {name:'task_state_read',description:'读取本轮及同一对话此前的模型任务笔记',sourceType:'builtin',sourceLabel:'内置 · 任务'},
+    {name:'task_state_update',description:'完整替换本轮模型任务笔记，结论仍需工具验证',sourceType:'builtin',sourceLabel:'内置 · 任务'}
   ];
   const snapshot=async()=>{
     const state=await service.snapshot();
@@ -119,16 +125,15 @@ app.whenReady().then(async()=>{
     emit();
   },file=>shell.openPath(file),file=>shell.showItemInFolder(file),message=>emit({type:'error',message}));
   const getId=(value:any)=>{if(typeof value!=='string'||value.length>100)throw new Error('无效 ID');return value;};
-  const aiMethods=new Set(['model.save','model.remove','model.test','skill.toggle','skill.read','skill.remove','mcp.save','mcp.test','mcp.toggle','mcp.remove','tools.limit','chat.new','chat.remove','chat.pin','chat.list','chat.get','chat.select','run.list','run.get']);
+  const aiMethods=new Set(['model.save','model.remove','model.test','skill.toggle','skill.read','skill.remove','mcp.save','mcp.test','mcp.toggle','mcp.remove','tools.limit','execution.limits','chat.new','chat.remove','chat.compact','chat.pin','chat.list','chat.get','chat.select','run.list','run.get']);
+  const downloadMethods=new Set(['state','download.cancel','download.open','download.reveal','download.clear','downloads.toggle','downloads.resize']);
   ipcMain.handle('app:invoke',async(event,method:string,args:any={})=>{
     if(quitting)return;
-    const trusted=(event.sender===win.webContents&&event.senderFrame===win.webContents.mainFrame)||(event.sender===downloadsView.webContents&&event.senderFrame===downloadsView.webContents.mainFrame);
-    if(!trusted)throw new Error('Untrusted caller');
+    const isMain=event.sender===win.webContents&&event.senderFrame===win.webContents.mainFrame;
+    const isDownloads=event.sender===downloadsView.webContents&&event.senderFrame===downloadsView.webContents.mainFrame;
+    if(!isMain&&!(isDownloads&&downloadMethods.has(method)))throw new Error('Untrusted caller');
     if(!args||typeof args!=='object'||Array.isArray(args))throw new Error('无效参数');
-    if(method==='model.key.get'||method==='mcp.secrets.get'){
-      if(event.sender!==win.webContents||event.senderFrame!==win.webContents.mainFrame)throw new Error('Untrusted caller');
-      return service.request(method,args);
-    }
+    if(method==='model.key.get'||method==='mcp.secrets.get')return service.request(method,args);
     if(method==='dev.restore'&&development)return dev?.restore()??null;
     if(method==='dev.ready'&&development)return dev?.rendererReady()??false;
     if(dev?.updating&&['chat.send','run.start','backend.restart'].includes(method))throw new Error('开发代码正在更新，请稍后重试');
@@ -166,6 +171,13 @@ app.whenReady().then(async()=>{
       case 'window':if(args.action==='minimize')win.minimize();if(args.action==='maximize')win.isMaximized()?win.unmaximize():win.maximize();if(args.action==='close')win.close();return;
       case 'backend.restart':await service.stop();await service.start();emit();return;
       case 'permission':return host.answer(getId(args.id),String(args.choice));
+      case 'approval.mode':{
+        const mode=args.mode;
+        if(mode!=='approval'&&mode!=='full_access')throw new Error('无效权限模式');
+        await repository.editConfig(data=>{data.settings.approvalMode=mode;});
+        if(mode==='full_access')host.grantPending();
+        emit();return mode;
+      }
       case 'chat.stop':if(host.active)host.cancel(host.active.runId);return service.request('chat.stop');
       case 'download.cancel':return downloads.cancel(getId(args.id));
       case 'download.open':return downloads.open(getId(args.id));
@@ -183,7 +195,8 @@ app.whenReady().then(async()=>{
       const config=repository.publicSettings().mcp.find(c=>c.id===FILESYSTEM_ID)!;
       const picked=await dialog.showOpenDialog(win,{title:'选择 AI 文件工作目录',defaultPath:config.directory,properties:['openDirectory']});
       if(picked.canceled)return false;
-      await service.request('mcp.save',{value:{...config,directory:picked.filePaths[0]}});
+      const latest=repository.publicSettings().mcp.find(c=>c.id===FILESYSTEM_ID)!;
+      await service.request('mcp.save',{value:{...latest,directory:picked.filePaths[0]}});
       return true;
     }
     if(method==='filesystem.open'){
@@ -202,6 +215,7 @@ app.whenReady().then(async()=>{
       if(picked.canceled)return;
       return service.request('skill.import',{directory:picked.filePaths[0]});
     }
+    if(method==='image.stage'||method==='image.preview')return service.request(method,args);
     if(aiMethods.has(method))return service.request(method,args,method==='mcp.test'?45000:30000);
     throw new Error('未知应用操作');
   });

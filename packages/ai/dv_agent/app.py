@@ -2,6 +2,7 @@ import asyncio
 import copy
 
 from .errors import AppError
+from .compact import compact_history
 from .model import ModelClient
 from .mcp_client import MCPManager
 from .runtime import TaskRuntime
@@ -90,7 +91,21 @@ class Application:
                 await self.configure(args["config"], args.get("reconnect", []))
             return True
         if method in ("chat.send", "run.start"):
-            return await self.runtime.start(args)
+            async with self.mutations:
+                return await self.runtime.start(args)
+        if method == "chat.compact":
+            async with self.mutations:
+                self.idle()
+                chat, model = copy.deepcopy(args["chat"]), args["model"]
+                if not any(m["id"] == model["id"] for m in self.config.settings["models"]):
+                    raise AppError("模型不存在")
+                try:
+                    async with asyncio.timeout(90):
+                        await compact_history(chat, {"role": "system", "content": "你是 DV-AGENT 的浏览器助手。"},
+                                              self.model, model, await self.config.secret("model:" + model["id"]), manual=True)
+                except TimeoutError:
+                    raise AppError("压缩超时，原上下文已保留，请重试", "COMPACT_TIMEOUT") from None
+                return {"compact": chat["compact"], "context": chat["context"]}
         if method == "chat.stop":
             await self.runtime.stop()
             return True
@@ -107,10 +122,11 @@ class Application:
                 result = await self.model.complete(model, await self.config.secret("model:" + model["id"]), [{"role": "user", "content": "Reply OK."}], [], ignore)
             return result["content"]
         if method == "mcp.test":
-            self.idle()
-            await self.mcp.disconnect(args["id"])
-            await self.mcp.connect(args["id"])
-            return next(state for state in self.mcp.state() if state["id"] == args["id"])
+            async with self.mutations:
+                self.idle()
+                await self.mcp.disconnect(args["id"])
+                await self.mcp.connect(args["id"])
+                return next(state for state in self.mcp.state() if state["id"] == args["id"])
         if method == "skill.inspect":
             def inspect():
                 record = import_skill(args["directory"])

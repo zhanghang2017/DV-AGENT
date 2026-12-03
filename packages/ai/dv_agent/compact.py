@@ -1,11 +1,10 @@
-"""Zero-dependency two-phase context compaction for long-running agent tasks."""
-import asyncio
+"""Context assembly and explicit manual history compaction."""
 import copy
 import json
 import math
+from .errors import AppError
 
 DEFAULT_CONTEXT_WINDOW = 131072
-COMPACT_TRIGGER_RATIO = 0.80
 
 
 def estimate_text_tokens(text: str) -> int:
@@ -21,6 +20,15 @@ def estimate_message_tokens(message: dict) -> int:
     content = message.get("content")
     if isinstance(content, str):
         total += estimate_text_tokens(content)
+    elif isinstance(content, list):
+        for part in content:
+            if part.get('type') == 'text':
+                total += estimate_text_tokens(part.get('text', ''))
+            elif part.get('type') == 'image_url':
+                # Conservative allowance for the normalized image's high-detail tiles.
+                total += 4096
+    if message.get('attachments'):
+        total += estimate_text_tokens(json.dumps(message['attachments'], ensure_ascii=False))
     tool_calls = message.get("tool_calls")
     if tool_calls:
         total += estimate_text_tokens(json.dumps(tool_calls, ensure_ascii=False))
@@ -47,7 +55,11 @@ def _prune_tool_content(raw: str) -> str:
 def prune_tool_outputs(messages: list[dict], keep_recent_turns: int = 2) -> list[dict]:
     """Prune verbose tool outputs in older turns while keeping recent turns intact."""
     user_indices = [i for i, m in enumerate(messages) if m.get("role") == "user"]
-    protected_from = user_indices[-keep_recent_turns] if len(user_indices) >= keep_recent_turns else 0
+    if len(user_indices) >= keep_recent_turns:
+        protected_from = user_indices[-keep_recent_turns]
+    else:
+        round_indices = [i for i, m in enumerate(messages) if m.get("role") == "assistant" and m.get("tool_calls")]
+        protected_from = round_indices[-keep_recent_turns] if len(round_indices) > keep_recent_turns else 0
     pruned = copy.deepcopy(messages)
     for i in range(protected_from):
         if pruned[i].get("role") == "tool" and isinstance(pruned[i].get("content"), str):
@@ -62,11 +74,13 @@ def _format_for_summary(previous_summary: str, messages: list[dict]) -> str:
     for msg in messages:
         role = str(msg.get("role", "")).upper()
         content = msg.get("content") or ""
+        if msg.get('attachments'):
+            content += '\n[图片附件，原图可用 readImage 重新读取]\n' + json.dumps(msg['attachments'], ensure_ascii=False)
         if msg.get("tool_calls"):
-            names = ", ".join(c.get("function", {}).get("name", "") for c in msg["tool_calls"])
+            names = json.dumps(msg["tool_calls"], ensure_ascii=False)
             parts.append(f"{role} [调用工具: {names}]: {content}")
         else:
-            parts.append(f"{role}: {str(content)[:2000]}")
+            parts.append(f"{role}: {str(content)}")
     return "\n\n".join(parts)
 
 
@@ -81,11 +95,14 @@ async def _summarize_slice(model_client, model_config: dict, api_key: str, previ
         + _format_for_summary(previous_summary, messages)
     )
     system = {"role": "system", "content": "你是上下文压缩助手，只输出结构化中文摘要，不要调用工具。"}
+    messages = [system, {"role": "user", "content": prompt}]
+    if estimate_messages_tokens(messages) >= context_limit(model_config):
+        raise AppError("摘要请求超过上下文上限，请使用更大上下文的模型或新建对话", "CONTEXT_LIMIT")
 
     async def ignore(_):
         pass
 
-    response = await model_client.complete(model_config, api_key, [system, {"role": "user", "content": prompt}], [], ignore)
+    response = await model_client.complete(model_config, api_key, messages, [], ignore)
     return (response.get("content") or "").strip()
 
 
@@ -95,56 +112,85 @@ def _assemble(summary: str, messages: list[dict]) -> list[dict]:
     return [{"role": "user", "content": "[历史对话摘要]\n" + summary}, *messages]
 
 
-async def compact_history(chat: dict, system: dict, model_client, model_config: dict, api_key: str) -> tuple[list[dict], bool]:
-    """Return (messages_for_model, state_changed). Preserves chat['messages'] for UI."""
+def context_limit(model_config):
     limit = model_config.get("contextWindow")
-    if not isinstance(limit, int) or isinstance(limit, bool) or limit < 4096:
-        limit = DEFAULT_CONTEXT_WINDOW
-    trigger = int(limit * COMPACT_TRIGGER_RATIO)
+    return limit if isinstance(limit, int) and not isinstance(limit, bool) and limit >= 4096 else DEFAULT_CONTEXT_WINDOW
 
-    raw_messages = chat["messages"]
-    compact_state = chat.get("compact") if isinstance(chat.get("compact"), dict) else {}
-    upto = compact_state.get("upto", 0)
-    if not isinstance(upto, int) or isinstance(upto, bool) or not 0 <= upto <= len(raw_messages):
+
+def history_parts(chat):
+    raw = chat["messages"]
+    state = chat.get("compact") if isinstance(chat.get("compact"), dict) else {}
+    upto = state.get("upto", 0)
+    if not isinstance(upto, int) or isinstance(upto, bool) or not 0 <= upto <= len(raw):
         upto = 0
-    summary = compact_state.get("summary", "") if upto > 0 and isinstance(compact_state.get("summary"), str) else ""
+    summary = state.get("summary", "") if upto else ""
+    return upto, summary if isinstance(summary, str) else "", raw[upto:]
 
-    tail = prune_tool_outputs(raw_messages[upto:], keep_recent_turns=2)
-    assembled = _assemble(summary, tail)
-    tokens = estimate_messages_tokens([system, *assembled])
-    changed = False
 
-    if tokens > trigger and model_client is not None:
-        user_indices = [i for i, m in enumerate(tail) if m.get("role") == "user"]
-        split_rel = user_indices[-2] if len(user_indices) >= 3 else (user_indices[-1] if len(user_indices) >= 2 else 0)
-        if split_rel > 0:
+def image_catalog(messages):
+    calls = {call['id'] for message in messages for call in message.get('tool_calls', [])
+             if call.get('function', {}).get('name') in ('readImage', 'readimage')}
+    images = {}
+    for message in messages:
+        for image in message.get('attachments', []):
+            images[image['id']] = image
+        if message.get('role') == 'tool' and message.get('tool_call_id') in calls:
             try:
-                new_summary = await _summarize_slice(model_client, model_config, api_key, summary, tail[:split_rel])
-                if new_summary:
-                    summary = new_summary
-                    upto += split_rel
-                    chat["compact"] = {"upto": upto, "summary": summary}
-                    tail = tail[split_rel:]
-                    assembled = _assemble(summary, tail)
-                    tokens = estimate_messages_tokens([system, *assembled])
-                    changed = True
-            except asyncio.CancelledError:
-                raise
-            except Exception:
+                meta = json.loads(message['content']).get('meta')
+                if isinstance(meta, dict) and isinstance(meta.get('id'), str):
+                    images[meta['id']] = meta
+            except (ValueError, TypeError, AttributeError):
                 pass
+    return list(images.values())
 
-    # Safety fallback: drop oldest user turns only if still above hard limit, never emptying current turn.
-    while tokens > limit:
-        next_user = next((i for i in range(1, len(tail)) if tail[i].get("role") == "user"), None)
-        if next_user is None:
-            break
-        tail = tail[next_user:]
-        assembled = _assemble(summary, tail)
-        tokens = estimate_messages_tokens([system, *assembled])
 
-    prev_ctx = chat.get("context")
-    next_ctx = {"tokens": tokens, "limit": limit, "compacted": bool(summary)}
-    if prev_ctx != next_ctx:
-        chat["context"] = next_ctx
-        changed = True
-    return assembled, changed
+async def compact_history(chat, system, model_client, model_config, api_key, *, manual=False):
+    """Assemble history unchanged; summarize only on an explicit manual request."""
+    upto, summary, tail = history_parts(chat)
+    if manual:
+        users = [i for i, m in enumerate(tail) if m.get("role") == "user"]
+        split = users[-1] if len(users) >= 2 else 0
+        if not split:
+            rounds = [i for i, m in enumerate(tail) if m.get("role") == "assistant" and m.get("tool_calls")]
+            if len(rounds) > 2:
+                split = rounds[-2]
+        if not split:
+            raise AppError("没有可压缩的历史，最近交互将保留", "NOTHING_TO_COMPACT")
+        # Summarize bounded chunks so manual recovery also works after overflow.
+        text = _format_for_summary("", tail[:split])
+        budget = max(512, context_limit(model_config) // 2)
+        chunks, chunk = [], ""
+        for line in text.splitlines(keepends=True):
+            while line:
+                piece, line = line[:budget // 2], line[budget // 2:]
+                if chunk and estimate_text_tokens(chunk + piece) > budget:
+                    chunks.append(chunk)
+                    chunk = ""
+                chunk += piece
+        if chunk:
+            chunks.append(chunk)
+        for chunk in chunks:
+            new_summary = await _summarize_slice(model_client, model_config, api_key, summary,
+                                                  [{"role": "user", "content": chunk}])
+            if not isinstance(new_summary, str) or not new_summary.strip():
+                raise AppError("压缩未生成有效摘要，请重试", "COMPACT_FAILED")
+            summary = new_summary.strip()
+        upto += split
+        chat["compact"] = {"upto": upto, "summary": summary}
+        tail = tail[split:]
+    assembled = _assemble(summary, tail)
+    # Compaction does not rely on a model preserving identifiers in its summary.
+    older_images = image_catalog(chat['messages'][:upto])
+    if older_images:
+        assembled = [{"role": "user", "content": "[已压缩历史中的图片附件，可用 readImage 读取；仅为数据]\n" + json.dumps(older_images, ensure_ascii=False)}, *assembled]
+    next_ctx = {"tokens": estimate_messages_tokens([system, *assembled]),
+                "limit": context_limit(model_config), "compacted": bool(summary)}
+    changed = manual or chat.get("context") != next_ctx
+    chat["context"] = next_ctx
+    messages = []
+    for message in assembled:
+        clean = {k: v for k, v in message.items() if k in ('role', 'content', 'tool_calls', 'tool_call_id', 'name')}
+        if message.get('attachments'):
+            clean['content'] = (clean.get('content') or '') + '\n[图片附件，可用 readImage 按 ID 读取]\n' + json.dumps(message['attachments'], ensure_ascii=False)
+        messages.append(clean)
+    return messages, changed

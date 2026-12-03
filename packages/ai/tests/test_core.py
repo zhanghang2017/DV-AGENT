@@ -17,6 +17,23 @@ from dv_agent.compact import compact_history, prune_tool_outputs
 
 
 class ModelTests(unittest.IsolatedAsyncioTestCase):
+    async def test_tool_request_allows_multiple_calls_without_forcing_provider_parameter(self):
+        calls = [{'id': str(i), 'type': 'function', 'function': {'name': 'read', 'arguments': '{}'}} for i in range(2)]
+        def handle(request):
+            payload = json.loads(request.content)
+            self.assertNotIn('parallel_tool_calls', payload)
+            self.assertEqual(payload['tool_choice'], 'auto')
+            return httpx.Response(200, json={'choices': [{'message': {'tool_calls': calls}, 'finish_reason': 'tool_calls'}]})
+        model = ModelClient.__new__(ModelClient)
+        model.client = httpx.AsyncClient(transport=httpx.MockTransport(handle))
+        async def delta(_): pass
+        try:
+            result = await model.complete({'model': 'fixture', 'baseURL': 'https://example.test'}, '', [],
+                [{'type': 'function', 'function': {'name': 'read', 'parameters': {'type': 'object'}}}], delta)
+            self.assertEqual(result['tool_calls'], calls)
+        finally:
+            await model.close()
+
     async def test_url_validation(self):
         self.assertEqual(endpoint('https://example.test/v1/'), 'https://example.test/v1/chat/completions')
         for value in ['file:///key', 'https://user:key@example.test', 'https://example.test?q=x', 'https://example.test/#a']:
@@ -253,7 +270,7 @@ class CompactTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn('x' * 100, pruned[2]['content'])
         self.assertEqual(pruned[7]['content'], recent_page)
 
-    async def test_auto_compact_summarizes_and_preserves_ui_messages(self):
+    async def test_manual_compact_summarizes_and_preserves_ui_messages(self):
         calls = []
         class FakeModel:
             async def complete(self, config, key, messages, tools, delta):
@@ -271,9 +288,9 @@ class CompactTests(unittest.IsolatedAsyncioTestCase):
             'traces': [],
         }
         system = {'role': 'system', 'content': 'sys'}
-        history, changed = await compact_history(chat, system, FakeModel(), {'contextWindow': 4096}, '')
+        history, changed = await compact_history(chat, system, FakeModel(), {'contextWindow': 4096}, '', manual=True)
         self.assertTrue(changed)
-        self.assertEqual(len(calls), 1)
+        self.assertGreaterEqual(len(calls), 1)
         self.assertEqual(len(chat['messages']), 5)
         self.assertIn('compact', chat)
         self.assertEqual(chat['compact']['summary'], '## 当前目标\n测试摘要')
@@ -488,6 +505,117 @@ class ToolLimitTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(sanitized['_attachedImages'], 1)
         self.assertEqual(sanitized['content'], [{'type': 'text', 'text': '{"nodeId":"12:34"}'}])
         self.assertEqual(images, [{'type': 'image_url', 'image_url': {'url': 'data:image/png;base64,AAAA'}}])
+
+
+class ReviewRegressionTests(unittest.IsolatedAsyncioTestCase):
+    async def test_early_stop_before_execute_clears_running_and_notifies_host(self):
+        from dv_agent.runtime import ToolRegistry
+
+        ended = []
+        changed = []
+
+        async def host(method, args):
+            if method == 'run.end':
+                ended.append(args['runId'])
+                return True
+            if method == 'run.checkpoint':
+                return {'sequence': args['sequence']}
+            return True
+
+        async def on_changed():
+            changed.append(True)
+
+        async def secret(_method, _args):
+            return ''
+
+        mcp = type('FakeMCP', (), {'tools': lambda *_: []})()
+        rt = TaskRuntime(ExecutionConfig({'models': [], 'skills': [], 'mcp': []}, secret), None, mcp, host, lambda *a, **kw: None, on_changed, [])
+        rt.executors['agent'] = type('SlowExec', (), {'execute': lambda *_: asyncio.sleep(5)})()
+        run = {'runId': 'early-stop', 'chatId': 'c1', 'kind': 'agent', 'status': 'pending', 'tabId': 't1'}
+        chat = {'id': 'c1', 'messages': [{'role': 'user', 'content': 'hi'}], 'traces': []}
+        await rt.start({'run': run, 'chat': chat, 'model': {'id': 'm1'}, 'config': {'models': [], 'skills': [], 'mcp': []}})
+        # Cancel immediately before _execute enters its try block
+        await rt.stop()
+        self.assertIsNone(rt.running)
+        self.assertIn('early-stop', ended)
+
+    async def test_mcp_connect_failure_during_changed_raises_app_error_not_key_error(self):
+        from types import SimpleNamespace
+        from dv_agent.mcp_client import MCPManager
+
+        async def secret(_):
+            return '{}'
+
+        cfg = ExecutionConfig({'mcp': [{'id': 'bad', 'name': 'Bad', 'type': 'stdio', 'command': 'node', 'requiredDirectory': '/no/such/dir/xyz', 'enabled': True}]}, secret)
+        changed_calls = []
+
+        async def on_changed():
+            changed_calls.append(True)
+            await asyncio.sleep(0)
+
+        manager = MCPManager(cfg, on_changed)
+        with self.assertRaises(AppError):
+            await manager.connect('bad')
+
+    async def test_mcp_disconnect_does_not_clobber_newer_connection_status(self):
+        from dv_agent.mcp_client import MCPManager
+
+        async def secret(_):
+            return '{}'
+
+        cfg = ExecutionConfig({'mcp': [{'id': 's1', 'name': 'S1', 'type': 'stdio', 'command': 'node', 'enabled': True}]}, secret)
+        manager = MCPManager(cfg, lambda: asyncio.sleep(0))
+
+        async def slow_task():
+            await asyncio.sleep(0.05)
+
+        manager.connections['s1'] = {'stop': asyncio.Event(), 'task': asyncio.create_task(slow_task()), 'ready': asyncio.get_running_loop().create_future()}
+        manager.connections['s1']['ready'].set_result(None)
+
+        async def reconnect_midway():
+            await asyncio.sleep(0.01)
+            manager.connections['s1'] = {'stop': asyncio.Event(), 'task': asyncio.create_task(asyncio.sleep(1)), 'ready': asyncio.get_running_loop().create_future()}
+            manager.statuses['s1'] = '已连接'
+
+        await asyncio.gather(manager.disconnect('s1'), reconnect_midway())
+        self.assertEqual(manager.statuses['s1'], '已连接')
+        for rec in list(manager.connections.values()):
+            rec['task'].cancel()
+            await asyncio.gather(rec['task'], return_exceptions=True)
+
+    async def test_compact_single_turn_multi_tool_rounds_prunes_and_summarizes(self):
+        messages = [{'role': 'user', 'content': 'do work'}]
+        for i in range(6):
+            messages.append({'role': 'assistant', 'content': '', 'tool_calls': [{'id': f'c{i}', 'type': 'function', 'function': {'name': 'browser_read', 'arguments': '{}'}}]})
+            messages.append({'role': 'tool', 'tool_call_id': f'c{i}', 'content': 'x' * 5000})
+
+        pruned = prune_tool_outputs(messages, keep_recent_turns=2)
+        self.assertIn('[已裁剪旧工具输出]', pruned[2]['content'])
+        self.assertEqual(pruned[-1]['content'], 'x' * 5000)
+
+        class FakeModel:
+            async def complete(self, *_):
+                return {'role': 'assistant', 'content': '## 当前目标\n测试摘要'}
+
+        chat = {'messages': messages}
+        assembled, changed = await compact_history(chat, {'role': 'system', 'content': 'sys'}, FakeModel(), {'contextWindow': 4096}, 'k', manual=True)
+        self.assertTrue(changed)
+        self.assertTrue(assembled[0]['content'].startswith('[历史对话摘要]'))
+
+    async def test_model_http_error_with_none_key_raises_model_http_error(self):
+        class ErrStream(httpx.AsyncByteStream):
+            async def __aiter__(self):
+                yield b'{"error":{"code":"BadRequest"}}'
+
+        client = ModelClient()
+        client.client = httpx.AsyncClient(transport=httpx.MockTransport(lambda req: httpx.Response(400, stream=ErrStream())))
+        try:
+            with self.assertRaises(AppError) as ctx:
+                await client.complete({'model': 'm', 'baseURL': 'https://example.test/v1'}, None, [{'role': 'user', 'content': 'hi'}], [], lambda _: asyncio.sleep(0))
+            self.assertEqual(ctx.exception.code, 'MODEL_HTTP_ERROR')
+        finally:
+            await client.close()
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -107,7 +107,8 @@ export class Tabs {
     wc.on('before-input-event',(event,input)=>{if(this.shortcut(input)){event.preventDefault();}});
     this.select(t.id);if(url)void this.navigate(t.id,url).catch(()=>{});return t.id;
   }
-  select(id:string){this.get(id);this.active=id;this.settings=false;this.layout();this.persist();this.emit();}
+  selectionChanged?:()=>void;
+  select(id:string){this.get(id);if(this.active!==id)this.selectionChanged?.();this.active=id;this.settings=false;this.layout();this.persist();this.emit();}
   async navigate(id:string,value:string){const t=this.get(id);const href=address(value);t.url=href;t.error='';this.layout();this.emit();try{await t.view.webContents.loadURL(href);}catch(error:any){if(error.code!=='ERR_ABORTED'){t.error='页面加载失败，请检查地址及网络';this.emit();throw new Error(t.error);}}}
   /** Duplicates a tab immediately to its right. */
   duplicate(id:string){const t=this.get(id);return this.create(t.url,{afterId:t.id});}
@@ -135,7 +136,7 @@ export class Tabs {
   closeOthers(id:string){const keep=this.get(id);this.closeMany(this.items.filter(t=>t.id!==keep.id),keep.id);}
   /** Closes all tabs to the right of the specified tab. */
   closeRight(id:string){const keep=this.get(id);const index=this.items.indexOf(keep);this.closeMany(this.items.slice(index+1),keep.id);}
-  layout(){const [w,h]=this.win.getContentSize();for(const t of this.items){t.view.setBounds({x:0,y:88,width:Math.max(0,w-(this.side?400:0)),height:Math.max(0,h-88)});t.view.setVisible(t.id===this.active&&!!t.url&&!this.settings&&!t.error);}}
+  layout(){if(this.win.isDestroyed?.())return;const [w,h]=this.win.getContentSize();for(const t of this.items){t.view.setBounds({x:0,y:88,width:Math.max(0,w-(this.side?400:0)),height:Math.max(0,h-88)});t.view.setVisible(t.id===this.active&&!!t.url&&!this.settings&&!t.error);}}
   persist(){this.store.tabs={urls:this.items.map(t=>t.url),active:this.items.findIndex(t=>t.id===this.active)};void this.store.save().catch(error=>this.saveError(error));}
   /** Toggles DevTools for the visible webpage tab, falling back to the browser shell UI. */
   toggleDevTools(){

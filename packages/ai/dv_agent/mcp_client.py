@@ -49,13 +49,14 @@ class MCPManager:
 
     async def connect(self, server_id):
         config = self.config(server_id)
-        if server_id not in self.connections:
+        record = self.connections.get(server_id)
+        if not record:
             record = {"ready": asyncio.get_running_loop().create_future(), "stop": asyncio.Event(), "tools": [], "session": None}
             self.connections[server_id] = record
             self.statuses[server_id] = "连接中"
             record["task"] = asyncio.create_task(self._own_connection(config.copy(), record))
             await self.changed()
-        await asyncio.shield(self.connections[server_id]["ready"])
+        await asyncio.shield(record["ready"])
 
     async def _own_connection(self, config, record):
         server_id = config["id"]
@@ -119,7 +120,8 @@ class MCPManager:
                 await asyncio.gather(record["task"], return_exceptions=True)
             if record["ready"].done() and not record["ready"].cancelled():
                 record["ready"].exception()
-        self.statuses[server_id] = "未连接"
+        if server_id not in self.connections:
+            self.statuses[server_id] = "未连接"
 
     def tools(self):
         entries = []
@@ -145,11 +147,13 @@ class MCPManager:
                 result = await record["session"].call_tool(name, args)
         except asyncio.CancelledError:
             raise
+        except TimeoutError:
+            raise AppError("MCP 工具超时，结果未知，请核实后再操作", "MCP_TIMEOUT") from None
         except Exception:
             raise AppError("MCP 工具失败或超时，结果未知，请核实后再操作", "MCP_TOOL_ERROR") from None
         if config.get("raiseToolErrors") and result.isError:
             detail = next((part.text for part in result.content if part.type == "text"), "MCP 工具执行失败")
-            raise AppError(detail, "MCP_TOOL_ERROR")
+            raise AppError(detail, "MCP_REPORTED_ERROR")
         return result.model_dump(by_alias=True, exclude_none=True)
 
     def state(self):

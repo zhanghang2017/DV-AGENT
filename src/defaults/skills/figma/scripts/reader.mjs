@@ -104,8 +104,23 @@ async function readJSON(response){
 }
 
 export function createFigmaReader({token,fetcher=fetch}){
-  // Keep one consistent snapshot so pagination does not repeat the Figma API request.
-  let snapshot;
+  // Keep a small bounded cache of snapshots keyed by query slot so interleaved calls do not clobber each other,
+  // while re-reading the exact same slot invalidates its previous cursor.
+  const snapshots=new Map();
+  const byKey=new Map();
+  const remember=(slot,snap)=>{
+    const prev=snapshots.get(slot);
+    if(prev)byKey.delete(prev.key);
+    snapshots.set(slot,snap);
+    byKey.set(snap.key,snap);
+    if(snapshots.size>8){
+      const oldestSlot=snapshots.keys().next().value;
+      const oldest=snapshots.get(oldestSlot);
+      snapshots.delete(oldestSlot);
+      if(oldest)byKey.delete(oldest.key);
+    }
+    return snap;
+  };
   async function get(path,params){
     if(!token)throw new FigmaError('请先在 DV-AGENT 设置中填写 Figma 个人访问令牌');
     const url=new URL(path,API_ORIGIN);
@@ -130,7 +145,7 @@ export function createFigmaReader({token,fetcher=fetch}){
     let bytes=Buffer.byteLength(JSON.stringify({file:short(data.name),frames,truncated:true}));
     let truncated=false;
     function visit(parent,page){
-      if(!Array.isArray(parent.children)){truncated=true;return;}
+      if(!Array.isArray(parent.children))return;
       for(const node of parent.children){
         if(node.visible===false)continue;
         if(frames.length>=MAX_LAYERS||bytes>PAGE_BYTES){truncated=true;break;}
@@ -156,10 +171,12 @@ export function createFigmaReader({token,fetcher=fetch}){
     const normalizedQuery=typeof query==='string'&&query.trim()?query.trim().toLowerCase():'';
     const parsedRegion=region&&typeof region==='object'&&[region.x,region.y,region.width,region.height].every(Number.isFinite)&&region.width>0&&region.height>0
       ?{x:Number(region.x),y:Number(region.y),width:Number(region.width),height:Number(region.height)}:null;
-    let start=0;
+    let start=0,snap;
+    const slot=JSON.stringify(['outline',fileKey,id,parsedDepth,normalizedQuery,parsedRegion]);
     if(cursor!==undefined){
       const match=typeof cursor==='string'&&/^([a-f\d-]{36}):(\d{1,8})$/.exec(cursor);
-      if(!match||snapshot?.mode!=='outline'||snapshot?.key!==match[1]||snapshot.fileKey!==fileKey||snapshot.id!==id||snapshot.depth!==parsedDepth||snapshot.query!==normalizedQuery||JSON.stringify(snapshot.region)!==JSON.stringify(parsedRegion)){
+      snap=match?byKey.get(match[1]):null;
+      if(!match||snap?.mode!=='outline'||snap.fileKey!==fileKey||snap.id!==id||snap.depth!==parsedDepth||snap.query!==normalizedQuery||JSON.stringify(snap.region)!==JSON.stringify(parsedRegion)){
         throw new FigmaError('Figma 分页游标已失效，请重新读取大纲');
       }
       start=Number(match[2]);
@@ -167,9 +184,9 @@ export function createFigmaReader({token,fetcher=fetch}){
       const data=await get('/v1/files/'+fileKey+'/nodes',{ids:id,depth:String(parsedDepth)});
       const node=data?.nodes?.[id]?.document;
       if(!node)throw new FigmaError('未找到指定的 Figma 节点，请检查画板链接或节点 ID');
-      snapshot={mode:'outline',key:randomUUID(),fileKey,id,depth:parsedDepth,query:normalizedQuery,region:parsedRegion,file:short(data.name),node};
+      snap=remember(slot,{mode:'outline',key:randomUUID(),fileKey,id,depth:parsedDepth,query:normalizedQuery,region:parsedRegion,file:short(data.name),node});
     }
-    const {key,file,node}=snapshot;
+    const {key,file,node}=snap;
     const origin=node.absoluteBoundingBox;
     const frame=compact({id:node.id,name:short(node.name),type:node.type,bounds:bounds(node,origin)});
     const hasFilter=!!(normalizedQuery||parsedRegion);
@@ -224,10 +241,12 @@ export function createFigmaReader({token,fetcher=fetch}){
     const {fileKey,selection}=parseLink(url);
     const id=normalizeNodeId(nodeId??selection);
     const parsedDepth=depth===undefined?undefined:Math.min(6,Math.max(1,Math.trunc(Number(depth)||1)));
-    let start=0;
+    let start=0,snap;
+    const slot=JSON.stringify(['frame',fileKey,id,parsedDepth??null]);
     if(cursor!==undefined){
       const match=typeof cursor==='string'&&/^([a-f\d-]{36}):(\d{1,8})$/.exec(cursor);
-      if(!match||snapshot?.mode!=='frame'||snapshot?.key!==match[1]||snapshot.fileKey!==fileKey||snapshot.id!==id||snapshot.depth!==parsedDepth){
+      snap=match?byKey.get(match[1]):null;
+      if(!match||snap?.mode!=='frame'||snap.fileKey!==fileKey||snap.id!==id||snap.depth!==parsedDepth){
         throw new FigmaError('Figma 分页游标已失效，请重新读取画板');
       }
       start=Number(match[2]);
@@ -236,9 +255,9 @@ export function createFigmaReader({token,fetcher=fetch}){
       const data=await get('/v1/files/'+fileKey+'/nodes',params);
       const node=data?.nodes?.[id]?.document;
       if(!node)throw new FigmaError('未找到指定的 Figma 节点，请检查画板链接或节点 ID');
-      snapshot={mode:'frame',key:randomUUID(),fileKey,id,depth:parsedDepth,file:short(data.name),node};
+      snap=remember(slot,{mode:'frame',key:randomUUID(),fileKey,id,depth:parsedDepth,file:short(data.name),node});
     }
-    const {key,file,node}=snapshot;
+    const {key,file,node}=snap;
     const origin=node.absoluteBoundingBox;
     const frame=summarize(node,origin);
     const layers=[];

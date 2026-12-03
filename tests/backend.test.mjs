@@ -461,7 +461,8 @@ test('an explicitly selected local skill is loaded before the first model reques
     assert.equal(registered.sourceDirectory,directory);
     assert.equal(path.dirname(registered.directory),path.join(f.directory,'skills','external'));
     assert.equal(await readFile(path.join(registered.directory,'notes.txt'),'utf8'),'Extra resource');
-    await assert.rejects(f.bridge.request('skill.import',{directory}),/已导入/);
+    assert.equal(await f.bridge.request('skill.import',{directory}),id);
+    assert.equal(f.repository.publicSettings().skills.filter(skill=>skill.sourceDirectory===directory).length,1);
     return {id,file,copy:path.join(registered.directory,'SKILL.md')};
   };
   const other=await importGuide('other','Wrong skill text');

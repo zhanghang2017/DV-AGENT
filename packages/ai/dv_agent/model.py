@@ -58,7 +58,7 @@ class ModelClient:
 
         payload = {"model": config["model"], "messages": messages, "stream": True}
         if tools:
-            payload.update(tools=tools, tool_choice="auto", parallel_tool_calls=False)
+            payload.update(tools=tools, tool_choice="auto")
         try:
             async with asyncio.timeout(120):
                 async with self.client.stream("POST", endpoint(config["baseURL"]), json=payload, headers={"Authorization": "Bearer " + key} if key else {}) as response:
@@ -67,11 +67,13 @@ class ModelClient:
                         code = ""
                         try:
                             candidate = json.loads(raw).get("error", {}).get("code", "")
-                            if isinstance(candidate, str) and re.fullmatch(r"[A-Za-z][A-Za-z0-9_.]{0,63}", candidate) and candidate not in key:
+                            if isinstance(candidate, str) and re.fullmatch(r"[A-Za-z][A-Za-z0-9_.]{0,63}", candidate) and (not key or candidate not in key):
                                 code = candidate
                         except (ValueError, AttributeError):
                             pass
                         hint = "：请在火山方舟控制台开通该模型服务" if code == "ModelNotOpen" else "：请检查 API Key" if response.status_code == 401 else ""
+                        if not hint and response.status_code in (400, 415, 422) and any(isinstance(message.get('content'), list) and any(part.get('type') == 'image_url' for part in message['content']) for message in messages):
+                            hint = '：当前请求包含图片，请确认所选模型和服务支持图片输入；图片仍保留在聊天中，可切换模型重试'
                         raise AppError(f"模型请求失败 HTTP {response.status_code}" + (f" ({code})" if code else "") + hint, "MODEL_HTTP_ERROR")
                     if "application/json" in response.headers.get("content-type", ""):
                         body = json.loads(await response.aread())

@@ -15,6 +15,70 @@ const model={id:'m',name:'Model',model:'fixture',baseURL:'https://example.test/v
 const chat={id:'c',title:'History',modelId:'m',messages:[{role:'user',content:'hello'}],traces:[],updated:1};
 async function fixture(t,seed={}){const directory=await mkdtemp(path.join(tmpdir(),'dv-sqlite-')),repositories=[];t.after(async()=>{for(const r of repositories)await r.close().catch(()=>{});await rm(directory,{recursive:true,force:true,maxRetries:10});});for(const [name,value] of Object.entries(seed))await writeFile(path.join(directory,name),typeof value==='string'?value:JSON.stringify(value));const open=async(auth=credentials)=>{const repository=new Repository(directory,auth);repositories.push(repository);await repository.load();return repository;};return {directory,open};}
 const seed=()=>({'models.json':[{...model,default:true}],'browser-v2.json':{settings:{},conversations:[structuredClone(chat)]}});
+
+test('readImage limit migration persists, prefers the new key and preserves old tool history',async t=>{
+  const files=seed();
+  const messages=files['browser-v2.json'].conversations[0].messages;
+  messages.push({role:'assistant',content:null,tool_calls:[{id:'old-image-call',type:'function',function:{name:'readimage',arguments:'{}'}}]},
+    {role:'tool',tool_call_id:'old-image-call',content:JSON.stringify({meta:{id:'old-image',name:'local.png'}})});
+  const f=await fixture(t,files);let r=await f.open();await r.close();
+  for(const [limits,expected] of [[{readimage:12,browser_read:9},{readImage:12,browser_read:9}],[{readimage:12,readImage:7},{readImage:7}]]){
+    const db=new DatabaseSync(path.join(f.directory,'dv-agent.sqlite'));
+    db.prepare('INSERT OR REPLACE INTO metadata(key,body) VALUES (?,?)').run('toolLimits',JSON.stringify(limits));db.close();
+    r=await f.open();
+    assert.deepEqual(r.publicSettings().toolLimits,expected);
+    assert.deepEqual(r.runtimeConfig().toolLimits,expected);
+    assert.deepEqual((await r.call('config')).settings.toolLimits,expected);
+    assert.deepEqual((await r.chat('c')).messages,messages);
+    await r.close();
+    r=await f.open();assert.deepEqual(r.publicSettings().toolLimits,expected);await r.close();
+  }
+});
+test('generic execution limits, notes and timing survive restart and are exposed without rewriting history',async t=>{
+  const f=await fixture(t,seed()),r=await f.open();
+  const service=new DesktopApplication(r,{status:'offline',state:{}},()=>{},()=>{});
+  assert.deepEqual(r.publicSettings().executionLimits,{maxActiveMs:900000,maxModelRequests:100});
+  for(const value of [{maxActiveMs:-1,maxModelRequests:100},{maxActiveMs:0,maxModelRequests:0},{maxActiveMs:0,maxModelRequests:2,businessRule:true}])await assert.rejects(service.request('execution.limits',{value}),/执行预算/);
+  await service.request('execution.limits',{value:{maxActiveMs:0,maxModelRequests:7}});
+  assert.equal(r.runtimeConfig().executionLimits.maxModelRequests,7);
+  const state={goal:'opaque goal',currentStep:'step',completed:['model claim'],pending:[],blockers:[],references:[]};
+  await r.startRun({chatId:'c',modelId:'m',text:'go',run:{runId:'r',chatId:'c',modelId:'m',created:1,status:'pending',checkpoint:0}});
+  const current=await r.chat('c');
+  await r.checkpoint({runId:'r',sequence:1,chat:current,run:{runId:'r',chatId:'c',modelId:'m',created:1,status:'cancelled',checkpoint:1,stopReason:'budget_exhausted',taskState:state,metrics:{modelRequests:1,modelMs:300,toolCalls:0,toolMs:0,authorizationMs:20},modelRequests:[{id:'model_1',invocationStatus:'succeeded',durationMs:300}]}});
+  const detail=await service.request('chat.get',{id:'c'});
+  assert.equal(detail.execution.stopReason,'budget_exhausted');assert.deepEqual(detail.execution.taskState,state);
+  assert.deepEqual((await r.call('previousTaskState',{chatId:'c'})).state,state);
+  assert.deepEqual((await r.chat('c')).messages,current.messages);
+  await r.close();const reopened=await f.open();
+  assert.deepEqual(reopened.publicSettings().executionLimits,{maxActiveMs:0,maxModelRequests:7});
+  assert.deepEqual((await reopened.run('r')).taskState,state);
+  assert.equal((await reopened.run('r')).modelRequests[0].durationMs,300);
+});
+test('manual compaction locks tasks, persists metadata only and preserves history across restart',async t=>{
+  const f=await fixture(t,seed()),r=await f.open();
+  let release,called;
+  const captured=new Promise(resolve=>{called=resolve;});
+  const wait=new Promise(resolve=>{release=resolve;});
+  const backend={status:'ready',state:{},request:async(method,args)=>{
+    assert.equal(method,'chat.compact');assert.deepEqual(args.chat.messages,chat.messages);
+    called();await wait;
+    return {compact:{upto:1,summary:'fixture summary'},context:{tokens:20,limit:4096,compacted:true}};
+  }};
+  const service=new DesktopApplication(r,backend,()=>{},()=>{});
+  const pending=service.request('chat.compact',{chatId:'c',modelId:'m'});
+  await captured;
+  await assert.rejects(service.request('chat.compact',{chatId:'c',modelId:'m'}),/请先停止任务/);
+  await assert.rejects(service.request('run.start',{chatId:'c',modelId:'m',text:'blocked'}),/请先停止任务/);
+  await assert.rejects(service.request('chat.remove',{id:'c'}),/请先停止任务/);
+  release();await pending;
+  assert.equal(service.busy,false);
+  const value=await r.chat('c');assert.deepEqual(value.messages,chat.messages);
+  assert.equal(value.compact.summary,'fixture summary');
+  backend.request=async()=>{throw new Error('summary failed');};
+  await assert.rejects(service.request('chat.compact',{chatId:'c',modelId:'m'}),/summary failed/);
+  assert.equal(service.busy,false);assert.deepEqual(await r.chat('c'),value);
+  await r.close();const reopened=await f.open();assert.deepEqual(await reopened.chat('c'),value);
+});
 function sql(directory,fn){const db=new DatabaseSync(path.join(directory,'dv-agent.sqlite'));try{return fn(db);}finally{db.close();}}
 const noCrypto={encrypt:async()=>{throw new Error('encryption unavailable');},decrypt:async()=>{throw new Error('decryption unavailable');}};
 const figmaServer={id:'builtin-figma',name:'Figma',type:'builtin',provider:'figma',enabled:true};
@@ -290,6 +354,40 @@ test('restart repairs interrupted tools without replaying operations and preserv
 
 test('worker exit rejects pending and subsequent operations',async t=>{const {open}=await fixture(t),r=await open();await r.worker.terminate();await assert.rejects(r.listChats(),/关闭|退出/);});
 
+test('response timing persists with history pages and freezes interrupted partial streams on recovery',async t=>{
+  const {open}=await fixture(t,seed()),r=await open();
+  const run={runId:'timed',chatId:'c',modelId:'m',status:'running',checkpoint:0,messageStartIndex:2,timing:{elapsedMs:12345,sampledAt:1}};
+  await r.startRun({chatId:'c',modelId:'m',text:'go',run});
+  await r.call('stream',{chatId:'c',messageIndex:2,content:'partial'});
+  await r.close();
+  const next=await open(),page=await next.call('chatPage',{id:'c'});
+  assert.deepEqual(page.messages.items.at(-1).responseTiming,{runId:'timed',elapsedMs:12345,status:'interrupted'});
+  assert.equal((await next.run('timed')).timing.elapsedMs,12345);
+  await next.close();
+  const again=await open();
+  assert.deepEqual((await again.chat('c')).messages.at(-1).responseTiming,page.messages.items.at(-1).responseTiming);
+  assert.equal((await again.chat('c')).messages[0].responseTiming,undefined);
+});
+
+test('desktop timing interpolates without wall-clock drift and freezes at permission/terminal snapshots',async t=>{
+  const {open}=await fixture(t,seed()),r=await open();
+  const run={runId:'clock',chatId:'c',modelId:'m',status:'running',checkpoint:0};
+  const value=await r.startRun({chatId:'c',modelId:'m',text:'go',run});
+  const app=new DesktopApplication(r,{state:{}},()=>{},()=>{});
+  app.active={runId:'clock',chatId:'c',modelId:'m',sequence:0};
+  let clock=1000;
+  t.mock.method(performance,'now',()=>clock);
+  const checkpoint=(sequence,status,elapsedMs)=>app.host('run.checkpoint',{runId:'clock',sequence,run:{...run,status,timing:{elapsedMs,sampledAt:Date.now()}},chat:value});
+  await checkpoint(1,'running',1000);
+  clock+=2500;
+  t.mock.method(Date,'now',()=>1e12);
+  assert.equal((await app.snapshot()).running.timing.elapsedMs,3500);
+  await checkpoint(2,'waiting_permission',3500);clock+=90000;
+  assert.equal((await app.snapshot()).running.timing.elapsedMs,3500);
+  await checkpoint(3,'succeeded',4000);clock+=90000;
+  assert.equal((await app.snapshot()).running.timing.elapsedMs,4000);
+});
+
 test('application validates checkpoint identity and sequence; live overlays do not overwrite older assistant messages',async t=>{
   const {open}=await fixture(t,seed()),r=await open();let input,changes=0;
   const service=new DesktopApplication(r,{status:'ready',state:{},request:async(method,args)=>{input=args;return {runId:args.run.runId};},stop:async()=>{}},()=>{changes++;},()=>{});
@@ -397,4 +495,61 @@ test('MCP saves retain omitted credentials and remove the encrypted record for a
   assert.equal(r.publicSettings().mcp[0].hasSecrets,false);
   assert.equal(r.publicSettings().mcp[0].name,'Updated fixture');
   assert.equal(secretRow(),undefined);
+});
+
+test('approvalMode defaults to approval, persists full_access, and rejects invalid values',async t=>{
+  const {open}=await fixture(t),r=await open();
+  assert.equal(r.publicSettings().approvalMode,'approval');
+  await r.editConfig(data=>{data.settings.approvalMode='full_access';});
+  assert.equal(r.publicSettings().approvalMode,'full_access');
+  await assert.rejects(r.editConfig(data=>{data.settings.approvalMode='invalid';}),/权限模式无效/);
+  await r.close();
+  const reopened=await open();
+  assert.equal(reopened.publicSettings().approvalMode,'full_access');
+});
+
+test('DesktopApplication clears active run when state precedes run.end and skill re-import replaces old directory',async t=>{
+  const {directory,open}=await fixture(t),r=await open();
+  let changedCalls=0;
+  const service=new DesktopApplication(r,{status:'ready',message:'',state:{},request:async(_m,a)=>({runId:a.run.runId,taskId:a.run.runId})},()=>{changedCalls++;},()=>{});
+  await r.editConfig(data=>{data.settings.models=[{id:'m1',name:'M1',model:'m1',baseURL:'https://example.test/v1',contextWindow:131072}];data.settings.selectedModel='m1';});
+  await r.call('newChat',{id:'c1',title:'C1',modelId:'m1',messages:[],traces:[],updated:Date.now()});
+  const started=await service.request('run.start',{chatId:'c1',modelId:'m1',text:'hi',tabId:'t1',tabUrl:'https://example.test/'});
+  assert.equal(service.busy,true);
+  await service.event({event:'state',state:{running:null}});
+  assert.equal(service.busy,true);
+  await service.host('run.end',{runId:started.runId});
+  assert.equal(service.busy,false);
+  assert.ok(changedCalls>0);
+
+  const {copyImportedSkill}=await import('../dist/desktop/skills.js');
+  const src=path.join(directory,'sample-skill');
+  await mkdir(src,{recursive:true});
+  await writeFile(path.join(src,'SKILL.md'),'---\nname: Sample\ndescription: D\n---\nBody');
+  const firstDest=await copyImportedSkill(directory,{id:'sample-skill',directory:src});
+  await writeFile(path.join(src,'SKILL.md'),'---\nname: Sample\ndescription: D2\n---\nUpdated');
+  const secondDest=await copyImportedSkill(directory,{id:'sample-skill',directory:src});
+  assert.equal(firstDest,secondDest);
+  assert.match(await readFile(path.join(secondDest,'SKILL.md'),'utf8'),/Updated/);
+});
+
+
+test('re-import updates skill resources and metadata while retaining ID and enabled state',async t=>{
+  const {directory,open}=await fixture(t),repository=await open();
+  const source=path.join(directory,'source-skill');await mkdir(source,{recursive:true});
+  await writeFile(path.join(source,'SKILL.md'),'version one');
+  let version=1,updates=0;
+  const backend={status:'ready',state:{},request:async(method)=>{
+    if(method==='skill.inspect')return {id:'inspection-'+version,name:'Sample',description:'v'+version,directory:source,enabled:true};
+    if(method==='config.update'){updates++;return true;}throw new Error(method);
+  }};
+  const service=new DesktopApplication(repository,backend,()=>{},()=>{});
+  const id=await service.request('skill.import',{directory:source});
+  await repository.editConfig(({settings})=>{settings.skills.find(skill=>skill.id===id).enabled=false;});
+  version=2;await writeFile(path.join(source,'SKILL.md'),'version two');await writeFile(path.join(source,'extra.json'),'{}');
+  assert.equal(await service.request('skill.import',{directory:source}),id);
+  const records=repository.publicSettings().skills;assert.equal(records.length,1);
+  assert.equal(records[0].enabled,false);assert.equal(records[0].description,'v2');assert.equal(records[0].sourceDirectory,source);
+  assert.equal(await readFile(path.join(records[0].directory,'SKILL.md'),'utf8'),'version two');
+  assert.equal(await readFile(path.join(records[0].directory,'extra.json'),'utf8'),'{}');assert.equal(updates,2);
 });

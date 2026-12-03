@@ -107,7 +107,7 @@ export class BackendBridge {
       const result=await this.options.host(message.method,message.params);
       if(generation===this.generation)await this.send({type:'response',id:message.id,result});
     }catch(error){
-      if(generation===this.generation)await this.send({type:'response',id:message.id,error:{code:'HOST_ERROR',message:error instanceof Error?error.message:'桌面操作失败'}}).catch(()=>{});
+      if(generation===this.generation)await this.send({type:'response',id:message.id,error:{code:typeof (error as any)?.code==='string'?(error as any).code:'HOST_ERROR',message:error instanceof Error?error.message:'桌面操作失败'}}).catch(()=>{});
     }
   }
   async stop(){

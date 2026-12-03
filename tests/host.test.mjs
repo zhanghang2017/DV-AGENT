@@ -273,6 +273,11 @@ test('browser_eval executes JavaScript in main world with origin authorization a
   await stmtPending;
   assert.doesNotMatch(calls[1].code,/return \(console\.log/);
 
+  const iifePending=host.execute('browser.run',{runId:'eval-run',name:'browser_eval',args:{script:'(() => { return 42; })()'}});
+  host.answer(host.permission.id,'once');
+  await iifePending;
+  assert.match(calls[2].code,/return \(\(\(\) => \{ return 42; \}\)\(\)\);/);
+
   const errPending=host.execute('browser.run',{runId:'eval-run',name:'browser_eval',args:{script:'throwBoom()'}});
   host.answer(host.permission.id,'once');
   await assert.rejects(errPending,/boom/);
@@ -281,4 +286,33 @@ test('browser_eval executes JavaScript in main world with origin authorization a
   tab.revision=2;
   host.answer(host.permission.id,'once');
   await assert.rejects(stalePending,/页面已变化/);
+});
+
+test('full_access skips authorization prompts and grantPending resolves an active prompt',async()=>{
+  let fullAccess=false;
+  const tab={id:'t',url:'https://designer.test/',revision:1,view:{webContents:{
+    getURL:()=>tab.url,
+    isDestroyed:()=>false,
+    executeJavaScript:async()=>({ok:true,value:42}),
+  }}};
+  const host=new DesktopHost({get:()=>tab},()=>{},()=>{},()=>true,undefined,undefined,()=>fullAccess);
+  host.register({runId:'fa-run',chatId:'c',tabId:'t'});
+
+  const pending=host.execute('authorization.request',{runId:'fa-run',scope:'mcp:figma',detail:'figma_outline'});
+  assert.equal(host.permission.scope,'mcp:figma');
+  fullAccess=true;
+  host.grantPending();
+  assert.equal(await pending,true);
+  assert.equal(host.permission,undefined);
+
+  assert.equal(await host.execute('authorization.request',{runId:'fa-run',scope:'mcp:other',detail:'tool'}),true);
+  assert.equal(host.permission,undefined);
+  assert.deepEqual(await host.execute('browser.run',{runId:'fa-run',name:'browser_eval',args:{script:'1+1'}}),{tabId:'t',result:{value:42}});
+  assert.equal(host.permission,undefined);
+
+  fullAccess=false;
+  const promptAgain=host.execute('authorization.request',{runId:'fa-run',scope:'mcp:another',detail:'tool'});
+  assert.equal(host.permission.scope,'mcp:another');
+  host.answer(host.permission.id,'deny');
+  await assert.rejects(promptAgain,/用户拒绝/);
 });

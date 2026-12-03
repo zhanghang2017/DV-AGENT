@@ -2,14 +2,21 @@ import {readFile,mkdir,rm} from 'node:fs/promises';
 import {Worker} from 'node:worker_threads';
 import {createHash} from 'node:crypto';
 import path from 'node:path';
-import {FILE_NAMES,decodeFiles,validateData,emptyData,type DataFiles,type Data} from './data-validation.js';
+import {FILE_NAMES,decodeFiles,validateData,emptyData,migrateImageToolLimit,type DataFiles,type Data} from './data-validation.js';
 export type {Data} from './data-validation.js';
 export const clone=<T>(value:T):T=>structuredClone(value);
 export const now=()=>Date.now();
 export const activeStatuses=['pending','running','waiting_permission'];
 export interface Credentials {encrypt(value:string):Promise<string>;decrypt(value:string):Promise<string>}
 export function repair(data:Data){
-  for(const run of data.runs)if(activeStatuses.includes(run.status))Object.assign(run,{status:'interrupted',error:'上次运行中断，已发出的操作结果未知',updated:now()});
+  for(const run of data.runs)if(activeStatuses.includes(run.status)){
+    Object.assign(run,{status:'interrupted',error:'上次运行中断，已发出的操作结果未知',updated:now()});
+    for(const request of run.modelRequests??[])if(request.invocationStatus==='running')Object.assign(request,{invocationStatus:'interrupted',resultState:'unknown'});
+    const messages=data.chats.find(chat=>chat.id===run.chatId)?.messages??[];
+    const message=Number.isInteger(run.messageStartIndex)?messages.slice(run.messageStartIndex).reverse().find((value:any)=>value.role==='assistant'&&value.content):messages[run.answerMessageIndex];
+    if(message?.role==='assistant'&&message.content&&Number.isFinite(run.timing?.elapsedMs))
+      message.responseTiming={runId:run.runId,elapsedMs:run.timing.elapsedMs,status:'interrupted'};
+  }
   for(const chat of data.chats){
     for(let i=0;i<chat.messages.length;i++){
       const calls=chat.messages[i].tool_calls??[];if(!calls.length)continue;
@@ -18,7 +25,7 @@ export function repair(data:Data){
       for(const call of calls)if(!found.has(call.id))chat.messages.splice(end++,0,{role:'tool',tool_call_id:call.id,content:JSON.stringify({error:'上次运行已中断，结果未知，请读取页面核实，勿直接重试写入操作'})});
       i=end-1;
     }
-    for(const trace of chat.traces)if(trace.status==='执行中')Object.assign(trace,{status:'已中断',detail:'连接中断，结果未知'});
+    for(const trace of chat.traces)if(trace.status==='执行中')Object.assign(trace,{status:'已中断',invocationStatus:'interrupted',resultState:'unknown',detail:'连接中断，结果未知'});
   }
 }
 export class Repository {
@@ -60,6 +67,7 @@ export class Repository {
         await this.call('migrateCredentials',data);
       }
       await this.cleanup();await this.call('recover');this.configuration=await this.call('config');
+      if(migrateImageToolLimit(this.configuration.settings.toolLimits))await this.call('saveConfig',this.configuration);
     }catch(error){await this.worker.terminate();this.worker=undefined;throw error;}
   }
   private async migrate(){
@@ -91,7 +99,7 @@ export class Repository {
     if(entries.length)await this.call('cleanupDone');
   }
   publicSettings(){const settings=clone(this.configuration.settings);for(const m of settings.models)m.hasKey=!!this.configuration.secrets['model:'+m.id]||(this.envFallback&&!!this.envModelKey(m.id));for(const c of settings.mcp)c.hasSecrets=!!this.configuration.secrets['mcp:'+c.id];return settings;}
-  runtimeConfig(){const {models,skills,mcp,toolLimits}=this.configuration.settings;return this.prepareRuntime(clone({models,skills,mcp,toolLimits:toolLimits??{}}));}
+  runtimeConfig(){const {models,skills,mcp,toolLimits,executionLimits}=this.configuration.settings;return this.prepareRuntime(clone({models,skills,mcp,toolLimits:toolLimits??{},executionLimits}));}
   editConfig<T>(edit:(data:Data)=>T|Promise<T>):Promise<T>{
     const operation=this.queue.catch(()=>{}).then(async()=>{const data=clone(this.configuration),result=await edit(data);
       validateData(data);

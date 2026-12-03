@@ -83,7 +83,20 @@ export async function copyImportedSkill(profile:string,skill:{id:string;director
       return true;
     }});
     if(!(await lstat(path.join(copy,'SKILL.md'))).isFile())throw new Error('技能目录缺少 SKILL.md');
-    await rename(copy,destination);
+    const backup=path.join(stage,'previous');
+    let hasBackup=false;
+    try{
+      await rename(destination,backup);
+      hasBackup=true;
+    }catch(error){
+      if(!missing(error))throw error;
+    }
+    try{
+      await rename(copy,destination);
+    }catch(error){
+      if(hasBackup)await rename(backup,destination).catch(()=>{});
+      throw error;
+    }
     return destination;
   }finally{
     await rm(stage,{recursive:true,force:true});

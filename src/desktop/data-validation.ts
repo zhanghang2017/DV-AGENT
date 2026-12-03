@@ -3,10 +3,22 @@ import {packageById} from './builtin-packages.js';
 
 export const DEFAULT_CONTEXT_WINDOW=131072;
 export const DEFAULT_MAX_TOOL_CALLS=50;
+export function migrateImageToolLimit(limits:Record<string,number>|undefined){
+  if(!limits||!Object.hasOwn(limits,'readimage'))return false;
+  if(!Object.hasOwn(limits,'readImage'))limits.readImage=limits.readimage;
+  delete limits.readimage;
+  return true;
+}
+export const DEFAULT_EXECUTION_LIMITS={maxActiveMs:900000,maxModelRequests:100};
+export function normalizeExecutionLimits(value:any=DEFAULT_EXECUTION_LIMITS){
+  if(!value||typeof value!=='object'||Array.isArray(value)||Object.keys(value).some(k=>!['maxActiveMs','maxModelRequests'].includes(k))||!Number.isSafeInteger(value.maxActiveMs)||value.maxActiveMs<0||value.maxActiveMs>604800000||!Number.isInteger(value.maxModelRequests)||value.maxModelRequests<1||value.maxModelRequests>10000)throw new Error('执行预算无效：时限须为 0–7 天，模型请求次数须为 1–10000');
+  return {maxActiveMs:value.maxActiveMs,maxModelRequests:value.maxModelRequests};
+}
 export const FILE_NAMES=['models.json','browser-v2.json','runs.json'] as const;
 export type FileName=typeof FILE_NAMES[number];
 export type DataFiles=Record<FileName,any>;
-export const emptyData=()=>({settings:{models:[] as any[],skills:[] as any[],mcp:[] as any[],selectedModel:'',toolLimits:{} as Record<string,number>},chats:[] as any[],runs:[] as any[],secrets:{} as Record<string,string>});
+export type ApprovalMode='approval'|'full_access';
+export const emptyData=()=>({settings:{models:[] as any[],skills:[] as any[],mcp:[] as any[],selectedModel:'',approvalMode:'approval' as ApprovalMode,toolLimits:{} as Record<string,number>,executionLimits:{...DEFAULT_EXECUTION_LIMITS}},chats:[] as any[],runs:[] as any[],secrets:{} as Record<string,string>});
 export type Data=ReturnType<typeof emptyData>;
 const object=(v:any)=>!!v&&typeof v==='object'&&!Array.isArray(v);
 const text=(v:any)=>typeof v==='string'&&!!v.trim();
@@ -48,7 +60,8 @@ export function decodeFiles(files:DataFiles,importing=false):Data{
   const settings=source.settings??{};
   if('tabs' in source||'models' in settings||'selectedModel' in settings)throw new Error('旧版数据格式不再自动迁移；原文件已保留');
   const data=emptyData();
-  data.settings.skills=settings.skills??[];data.settings.mcp=settings.mcp??[];data.chats=source.conversations??[];data.runs=runs.runs;data.secrets=source.secrets??{};
+  data.settings.executionLimits=normalizeExecutionLimits(settings.executionLimits);
+  data.settings.skills=settings.skills??[];data.settings.mcp=settings.mcp??[];data.settings.approvalMode=settings.approvalMode??'approval';data.chats=source.conversations??[];data.runs=runs.runs;data.secrets=source.secrets??{};
   if(![data.settings.skills,data.settings.mcp,data.chats,data.runs].every(Array.isArray)||!object(data.secrets)||!Object.entries(data.secrets).every(([k,v])=>k.startsWith('mcp:')&&cipher(v)))fail();
   // Model credentials belong in the returned state, never in the input file map.
   data.secrets={...data.secrets};
@@ -66,12 +79,16 @@ export function decodeFiles(files:DataFiles,importing=false):Data{
 export function validateData(data:Data){
   if(!data||!object(data.settings)||![data.settings.models,data.settings.skills,data.settings.mcp,data.chats,data.runs].every(Array.isArray)||!object(data.secrets))fail();
   normalizeModels(data.settings.models);
+  data.settings.executionLimits=normalizeExecutionLimits(data.settings.executionLimits);
   if(typeof data.settings.selectedModel!=='string'||data.settings.selectedModel&&!data.settings.models.some(m=>m.id===data.settings.selectedModel))fail();
+  if(data.settings.approvalMode===undefined)data.settings.approvalMode='approval';
+  else if(data.settings.approvalMode!=='approval'&&data.settings.approvalMode!=='full_access')throw new Error('操作权限模式无效');
   if(data.settings.toolLimits!==undefined){
     if(!object(data.settings.toolLimits))throw new Error('工具调用上限配置格式无效');
     for(const [name,limit] of Object.entries(data.settings.toolLimits)){
       if(!text(name)||name.length>200||!Number.isInteger(limit)||limit<1||limit>500)throw new Error('工具调用上限须为 1–500 之间的整数');
     }
+    migrateImageToolLimit(data.settings.toolLimits);
   }
   if(!Object.entries(data.secrets).every(([k,v])=>/^(model|mcp):/.test(k)&&cipher(v)))fail();
   unique(data.settings.skills,'id');unique(data.settings.mcp,'id');unique(data.chats,'id');unique(data.runs,'runId');
@@ -96,6 +113,14 @@ export function validateData(data:Data){
     for(const message of chat.messages){
       if(!object(message)||!['system','user','assistant','tool'].includes(message.role)||!(message.content===null||typeof message.content==='string'))fail();
       if(message.role==='tool'&&!text(message.tool_call_id))fail();
+      if(message.attachments!==undefined){
+        if(message.role!=='user'||!Array.isArray(message.attachments)||message.attachments.length>5)fail();
+        const ids=new Set();
+        for(const image of message.attachments){
+          if(!object(image)||typeof image.id!=='string'||!/^[a-f0-9-]{36}$/.test(image.id)||ids.has(image.id)||typeof image.name!=='string'||image.name.length>200||!['image/png','image/jpeg','image/webp','image/gif'].includes(image.mimeType)||!['bytes','width','height','modelWidth','modelHeight'].every(key=>Number.isSafeInteger(image[key])&&image[key]>0)||image.bytes>20*1024*1024||Math.max(image.modelWidth,image.modelHeight)>2048||Object.keys(image).some(key=>!['id','name','mimeType','bytes','width','height','modelWidth','modelHeight'].includes(key)))fail();
+          ids.add(image.id);
+        }
+      }
       if(message.tool_calls!==undefined){
         if(!Array.isArray(message.tool_calls))fail();
         for(const call of message.tool_calls)if(!object(call)||!text(call.id)||call.type!=='function'||!object(call.function)||!text(call.function.name)||typeof call.function.arguments!=='string')fail();

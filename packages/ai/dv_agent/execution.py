@@ -1,0 +1,124 @@
+"""Protocol-level execution accounting. No application data is interpreted here."""
+import copy
+import hashlib
+import json
+import time
+from uuid import uuid4
+
+from .context import now
+from .errors import AppError
+from .compact import estimate_messages_tokens, estimate_text_tokens
+
+DEFAULT_LIMITS = {"maxActiveMs": 900000, "maxModelRequests": 100}
+NOTE_FIELDS = {"goal", "currentStep", "completed", "pending", "blockers", "references"}
+
+
+class BudgetExceeded(Exception):
+    pass
+
+
+def empty_notes():
+    return {"goal": "", "currentStep": "", "completed": [], "pending": [], "blockers": [], "references": []}
+
+
+def validate_notes(value, chat):
+    if not isinstance(value, dict) or set(value) != NOTE_FIELDS:
+        raise AppError("任务笔记字段无效")
+    if not all(isinstance(value[k], str) for k in ("goal", "currentStep")):
+        raise AppError("目标和当前步骤必须是文本")
+    for key in ("completed", "pending", "blockers", "references"):
+        if not isinstance(value[key], list) or not all(isinstance(v, str) for v in value[key]):
+            raise AppError("任务笔记列表必须包含文本")
+    if len(json.dumps(value, ensure_ascii=False).encode("utf-8")) > 16384:
+        raise AppError("任务笔记不得超过 16 KiB")
+    ids = {trace["id"] for trace in chat["traces"]}
+    invalid = [ref for ref in value["references"] if ref not in ids]
+    if invalid:
+        raise AppError("任务笔记引用了不存在的工具调用；references 可为空。" + json.dumps(
+            {"invalidReferences": invalid, "availableToolCallIds": sorted(ids)}, ensure_ascii=False))
+    return copy.deepcopy(value)
+
+
+class ExecutionLedger:
+    def __init__(self, run, settings, clock=None):
+        self.run, self.clock = run, clock
+        limits = settings.get("executionLimits") or {}
+        self.limits = {key: limits.get(key, default) for key, default in DEFAULT_LIMITS.items()}
+        for key, default in DEFAULT_LIMITS.items():
+            value = self.limits[key]
+            if type(value) is not int or value < (1 if key == "maxModelRequests" else 0):
+                self.limits[key] = default
+        run["executionLimits"] = self.limits.copy()
+        run["metrics"] = {"modelMs": 0, "toolMs": 0, "authorizationMs": 0, "modelRequests": 0, "toolCalls": 0, "systemPreloads": 0}
+        run["modelRequests"] = []
+        self.starts, self.failures = {}, {}
+        self.waiting_since = None
+        self.authorization_ms = 0
+        self.origin = time.monotonic()
+
+    def waiting_ms(self):
+        return self.authorization_ms + (max(0, time.monotonic() - self.waiting_since) * 1000 if self.waiting_since is not None else 0)
+
+    def permission(self, waiting):
+        if waiting and self.waiting_since is None:
+            self.waiting_since = time.monotonic()
+        elif not waiting and self.waiting_since is not None:
+            self.authorization_ms = self.waiting_ms()
+            self.waiting_since = None
+        self.run["metrics"]["authorizationMs"] = int(self.waiting_ms())
+
+    def active_ms(self):
+        if self.clock:
+            self.run["timing"] = self.clock.snapshot(self.run["status"])
+            return self.run["timing"]["elapsedMs"]
+        return max(0, (time.monotonic() - self.origin) * 1000 - self.waiting_ms())
+
+    def check(self, *, model=False):
+        if self.limits["maxActiveMs"] and self.active_ms() >= self.limits["maxActiveMs"]:
+            raise BudgetExceeded("有效执行时限已用尽")
+        if model and self.run["metrics"]["modelRequests"] >= self.limits["maxModelRequests"]:
+            raise BudgetExceeded("模型请求次数已用尽")
+
+    def begin(self, record, kind):
+        record.update(startedAt=now(), invocationStatus="running")
+        self.starts[record["id"]] = (time.monotonic(), self.waiting_ms(), kind)
+        self.run["metrics"]["modelRequests" if kind == "model" else "toolCalls"] += 1
+
+    def finish(self, record, status, error=None):
+        started, waiting, kind = self.starts.pop(record["id"])
+        wall = max(0, (time.monotonic() - started) * 1000)
+        auth = max(0, self.waiting_ms() - waiting)
+        elapsed = max(0, wall - auth)
+        record.update(endedAt=now(), durationMs=int(elapsed), authorizationMs=int(auth), wallMs=int(wall), invocationStatus=status)
+        if error is not None:
+            record["errorCode"] = getattr(error, "code", type(error).__name__)
+        if status in ("timeout", "cancelled"):
+            record["resultState"] = "unknown"
+        self.run["metrics"][kind + "Ms"] += int(elapsed)
+
+    def model_record(self, messages=(), tools=()):
+        # Estimate text separately from image allowances; never persist request bodies.
+        text_messages, images = [], 0
+        for message in messages:
+            content = message.get('content')
+            if isinstance(content, list):
+                images += sum(part.get('type') == 'image_url' for part in content)
+                message = {**message, 'content': [part for part in content if part.get('type') == 'text']}
+            text_messages.append(message)
+        record = {"id": "model_" + uuid4().hex, "runId": self.run["runId"],
+                  "inputTextTokensEstimate": estimate_messages_tokens(text_messages) + (estimate_text_tokens(json.dumps(tools, ensure_ascii=False)) if tools else 0),
+                  "inputImageCount": images}
+        self.run["modelRequests"].append(record)
+        return record
+
+    def repeat_notice(self, identity, args, failed):
+        raw = json.dumps([identity, args], sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+        key = hashlib.sha256(raw.encode("utf-8")).hexdigest()
+        self.failures[key] = self.failures.get(key, 0) + 1 if failed else 0
+        return self.failures[key] == 3
+
+
+def exception_status(error):
+    if isinstance(error, TimeoutError) or getattr(error, "code", "") in ("TOOL_TIMEOUT", "MCP_TIMEOUT"):
+        return "timeout"
+    return "failed"

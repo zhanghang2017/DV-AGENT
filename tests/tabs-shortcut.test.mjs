@@ -54,3 +54,13 @@ test('F12 with extra modifiers is ignored and Ctrl+L still focuses address bar',
   assert.equal(tabs.shortcut(key('l',{control:true})),true);
   assert.deepEqual(winWc.calls,[['send','app:event',{type:'focus-address'}],['focus']]);
 });
+
+
+test('select notifies resource cleanup only when changing the active tab',()=>{
+  const tabs=new Tabs({}, {},()=>{},()=>{});
+  tabs.items.push({id:'first'},{id:'second'});tabs.active='first';
+  tabs.layout=()=>{};tabs.persist=()=>{};
+  let changes=0;tabs.selectionChanged=()=>{changes++;};
+  tabs.select('first');assert.equal(changes,0);
+  tabs.select('second');assert.equal(changes,1);assert.equal(tabs.active,'second');
+});
