@@ -95,7 +95,7 @@ app.whenReady().then(async()=>{
     if(win.isDestroyed())return;
     const [w]=win.getContentSize(),width=340,anchor=bookmarkAnchorRight||(w-220);
     const x=Math.max(8,Math.min(w-width-8,Math.round(anchor-width+18)));
-    bookmarkView.setBounds({x,y:84,width,height:310});
+    bookmarkView.setBounds({x,y:84,width,height:340});
   };
   const setBookmarkOpen=(open:boolean,anchorRight?:number)=>{
     if(typeof anchorRight==='number'&&Number.isFinite(anchorRight))bookmarkAnchorRight=anchorRight;
@@ -446,7 +446,7 @@ app.whenReady().then(async()=>{
   const restored={urls:[...tabStore.tabs.urls],active:tabStore.tabs.active};
   for(const url of restored.urls.length?restored.urls:[''])tabs.create(/^https?:/.test(url)||isInternalUrl(url)?url:'');
   if(tabs.items[restored.active])tabs.select(tabs.items[restored.active].id);
-  if(development)dev=await attachDevelopment({win,tabs,busy:()=>service.busy||!!host.active||!!backend.state.running,
+  if(development)dev=await attachDevelopment({win,tabs,overlays:[downloadsView,omniboxView,findView,bookmarkView,browserMenuView,imagePreviewView],busy:()=>service.busy||!!host.active||!!backend.state.running,
     restartBackend:async()=>{await service.stop();await service.start();emit();}});
   await win.loadFile(path.join(__dirname,'../ui/index.html'));
   await downloadsView.webContents.loadFile(path.join(__dirname,'../ui/downloads.html'));

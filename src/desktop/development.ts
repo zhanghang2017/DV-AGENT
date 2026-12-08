@@ -1,11 +1,11 @@
-import {app,type BrowserWindow} from 'electron';
+import {app,type BrowserWindow,type WebContentsView} from 'electron';
 import type {Tabs} from './tabs.js';
 
 interface Update {sequence:number;desktop?:boolean;ui?:boolean;python?:boolean}
 interface ViewState {draft?:string;modelId?:string;side?:boolean;settings?:boolean;bounds?:Electron.Rectangle;maximized?:boolean}
 
 // This channel exists only for an unpackaged app launched by scripts/dev.mjs.
-export async function attachDevelopment(options:{win:BrowserWindow;tabs:Tabs;busy:()=>boolean;restartBackend:()=>Promise<void>}){
+export async function attachDevelopment(options:{win:BrowserWindow;tabs:Tabs;overlays?:WebContentsView[];busy:()=>boolean;restartBackend:()=>Promise<void>}){
   const {win,tabs}=options;
   const send=(message:object)=>{if(process.connected)process.send?.(message);};
   let view:ViewState|undefined,pending:Update|undefined,applying=false,closed=false,timer:NodeJS.Timeout|undefined;
@@ -39,7 +39,8 @@ export async function attachDevelopment(options:{win:BrowserWindow;tabs:Tabs;bus
         await new Promise<void>((resolve,reject)=>{
           const timeout=setTimeout(()=>{rendererLoaded=undefined;reject(new Error('界面刷新超时'));},15000);
           rendererLoaded=()=>{clearTimeout(timeout);rendererLoaded=undefined;resolve();};
-          win.webContents.reload();
+          for(const overlay of options.overlays??[])if(!overlay.webContents.isDestroyed())overlay.webContents.reloadIgnoringCache();
+          win.webContents.reloadIgnoringCache();
         });
       }
       send({type:'dev:applied',sequence:update.sequence});
