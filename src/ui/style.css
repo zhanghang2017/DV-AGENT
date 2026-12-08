@@ -35,8 +35,10 @@ html.overlay-page,html.overlay-page body{background:transparent!important;overfl
 .bookmark-float-head strong{font-size:14px;font-weight:600;color:#202b39}
 .bookmark-field{display:flex;align-items:center;gap:10px;font-size:12px;color:#5a6773}
 .bookmark-field input{flex:1;min-width:0;height:32px;border:1px solid #cfdcd7;border-radius:7px;padding:0 10px;font-size:12px;color:#273343;background:#fcfdfc}
-.bookmark-field input:focus,.bookmark-field select:focus{border-color:var(--accent)}
-.bookmark-field select{flex:1;min-width:0;height:32px;border:1px solid #cfdcd7;border-radius:7px;padding:0 8px;font-size:12px;color:#273343;background:#fcfdfc}
+.bookmark-field input:focus{border-color:var(--accent)}
+.bookmark-picker{flex:1;min-width:0;margin-top:0!important}
+.bookmark-picker .ui-picker-trigger{height:32px;padding:0 10px;border-color:#cfdcd7;border-radius:7px;font-size:12px}
+.bookmark-picker .ui-picker-menu{max-height:156px;overflow-y:auto}
 .bookmark-new-folder-row{display:flex;gap:6px;align-items:center}
 .bookmark-new-folder-row input{flex:1;min-width:0;height:30px;border:1px solid #cfdcd7;border-radius:7px;padding:0 10px;font-size:12px}
 .bookmark-new-folder-row button{padding:5px 10px;font-size:11px;border-radius:6px}
@@ -61,7 +63,8 @@ html.overlay-page,html.overlay-page body{background:transparent!important;overfl
 .chrome-page-head{display:flex;align-items:center;justify-content:space-between;gap:12px}
 .chrome-page-head h2{margin:0;font-size:18px;font-weight:600;color:#202b39}
 .chrome-page-list{display:flex;flex-direction:column;gap:6px}
-.bookmark-move-select{height:28px;border:1px solid #dde5e0;border-radius:6px;padding:0 6px;font-size:11px;color:#47544d;background:#fff}
+.bookmark-move-picker .ui-picker-trigger{height:30px;padding:0 10px;border-radius:7px;font-size:12px;gap:6px}
+.bookmark-move-picker .ui-picker-menu{min-width:170px;max-height:220px;overflow-y:auto}
 .history-day-group{font-size:13px;font-weight:600;color:#4c5a54;margin:14px 4px 4px}
 .browser-record-time{font-size:11px;color:#838d99;width:44px;flex-shrink:0;font-variant-numeric:tabular-nums}
 .bookmark-float-actions button{padding:6px 14px;font-size:12px;border-radius:7px}

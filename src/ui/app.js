@@ -701,19 +701,23 @@ async function promptFolderName(title,initialValue=''){
     folderDialogPending=false;
   }
 }
-function buildFolderOptions(selectedId){
+let bookmarkMoveAbort;
+function buildFolderPickerData(selectedId){
   const byParent=new Map();
   for(const f of bookmarkFoldersCache){const p=f.parentId||'';if(!byParent.has(p))byParent.set(p,[]);byParent.get(p).push(f);}
   const opts=[];
+  let selectedLabel='书签栏';
   const walk=(parentId,depth)=>{
     for(const f of byParent.get(parentId)||[]){
       const prefix=depth>0?'\u3000'.repeat(depth)+'└ ':'';
-      opts.push(`<option value="${esc(f.id)}"${f.id===selectedId?' selected':''}>${prefix}${esc(f.name)}</option>`);
+      const active=f.id===selectedId;
+      if(active)selectedLabel=f.name;
+      opts.push(`<button type="button" role="menuitemradio" aria-checked="${active}" tabindex="-1" data-value="${esc(f.id)}"><span class="source-label">${prefix}${esc(f.name)}</span><span class="source-check">${active?icon('check'):''}</span></button>`);
       walk(f.id,depth+1);
     }
   };
   walk('',0);
-  return opts.join('');
+  return {label:selectedLabel,html:opts.join('')};
 }
 function formatHistoryDay(ts){
   const d=new Date(ts||0),today=new Date();today.setHours(0,0,0,0);
@@ -742,7 +746,21 @@ async function loadBookmarks(){
     $('bookmark-folders').innerHTML=treeRows.join('');
     const curFolder=bookmarkFoldersCache.find(f=>f.id===activeBookmarkFolder);
     $('bookmark-folder-title').textContent=bmQuery?`搜索：${bmQuery}`:(curFolder?.name??'书签栏');
-    $('bookmark-list').innerHTML=(bRes.items??[]).map(b=>`<div class="browser-record"><button type="button" class="browser-record-open" data-record-url="${esc(b.url)}"><span class="browser-record-title">${esc(b.title)}</span><span class="browser-record-url">${esc(b.url)}</span></button><select class="bookmark-move-select" data-move-bookmark="${esc(b.id)}" aria-label="移动到文件夹">${buildFolderOptions(b.folderId||'bar')}</select><button type="button" class="browser-record-del" data-del-bookmark="${esc(b.id)}">删除</button></div>`).join('')||'<div class="browser-records-empty">此文件夹暂无书签</div>';
+    bookmarkMoveAbort?.abort();
+    bookmarkMoveAbort=new AbortController();
+    $('bookmark-list').innerHTML=(bRes.items??[]).map(b=>{
+      const picker=buildFolderPickerData(b.folderId||'bar');
+      return `<div class="browser-record"><button type="button" class="browser-record-open" data-record-url="${esc(b.url)}"><span class="browser-record-title">${esc(b.title)}</span><span class="browser-record-url">${esc(b.url)}</span></button><div class="ui-picker bookmark-move-picker" data-move-bookmark="${esc(b.id)}"><button type="button" class="ui-picker-trigger" aria-label="移动到文件夹" aria-haspopup="menu" aria-expanded="false"><span class="source-label">${esc(picker.label)}</span><span data-icon="chevronDown"></span></button><div class="ui-picker-menu" role="menu" aria-label="移动到文件夹" hidden>${picker.html}</div></div><button type="button" class="browser-record-del" data-del-bookmark="${esc(b.id)}">删除</button></div>`;
+    }).join('')||'<div class="browser-records-empty">此文件夹暂无书签</div>';
+    for(const el of $('bookmark-list').querySelectorAll('.bookmark-move-picker')){
+      const trigger=el.querySelector('.ui-picker-trigger'),menu=el.querySelector('.ui-picker-menu');
+      const chevron=trigger.querySelector('[data-icon="chevronDown"]');
+      if(chevron)chevron.innerHTML=icon('chevronDown');
+      bindDropdown(trigger,menu,async option=>{
+        await call('bookmark.move',{id:el.dataset.moveBookmark,folderId:option.dataset.value});
+        await loadBookmarks();
+      },{signal:bookmarkMoveAbort.signal});
+    }
   }catch{}
 }
 async function loadBrowserHistory(){
@@ -765,10 +783,6 @@ $('bookmark-folder-add').onclick=async()=>{
   if(!name)return;
   try{const created=await call('bookmark.folder.create',{name,parentId:activeBookmarkFolder});activeBookmarkFolder=created.id;await loadBookmarks();}catch{}
 };
-$('bookmarks-page').addEventListener('change',async e=>{
-  const sel=e.target.closest('[data-move-bookmark]');
-  if(sel){await call('bookmark.move',{id:sel.dataset.moveBookmark,folderId:sel.value});await loadBookmarks();}
-});
 $('workspace').addEventListener('click',async e=>{
   const folderBtn=e.target.closest('[data-bm-folder]');
   if(folderBtn){activeBookmarkFolder=folderBtn.dataset.bmFolder;$('bookmark-search').value='';await loadBookmarks();return;}

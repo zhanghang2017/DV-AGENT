@@ -95,7 +95,7 @@ app.whenReady().then(async()=>{
     if(win.isDestroyed())return;
     const [w]=win.getContentSize(),width=340,anchor=bookmarkAnchorRight||(w-220);
     const x=Math.max(8,Math.min(w-width-8,Math.round(anchor-width+18)));
-    bookmarkView.setBounds({x,y:84,width,height:272});
+    bookmarkView.setBounds({x,y:84,width,height:310});
   };
   const setBookmarkOpen=(open:boolean,anchorRight?:number)=>{
     if(typeof anchorRight==='number'&&Number.isFinite(anchorRight))bookmarkAnchorRight=anchorRight;
