@@ -246,12 +246,14 @@ export class DesktopApplication {
       await this.repository.editConfig(data=>{data.settings.executionLimits=limits;});
       this.changed();await this.sync();return limits;
     }
-    const crud=new Set(['model.save','model.remove','chat.new','chat.remove','skill.toggle','skill.remove','mcp.save','mcp.toggle','mcp.remove']);
+    const crud=new Set(['model.save','model.remove','chat.new','chat.remove','chat.removeMany','skill.toggle','skill.remove','mcp.save','mcp.toggle','mcp.remove']);
     if(!crud.has(method))return this.backend.request(method,args,timeout);
     if(method.startsWith('mcp.')||method.startsWith('skill.')||method==='model.remove')this.idle();
     if(method==='chat.remove'&&(this.startPending||args.id===this.active?.chatId))throw new Error('请先停止任务');
+    if(method==='chat.removeMany'&&(this.startPending||(this.active&&(args.all===true||(Array.isArray(args.ids)&&args.ids.includes(this.active.chatId))))))throw new Error('请先停止任务');
     if(method==='chat.new'){const id=randomUUID();await this.repository.call('newChat',{id,title:'新对话',modelId:this.repository.publicSettings().selectedModel,messages:[],traces:[],updated:now()});this.changed();return id;}
     if(method==='chat.remove'){await this.repository.call('removeChat',args);await this.images?.removeChat(args.id);await this.toolResults?.removeChat(args.id);this.changed();return true;}
+    if(method==='chat.removeMany'){const deleted:string[]=await this.repository.call('removeChats',args);for(const id of deleted){await this.images?.removeChat(id);await this.toolResults?.removeChat(id);}this.changed();return deleted.length;}
     let removedSkill:{id:string;directory?:string}|undefined;
     const result=await this.repository.editConfig(async data=>{
       const settings=data.settings;

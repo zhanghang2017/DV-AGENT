@@ -6,7 +6,7 @@ import path from 'node:path';
 import {mkdirSync,existsSync,readFileSync} from 'node:fs';
 import {Repository} from './repository.js';
 import {DesktopApplication} from './application.js';
-import {Tabs} from './tabs.js';
+import {Tabs,isInternalUrl} from './tabs.js';
 import {TabStore} from './tab-store.js';
 import {BackendBridge} from './backend.js';
 import {DesktopHost} from './host.js';
@@ -57,11 +57,77 @@ app.whenReady().then(async()=>{
   repository.onFailure=error=>{host?.reset();void backend?.stop().catch(()=>{});dialog.showErrorBox("Storage unavailable",error.message);};
   tabStore=new TabStore(repository);await tabStore.load();
   win=new BrowserWindow({width:1440,height:960,minWidth:980,minHeight:640,show:process.env.DV_AGENT_SMOKE!=='1',frame:false,backgroundColor:'#ffffff',webPreferences:{preload:path.join(__dirname,'panel-preload.js'),contextIsolation:true,nodeIntegration:false,sandbox:true}});
-  const downloadsView=new WebContentsView({webPreferences:{preload:path.join(__dirname,'panel-preload.js'),contextIsolation:true,nodeIntegration:false,sandbox:true}});
-  downloadsView.setBackgroundColor('#00000000');downloadsView.setVisible(false);win.contentView.addChildView(downloadsView);
-  const imagePreviewView=new WebContentsView({webPreferences:{preload:path.join(__dirname,'panel-preload.js'),contextIsolation:true,nodeIntegration:false,sandbox:true}});
-  imagePreviewView.setBackgroundColor('#00000000');imagePreviewView.setVisible(false);win.contentView.addChildView(imagePreviewView);
-  let downloadsOpen=false,downloadsAnchorRight=0,downloadsHeight=140,imagePreviewOpen=false;
+  const createOverlay=()=>{
+    const view=new WebContentsView({webPreferences:{preload:path.join(__dirname,'panel-preload.js'),contextIsolation:true,nodeIntegration:false,sandbox:true}});
+    view.setBackgroundColor('#00000000');view.setVisible(false);win.contentView.addChildView(view);
+    return view;
+  };
+  const downloadsView=createOverlay();
+  const omniboxView=createOverlay();
+  const findView=createOverlay();
+  const bookmarkView=createOverlay();
+  const browserMenuView=createOverlay();
+  const imagePreviewView=createOverlay();
+  let downloadsOpen=false,downloadsAnchorRight=0,downloadsHeight=140,imagePreviewOpen=false,omniboxOpen=false;
+  let findOverlayOpen=false,bookmarkOpen=false,bookmarkAnchorRight=0,browserMenuOpen=false,browserMenuAnchorRight=0;
+  let omniboxBounds={x:120,y:84,width:520,height:320};
+  let aiFloatWin:BrowserWindow|undefined,aiFloatPinned=true;
+  const bookmarkedUrls=new Set<string>();
+  const syncBookmarkedUrls=async()=>{
+    const res=await repository.call('bookmarkList',{}).catch(()=>({items:[]}));
+    bookmarkedUrls.clear();
+    for(const item of res?.items??[])if(typeof item.url==='string')bookmarkedUrls.add(item.url);
+  };
+  await syncBookmarkedUrls();
+  const positionFind=()=>{
+    if(win.isDestroyed())return;
+    const [w]=win.getContentSize(),sideW=tabs?.side?400:0,width=360;
+    const x=Math.max(8,w-sideW-width-16);
+    findView.setBounds({x,y:94,width,height:58});
+  };
+  const setFindOverlayOpen=(open:boolean)=>{
+    findOverlayOpen=!!open;
+    tabs?.setFindOpen(findOverlayOpen);
+    if(findOverlayOpen){setOmniboxOpen(false);setBookmarkOpen(false);setBrowserMenuOpen(false);win.contentView.addChildView(findView);positionFind();findView.setVisible(true);findView.webContents.focus();findView.webContents.send('app:event',{type:'find-focus'});}
+    else findView.setVisible(false);
+  };
+  const positionBookmark=()=>{
+    if(win.isDestroyed())return;
+    const [w]=win.getContentSize(),width=340,anchor=bookmarkAnchorRight||(w-220);
+    const x=Math.max(8,Math.min(w-width-8,Math.round(anchor-width+18)));
+    bookmarkView.setBounds({x,y:84,width,height:272});
+  };
+  const setBookmarkOpen=(open:boolean,anchorRight?:number)=>{
+    if(typeof anchorRight==='number'&&Number.isFinite(anchorRight))bookmarkAnchorRight=anchorRight;
+    bookmarkOpen=!!open;
+    if(bookmarkOpen){win.contentView.addChildView(bookmarkView);positionBookmark();bookmarkView.setVisible(true);bookmarkView.webContents.focus();}
+    else bookmarkView.setVisible(false);
+  };
+  const positionBrowserMenu=()=>{
+    if(win.isDestroyed())return;
+    const [w,h]=win.getContentSize(),width=268,height=Math.min(395,Math.max(260,h-96)),anchor=browserMenuAnchorRight||(w-14);
+    const x=Math.max(8,Math.min(w-width-8,Math.round(anchor-width)));
+    browserMenuView.setBounds({x,y:84,width,height});
+  };
+  const setBrowserMenuOpen=(open:boolean,anchorRight?:number)=>{
+    if(typeof anchorRight==='number'&&Number.isFinite(anchorRight))browserMenuAnchorRight=anchorRight;
+    browserMenuOpen=!!open;
+    if(browserMenuOpen){win.contentView.addChildView(browserMenuView);positionBrowserMenu();browserMenuView.setVisible(true);browserMenuView.webContents.focus();}
+    else browserMenuView.setVisible(false);
+  };
+  const positionOmnibox=()=>{
+    if(win.isDestroyed())return;
+    const [w]=win.getContentSize();
+    const width=Math.max(260,Math.min(w-16,Math.round(omniboxBounds.width)));
+    const x=Math.max(8,Math.min(w-width-8,Math.round(omniboxBounds.x)));
+    const height=Math.max(60,Math.min(360,Math.round(omniboxBounds.height)));
+    omniboxView.setBounds({x,y:Math.round(omniboxBounds.y),width,height});
+  };
+  const setOmniboxOpen=(open:boolean)=>{
+    omniboxOpen=!!open;
+    if(omniboxOpen){win.contentView.addChildView(omniboxView);positionOmnibox();omniboxView.setVisible(true);}
+    else omniboxView.setVisible(false);
+  };
   const positionImagePreview=()=>{
     if(win.isDestroyed())return;
     const [w,h]=win.getContentSize();
@@ -91,14 +157,25 @@ app.whenReady().then(async()=>{
     if(quitting||win.isDestroyed())return;
     win.webContents.send('app:event',event);
     if(!downloadsView.webContents.isDestroyed())downloadsView.webContents.send('app:event',event);
+    if(aiFloatWin&&!aiFloatWin.isDestroyed())aiFloatWin.webContents.send('app:event',event);
   };
   const emitWindow=()=>emit({type:'window-state',maximized:win.isMaximized()});
   win.on('maximize',emitWindow);win.on('unmaximize',emitWindow);win.on('restore',emitWindow);
-  tabs=new Tabs(win,tabStore,()=>{tabs.layout();emit();},id=>{
+  tabs=new Tabs(win,tabStore,()=>{tabs.layout();if(findOverlayOpen)positionFind();emit();},id=>{
     host?.forget(id);
     if(host?.active?.target.tabId===id){host.cancel(host.active.runId);void backend.request('chat.stop').catch(()=>{});}
-  },error=>dialog.showErrorBox('Tab save failed',error.message),()=>{if(downloadsOpen)win.contentView.addChildView(downloadsView);if(imagePreviewOpen)win.contentView.addChildView(imagePreviewView);},()=>{if(downloadsOpen)setDownloadsOpen(false);});
-  tabs.selectionChanged=()=>{void host?.clearImages();};
+  },error=>dialog.showErrorBox('Tab save failed',error.message),()=>{
+    if(downloadsOpen)win.contentView.addChildView(downloadsView);
+    if(omniboxOpen)win.contentView.addChildView(omniboxView);
+    if(findOverlayOpen)win.contentView.addChildView(findView);
+    if(bookmarkOpen)win.contentView.addChildView(bookmarkView);
+    if(browserMenuOpen)win.contentView.addChildView(browserMenuView);
+    if(imagePreviewOpen)win.contentView.addChildView(imagePreviewView);
+  },()=>{if(downloadsOpen)setDownloadsOpen(false);if(omniboxOpen)setOmniboxOpen(false);if(bookmarkOpen)setBookmarkOpen(false);if(browserMenuOpen)setBrowserMenuOpen(false);},(url,title)=>{void repository.call('historyRecord',{url,title}).catch(()=>{});},event=>{
+    if(event.type==='find-open'){setFindOverlayOpen(true);}
+    else if(event.type==='find-result'&&!findView.webContents.isDestroyed()){findView.webContents.send('app:event',event);}
+  });
+  tabs.selectionChanged=()=>{void host?.clearImages();if(findOverlayOpen)setFindOverlayOpen(false);};
   host=new DesktopHost(tabs,()=>emit(),(runId,waiting)=>{if(backend?.status==='ready')void backend.request('run.permission',{runId,waiting}).catch(()=>{});},
     id=>!!repository.publicSettings().mcp.some((config:any)=>config.id===id&&config.enabled),{
       directory:()=>app.getPath('downloads'),save:(url,filename,signal)=>downloads.savePng(url,filename,signal)
@@ -125,7 +202,10 @@ app.whenReady().then(async()=>{
     const state=await service.snapshot();
     let running=state.running;
     if(host.active)running={...running,runId:host.active.runId,chatId:host.active.chatId,tabId:host.active.target.tabId};
-    return {...state,...(development?{development:true}:{}),window:{maximized:win.isMaximized()},tabs:tabs.state(),active:tabs.active,side:tabs.side,settingsOpen:tabs.settings,running,builtinTools,
+    const activeTab=tabs.items.find(t=>t.id===tabs.active);
+    const settingsOpen=!!activeTab&&isInternalUrl(activeTab.url);
+    return {...state,...(development?{development:true}:{}),window:{maximized:win.isMaximized()},tabs:tabs.state(),active:tabs.active,side:tabs.side,settingsOpen,findOpen:tabs.findOpen,bookmarked:!!activeTab?.url&&!settingsOpen&&bookmarkedUrls.has(activeTab.url),running,builtinTools,
+      aiFloating:!!aiFloatWin&&!aiFloatWin.isDestroyed(),aiFloatPinned,
       downloads:downloads.list(),downloadsOpen,
       permission:host.permission?{id:host.permission.id,scope:host.permission.scope,detail:host.permission.detail}:null,
       backend:{status:backend.status,message:service.message}};
@@ -140,14 +220,23 @@ app.whenReady().then(async()=>{
     emit();
   },file=>shell.openPath(file),file=>shell.showItemInFolder(file),message=>emit({type:'error',message}));
   const getId=(value:any)=>{if(typeof value!=='string'||value.length>100)throw new Error('无效 ID');return value;};
-  const aiMethods=new Set(['model.save','model.remove','model.test','skill.toggle','skill.read','skill.remove','mcp.save','mcp.test','mcp.toggle','mcp.remove','tools.limit','execution.limits','chat.new','chat.remove','chat.compact','chat.pin','chat.list','chat.get','chat.select','run.list','run.get']);
+  const aiMethods=new Set(['model.save','model.remove','model.test','skill.toggle','skill.read','skill.remove','mcp.save','mcp.test','mcp.toggle','mcp.remove','tools.limit','execution.limits','chat.new','chat.remove','chat.removeMany','chat.compact','chat.pin','chat.list','chat.get','chat.select','run.list','run.get']);
   const downloadMethods=new Set(['state','download.cancel','download.open','download.reveal','download.clear','downloads.toggle','downloads.resize']);
+  const omniboxMethods=new Set(['omnibox.pick','omnibox.preview','omnibox.close']);
+  const findMethods=new Set(['find.query','find.open']);
+  const bookmarkMethods=new Set(['bookmark.save','bookmark.toggle','bookmark.remove','bookmark.folder.create','bookmark.popover']);
+  const menuMethods=new Set(['browser.menu','tab.new','tab.zoom','devtools.toggle','find.open','downloads.toggle','settings']);
   ipcMain.handle('app:invoke',async(event,method:string,args:any={})=>{
     if(quitting)return;
     const isMain=event.sender===win.webContents&&event.senderFrame===win.webContents.mainFrame;
+    const isAiFloat=!!aiFloatWin&&!aiFloatWin.isDestroyed()&&event.sender===aiFloatWin.webContents&&event.senderFrame===aiFloatWin.webContents.mainFrame;
     const isDownloads=event.sender===downloadsView.webContents&&event.senderFrame===downloadsView.webContents.mainFrame;
+    const isOmnibox=event.sender===omniboxView.webContents&&event.senderFrame===omniboxView.webContents.mainFrame;
+    const isFind=event.sender===findView.webContents&&event.senderFrame===findView.webContents.mainFrame;
+    const isBookmark=event.sender===bookmarkView.webContents&&event.senderFrame===bookmarkView.webContents.mainFrame;
+    const isBrowserMenu=event.sender===browserMenuView.webContents&&event.senderFrame===browserMenuView.webContents.mainFrame;
     const isImagePreview=event.sender===imagePreviewView.webContents&&event.senderFrame===imagePreviewView.webContents.mainFrame;
-    if(!isMain&&!(isDownloads&&downloadMethods.has(method))&&!(isImagePreview&&method==='image.preview.close'))throw new Error('Untrusted caller');
+    if(!isMain&&!isAiFloat&&!(isDownloads&&downloadMethods.has(method))&&!(isOmnibox&&omniboxMethods.has(method))&&!(isFind&&findMethods.has(method))&&!(isBookmark&&bookmarkMethods.has(method))&&!(isBrowserMenu&&menuMethods.has(method))&&!(isImagePreview&&method==='image.preview.close'))throw new Error('Untrusted caller');
     if(!args||typeof args!=='object'||Array.isArray(args))throw new Error('无效参数');
     if(method==='model.key.get'||method==='mcp.secrets.get')return service.request(method,args);
     if(method==='dev.restore'&&development)return dev?.restore()??null;
@@ -163,7 +252,7 @@ app.whenReady().then(async()=>{
         Menu.buildFromTemplate([
           {label:'在右侧新建标签页',click:()=>tabs.create('',{afterId:id})},
           {type:'separator'},
-          {label:'重新加载',enabled:!!tab.url,click:()=>tabs.reload(id)},
+          {label:'重新加载',enabled:!!tab.url&&!isInternalUrl(tab.url),click:()=>tabs.reload(id)},
           {label:'复制标签页',click:()=>tabs.duplicate(id)},
           {type:'separator'},
           {label:'关闭标签页',click:()=>tabs.close(id)},
@@ -172,18 +261,124 @@ app.whenReady().then(async()=>{
         ]).popup({window:win});
         return;
       }
-      case 'navigate':if(typeof args.url!=='string')throw new Error('无效网址');return tabs.navigate(tabs.active,args.url);
+      case 'navigate':setOmniboxOpen(false);if(typeof args.url!=='string')throw new Error('无效网址');return tabs.navigate(tabs.active,args.url);
       case 'navigation':return tabs.action(String(args.action));
+      case 'find.open':setFindOverlayOpen(!!args.open);return findOverlayOpen;
+      case 'find.query':return tabs.find(String(args.text??''),args.forward!==false,!!args.findNext);
+      case 'tab.zoom':{
+        const mode=args.mode==='in'||args.mode==='out'?args.mode:'reset';
+        const factor=tabs.zoom(mode);
+        const active=tabs.items.find(t=>t.id===tabs.active);
+        const hasPage=!!active?.url&&!isInternalUrl(active.url);
+        if(browserMenuOpen&&!browserMenuView.webContents.isDestroyed())browserMenuView.webContents.send('app:event',{type:'menu-data',zoom:Math.round(factor*100),hasPage});
+        return factor;
+      }
+      case 'devtools.toggle':setBrowserMenuOpen(false);tabs.toggleDevTools();return;
+      case 'history.list':return repository.call('historyList',args);
+      case 'history.remove':return repository.call('historyRemove',args);
+      case 'history.clear':return repository.call('historyClear',{});
+      case 'bookmark.list':return repository.call('bookmarkList',args);
+      case 'bookmark.save':{const res=await repository.call('bookmarkSave',args);await syncBookmarkedUrls();emit();return res;}
+      case 'bookmark.toggle':{const res=await repository.call('bookmarkToggle',args);await syncBookmarkedUrls();emit();return res;}
+      case 'bookmark.remove':{const res=await repository.call('bookmarkRemove',args);await syncBookmarkedUrls();emit();return res;}
+      case 'bookmark.move':{const res=await repository.call('bookmarkMove',args);emit();return res;}
+      case 'bookmark.folder.create':{const res=await repository.call('bookmarkFolderCreate',args);emit();return res;}
+      case 'bookmark.folder.rename':{const res=await repository.call('bookmarkFolderRename',args);emit();return res;}
+      case 'bookmark.folder.remove':{const res=await repository.call('bookmarkFolderRemove',args);await syncBookmarkedUrls();emit();return res;}
+      case 'bookmark.popover':{
+        if(!args.open){setBookmarkOpen(false);return false;}
+        const active=tabs.items.find(t=>t.id===tabs.active);
+        if(!active?.url||isInternalUrl(active.url))return false;
+        setDownloadsOpen(false);setOmniboxOpen(false);setBrowserMenuOpen(false);
+        const already=bookmarkedUrls.has(active.url);
+        if(!already){await repository.call('bookmarkSave',{url:active.url,title:active.title,folderId:'bar'});await syncBookmarkedUrls();emit();}
+        const [saved,list]=await Promise.all([repository.call('bookmarkGet',{url:active.url}),repository.call('bookmarkList',{})]);
+        if(!bookmarkView.webContents.isDestroyed())bookmarkView.webContents.send('app:event',{type:'bookmark-data',url:active.url,title:saved?.title??active.title,folderId:saved?.folderId??'bar',folders:list?.folders??[],isNew:!already});
+        setBookmarkOpen(true,args.anchorRight);
+        return true;
+      }
+      case 'browser.menu':{
+        if(!args.open){setBrowserMenuOpen(false);return false;}
+        setDownloadsOpen(false);setOmniboxOpen(false);setBookmarkOpen(false);
+        const active=tabs.items.find(t=>t.id===tabs.active);
+        const hasPage=!!active?.url&&!isInternalUrl(active.url);
+        const zoom=hasPage&&!active.view.webContents.isDestroyed()?Math.round((active.view.webContents.getZoomFactor?.()??1)*100):100;
+        if(!browserMenuView.webContents.isDestroyed())browserMenuView.webContents.send('app:event',{type:'menu-data',zoom,hasPage});
+        setBrowserMenuOpen(true,args.anchorRight);
+        return true;
+      }
+      case 'omnibox.open':{
+        if(!args.open){setOmniboxOpen(false);return;}
+        const query=typeof args.query==='string'?args.query:'';
+        if(Number.isFinite(args.x)&&Number.isFinite(args.y)&&Number.isFinite(args.width)){
+          omniboxBounds={x:Number(args.x),y:Number(args.y),width:Number(args.width),height:Number(args.height)||320};
+        }
+        const q=query.trim().toLowerCase();
+        const openTabs=tabs.state().filter(t=>t.url&&(!q||t.title.toLowerCase().includes(q)||t.url.toLowerCase().includes(q))).slice(0,4);
+        const res=await repository.call('omniboxSuggest',{query});
+        const total=openTabs.length+(res.bookmarks?.length??0)+(res.history?.length??0);
+        if(!total){setOmniboxOpen(false);return;}
+        omniboxBounds.height=Math.min(340,total*44+16);
+        if(!omniboxView.webContents.isDestroyed())omniboxView.webContents.send('app:event',{type:'omnibox-data',query,tabs:openTabs,bookmarks:res.bookmarks??[],history:res.history??[]});
+        setOmniboxOpen(true);return;
+      }
+      case 'omnibox.nav':if(omniboxOpen&&!omniboxView.webContents.isDestroyed())omniboxView.webContents.send('app:event',{type:'omnibox-nav',key:String(args.key??'')});return;
+      case 'omnibox.preview':if(typeof args.url==='string'&&!win.isDestroyed())win.webContents.send('app:event',{type:'omnibox-preview',url:args.url});return;
+      case 'omnibox.close':setOmniboxOpen(false);return;
+      case 'omnibox.pick':{
+        setOmniboxOpen(false);
+        if(typeof args.tabId==='string'&&tabs.items.some(t=>t.id===args.tabId))tabs.select(args.tabId);
+        else if(typeof args.url==='string')await tabs.navigate(tabs.active,args.url);
+        return;
+      }
       case 'navigation.menu':{
         const active=tabs.items.find(t=>t.id===tabs.active);
+        const canReload=!!active?.url&&!isInternalUrl(active.url);
         Menu.buildFromTemplate([
-          {label:'正常加载',enabled:!!active?.url,click:()=>{if(active)tabs.reload(active.id);}},
-          {label:'清除缓存加载',enabled:!!active?.url,click:()=>{if(active)void tabs.reloadClearCache(active.id);}}
+          {label:'正常加载',enabled:canReload,click:()=>{if(active)tabs.reload(active.id);}},
+          {label:'清除缓存加载',enabled:canReload,click:()=>{if(active)void tabs.reloadClearCache(active.id);}}
         ]).popup({window:win});
         return;
       }
-      case 'side':if(!tabs.settings)tabs.side=!!args.open;tabs.layout();emit();return;
-      case 'settings':tabs.settings=!!args.open;tabs.layout();emit();return;
+      case 'side':tabs.side=!!args.open;tabs.layout();emit();return;
+      case 'ai.float':{
+        if(args.open){
+          tabs.side=false;tabs.layout();
+          if(!aiFloatWin||aiFloatWin.isDestroyed()){
+            aiFloatWin=new BrowserWindow({width:420,height:680,minWidth:340,minHeight:460,frame:false,alwaysOnTop:aiFloatPinned,backgroundColor:'#fcfdfd',webPreferences:{preload:path.join(__dirname,'panel-preload.js'),contextIsolation:true,nodeIntegration:false,sandbox:true}});
+            aiFloatWin.webContents.setWindowOpenHandler(()=>({action:'deny'}));
+            aiFloatWin.webContents.on('will-navigate',e=>e.preventDefault());
+            aiFloatWin.on('closed',()=>{aiFloatWin=undefined;emit();});
+            await aiFloatWin.loadFile(path.join(__dirname,'../ui/index.html'),{query:{mode:'ai-float'}});
+            void aiFloatWin.webContents.setVisualZoomLevelLimits(1,1).catch(()=>{});
+          }else{
+            aiFloatWin.setAlwaysOnTop(aiFloatPinned);
+            aiFloatWin.show();aiFloatWin.focus();
+          }
+        }else{
+          if(aiFloatWin&&!aiFloatWin.isDestroyed())aiFloatWin.close();
+          if(args.dock){tabs.side=true;tabs.layout();if(!win.isDestroyed()){if(win.isMinimized())win.restore();win.show();win.focus();}}
+        }
+        emit();return;
+      }
+      case 'ai.float.pin':{
+        aiFloatPinned=!!args.pinned;
+        if(aiFloatWin&&!aiFloatWin.isDestroyed())aiFloatWin.setAlwaysOnTop(aiFloatPinned);
+        emit();return aiFloatPinned;
+      }
+      case 'settings':{
+        setBrowserMenuOpen(false);setBookmarkOpen(false);setFindOverlayOpen(false);
+        if(args.open){
+          const sec=typeof args.section==='string'?args.section:'';
+          const target=sec==='history'?'dv://history':sec==='bookmarks'?'dv://bookmarks':sec?`dv://settings/${sec}`:'dv://settings';
+          tabs.openInternal(target);
+          if(!win.isDestroyed()){if(win.isMinimized())win.restore();win.show();win.focus();}
+        }else{
+          const active=tabs.items.find(t=>t.id===tabs.active);
+          if(active&&isInternalUrl(active.url))tabs.close(active.id);
+        }
+        return;
+      }
       case 'window':if(args.action==='minimize')win.minimize();if(args.action==='maximize')win.isMaximized()?win.unmaximize():win.maximize();if(args.action==='close')win.close();return;
       case 'backend.restart':await service.stop();await service.start();emit();return;
       case 'permission':return host.answer(getId(args.id),String(args.choice));
@@ -245,17 +440,24 @@ app.whenReady().then(async()=>{
   const browserSession=session.fromPartition('persist:browser');
   browserSession.setPermissionRequestHandler((_wc,_permission,callback)=>callback(false));downloads.attach(browserSession);
   win.webContents.setWindowOpenHandler(()=>({action:'deny'}));win.webContents.on('will-navigate',event=>event.preventDefault());
-  win.webContents.on('before-input-event',(event,input)=>{if(tabs.shortcut(input))event.preventDefault();});win.on('resize',()=>{tabs.layout();if(downloadsOpen)positionDownloads();if(imagePreviewOpen)positionImagePreview();});
-  win.on('blur',()=>{if(downloadsOpen)setDownloadsOpen(false);});
-  win.on('closed',()=>{host.reset();tabs.destroy();if(!downloadsView.webContents.isDestroyed())downloadsView.webContents.close();if(!imagePreviewView.webContents.isDestroyed())imagePreviewView.webContents.close();});
+  win.webContents.on('before-input-event',(event,input)=>{if(tabs.shortcut(input))event.preventDefault();});win.on('resize',()=>{tabs.layout();if(downloadsOpen)positionDownloads();if(findOverlayOpen)positionFind();if(bookmarkOpen)positionBookmark();if(browserMenuOpen)positionBrowserMenu();if(imagePreviewOpen)positionImagePreview();});
+  win.on('blur',()=>{if(downloadsOpen)setDownloadsOpen(false);if(omniboxOpen)setOmniboxOpen(false);});
+  win.on('closed',()=>{host.reset();tabs.destroy();if(aiFloatWin&&!aiFloatWin.isDestroyed())aiFloatWin.close();for(const v of [downloadsView,omniboxView,findView,bookmarkView,browserMenuView,imagePreviewView])if(!v.webContents.isDestroyed())v.webContents.close();});
   const restored={urls:[...tabStore.tabs.urls],active:tabStore.tabs.active};
-  for(const url of restored.urls.length?restored.urls:[''])tabs.create(/^https?:/.test(url)?url:'');
+  for(const url of restored.urls.length?restored.urls:[''])tabs.create(/^https?:/.test(url)||isInternalUrl(url)?url:'');
   if(tabs.items[restored.active])tabs.select(tabs.items[restored.active].id);
   if(development)dev=await attachDevelopment({win,tabs,busy:()=>service.busy||!!host.active||!!backend.state.running,
     restartBackend:async()=>{await service.stop();await service.start();emit();}});
   await win.loadFile(path.join(__dirname,'../ui/index.html'));
   await downloadsView.webContents.loadFile(path.join(__dirname,'../ui/downloads.html'));
+  await omniboxView.webContents.loadFile(path.join(__dirname,'../ui/omnibox.html'));
+  await findView.webContents.loadFile(path.join(__dirname,'../ui/find.html'));
+  await bookmarkView.webContents.loadFile(path.join(__dirname,'../ui/bookmark.html'));
+  await browserMenuView.webContents.loadFile(path.join(__dirname,'../ui/browser-menu.html'));
   await imagePreviewView.webContents.loadFile(path.join(__dirname,'../ui/image-preview.html'));
+  for(const wc of [win.webContents,downloadsView.webContents,omniboxView.webContents,findView.webContents,bookmarkView.webContents,browserMenuView.webContents,imagePreviewView.webContents]){
+    void wc.setVisualZoomLevelLimits(1,1).catch(()=>{});
+  }
   void service.start().catch(()=>{}).finally(()=>dev?.ready());
 }).catch(error=>{dialog.showErrorBox('DV-AGENT 启动失败',String(error.message));app.exit(1);});
 app.on('before-quit',event=>{if(!quitting&&backend){event.preventDefault();quitting=true;host.reset();void (async()=>{await service.stop();await tabStore.save();await repository.close();})().catch(error=>dialog.showErrorBox('Data save failed',error.message)).finally(()=>app.quit());}});

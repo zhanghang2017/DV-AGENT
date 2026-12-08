@@ -87,9 +87,15 @@ function linkedTraces(id:string,messages:any[]){
   if(!ids.length)return [];
   return all(`SELECT id,position,body FROM traces WHERE chat_id=? AND json_extract(body,'$.id') IN (SELECT value FROM json_each(?)) ORDER BY position`,id,JSON.stringify(ids)).map(row=>({...parse(row),_id:row.id,_position:row.position}));
 }
+function validHttpUrl(value:unknown){
+  if(typeof value!=='string'||!value.trim()||value.length>2048)throw new Error('无效网址');
+  const url=new URL(value.trim());
+  if(!['http:','https:'].includes(url.protocol))throw new Error('仅支持 HTTP(S) 网址');
+  return url.href;
+}
 
 const methods:Record<string,(args:any)=>any>={
-  open(){const version=get('PRAGMA user_version').user_version;if(version>2)throw new Error('数据库版本高于当前程序支持版本');
+  open(){const version=get('PRAGMA user_version').user_version;if(version>4)throw new Error('数据库版本高于当前程序支持版本');
     if(version===0){if(all("SELECT name FROM sqlite_master WHERE type='table'").length)throw new Error('数据库结构无法识别');transaction(()=>{db.exec(`
       CREATE TABLE metadata(key TEXT PRIMARY KEY,body TEXT NOT NULL);
       CREATE TABLE models(id TEXT PRIMARY KEY,position INTEGER NOT NULL,body TEXT NOT NULL CHECK(json_valid(body)),name TEXT GENERATED ALWAYS AS(json_extract(body,'$.name')),model TEXT GENERATED ALWAYS AS(json_extract(body,'$.model')),base_url TEXT GENERATED ALWAYS AS(json_extract(body,'$.baseURL')));
@@ -107,6 +113,19 @@ const methods:Record<string,(args:any)=>any>={
       CREATE TABLE browser_tabs(position INTEGER PRIMARY KEY,url TEXT NOT NULL);
       PRAGMA user_version=1;`);});}
     if(version<2)transaction(()=>{db.exec('CREATE TABLE conversation_pins(chat_id TEXT PRIMARY KEY REFERENCES conversations(id) ON DELETE CASCADE,pinned INTEGER NOT NULL DEFAULT 1 CHECK(pinned=1)); PRAGMA user_version=2;');});
+    if(version<3)transaction(()=>{db.exec(`
+      CREATE TABLE IF NOT EXISTS browser_history(id TEXT PRIMARY KEY,url TEXT NOT NULL UNIQUE,title TEXT NOT NULL,visited_at INTEGER NOT NULL,visit_count INTEGER NOT NULL DEFAULT 1);
+      CREATE INDEX IF NOT EXISTS browser_history_visited ON browser_history(visited_at DESC);
+      CREATE TABLE IF NOT EXISTS bookmarks(id TEXT PRIMARY KEY,url TEXT NOT NULL UNIQUE,title TEXT NOT NULL,created_at INTEGER NOT NULL);
+      CREATE INDEX IF NOT EXISTS bookmarks_created ON bookmarks(created_at DESC);
+      PRAGMA user_version=3;`);});
+    if(version<4)transaction(()=>{
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS bookmark_folders(id TEXT PRIMARY KEY,name TEXT NOT NULL,parent_id TEXT NOT NULL DEFAULT '',created_at INTEGER NOT NULL);
+        INSERT OR IGNORE INTO bookmark_folders(id,name,parent_id,created_at) VALUES ('bar','书签栏','',0),('other','其他书签','',1);
+        PRAGMA user_version=4;`);
+      if(!all('PRAGMA table_info(bookmarks)').some((c:any)=>c.name==='folder_id'))db.exec("ALTER TABLE bookmarks ADD COLUMN folder_id TEXT NOT NULL DEFAULT 'bar'");
+    });
     const credentialStorageVersion=meta('credentialStorageVersion',0);
     if(![0,1,2].includes(credentialStorageVersion))throw new Error('凭据存储版本高于当前程序支持版本');
     check();return {initialized:meta('initialized',false),credentialStorageVersion};
@@ -140,10 +159,106 @@ const methods:Record<string,(args:any)=>any>={
     run('UPDATE conversations SET body=? WHERE id=?',JSON.stringify(value),args.id);return true;
   }),
   removeChat:args=>transaction(()=>{if(typeof args.id!=='string'||!args.id||args.id.length>100)throw new Error('无效对话 ID');run('DELETE FROM runs WHERE chat_id=?',args.id);run('DELETE FROM conversations WHERE id=?',args.id);if(meta('activeChat','')===args.id)setMeta('activeChat',get('SELECT id FROM conversations ORDER BY updated DESC,id DESC LIMIT 1')?.id??'');}),
+  removeChats:args=>transaction(()=>{
+    if(args.all===true){const deleted=all('SELECT id FROM conversations').map((r:any)=>r.id);run('DELETE FROM runs');run('DELETE FROM conversations');setMeta('activeChat','');return deleted;}
+    const ids=Array.isArray(args.ids)?[...new Set(args.ids)]:[];
+    if(!ids.length||ids.length>500||ids.some((id:any)=>typeof id!=='string'||!id||id.length>100))throw new Error('无效对话 ID 列表');
+    for(const id of ids){run('DELETE FROM runs WHERE chat_id=?',id);run('DELETE FROM conversations WHERE id=?',id);}
+    if(ids.includes(meta('activeChat','')))setMeta('activeChat',get('SELECT id FROM conversations ORDER BY updated DESC,id DESC LIMIT 1')?.id??'');
+    return ids;
+  }),
   start:args=>transaction(()=>{const value=chat(args.chatId);if(!value)throw new Error('对话不存在');value.modelId=args.modelId;value.updated=Date.now();if(!value.messages.length)value.title=args.text.trim().slice(0,30)||'图片对话';value.messages.push({role:'user',runId:args.run.runId,content:args.text,...(args.attachments?.length?{attachments:args.attachments}:{})});saveChat(value);saveRun(args.run);setMeta('selectedModel',args.modelId);return value;}),
   checkpoint:args=>transaction(()=>{const previous=parse(get('SELECT body FROM runs WHERE id=?',args.runId));if(!previous||previous.chatId!==args.chat.id)throw new Error('任务已失效');if(previous.checkpoint===args.sequence)return;if(previous.checkpoint+1!==args.sequence)throw new Error('检查点乱序');saveChat(args.chat);saveRun({...args.run,checkpoint:args.sequence});}),
   stream:args=>transaction(()=>{const row=get('SELECT body FROM messages WHERE chat_id=? AND position=?',args.chatId,args.messageIndex),value=parse(row);if(value&&value.role!=='assistant')throw new Error('无效流式消息位置');if(!row){const count=get('SELECT count(*) AS n FROM messages WHERE chat_id=?',args.chatId).n;if(args.messageIndex!==count)throw new Error('无效流式消息位置');}run('INSERT INTO messages VALUES (?,?,?,?) ON CONFLICT(chat_id,position) DO UPDATE SET body=excluded.body',randomUUID(),args.chatId,args.messageIndex,JSON.stringify({...value,role:'assistant',runId:args.runId,content:args.content,...(Number.isFinite(args.reasoningElapsedMs)?{reasoningElapsedMs:args.reasoningElapsedMs}:{}),...(typeof args.reasoning==='string'?{reasoning:args.reasoning}:{}),...(args.reasoningStatus?{reasoningStatus:args.reasoningStatus}:{})}));}),
-  close(){db.exec('PRAGMA wal_checkpoint(TRUNCATE)');db.close();return true;}
+  close(){db.exec('PRAGMA wal_checkpoint(TRUNCATE)');db.close();return true;},
+  historyRecord:args=>transaction(()=>{
+    const url=validHttpUrl(args.url),title=typeof args.title==='string'&&args.title.trim()?args.title.trim().slice(0,300):url,now=Date.now();
+    run(`INSERT INTO browser_history(id,url,title,visited_at,visit_count) VALUES (?,?,?,?,1)
+      ON CONFLICT(url) DO UPDATE SET title=CASE WHEN excluded.title<>excluded.url THEN excluded.title ELSE browser_history.title END,visited_at=excluded.visited_at,visit_count=browser_history.visit_count+1`,randomUUID(),url,title,now);
+    return true;
+  }),
+  historyList:args=>{
+    const query=typeof args.query==='string'?args.query.trim():'';
+    if(query.length>1000)throw new Error('无效搜索词');
+    const limit=Math.min(200,Math.max(1,Number(args.limit)||100));
+    const items=query
+      ?all('SELECT id,url,title,visited_at AS visitedAt,visit_count AS visitCount FROM browser_history WHERE instr(lower(title),lower(?))>0 OR instr(lower(url),lower(?))>0 ORDER BY visited_at DESC LIMIT ?',query,query,limit)
+      :all('SELECT id,url,title,visited_at AS visitedAt,visit_count AS visitCount FROM browser_history ORDER BY visited_at DESC LIMIT ?',limit);
+    return {items};
+  },
+  historyRemove:args=>transaction(()=>{if(typeof args.id!=='string'||!args.id||args.id.length>100)throw new Error('无效历史 ID');run('DELETE FROM browser_history WHERE id=?',args.id);return true;}),
+  historyClear:()=>transaction(()=>{run('DELETE FROM browser_history');return true;}),
+  bookmarkList:args=>{
+    const query=typeof args.query==='string'?args.query.trim():'';
+    if(query.length>1000)throw new Error('无效搜索词');
+    const folderId=typeof args.folderId==='string'?args.folderId.trim():'';
+    const folders=all('SELECT id,name,parent_id AS parentId,created_at AS createdAt FROM bookmark_folders ORDER BY created_at ASC,name ASC');
+    let items;
+    if(query)items=all('SELECT id,url,title,folder_id AS folderId,created_at AS createdAt FROM bookmarks WHERE instr(lower(title),lower(?))>0 OR instr(lower(url),lower(?))>0 ORDER BY created_at DESC',query,query);
+    else if(folderId)items=all('SELECT id,url,title,folder_id AS folderId,created_at AS createdAt FROM bookmarks WHERE folder_id=? ORDER BY created_at DESC',folderId);
+    else items=all('SELECT id,url,title,folder_id AS folderId,created_at AS createdAt FROM bookmarks ORDER BY created_at DESC');
+    return {folders,items};
+  },
+  bookmarkToggle:args=>transaction(()=>{
+    const url=validHttpUrl(args.url);
+    const existing=get('SELECT id FROM bookmarks WHERE url=?',url);
+    if(existing){run('DELETE FROM bookmarks WHERE id=?',existing.id);return {bookmarked:false};}
+    const title=typeof args.title==='string'&&args.title.trim()?args.title.trim().slice(0,300):url;
+    const folderId=typeof args.folderId==='string'&&get('SELECT id FROM bookmark_folders WHERE id=?',args.folderId)?args.folderId:'bar';
+    run('INSERT INTO bookmarks(id,url,title,created_at,folder_id) VALUES (?,?,?,?,?)',randomUUID(),url,title,Date.now(),folderId);
+    return {bookmarked:true,title,folderId};
+  }),
+  bookmarkSave:args=>transaction(()=>{
+    const url=validHttpUrl(args.url);
+    const title=typeof args.title==='string'&&args.title.trim()?args.title.trim().slice(0,300):url;
+    const folderId=typeof args.folderId==='string'&&get('SELECT id FROM bookmark_folders WHERE id=?',args.folderId)?args.folderId:undefined;
+    if(folderId)run('INSERT INTO bookmarks(id,url,title,created_at,folder_id) VALUES (?,?,?,?,?) ON CONFLICT(url) DO UPDATE SET title=excluded.title,folder_id=excluded.folder_id',randomUUID(),url,title,Date.now(),folderId);
+    else run('INSERT INTO bookmarks(id,url,title,created_at,folder_id) VALUES (?,?,?,?,?) ON CONFLICT(url) DO UPDATE SET title=excluded.title',randomUUID(),url,title,Date.now(),'bar');
+    return {bookmarked:true,title,folderId:folderId??get('SELECT folder_id AS folderId FROM bookmarks WHERE url=?',url)?.folderId??'bar'};
+  }),
+  bookmarkGet:args=>{
+    const url=validHttpUrl(args.url);
+    return get('SELECT id,url,title,folder_id AS folderId FROM bookmarks WHERE url=?',url)??null;
+  },
+  bookmarkMove:args=>transaction(()=>{
+    if(typeof args.id!=='string'||!args.id||args.id.length>100)throw new Error('无效书签 ID');
+    if(typeof args.folderId!=='string'||!get('SELECT id FROM bookmark_folders WHERE id=?',args.folderId))throw new Error('目标文件夹不存在');
+    run('UPDATE bookmarks SET folder_id=? WHERE id=?',args.folderId,args.id);return true;
+  }),
+  bookmarkFolderCreate:args=>transaction(()=>{
+    const name=typeof args.name==='string'?args.name.trim().slice(0,120):'';
+    if(!name)throw new Error('请输入文件夹名称');
+    const parentId=typeof args.parentId==='string'&&get('SELECT id FROM bookmark_folders WHERE id=?',args.parentId)?args.parentId:'bar';
+    const id=randomUUID();
+    run('INSERT INTO bookmark_folders(id,name,parent_id,created_at) VALUES (?,?,?,?)',id,name,parentId,Date.now());
+    return {id,name,parentId};
+  }),
+  bookmarkFolderRename:args=>transaction(()=>{
+    if(typeof args.id!=='string'||!args.id||args.id==='bar'||args.id==='other')throw new Error('默认文件夹不能重命名');
+    const name=typeof args.name==='string'?args.name.trim().slice(0,120):'';
+    if(!name)throw new Error('请输入文件夹名称');
+    run('UPDATE bookmark_folders SET name=? WHERE id=?',name,args.id);return true;
+  }),
+  bookmarkFolderRemove:args=>transaction(()=>{
+    if(typeof args.id!=='string'||!args.id||args.id==='bar'||args.id==='other')throw new Error('默认文件夹不能删除');
+    const queue=[args.id],toDelete:string[]=[];
+    while(queue.length){
+      const cur=queue.shift()!;toDelete.push(cur);
+      for(const child of all('SELECT id FROM bookmark_folders WHERE parent_id=?',cur))queue.push(child.id);
+    }
+    for(const fid of toDelete){run('DELETE FROM bookmarks WHERE folder_id=?',fid);run('DELETE FROM bookmark_folders WHERE id=?',fid);}
+    return true;
+  }),
+  bookmarkRemove:args=>transaction(()=>{if(typeof args.id!=='string'||!args.id||args.id.length>100)throw new Error('无效书签 ID');run('DELETE FROM bookmarks WHERE id=?',args.id);return true;}),
+  omniboxSuggest:args=>{
+    const q=typeof args.query==='string'?args.query.trim():'';
+    if(q.length>1000)throw new Error('无效搜索词');
+    if(!q)return {bookmarks:all('SELECT url,title FROM bookmarks ORDER BY created_at DESC LIMIT 5'),history:all('SELECT url,title FROM browser_history ORDER BY visited_at DESC LIMIT 8')};
+    return {
+      bookmarks:all('SELECT url,title FROM bookmarks WHERE instr(lower(title),lower(?))>0 OR instr(lower(url),lower(?))>0 ORDER BY created_at DESC LIMIT 5',q,q),
+      history:all('SELECT url,title FROM browser_history WHERE instr(lower(title),lower(?))>0 OR instr(lower(url),lower(?))>0 ORDER BY visit_count DESC,visited_at DESC LIMIT 8',q,q)
+    };
+  }
 };
 parentPort!.on('message',({id,method,args})=>{try{const fn=methods[method];if(!fn)throw new Error('未知存储操作');const result=fn(args??{});parentPort!.postMessage({id,result});if(method==='close')parentPort!.close();}catch(error:any){parentPort!.postMessage({id,error:error.message});}});
 db.exec('PRAGMA foreign_keys=ON; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA busy_timeout=5000;');

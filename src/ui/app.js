@@ -16,6 +16,8 @@ import {createTurnView} from './turn-view.js';
 import {createChatImages} from './chat-images.js';
 mountIcons();
 const api=window.agentBrowser,$=id=>document.getElementById(id);
+const isAiFloat=new URLSearchParams(location.search).get('mode')==='ai-float';
+if(isAiFloat){document.body.classList.add('ai-float');document.title='AI 助手';}
 const renderExecutionLimits=createExecutionLimits($('section-tools'),async value=>{await call('execution.limits',{value});toast('执行预算已保存，将用于下一轮任务');await refresh();});
 const toolsView=createToolsView($('section-tools'),async(key,limit,name)=>{
   try{
@@ -26,6 +28,7 @@ const toolsView=createToolsView($('section-tools'),async(key,limit,name)=>{
 });
 let currentChat=null,chatItems=[],historyCursor=null,historyExpanded=false;
 let historyQuery='',historyRevision=0,historyRequest=0,historyTimer,historyMenu='',historyLoading=false,historyLoadingMode='',lastHistoryHTML='';
+let historyBatchMode=false,historySelected=new Set();
 const pinIcon=icon('pin');
 function historyGroup(chat){
   if(chat.pinned)return '置顶';
@@ -36,10 +39,26 @@ function historyGroup(chat){
 }
 function renderHistory(){
   const sorted=[...chatItems].sort((a,b)=>Number(b.pinned)-Number(a.pinned)||(b.updated??0)-(a.updated??0)||(a.id<b.id?1:a.id>b.id?-1:0));
+  const runningId=state?.running?.chatId||'';
+  const selectable=sorted.filter(c=>c.id!==runningId);
+  for(const id of [...historySelected])if(!selectable.some(c=>c.id===id))historySelected.delete(id);
+  $('history-batch').hidden=historyBatchMode;
+  $('history-batch').disabled=!sorted.length;
+  $('history-batch-bar').hidden=!historyBatchMode;
+  $('history-select-all').disabled=!selectable.length;
+  $('history-select-all').checked=selectable.length>0&&selectable.every(c=>historySelected.has(c.id));
+  $('history-selected-count').textContent=`已选 ${historySelected.size} 项`;
+  $('history-delete-selected').disabled=!historySelected.size;
+  $('history-delete-all').disabled=!sorted.length||!!state?.running;
   let group='';
   let html=sorted.map(c=>{
     const next=historyGroup(c),heading=next!==group?`<h3 class="history-group">${esc(next)}</h3>`:'';group=next;
-    return `${heading}<div class="history-item ${c.id===chatId?'selected':''} ${c.pinned?'pinned':''} ${historyMenu===c.id?'menu-open':''}"><button class="history-title" data-chat="${esc(c.id)}" title="${esc(c.title)}" ${c.id===chatId?'aria-current="true"':''}>${esc(c.title)}</button><div class="history-actions"><button data-pin-chat="${esc(c.id)}" data-pinned="${!c.pinned}" title="${c.pinned?'取消置顶':'置顶'}" aria-label="${c.pinned?'取消置顶':'置顶'}">${pinIcon}</button><button data-history-menu="${esc(c.id)}" aria-label="更多操作" aria-haspopup="menu" aria-expanded="${historyMenu===c.id}">${icon('more')}</button></div>${historyMenu===c.id?`<div class="history-menu" role="menu"><button role="menuitem" data-pin-chat="${esc(c.id)}" data-pinned="${!c.pinned}">${c.pinned?'取消置顶':'置顶'}</button><button role="menuitem" class="danger" data-delete-chat="${esc(c.id)}" ${state.running?.chatId===c.id?'disabled title="请先停止任务"':''}>删除对话</button></div>`:''}</div>`;
+    const isRunning=runningId===c.id;
+    if(historyBatchMode){
+      const checked=historySelected.has(c.id);
+      return `${heading}<div class="history-item ${checked?'selected':''}"><input class="history-check" type="checkbox" data-check-chat="${esc(c.id)}" ${checked?'checked':''} ${isRunning?'disabled title="请先停止任务"':''} aria-label="选择 ${esc(c.title)}"><button class="history-title" data-toggle-chat="${esc(c.id)}" title="${esc(c.title)}" ${isRunning?'disabled':''}>${esc(c.title)}</button></div>`;
+    }
+    return `${heading}<div class="history-item ${c.id===chatId?'selected':''} ${c.pinned?'pinned':''} ${historyMenu===c.id?'menu-open':''}"><button class="history-title" data-chat="${esc(c.id)}" title="${esc(c.title)}" ${c.id===chatId?'aria-current="true"':''}>${esc(c.title)}</button><div class="history-actions"><button data-pin-chat="${esc(c.id)}" data-pinned="${!c.pinned}" title="${c.pinned?'取消置顶':'置顶'}" aria-label="${c.pinned?'取消置顶':'置顶'}">${pinIcon}</button><button data-history-menu="${esc(c.id)}" aria-label="更多操作" aria-haspopup="menu" aria-expanded="${historyMenu===c.id}">${icon('more')}</button></div>${historyMenu===c.id?`<div class="history-menu" role="menu"><button role="menuitem" data-pin-chat="${esc(c.id)}" data-pinned="${!c.pinned}">${c.pinned?'取消置顶':'置顶'}</button><button role="menuitem" class="danger" data-delete-chat="${esc(c.id)}" ${isRunning?'disabled title="请先停止任务"':''}>删除对话</button></div>`:''}</div>`;
   }).join('')||`<p class="history-empty">${historyLoading?'正在加载…':historyQuery?'未找到匹配对话':'暂无历史对话'}</p>`;
   if(historyCursor)html+=`<button class="history-more" data-history-more ${historyLoading&&historyLoadingMode!=='refresh'?'disabled':''}>${historyLoading&&historyLoadingMode==='more'?'正在加载…':'加载更多'}</button>`;
   if(html===lastHistoryHTML)return;
@@ -61,6 +80,7 @@ async function loadHistory(mode='refresh'){
 async function resetHistory(){historyRevision++;historyExpanded=false;historyCursor=null;chatItems=[];historyMenu='';$('history-list').scrollTop=0;const loading=loadHistory('reset');renderHistory();await loading;}
 function showHistory(open){
   if(open){modelPicker.close(false);approvalPicker.close(false);}
+  else{historyBatchMode=false;historySelected.clear();}
   $('history').hidden=!open;$('ai-panel').classList.toggle('history-open',open);historyMenu='';
   if(open){renderHistory();$('history-search').focus();}
   else{clearTimeout(historyTimer);historyQuery='';$('history-search').value='';historyRevision++;historyLoading=false;historyExpanded=false;historyCursor=null;chatItems=[];$('chat-history').focus();void loadHistory('reset').catch(()=>{});}
@@ -275,18 +295,45 @@ function render(){
   $('backend-reconnect').hidden=!['failed','stopped'].includes(state.backend?.status);
   for(const id of ['prompt','skill-import'])$(id).disabled=!ready;
   const active=state.tabs.find(t=>t.id===state.active);
+  const internalIcon=u=>u==='dv://bookmarks'?'star':u==='dv://history'?'history':u?.startsWith('dv://settings')?'settings':'';
   $('tabs').innerHTML=state.tabs.map(t=>{
-    const glyph=t.loading?icon('loading','icon-spin'):t.favicon?`<img class="tab-favicon" src="${esc(t.favicon)}" alt="">`:icon('globe');
+    const sys=internalIcon(t.url);
+    const glyph=t.loading?icon('loading','icon-spin'):sys?icon(sys):t.favicon?`<img class="tab-favicon" src="${esc(t.favicon)}" alt="">`:icon('globe');
     return `<div class="tab ${t.id===state.active?'active':''}" role="tab" tabindex="0" aria-selected="${t.id===state.active}" data-tab="${esc(t.id)}"><span class="tab-glyph">${glyph}</span><span class="tab-title">${esc(t.title)}</span><button class="tab-close" data-close-tab="${esc(t.id)}" aria-label="关闭标签页">${icon('close')}</button></div>`;
   }).join('');
   if(document.activeElement!==$('url'))$('url').value=active?.url??'';
-  $('back').disabled=!active?.back;$('forward').disabled=!active?.forward;$('reload').innerHTML=icon(active?.loading?'close':'reload');$('reload').title=active?.loading?'\u505c\u6b62\u52a0\u8f7d':'\u5237\u65b0';$('reload').setAttribute('aria-label',$('reload').title);
-  const showAssistant=state.side&&!state.settingsOpen;
-  document.body.classList.toggle('side',showAssistant);$('ai-panel').hidden=!showAssistant;$('ai-toggle').classList.toggle('active',showAssistant);
-  $('ai-toggle').hidden=state.settingsOpen;
-  $('new-page').hidden=!!active?.url||state.settingsOpen;$('page-error').hidden=!active?.error||state.settingsOpen;$('page-error-text').textContent=active?.error??'';
-  $('settings-page').hidden=!state.settingsOpen;
-  if(!state.settingsOpen)closeCredentialEditors();
+  const isInternal=!!active?.url?.startsWith('dv://');
+  const pageKind=active?.url==='dv://bookmarks'?'bookmarks':active?.url==='dv://history'?'history':isInternal?'settings':'';
+  if(pageKind==='settings'){
+    const mapped=active.url.startsWith('dv://settings/')?active.url.slice('dv://settings/'.length):section;
+    section=['models','skills','mcp','tools','browser'].includes(mapped)?mapped:'models';
+  }
+  $('bookmark-toggle').hidden=!active?.url||isInternal;
+  $('bookmark-toggle').classList.toggle('active',!!state.bookmarked);
+  $('bookmark-toggle').title=state.bookmarked?'编辑书签 (Ctrl+D)':'收藏此页 (Ctrl+D)';
+  $('back').disabled=!active?.back;$('forward').disabled=!active?.forward;$('reload').disabled=isInternal;$('reload').innerHTML=icon(active?.loading?'close':'reload');$('reload').title=active?.loading?'\u505c\u6b62\u52a0\u8f7d':'\u5237\u65b0';$('reload').setAttribute('aria-label',$('reload').title);
+  const showAssistant=isAiFloat||state.side;
+  document.body.classList.toggle('side',!isAiFloat&&showAssistant);$('ai-panel').hidden=!showAssistant;$('ai-toggle').classList.toggle('active',showAssistant||!!state.aiFloating);
+  $('ai-toggle').hidden=false;
+  $('ai-float-pin').hidden=!isAiFloat;
+  $('ai-float-pin').classList.toggle('active',!!state.aiFloatPinned);
+  $('ai-float-pin').title=state.aiFloatPinned?'取消置顶':'窗口置顶';
+  $('ai-float-pin').setAttribute('aria-label',$('ai-float-pin').title);
+  $('ai-popout').innerHTML=icon(isAiFloat?'dockSide':'external');
+  $('ai-popout').title=isAiFloat?'停靠回侧边栏':'悬浮弹出';
+  $('ai-popout').setAttribute('aria-label',$('ai-popout').title);
+  $('ai-close').innerHTML=icon(isAiFloat?'close':'chevronRight');
+  $('ai-close').title=isAiFloat?'关闭悬浮窗':'收起';
+  $('ai-close').setAttribute('aria-label',$('ai-close').title);
+  $('new-page').hidden=!!active?.url||isInternal;$('page-error').hidden=!active?.error||isInternal;$('page-error-text').textContent=active?.error??'';
+  const enteredBookmarks=pageKind==='bookmarks'&&$('bookmarks-page').hidden;
+  const enteredHistory=pageKind==='history'&&$('history-page').hidden;
+  $('settings-page').hidden=pageKind!=='settings';
+  $('bookmarks-page').hidden=pageKind!=='bookmarks';
+  $('history-page').hidden=pageKind!=='history';
+  if(pageKind!=='settings')closeCredentialEditors();
+  if(enteredBookmarks)void loadBookmarks();
+  if(enteredHistory)void loadBrowserHistory();
   for(const id of ['models','skills','mcp','tools','browser'])$('section-'+id).hidden=id!==section;
   document.querySelectorAll('[data-section]').forEach(e=>e.classList.toggle('selected',e.dataset.section===section));
   renderConfigs();
@@ -611,12 +658,150 @@ $('new-tab').onclick=()=>act('tab.new');$('tabs').onclick=e=>{const close=e.targ
 $('tabs').oncontextmenu=e=>{const t=e.target.closest('[data-tab]');if(!t)return;e.preventDefault();void act('tab.menu',{id:t.dataset.tab});};
 $('tabs').onkeydown=e=>{if(e.key==='Enter'||e.key===' ')e.target.closest('[data-tab]')?.click();};
 document.querySelectorAll('[data-window]').forEach(b=>b.onclick=()=>act('window',{action:b.dataset.window}));
-$('navigate').onsubmit=e=>{e.preventDefault();$('url').blur();act('navigate',{url:$('url').value});};
+$('navigate').onsubmit=e=>{e.preventDefault();$('url').blur();void act('omnibox.open',{open:false});act('navigate',{url:$('url').value});};
+let omniboxTimer;
+function updateOmnibox(){
+  if(isAiFloat||state?.settingsOpen)return;
+  const rect=$('navigate').getBoundingClientRect();
+  void act('omnibox.open',{open:true,x:Math.round(rect.left),y:Math.round(rect.bottom+4),width:Math.round(rect.width),query:$('url').value});
+}
+$('url').onfocus=()=>updateOmnibox();
+$('url').oninput=()=>{clearTimeout(omniboxTimer);omniboxTimer=setTimeout(updateOmnibox,120);};
+$('url').onblur=()=>{clearTimeout(omniboxTimer);setTimeout(()=>void act('omnibox.open',{open:false}),150);};
+$('url').onkeydown=e=>{
+  if(e.key==='ArrowDown'||e.key==='ArrowUp'){e.preventDefault();void act('omnibox.nav',{key:e.key});}
+  else if(e.key==='Escape'){void act('omnibox.open',{open:false});$('url').blur();}
+};
+async function openBookmarkPopover(){
+  const active=state?.tabs?.find(t=>t.id===state.active);
+  if(!active?.url)return;
+  const rect=$('bookmark-toggle').getBoundingClientRect();
+  void act('bookmark.popover',{open:true,anchorRight:Math.round(rect.right)});
+}
+$('bookmark-toggle').onclick=()=>void openBookmarkPopover();
+let activeBookmarkFolder='bar';
+let bookmarkFoldersCache=[];
+let bookmarkSearchTimer,browserHistorySearchTimer;
+const folderDialog=$('folder-dialog'),folderDialogInput=$('folder-dialog-input');
+let folderDialogPending=false;
+$('folder-dialog-cancel').onclick=()=>folderDialog.close('cancel');
+async function promptFolderName(title,initialValue=''){
+  if(folderDialogPending)return '';
+  folderDialogPending=true;
+  try{
+    $('folder-dialog-title').textContent=title;
+    folderDialogInput.value=initialValue;
+    folderDialog.returnValue='cancel';
+    folderDialog.showModal();
+    folderDialogInput.focus();
+    folderDialogInput.select();
+    await new Promise(resolve=>folderDialog.addEventListener('close',resolve,{once:true}));
+    return folderDialog.returnValue==='confirm'?folderDialogInput.value.trim():'';
+  }finally{
+    folderDialogPending=false;
+  }
+}
+function buildFolderOptions(selectedId){
+  const byParent=new Map();
+  for(const f of bookmarkFoldersCache){const p=f.parentId||'';if(!byParent.has(p))byParent.set(p,[]);byParent.get(p).push(f);}
+  const opts=[];
+  const walk=(parentId,depth)=>{
+    for(const f of byParent.get(parentId)||[]){
+      const prefix=depth>0?'\u3000'.repeat(depth)+'└ ':'';
+      opts.push(`<option value="${esc(f.id)}"${f.id===selectedId?' selected':''}>${prefix}${esc(f.name)}</option>`);
+      walk(f.id,depth+1);
+    }
+  };
+  walk('',0);
+  return opts.join('');
+}
+function formatHistoryDay(ts){
+  const d=new Date(ts||0),today=new Date();today.setHours(0,0,0,0);
+  const yesterday=new Date(today);yesterday.setDate(yesterday.getDate()-1);
+  if(d>=today)return '今天';if(d>=yesterday)return '昨天';
+  return `${d.getFullYear()}年${d.getMonth()+1}月${d.getDate()}日`;
+}
+function formatTimeHM(ts){const d=new Date(ts||0);return `${String(d.getHours()).padStart(2,'0')}:${String(d.getMinutes()).padStart(2,'0')}`;}
+async function loadBookmarks(){
+  try{
+    const bmQuery=$('bookmark-search').value.trim();
+    const bRes=await call('bookmark.list',{folderId:bmQuery?'':activeBookmarkFolder,query:bmQuery});
+    bookmarkFoldersCache=bRes.folders??[];
+    if(!bookmarkFoldersCache.some(f=>f.id===activeBookmarkFolder))activeBookmarkFolder='bar';
+    const byParent=new Map();
+    for(const f of bookmarkFoldersCache){const p=f.parentId||'';if(!byParent.has(p))byParent.set(p,[]);byParent.get(p).push(f);}
+    const treeRows=[];
+    const walkFolders=(parentId,depth)=>{
+      for(const f of byParent.get(parentId)||[]){
+        const custom=f.id!=='bar'&&f.id!=='other';
+        treeRows.push(`<div class="bookmark-folder-row ${!bmQuery&&f.id===activeBookmarkFolder?'active':''}" style="padding-left:${depth*14}px"><button type="button" class="bookmark-folder-btn" data-bm-folder="${esc(f.id)}">${icon('folder')}<span>${esc(f.name)}</span></button>${custom?`<div class="bookmark-folder-actions"><button type="button" data-rename-folder="${esc(f.id)}" title="重命名">改名</button><button type="button" data-del-folder="${esc(f.id)}" title="删除">删</button></div>`:''}</div>`);
+        walkFolders(f.id,depth+1);
+      }
+    };
+    walkFolders('',0);
+    $('bookmark-folders').innerHTML=treeRows.join('');
+    const curFolder=bookmarkFoldersCache.find(f=>f.id===activeBookmarkFolder);
+    $('bookmark-folder-title').textContent=bmQuery?`搜索：${bmQuery}`:(curFolder?.name??'书签栏');
+    $('bookmark-list').innerHTML=(bRes.items??[]).map(b=>`<div class="browser-record"><button type="button" class="browser-record-open" data-record-url="${esc(b.url)}"><span class="browser-record-title">${esc(b.title)}</span><span class="browser-record-url">${esc(b.url)}</span></button><select class="bookmark-move-select" data-move-bookmark="${esc(b.id)}" aria-label="移动到文件夹">${buildFolderOptions(b.folderId||'bar')}</select><button type="button" class="browser-record-del" data-del-bookmark="${esc(b.id)}">删除</button></div>`).join('')||'<div class="browser-records-empty">此文件夹暂无书签</div>';
+  }catch{}
+}
+async function loadBrowserHistory(){
+  try{
+    const hRes=await call('history.list',{query:$('browser-history-search').value});
+    let lastDay='';
+    $('browser-history-list').innerHTML=(hRes.items??[]).map(h=>{
+      const day=formatHistoryDay(h.visitedAt),head=day!==lastDay?`<h3 class="history-day-group">${esc(day)}</h3>`:'';lastDay=day;
+      return `${head}<div class="browser-record"><span class="browser-record-time">${esc(formatTimeHM(h.visitedAt))}</span><button type="button" class="browser-record-open" data-record-url="${esc(h.url)}"><span class="browser-record-title">${esc(h.title)}</span><span class="browser-record-url">${esc(h.url)}</span></button><button type="button" class="browser-record-del" data-del-history="${esc(h.id)}">删除</button></div>`;
+    }).join('')||'<div class="browser-records-empty">暂无浏览历史</div>';
+  }catch{}
+}
+$('bookmark-search').oninput=()=>{clearTimeout(bookmarkSearchTimer);bookmarkSearchTimer=setTimeout(()=>void loadBookmarks(),200);};
+$('browser-history-search').oninput=()=>{clearTimeout(browserHistorySearchTimer);browserHistorySearchTimer=setTimeout(()=>void loadBrowserHistory(),200);};
+$('browser-history-clear').onclick=()=>void confirmSettingsChange('清空浏览历史？','这将永久删除所有浏览历史记录，无法恢复。','清空',async()=>{
+  await call('history.clear');await loadBrowserHistory();toast('已清空浏览历史');
+});
+$('bookmark-folder-add').onclick=async()=>{
+  const name=await promptFolderName('新建文件夹','新建文件夹');
+  if(!name)return;
+  try{const created=await call('bookmark.folder.create',{name,parentId:activeBookmarkFolder});activeBookmarkFolder=created.id;await loadBookmarks();}catch{}
+};
+$('bookmarks-page').addEventListener('change',async e=>{
+  const sel=e.target.closest('[data-move-bookmark]');
+  if(sel){await call('bookmark.move',{id:sel.dataset.moveBookmark,folderId:sel.value});await loadBookmarks();}
+});
+$('workspace').addEventListener('click',async e=>{
+  const folderBtn=e.target.closest('[data-bm-folder]');
+  if(folderBtn){activeBookmarkFolder=folderBtn.dataset.bmFolder;$('bookmark-search').value='';await loadBookmarks();return;}
+  const renFolder=e.target.closest('[data-rename-folder]');
+  if(renFolder){const cur=bookmarkFoldersCache.find(f=>f.id===renFolder.dataset.renameFolder);const next=await promptFolderName('重命名文件夹',cur?.name??'');if(next){await call('bookmark.folder.rename',{id:renFolder.dataset.renameFolder,name:next});await loadBookmarks();}return;}
+  const delFolder=e.target.closest('[data-del-folder]');
+  if(delFolder){
+    const fid=delFolder.dataset.delFolder;
+    const cur=bookmarkFoldersCache.find(f=>f.id===fid);
+    await confirmSettingsChange(`删除文件夹“${cur?.name??''}”？`,'将同时删除该文件夹及其子文件夹内的所有书签，无法恢复。','删除',async()=>{
+      await call('bookmark.folder.remove',{id:fid});
+      if(activeBookmarkFolder===fid)activeBookmarkFolder='bar';
+      await loadBookmarks();
+    });
+    return;
+  }
+  const openBtn=e.target.closest('[data-record-url]');
+  if(openBtn){await act('navigate',{url:openBtn.dataset.recordUrl});return;}
+  const delBm=e.target.closest('[data-del-bookmark]');
+  if(delBm){await act('bookmark.remove',{id:delBm.dataset.delBookmark});await loadBookmarks();return;}
+  const delHist=e.target.closest('[data-del-history]');
+  if(delHist){await act('history.remove',{id:delHist.dataset.delHistory});await loadBrowserHistory();}
+});
 $('search-form').onsubmit=e=>{e.preventDefault();act('navigate',{url:$('search').value});};
 $('back').onclick=()=>act('navigation',{action:'back'});$('forward').onclick=()=>act('navigation',{action:'forward'});$('reload').onclick=()=>act('navigation',{action:state.tabs.find(t=>t.id===state.active)?.loading?'stop':'reload'});$('reload').oncontextmenu=e=>{e.preventDefault();void act('navigation.menu');};$('retry').onclick=()=>act('navigation',{action:'reload'});
-$('ai-toggle').onclick=()=>act('side',{open:!state.side});$('start-ai').onclick=()=>act('side',{open:true});$('ai-close').onclick=()=>act('side',{open:false});
-$('settings-toggle').onclick=()=>{if(state.settingsOpen){closeCredentialEditors();return act('settings',{open:false});}return openSettings();};$('settings-close').onclick=()=>{closeCredentialEditors();return act('settings',{open:false});};
-document.querySelectorAll('[data-section]').forEach(b=>b.onclick=()=>{closeCredentialEditors();section=b.dataset.section;render();});document.querySelectorAll('[data-open]').forEach(b=>b.onclick=()=>act('navigate',{url:b.dataset.open}));
+$('ai-toggle').onclick=()=>{if(state?.aiFloating)void act('ai.float',{open:true});else void act('side',{open:!state?.side});};$('start-ai').onclick=()=>{if(state?.aiFloating)void act('ai.float',{open:true});else void act('side',{open:true});};$('ai-popout').onclick=()=>act('ai.float',{open:!isAiFloat,dock:isAiFloat});$('ai-float-pin').onclick=()=>act('ai.float.pin',{pinned:!state?.aiFloatPinned});$('ai-close').onclick=()=>isAiFloat?act('ai.float',{open:false,dock:false}):act('side',{open:false});
+$('settings-toggle').onclick=()=>{const rect=$('settings-toggle').getBoundingClientRect();void act('browser.menu',{open:true,anchorRight:Math.round(rect.right)});};
+document.querySelectorAll('[data-section]').forEach(b=>b.onclick=()=>{
+  closeCredentialEditors();section=b.dataset.section;
+  const active=state?.tabs?.find(t=>t.id===state.active);
+  if(active?.url?.startsWith('dv://settings'))void act('navigate',{url:`dv://settings/${section}`});
+  else render();
+});document.querySelectorAll('[data-open]').forEach(b=>b.onclick=()=>act('navigate',{url:b.dataset.open}));
 $('model-add').onclick=()=>editModel();$('mcp-add').onclick=()=>editMCP();
 document.querySelectorAll('[data-cancel]').forEach(b=>b.onclick=()=>{closeCredentialEditor(b.dataset.cancel);});
 $('model-form').onsubmit=async e=>{
@@ -699,9 +884,10 @@ document.addEventListener('click',async e=>{const b=e.target.closest('button');i
   for(const [key,method] of [['skillToggle','skill.toggle'],['mcpToggle','mcp.toggle']])if(d[key])await act(method,{id:d[key],enabled:d.enabled==='true'});
   if(d.modelTest||d.mcpTest){b.disabled=true;toast('正在测试连接…');try{const result=await call(d.modelTest?'model.test':'mcp.test',{id:d.modelTest||d.mcpTest});toast('连接成功'+(typeof result==='string'?'：'+result:''));}catch{}finally{b.disabled=false;}}
   if(d.chat){await selectChat(d.chat);modelChoice=currentChat?.modelId??'';showHistory(false);render();scrollMessagesToBottom();}
+  if(d.toggleChat){if(historySelected.has(d.toggleChat))historySelected.delete(d.toggleChat);else historySelected.add(d.toggleChat);renderHistory();}
   if(d.historyMenu){historyMenu=historyMenu===d.historyMenu?'':d.historyMenu;renderHistory();const row=[...document.querySelectorAll('[data-history-menu]')].find(b=>b.dataset.historyMenu===d.historyMenu);(row?.closest('.history-item').querySelector('[role="menuitem"]')??row)?.focus();}
   if(d.pinChat){try{await call('chat.pin',{id:d.pinChat,pinned:d.pinned==='true'});await resetHistory();}catch{}}
-  if(d.deleteChat){const id=d.deleteChat;historyMenu='';renderHistory();const dialog=$('history-delete');dialog.returnValue='';dialog.showModal();dialog.addEventListener('close',async()=>{if(dialog.returnValue!=='delete')return;try{await call('chat.remove',{id});if(chatId===id)showChat('');await resetHistory();await refresh();}catch{}},{once:true});}
+  if(d.deleteChat){const id=d.deleteChat;historyMenu='';renderHistory();confirmHistoryDelete('删除对话？','这将删除该对话及其执行记录，无法恢复。',async()=>{await call('chat.remove',{id});if(chatId===id)showChat('');await resetHistory();await refresh();});}
   if('historyMore' in d&&historyLoadingMode!=='more'&&historyCursor){try{await loadHistory('more');}catch{}}
   for(const [flag,key,arg] of [['messagesMore','messages','messageBefore'],['tracesMore','traces','traceBefore']])if(flag in d&&currentChat){const id=chatId,selection=selectionRevision,page=await call('chat.get',{id,[arg]:currentChat[key].nextCursor});if(selection===selectionRevision&&currentChat?.id===id&&page){currentChat[key]={items:[...page[key].items,...currentChat[key].items].filter((v,i,a)=>a.findIndex(n=>n._position===v._position)===i),nextCursor:page[key].nextCursor};currentChat.turnRuns=[...(page.turnRuns??[]),...(currentChat.turnRuns??[])].filter((r,i,a)=>a.findIndex(x=>x.runId===r.runId)===i);currentChat.linkedTraces=mergeLinkedTraces(currentChat.linkedTraces,page.linkedTraces);scheduleMessages();}}
   if(d.prompt){$('prompt').value=d.prompt;$('prompt').focus();renderComposer();}if('configure'in d)openSettings();
@@ -712,6 +898,41 @@ document.addEventListener('click',e=>{const link=e.target.closest('a');if(link){
 $('chat-new').onclick=async()=>{try{showChat(await call('chat.new'));modelChoice=state.settings.selectedModel;if(!$('history').hidden)showHistory(false);await refresh();}catch{}};
 $('chat-history').onclick=()=>{showHistory(true);void resetHistory().catch(()=>{});};
 $('history-back').onclick=()=>showHistory(false);
+function confirmHistoryDelete(title,text,onConfirm){
+  $('history-delete-title').textContent=title;$('history-delete-text').textContent=text;
+  const dialog=$('history-delete');dialog.returnValue='';dialog.showModal();
+  dialog.addEventListener('close',async()=>{if(dialog.returnValue!=='delete')return;try{await onConfirm();}catch{}},{once:true});
+}
+$('history-batch').onclick=()=>{historyBatchMode=true;historyMenu='';historySelected.clear();renderHistory();};
+$('history-batch-cancel').onclick=()=>{historyBatchMode=false;historySelected.clear();renderHistory();};
+$('history-select-all').onchange=e=>{
+  const runningId=state?.running?.chatId||'';
+  if(e.target.checked){for(const c of chatItems)if(c.id!==runningId)historySelected.add(c.id);}
+  else historySelected.clear();
+  renderHistory();
+};
+$('history-list').onchange=e=>{
+  const box=e.target.closest('[data-check-chat]');
+  if(!box)return;
+  if(box.checked)historySelected.add(box.dataset.checkChat);else historySelected.delete(box.dataset.checkChat);
+  renderHistory();
+};
+$('history-delete-selected').onclick=()=>{
+  const ids=[...historySelected];
+  if(!ids.length)return;
+  confirmHistoryDelete(`删除选中的 ${ids.length} 条对话？`,'这将删除所选对话及其执行记录，无法恢复。',async()=>{
+    await call('chat.removeMany',{ids});
+    if(ids.includes(chatId))showChat('');
+    historySelected.clear();historyBatchMode=false;await resetHistory();await refresh();toast(`已删除 ${ids.length} 条对话`);
+  });
+};
+$('history-delete-all').onclick=()=>{
+  if(!chatItems.length)return;
+  confirmHistoryDelete('清空全部历史对话？','这将删除所有历史对话及其执行记录，无法恢复。',async()=>{
+    await call('chat.removeMany',{all:true});
+    showChat('');historySelected.clear();historyBatchMode=false;await resetHistory();await refresh();toast('已清空全部历史对话');
+  });
+};
 $('history-search').oninput=()=>{clearTimeout(historyTimer);historyQuery=$('history-search').value.trim();historyRevision++;historyExpanded=false;historyCursor=null;chatItems=[];historyMenu='';historyLoading=true;renderHistory();historyTimer=setTimeout(()=>void resetHistory().catch(()=>{}),200);};
 document.addEventListener('click',e=>{if(historyMenu&&!e.target.closest('.history-item')){historyMenu='';renderHistory();}});
 document.addEventListener('keydown',e=>{const menu=e.target.closest('.history-menu');if(menu&&['ArrowDown','ArrowUp','Home','End'].includes(e.key)){e.preventDefault();const items=[...menu.querySelectorAll('button:not(:disabled)')],index=items.indexOf(document.activeElement);items[e.key==='Home'?0:e.key==='End'?items.length-1:(index+(e.key==='ArrowDown'?1:-1)+items.length)%items.length]?.focus();}});
@@ -735,6 +956,10 @@ api.onEvent(event=>{
     renderWindow();
   }else if(event.type==='error')toast(event.message);
   else if(event.type==='focus-address'){$('url').focus();$('url').select();}
+  else if(event.type==='omnibox-preview'){$('url').value=event.url??'';}
+  else if(event.type==='bookmark-toggle'){void openBookmarkPopover();}
+  else if(event.type==='open-downloads'){const rect=$('downloads-toggle').getBoundingClientRect();void act('downloads.toggle',{open:true,anchorRight:Math.round(rect.right)});}
+  else if(event.type==='zoom'){toast(`页面缩放 ${Math.round((event.factor||1)*100)}%`);}
   else if(event.type==='delta'){
     if(event.chatId!==chatId||(!event.content&&!event.reasoning&&!event.phase))return;
     if(streamRun?.runId!==event.runId)streamRun={chatId,runId:event.runId,messages:new Map(),phase:'',phaseIndex:-1};

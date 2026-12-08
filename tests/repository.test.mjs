@@ -319,7 +319,7 @@ test('external skill migration preserves identity and source files and retries i
 test('v1 upgrade preserves history; pins survive checkpoints and restart and cascade on delete',async t=>{
   const {directory,open}=await fixture(t,seed());let r=await open();await r.close();
   sql(directory,db=>db.exec('DROP TABLE conversation_pins; PRAGMA user_version=1'));
-  r=await open();assert.equal(sql(directory,db=>db.prepare('PRAGMA user_version').get().user_version),2);
+  r=await open();assert.equal(sql(directory,db=>db.prepare('PRAGMA user_version').get().user_version),4);
   assert.deepEqual(await r.chat('c'),chat);assert.equal((await r.listChats()).items[0].pinned,false);
   const service=new DesktopApplication(r,{status:'failed',message:'offline',state:{}},()=>{},()=>{});
   await service.request('chat.pin',{id:'c',pinned:true});assert.equal((await r.chat('c')).updated,1);
@@ -687,4 +687,69 @@ test('execution.limits persists custom tool-clear thresholds, omits default valu
   assert.equal(slice.content.length,500);
   await service.request('chat.remove',{id:chatId});
   await assert.rejects(toolResults.read(chatId,saved.ref),/不存在/);
+});
+
+test('chat.removeMany deletes selected chats or all chats, cleans ToolResults, and resets activeChat',async t=>{
+  const {directory,open}=await fixture(t),repository=await open();
+  const {ToolResults}=await import('../dist/desktop/tool-results.js');
+  const toolResults=new ToolResults(path.join(directory,'tool-results'));
+  const service=new DesktopApplication(repository,{status:'ready',state:{},request:async()=>true},()=>{},()=>{},()=>{},undefined,undefined,toolResults);
+
+  const c1=await service.request('chat.new',{});
+  const c2=await service.request('chat.new',{});
+  const c3=await service.request('chat.new',{});
+  const s1=await toolResults.save(c1,'tool_a','x'.repeat(10000));
+  const s3=await toolResults.save(c3,'tool_b','y'.repeat(10000));
+  await service.request('chat.select',{id:c1});
+
+  assert.equal(await service.request('chat.removeMany',{ids:[c1,c2]}),2);
+  await assert.rejects(toolResults.read(c1,s1.ref),/不存在/);
+  const remaining=await service.request('chat.list',{});
+  assert.deepEqual(remaining.items.map(item=>item.id),[c3]);
+  assert.equal(await repository.call('selection'),c3);
+
+  assert.equal(await service.request('chat.removeMany',{all:true}),1);
+  await assert.rejects(toolResults.read(c3,s3.ref),/不存在/);
+  assert.equal((await service.request('chat.list',{})).items.length,0);
+  assert.equal(await repository.call('selection'),'');
+});
+
+test('SQLite v3 browser history, bookmarks, and omnibox suggestions persist and validate URLs',async t=>{
+  const {open}=await fixture(t),repository=await open();
+  await assert.rejects(repository.call('historyRecord',{url:'file:///C:/secret',title:'bad'}),/HTTP/);
+  await repository.call('historyRecord',{url:'https://github.com/dv',title:'DV Repo'});
+  await repository.call('historyRecord',{url:'https://github.com/dv',title:'DV Repo Updated'});
+  const hist=await repository.call('historyList',{query:'dv'});
+  assert.equal(hist.items.length,1);
+  assert.equal(hist.items[0].visitCount,2);
+  assert.equal(hist.items[0].title,'DV Repo Updated');
+
+  const added=await repository.call('bookmarkToggle',{url:'https://github.com/dv',title:'DV Repo'});
+  assert.equal(added.bookmarked,true);
+  await repository.call('bookmarkSave',{url:'https://github.com/dv',title:'DV Custom Title'});
+  assert.equal((await repository.call('bookmarkGet',{url:'https://github.com/dv'})).title,'DV Custom Title');
+  const suggest=await repository.call('omniboxSuggest',{query:'github'});
+  assert.equal(suggest.bookmarks.length,1);
+  assert.equal(suggest.history.length,1);
+
+  const removed=await repository.call('bookmarkToggle',{url:'https://github.com/dv'});
+  assert.equal(removed.bookmarked,false);
+  assert.equal((await repository.call('bookmarkList',{})).items.length,0);
+
+  const folder=await repository.call('bookmarkFolderCreate',{name:'研发工具'});
+  assert.equal(folder.name,'研发工具');
+  await repository.call('bookmarkFolderRename',{id:folder.id,name:'常用工具'});
+  await repository.call('bookmarkSave',{url:'https://github.com/dv',title:'DV Repo',folderId:folder.id});
+  const saved=await repository.call('bookmarkGet',{url:'https://github.com/dv'});
+  assert.equal(saved.folderId,folder.id);
+  const inFolder=await repository.call('bookmarkList',{folderId:folder.id});
+  assert.equal(inFolder.items.length,1);
+  assert.ok(inFolder.folders.some(f=>f.id===folder.id&&f.name==='常用工具'));
+  await repository.call('bookmarkMove',{id:saved.id,folderId:'other'});
+  assert.equal((await repository.call('bookmarkGet',{url:'https://github.com/dv'})).folderId,'other');
+  await repository.call('bookmarkFolderRemove',{id:folder.id});
+  assert.equal((await repository.call('bookmarkList',{})).folders.some(f=>f.id===folder.id),false);
+
+  await repository.call('historyClear',{});
+  assert.equal((await repository.call('historyList',{})).items.length,0);
 });
