@@ -51,9 +51,10 @@ export class DesktopApplication {
     }
     if(value&&stream?.chatId===value.id&&args.messageBefore===undefined){
       const item=value.messages.items.find((m:any)=>m._position===stream.messageIndex);
-      if(item)item.content=stream.content;
-      else value.messages.items.push({role:'assistant',content:stream.content,_id:`stream:${stream.runId}:${stream.messageIndex}`,_position:stream.messageIndex});
-      value.streaming={runId:stream.runId,messageIndex:stream.messageIndex};
+      const fields={runId:stream.runId,content:stream.content,...(Number.isFinite(stream.reasoningElapsedMs)?{reasoningElapsedMs:stream.reasoningElapsedMs}:{}),...(typeof stream.reasoning==='string'?{reasoning:stream.reasoning}:{}),...(stream.reasoningStatus?{reasoningStatus:stream.reasoningStatus}:{})};
+      if(item)Object.assign(item,fields);
+      else value.messages.items.push({role:'assistant',...fields,_id:`stream:${stream.runId}:${stream.messageIndex}`,_position:stream.messageIndex});
+      value.streaming={runId:stream.runId,messageIndex:stream.messageIndex,...(stream.phase?{phase:stream.phase}:{})};
     }
     return value;
   }
@@ -257,7 +258,7 @@ export class DesktopApplication {
       const putSecret=async(key:string,value:string)=>{if(value)data.secrets[key]=await this.repository.credentials.encrypt(value);else delete data.secrets[key];};
       if(method==='model.save'){
         const v=args.value??{},normalized=normalizeModels([{...v,id:v.id||randomUUID()}],true)[0];
-        const {id,name,model:modelName,baseURL,contextWindow}=normalized,model={id,name,model:modelName,baseURL,contextWindow};
+        const {id,name,model:modelName,baseURL,contextWindow,reasoningEffort}=normalized,model={id,name,model:modelName,baseURL,contextWindow,...(reasoningEffort?{reasoningEffort}:{})};
         if(v.id&&v.id!==id&&settings.models.some(m=>m.id===id))throw new Error('模型 ID 标准化后重复');
         if('key' in v){if(typeof v.key!=='string')throw new Error('API Key 必须为字符串');await putSecret('model:'+model.id,v.key);}
         settings.models=settings.models.filter(m=>m.id!==model.id).concat(model);settings.selectedModel||=model.id;return model.id;

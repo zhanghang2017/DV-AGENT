@@ -325,6 +325,40 @@ class ExecutionTests(unittest.IsolatedAsyncioTestCase):
         await client.complete({'baseURL': 'https://example.com/v1', 'model': 'm1', 'reasoningEffort': 'low'}, 'k', [{'role': 'user', 'content': 'hi'}], [], noop)
         self.assertEqual(captured[1]['reasoning_effort'], 'low')
 
+    async def test_model_client_strips_reasoning_effort_on_unsupported_provider_400(self):
+        from dv_agent.model import ModelClient
+
+        captured = []
+        class FakeResponse:
+            def __init__(self, fail=False):
+                self.is_error = fail
+                self.status_code = 400 if fail else 200
+                self.headers = {'content-type': 'application/json'}
+            async def __aenter__(self):
+                return self
+            async def __aexit__(self, *args):
+                return False
+            async def aread(self):
+                if self.is_error:
+                    return json.dumps({'error': {'message': 'Unknown parameter: reasoning_effort'}}).encode('utf-8')
+                return json.dumps({'choices': [{'message': {'content': 'ok'}, 'finish_reason': 'stop'}]}).encode('utf-8')
+
+        client = ModelClient()
+        def fake_stream(method, url, json, headers):
+            captured.append(dict(json))
+            return FakeResponse(fail='reasoning_effort' in json)
+        client.client = SimpleNamespace(stream=fake_stream)
+        async def noop(*_, **__):
+            pass
+        res = await client.complete({'baseURL': 'https://example.com/v1', 'model': 'm-legacy', 'reasoningEffort': 'medium'}, 'k', [{'role': 'user', 'content': 'hi'}], [], noop)
+        self.assertEqual(res['content'], 'ok')
+        self.assertEqual(len(captured), 2)
+        self.assertEqual(captured[0]['reasoning_effort'], 'medium')
+        self.assertNotIn('reasoning_effort', captured[1])
+        await client.complete({'baseURL': 'https://example.com/v1', 'model': 'm-legacy', 'reasoningEffort': 'medium'}, 'k', [{'role': 'user', 'content': 'hi2'}], [], noop)
+        self.assertEqual(len(captured), 3)
+        self.assertNotIn('reasoning_effort', captured[2])
+
     async def test_ephemeral_warnings_and_task_state_follow_history_for_prefix_cache(self):
         registry = ToolRegistry()
         async def noop_tool(_):

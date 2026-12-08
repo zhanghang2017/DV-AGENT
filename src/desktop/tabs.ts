@@ -136,7 +136,7 @@ export class Tabs {
   closeOthers(id:string){const keep=this.get(id);this.closeMany(this.items.filter(t=>t.id!==keep.id),keep.id);}
   /** Closes all tabs to the right of the specified tab. */
   closeRight(id:string){const keep=this.get(id);const index=this.items.indexOf(keep);this.closeMany(this.items.slice(index+1),keep.id);}
-  layout(){if(this.win.isDestroyed?.())return;const [w,h]=this.win.getContentSize();for(const t of this.items){t.view.setBounds({x:0,y:88,width:Math.max(0,w-(this.side?400:0)),height:Math.max(0,h-88)});t.view.setVisible(t.id===this.active&&!!t.url&&!this.settings&&!t.error);}}
+  layout(){if(this.win.isDestroyed?.())return;const [w,h]=this.win.getContentSize();for(const t of this.items){t.view.setBounds({x:0,y:88,width:Math.max(0,w-(this.side&&!this.settings?400:0)),height:Math.max(0,h-88)});t.view.setVisible(t.id===this.active&&!!t.url&&!this.settings&&!t.error);}}
   persist(){this.store.tabs={urls:this.items.map(t=>t.url),active:this.items.findIndex(t=>t.id===this.active)};void this.store.save().catch(error=>this.saveError(error));}
   /** Toggles DevTools for the visible webpage tab, falling back to the browser shell UI. */
   toggleDevTools(){

@@ -49,15 +49,19 @@ class ModelClient:
     def __init__(self):
         self.client = httpx.AsyncClient(timeout=httpx.Timeout(connect=20.0, read=120.0, write=30.0, pool=20.0), follow_redirects=False)
         self._no_stream_options = set()
+        self._no_reasoning_effort = set()
 
     async def close(self):
         await self.client.aclose()
 
-    async def complete(self, config, key, messages, tools, delta, *, on_phase=None, on_usage=None):
-        content, calls, finish_reason, current_phase = "", {}, None, None
+    async def complete(self, config, key, messages, tools, delta, *, on_phase=None, on_usage=None, on_reasoning=None):
+        content, reasoning_text, calls, finish_reason, current_phase = "", "", {}, None, None
         no_stream_opts = getattr(self, "_no_stream_options", None)
         if no_stream_opts is None:
             no_stream_opts = self._no_stream_options = set()
+        no_reasoning_effort = getattr(self, "_no_reasoning_effort", None)
+        if no_reasoning_effort is None:
+            no_reasoning_effort = self._no_reasoning_effort = set()
 
         async def emit_usage(raw_usage):
             if not on_usage:
@@ -75,10 +79,15 @@ class ModelClient:
                 await on_phase(phase)
 
         async def add(part):
-            nonlocal content
+            nonlocal content, reasoning_text
             reasoning = part.get("reasoning_content")
+            if not isinstance(reasoning, str) or not reasoning:
+                reasoning = part.get("reasoning")
             if isinstance(reasoning, str) and reasoning:
                 await notify_phase("thinking")
+                reasoning_text += reasoning
+                if on_reasoning:
+                    await on_reasoning(reasoning)
             if isinstance(part.get("content"), str) and part["content"]:
                 await notify_phase("generating")
                 content += part["content"]
@@ -109,9 +118,10 @@ class ModelClient:
                     finish_reason = choice["finish_reason"]
 
         url = endpoint(config["baseURL"])
+        model_key = (url, config["model"])
         payload = {"model": config["model"], "messages": messages, "stream": True}
         reasoning_effort = config.get("reasoningEffort")
-        if isinstance(reasoning_effort, str) and reasoning_effort.strip():
+        if isinstance(reasoning_effort, str) and reasoning_effort.strip() and model_key not in no_reasoning_effort:
             payload["reasoning_effort"] = reasoning_effort.strip()
         if on_usage is not None and url not in no_stream_opts:
             payload["stream_options"] = {"include_usage": True}
@@ -120,14 +130,22 @@ class ModelClient:
         headers = {"Authorization": "Bearer " + key} if key else {}
         try:
             async with asyncio.timeout(600):
-                for attempt in range(2):
+                for attempt in range(3):
                     async with self.client.stream("POST", url, json=payload, headers=headers) as response:
                         if response.is_error:
                             raw = await response.aread()
-                            if attempt == 0 and "stream_options" in payload and response.status_code in (400, 422) and b"stream_options" in raw:
-                                no_stream_opts.add(url)
-                                payload.pop("stream_options", None)
-                                continue
+                            if attempt < 2 and response.status_code in (400, 422):
+                                retried = False
+                                if "stream_options" in payload and b"stream_options" in raw:
+                                    no_stream_opts.add(url)
+                                    payload.pop("stream_options", None)
+                                    retried = True
+                                if "reasoning_effort" in payload and b"reasoning_effort" in raw:
+                                    no_reasoning_effort.add(model_key)
+                                    payload.pop("reasoning_effort", None)
+                                    retried = True
+                                if retried:
+                                    continue
                             code = ""
                             try:
                                 candidate = json.loads(raw).get("error", {}).get("code", "")
@@ -180,6 +198,8 @@ class ModelClient:
         except (ValueError, TypeError, KeyError):
             raise AppError("模型响应格式无效", "MODEL_PROTOCOL") from None
         result = {"role": "assistant", "content": content or None}
+        if reasoning_text:
+            result["reasoning"] = reasoning_text
         if not content and not calls:
             raise AppError("模型未返回回复或工具调用", "MODEL_PROTOCOL")
         if calls:

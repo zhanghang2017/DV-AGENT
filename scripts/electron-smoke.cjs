@@ -29,6 +29,10 @@ server=createServer(async(req,res)=>{
   if(req.url==='/v1/chat/completions'){
     assert.equal(req.headers.authorization,'Bearer fixture-secret-do-not-store-plain');
     let body='';for await(const chunk of req)body+=chunk;const data=JSON.parse(body);modelRequests++;
+    if(process.argv.includes('--timeline')){
+      assert.ok(data.messages.every(message=>!('reasoning' in message)&&!('reasoningStatus' in message)));
+      res.writeHead(200,{'Content-Type':'text/event-stream'});res.flushHeaders();streamResponse=res;return;
+    }
     if(process.argv.includes('--images')){
       const parts=data.messages.flatMap(message=>Array.isArray(message.content)?message.content:[]);
       const pictures=parts.filter(part=>part.type==='image_url');
@@ -118,6 +122,7 @@ server.listen(0,'127.0.0.1',async()=>{
 app.whenReady().then(async()=>{
   await waitFor(()=>BrowserWindow.getAllWindows().length>0);const win=BrowserWindow.getAllWindows()[0];
   const evaluate=code=>win.webContents.executeJavaScript(code);
+  if(process.argv.includes('--timeline'))win.webContents.on('console-message',event=>{if(event.level==='error')console.error('Renderer:',event.message);});
   await waitFor(()=>evaluate('!!window.agentBrowser && !!document.getElementById("ai-toggle")').catch(()=>false));
   win.webContents.setBackgroundThrottling(false);
   const screenshot=async file=>{try{await win.webContents.capturePage(undefined,{stayHidden:true,stayAwake:true});await new Promise(r=>setTimeout(r,350));await fs.writeFile(file,(await win.webContents.capturePage(undefined,{stayHidden:true,stayAwake:true})).toPNG());}catch(error){throw new Error(`Screenshot failed: ${file}`,{cause:error});}};
@@ -125,9 +130,158 @@ app.whenReady().then(async()=>{
   const typeDraft=value=>evaluate(`(()=>{const p=document.getElementById('prompt');p.focus();p.value=${JSON.stringify(value)};p.setSelectionRange(p.value.length,p.value.length);p.dispatchEvent(new Event('input'));})()`);
   const keyDraft=(key,extra={})=>evaluate(`document.getElementById('prompt').dispatchEvent(new KeyboardEvent('keydown',${JSON.stringify({key,cancelable:true,bubbles:true,...extra})}))`);
   const click=selector=>evaluate(`document.querySelector(${JSON.stringify(selector)}).click()`);
-  const phaseText=()=>evaluate(`(()=>{const node=document.querySelector('.message-phase');return node?.hidden?'':node?.querySelector('.phase-label')?.textContent;})()`);
+  const phaseText=()=>evaluate('(()=>{const summaries=[...document.querySelectorAll(".work-step > summary span")];const live=summaries.find(node=>node.textContent.startsWith("Working for"));return live?.title??"";})()');
   await waitFor(async()=>{const s=await invoke('state');if(s.backend.status==='failed')throw new Error(s.backend.message);return s.backend.status==='ready';});
   assert.equal(await evaluate('typeof require'),'undefined');
+  if(process.argv.includes('--timeline')){
+    win.setContentSize(1280,900);
+    await invoke('model.save',{value:{name:'Timeline fixture',baseURL:base+'/v1',model:'fixture',key:'fixture-secret-do-not-store-plain'}});
+    await invoke('side',{open:true});
+    const chatId=await invoke('chat.new');await invoke('chat.select',{id:chatId});win.webContents.reload();
+    await waitFor(()=>evaluate('document.getElementById("send")?.dataset.phase==="empty"').catch(()=>false));
+    const send=delta=>streamResponse.write('data: '+JSON.stringify({choices:[{delta}]})+'\n\n');
+    const finish=()=>streamResponse.end('data: [DONE]\n\n');
+    await typeDraft('演示思考、工具调用和最终回复');await keyDraft('Enter');await waitFor(()=>!!streamResponse);
+    send({reasoning_content:'Inspect current tabs.'});
+    await waitFor(()=>evaluate('document.querySelector(".reasoning-content")?.textContent.includes("Inspect")'));
+    assert.equal(await evaluate('document.querySelector(".work-step").open'),false);
+    assert.equal(await evaluate('document.querySelector(".reasoning-step").open'),false);
+    assert.equal(await evaluate('document.querySelector(".reasoning-content").checkVisibility()'),false);
+    await new Promise(resolve=>setTimeout(resolve,1100));
+    await click('.work-step > summary');await click('.reasoning-step > summary');
+    send({reasoning_content:'More reasoning.'});
+    await waitFor(()=>evaluate('document.querySelector(".reasoning-content").textContent.includes("More")'));
+    assert.equal(await evaluate('document.querySelector(".reasoning-step").open'),true);
+    send({content:'Reading tabs.'});
+    send({tool_calls:[{index:0,id:'timeline-a',type:'function',function:{name:'browser_tabs',arguments:'{}'}},{index:1,id:'timeline-b',type:'function',function:{name:'browser_tabs',arguments:'{}'}}]});
+    const firstResponse=streamResponse;finish();
+    await waitFor(()=>streamResponse!==firstResponse&&modelRequests===2);
+    await waitFor(()=>evaluate('document.querySelectorAll(".work-content .trace").length===2'));
+    assert.deepEqual(await evaluate('[...document.querySelectorAll(".work-content .trace")].map(node=>node.dataset.callId)'),['timeline-a','timeline-b']);
+    await click('[data-call-id="timeline-a"] > summary');
+    send({reasoning:'Summarize results.'});
+    await waitFor(()=>evaluate('document.querySelectorAll(".reasoning-content")[1]?.textContent.includes("Summarize")'));
+    send({content:'Final answer: tabs inspected.'});finish();
+    await waitFor(async()=>!(await invoke('state')).running);
+    await waitFor(()=>evaluate('document.querySelector(".turn-answer")?.textContent.includes("Final answer")'));
+    assert.equal(await evaluate('document.querySelectorAll(".work-step").length'),1);
+    assert.equal(await evaluate('document.querySelector(".work-step").open'),true);
+    assert.equal(await evaluate('document.querySelector("[data-call-id=timeline-a]").open'),true);
+    assert.equal(await evaluate('document.querySelector(".reasoning-step").open'),true);
+    assert.equal(await evaluate('document.querySelector(".turn-answer").textContent.trim()'),'Final answer: tabs inspected.');
+    const page=await invoke('chat.get',{id:chatId});
+    assert.equal(page.messages.items.filter(message=>message.reasoning).length,2);
+    assert.ok(page.messages.items.find(message=>message.reasoning).reasoningElapsedMs>=1000);
+    assert.ok(page.messages.items.every(message=>message.runId===page.turnRuns[0].runId));
+    assert.equal(page.linkedTraces.length,2);
+    await click('.work-step > summary');
+    assert.equal(await evaluate('document.querySelector(".work-content").checkVisibility()'),false);
+    assert.equal(await evaluate('document.querySelectorAll(".response-timing:not([hidden])").length'),0);
+    await waitFor(()=>evaluate('document.getElementById("send").dataset.phase==="empty"'));
+    await screenshot('artifacts/assistant-timeline.png');
+    win.webContents.reload();
+    await waitFor(()=>evaluate('document.querySelectorAll(".work-content .trace").length===2').catch(()=>false));
+    assert.equal(await evaluate('document.querySelector(".work-step").open'),false);
+    assert.equal(await evaluate('document.querySelector(".work-content").checkVisibility()'),false);
+    await click('.work-step > summary');
+    assert.match(await evaluate('document.querySelector(".reasoning-step summary").textContent'),/^Thinking for [1-9]/);
+    await screenshot('artifacts/assistant-timeline-expanded.png');
+    await click('.work-step > summary');
+    for(const mode of ['cancel','disconnect']){
+      streamResponse=undefined;await typeDraft('Continue '+mode);await keyDraft('Enter');await waitFor(()=>!!streamResponse);
+      send({reasoning_content:'Retained reasoning '+mode});
+      await waitFor(()=>evaluate(`[...document.querySelectorAll('.reasoning-content')].at(-1)?.textContent.includes(${JSON.stringify(mode)})`));
+      assert.equal(await evaluate('[...document.querySelectorAll(".work-step")].at(-1).open'),false);
+      if(mode==='cancel')await click('#stop');else streamResponse.destroy();
+      await waitFor(async()=>!(await invoke('state')).running);
+      await waitFor(()=>evaluate(`[...document.querySelectorAll('.reasoning-step')].filter(node=>!node.hidden).at(-1)?.dataset.status===${JSON.stringify(mode==='cancel'?'cancelled':'failed')}`));
+      assert.equal((await invoke('chat.get',{id:chatId})).messages.items.filter(message=>message.reasoning).at(-1).reasoning,'Retained reasoning '+mode);
+    }
+    streamResponse=undefined;await typeDraft('Long reasoning');await keyDraft('Enter');await waitFor(()=>!!streamResponse);
+    send({reasoning_content:'Evidence checks.\n'.repeat(90)});
+    await waitFor(()=>evaluate('[...document.querySelectorAll(".reasoning-content")].at(-1)?.textContent.length>100'));
+    await evaluate('[...document.querySelectorAll(".work-step > summary")].at(-1).click();[...document.querySelectorAll(".reasoning-step")].filter(n=>!n.hidden).at(-1).firstElementChild.click()');
+    await evaluate('document.getElementById("messages").scrollTop=40');
+    await new Promise(resolve=>setTimeout(resolve,100));
+    send({reasoning_content:'More reasoning.'});
+    await waitFor(()=>evaluate('[...document.querySelectorAll(".reasoning-content")].at(-1).textContent.includes("More")'));
+    assert.equal(await evaluate('document.getElementById("messages").scrollTop'),40);
+    send({content:'Long reasoning finished.'});finish();await waitFor(async()=>!(await invoke('state')).running);
+    assert.ok(await evaluate('document.getElementById("messages").scrollWidth<=document.getElementById("messages").clientWidth'));
+    console.log('Timeline smoke passed: collapsed task groups, nested reasoning timing, ordered tools, final answer, persistence, cancellation, failure and scrolling.');
+    clearTimeout(deadline);server.closeAllConnections();server.close();app.quit();return;
+  }
+  if(process.argv.includes('--settings')){
+    await invoke('side',{open:true});
+    await invoke('settings',{open:true});
+    await click('[data-section="tools"]');
+    await waitFor(()=>evaluate('!document.getElementById("section-tools").hidden && document.querySelectorAll(".tool-card").length===5'));
+    for(const [width,height] of [[1366,768],[1280,720],[1024,768]]){
+      win.setContentSize(width,height);
+      await evaluate('new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)))');
+      const layout=await evaluate(`(()=>{
+        const page=document.getElementById('settings-page'),pager=document.getElementById('tools-pagination');
+        return {width:innerWidth,height:innerHeight,scrollWidth:page.scrollWidth,clientWidth:page.clientWidth,
+          scrollHeight:page.scrollHeight,clientHeight:page.clientHeight,pagerBottom:pager.getBoundingClientRect().bottom,
+          assistantHidden:document.getElementById('ai-panel').hidden,entryHidden:document.getElementById('ai-toggle').hidden,
+          side:document.body.classList.contains('side')};
+      })()`);
+      assert.ok(layout.scrollWidth<=layout.clientWidth,JSON.stringify(layout));
+      // Comfortable card spacing may need a short vertical scroll at desktop heights.
+      assert.ok(layout.scrollHeight-layout.clientHeight<=120,JSON.stringify(layout));
+      await evaluate('document.getElementById("settings-page").scrollTop=document.getElementById("settings-page").scrollHeight');
+      assert.ok(await evaluate('document.getElementById("tools-pagination").getBoundingClientRect().bottom<=innerHeight'));
+      await evaluate('document.getElementById("settings-page").scrollTop=0');
+      assert.equal(layout.assistantHidden,true);assert.equal(layout.entryHidden,true);assert.equal(layout.side,false);
+      console.log('Comfortable settings layout:',JSON.stringify(layout));
+    }
+    await screenshot('artifacts/settings-compact.png');
+    // Native summary behavior supports keyboard expansion and collapse.
+    await evaluate('document.querySelector(".tool-description summary").focus()');
+    win.webContents.sendInputEvent({type:'keyDown',keyCode:'Space'});win.webContents.sendInputEvent({type:'keyUp',keyCode:'Space'});
+    await waitFor(()=>evaluate('document.querySelector(".tool-description").open'));
+    await click('.tool-description summary');
+    assert.equal(await evaluate('document.querySelector(".tool-description").open'),false);
+    await evaluate('document.querySelector(".tool-limit-form input").value="42";document.querySelector(".tool-limit-form").requestSubmit()');
+    await waitFor(async()=>Object.values((await invoke('state')).settings.toolLimits).includes(42));
+    await evaluate('document.querySelector(".execution-limits").elements.minutes.value="12";document.querySelector(".execution-limits").requestSubmit()');
+    await waitFor(async()=>(await invoke('state')).settings.executionLimits.maxActiveMs===720000);
+    await click('#tools-next');assert.match(await evaluate('document.getElementById("tools-page-info").textContent'),/2 \/ /);
+    await click('#tools-prev');
+    await evaluate('document.getElementById("tools-search").value="no-matching-tool-fixture";document.getElementById("tools-search").dispatchEvent(new Event("input"))');
+    assert.equal(await evaluate('document.querySelectorAll(".tool-card").length'),0);
+    await evaluate('document.getElementById("tools-search").value="";document.getElementById("tools-search").dispatchEvent(new Event("input"))');
+    await click('#tools-source');await click('[data-source="mcp"]');
+    assert.equal(await evaluate('document.querySelectorAll(".tool-card").length'),0);
+    await click('#tools-source');await click('[data-source="all"]');
+    await click('#tools-page-size');await click('[data-page-size="20"]');
+    assert.ok(await evaluate('document.getElementById("settings-page").scrollHeight>document.getElementById("settings-page").clientHeight'));
+    await evaluate(`(async()=>{
+      const {createToolsView}=await import('./tools-view.js');
+      const view=createToolsView(document.getElementById('section-tools'));
+      view.render(Array.from({length:6},(_,i)=>({name:'long_tool_name_'.repeat(30)+i,description:'Long description with layout details. '.repeat(100),sourceLabel:'Very long MCP source '.repeat(30),sourceType:'mcp'})),['Pending MCP fixture']);
+    })()`);
+    win.setContentSize(980,640);
+    await evaluate('new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)))');
+    assert.ok(await evaluate('document.getElementById("settings-page").scrollWidth<=document.getElementById("settings-page").clientWidth'));
+    assert.equal(await evaluate('document.getElementById("tools-notice").hidden'),false);
+    await click('.tool-description summary');
+    assert.ok(await evaluate('document.querySelector(".tool-description p").getBoundingClientRect().height>100'));
+    assert.ok(await evaluate('document.getElementById("settings-page").scrollHeight>document.getElementById("settings-page").clientHeight'));
+    await click('.tool-description summary');
+    for(const initial of [true,false]){
+      await invoke('settings',{open:false});await invoke('side',{open:initial});await invoke('settings',{open:true});
+      await invoke('side',{open:!initial}); // Hidden entry cannot change the remembered browser state.
+      await invoke('settings',{open:false});
+      await waitFor(()=>evaluate(`document.getElementById('ai-panel').hidden===${!initial} && !document.getElementById('ai-toggle').hidden`));
+      assert.equal((await invoke('state')).side,initial);
+      await invoke('settings',{open:true});
+      await invoke('tab.select',{id:(await invoke('state')).active});
+      await waitFor(()=>evaluate(`document.getElementById('settings-page').hidden && document.getElementById('ai-panel').hidden===${!initial}`));
+    }
+    console.log('Settings smoke passed: compact sizes, keyboard descriptions, saves, search, filters, pagination and assistant restoration');
+    clearTimeout(deadline);server.closeAllConnections();server.close();app.quit();return;
+  }
   if(process.argv.includes('--images')){
     await invoke('model.save',{value:{name:'Image fixture',baseURL:base+'/v1',model:'fixture',key:'fixture-secret-do-not-store-plain'}});
     await invoke('side',{open:true});
@@ -222,49 +376,45 @@ app.whenReady().then(async()=>{
     await invoke('model.save',{value:{name:'Timing fixture',baseURL:base+'/v1',model:'fixture',key:'fixture-secret-do-not-store-plain'}});
     await invoke('side',{open:true});await invoke('navigate',{url:base});
     const read=holdBrowserRead=holdNext();
-    await typeDraft('输入名字并点击问候');await keyDraft('Enter');await read.captured;
-    await waitFor(()=>evaluate('!document.querySelector(".phase-timing").hidden'));
+    await typeDraft('Exercise browser tools');await keyDraft('Enter');await read.captured;
+    await waitFor(()=>evaluate('document.querySelector(".work-step summary")?.textContent.startsWith("Working for")'));
     const activeBefore=(await invoke('state')).running.timing.elapsedMs;
     await new Promise(resolve=>setTimeout(resolve,1200));
     assert.ok((await invoke('state')).running.timing.elapsedMs>=activeBefore+1000);
     read.release();
     await waitFor(async()=>(await invoke('state')).running?.status==='waiting_permission');
-    await waitFor(()=>evaluate('document.querySelector(".phase-timing").textContent.includes("等待授权")'));
     const paused=(await invoke('state')).running.timing.elapsedMs;
-    const pausedLabel=await evaluate('document.querySelector(".phase-timing").textContent');
     await new Promise(resolve=>setTimeout(resolve,1400));
     assert.equal((await invoke('state')).running.timing.elapsedMs,paused);
-    assert.equal(await evaluate('document.querySelector(".phase-timing").textContent'),pausedLabel);
+    assert.equal(await evaluate('document.getElementById("permission").hidden'),false);
     await click('[data-permit=session]');
     await waitFor(async()=>!(await invoke('state')).running);
-    await waitFor(()=>evaluate('document.querySelectorAll(".message .response-timing:not([hidden])").length===1'));
-    await waitFor(()=>evaluate('/\\d+\\.\\d 秒/.test(document.querySelector(".message .response-timing").textContent)'));
-    const firstFooter=await evaluate('document.querySelector(".message .response-timing").textContent');
-    assert.match(firstFooter,/^回答用时 /);
+    await waitFor(()=>evaluate('document.querySelector(".turn-answer")?.textContent.includes("Hello Agent Browser")'));
+    const firstLabel=await evaluate('document.querySelector(".work-step summary").textContent');
+    assert.match(firstLabel,/^Worked for /);
+    assert.equal(await evaluate('document.querySelector(".work-step").open'),false);
     const chatId=(await invoke('state')).activeChat;
     const firstPage=await invoke('chat.get',{id:chatId});
-    assert.equal(firstPage.messages.items.filter(message=>message.responseTiming).length,1);
+    assert.ok(firstPage.turnRuns[0].timing.elapsedMs>=1000);
     await typeDraft(streamPrompt);await keyDraft('Enter');await waitFor(()=>!!streamResponse);
-    streamChunk('流式计时验证\n'+ '检查滚动位置和正文节点。\n'.repeat(70));
-    await waitFor(()=>evaluate('document.querySelectorAll(".message .response-timing:not([hidden])").length===2'));
-    await evaluate('window.__timingBody=document.querySelector(".message.assistant:last-of-type .message-body").firstElementChild;document.getElementById("messages").scrollTop=40');
+    streamChunk('Long answer.\n'+'Keep body and scroll stable.\n'.repeat(70));
+    await waitFor(()=>evaluate('document.querySelectorAll(".assistant-turn").length===2&&[...document.querySelectorAll(".turn-answer")].at(-1).textContent.includes("Long answer")'));
+    await evaluate('window.__timingBody=[...document.querySelectorAll(".turn-answer .message-body")].at(-1).firstElementChild;document.getElementById("messages").scrollTop=40');
     await new Promise(resolve=>setTimeout(resolve,100));
     const scrollTop=await evaluate('document.getElementById("messages").scrollTop');
     await new Promise(resolve=>setTimeout(resolve,1200));
-    assert.equal(await evaluate('window.__timingBody===document.querySelector(".message.assistant:last-of-type .message-body").firstElementChild'),true);
+    assert.equal(await evaluate('window.__timingBody===[...document.querySelectorAll(".turn-answer .message-body")].at(-1).firstElementChild'),true);
     assert.equal(await evaluate('document.getElementById("messages").scrollTop'),scrollTop);
     streamResponse.end('data: [DONE]\n\n');
     await waitFor(async()=>!(await invoke('state')).running);
-    await waitFor(()=>evaluate('document.querySelectorAll(".message .response-timing:not([hidden])").length===2'));
-    await waitFor(()=>evaluate('/\\d+\\.\\d 秒/.test([...document.querySelectorAll(".message .response-timing:not([hidden])")].at(-1).textContent)'));
-    const labels=await evaluate('[...document.querySelectorAll(".message .response-timing:not([hidden])")].map(node=>node.textContent)');
-    assert.equal(labels[0],firstFooter);
-    await screenshot('artifacts/response-timing.png');
+    await waitFor(()=>evaluate('[...document.querySelectorAll(".work-step > summary")].every(n=>n.textContent.startsWith("Worked for"))'));
+    const labels=await evaluate('[...document.querySelectorAll(".work-step > summary")].map(node=>node.textContent)');
+    assert.equal(labels[0],firstLabel);
     win.webContents.reload();
-    await waitFor(()=>evaluate('!!window.agentBrowser&&document.querySelectorAll(".message .response-timing:not([hidden])").length===2').catch(()=>false));
-    assert.deepEqual(await evaluate('[...document.querySelectorAll(".message .response-timing:not([hidden])")].map(node=>node.textContent)'),labels);
-    console.log('Response timing smoke passed: live updates, permission pause, final footer, consecutive turns, unchanged body/scroll, history reload');
-    await invoke('window',{action:'close'});clearTimeout(deadline);server.close();return;
+    await waitFor(()=>evaluate('document.querySelectorAll(".assistant-turn").length===2').catch(()=>false));
+    assert.deepEqual(await evaluate('[...document.querySelectorAll(".work-step > summary")].map(node=>node.textContent)'),labels);
+    console.log('Response timing smoke passed: Working/Worked, permission pause, consecutive turns, stable body/scroll and history reload');
+    clearTimeout(deadline);server.closeAllConnections();server.close();app.quit();return;
   }
   if(process.argv.includes('--streaming')){
     await invoke('model.save',{value:{name:'Local test model',baseURL:base+'/v1',model:'fixture',key:'fixture-secret-do-not-store-plain'}});
@@ -659,8 +809,7 @@ app.whenReady().then(async()=>{
   assert.equal(await evaluate('document.querySelectorAll(".message").length'),100);
   await evaluate('document.querySelector("[data-messages-more]").click()');
   await waitFor(()=>evaluate('document.querySelectorAll(".message").length===200'));
-  await evaluate('document.querySelector("[data-traces-more]").click()');
-  await waitFor(()=>evaluate('document.querySelectorAll(".trace").length===200'));
+  assert.equal(await evaluate('document.querySelectorAll(".trace").length'),0);
   assert.equal((await invoke('state')).activeChat,'history-000');
   await evaluate('document.getElementById("chat-history").click()');
   await waitFor(()=>evaluate('!!document.querySelector("[data-chat=history-060]")'));
@@ -765,7 +914,10 @@ app.whenReady().then(async()=>{
     await read.captured;
     try{
       await waitFor(async()=>await phaseText()==='正在执行工具');
-      await click('.trace-group summary');
+      await click('.work-step > summary');
+      await click('.message-tools .trace summary');
+      await click('.message-tools .trace summary');
+      await click('.work-step > summary');
     }finally{read.release();}
     await waitFor(async()=>!!(await invoke('state')).permission);
     await waitFor(async()=>await phaseText()==='等待授权');
@@ -783,7 +935,7 @@ app.whenReady().then(async()=>{
 
   async function verifyStreaming(chatId){
     const scrollInfo=()=>evaluate(`(()=>{const box=document.getElementById('messages');return {top:box.scrollTop,gap:box.scrollHeight-box.scrollTop-box.clientHeight};})()`);
-    const matchesReply=text=>evaluate(`document.querySelector('.message.assistant:last-of-type')?.textContent.includes(${JSON.stringify(text)})`);
+    const matchesReply=text=>evaluate(`[...document.querySelectorAll('.turn-answer')].at(-1)?.textContent.includes(${JSON.stringify(text)})`);
     const traceStates=()=>evaluate(`[...document.querySelectorAll('.trace')].map(row=>({open:row.open,visible:row.lastElementChild.checkVisibility()}))`);
     const goToHistoryChat=async id=>{
       await evaluate('document.getElementById("chat-history").click()');
@@ -793,16 +945,15 @@ app.whenReady().then(async()=>{
       await evaluate(`document.querySelector(${JSON.stringify(selector)}).click()`);
       await waitFor(async()=>(await invoke('state')).activeChat===id&&await evaluate('document.getElementById("history").hidden'));
     };
-    if(!await evaluate('document.querySelector(".trace-group").open'))await click('.trace-group > summary');
     const closedTraces=await traceStates();
     assert.ok(closedTraces.length>=2);
     assert.ok(closedTraces.every(row=>!row.open&&!row.visible));
+    await click('.work-step > summary');
     await click('.trace:first-child > summary');
     assert.deepEqual(await traceStates(),[{open:true,visible:true},...closedTraces.slice(1)]);
-    await click('.trace:nth-child(2) > summary');
+    await evaluate('document.querySelectorAll(".message-tools .trace")[1].firstElementChild.click()');
     assert.deepEqual((await traceStates()).slice(0,2),[{open:true,visible:true},{open:true,visible:true}]);
-    await click('.trace:nth-child(2) > summary');
-    await click('.trace-group > summary');
+    await evaluate('document.querySelectorAll(".message-tools .trace")[1].firstElementChild.click()');
     await typeDraft(streamPrompt);await keyDraft('Enter');
     await waitFor(()=>!!streamResponse);
     await waitFor(async()=>await phaseText()==='等待模型回复');
@@ -814,17 +965,16 @@ app.whenReady().then(async()=>{
     const oldPage=await older.captured;
     assert.match(oldPage.messages.items.at(-1).content,/流式首段/);
     oldPage.traces.items[0].detail='延迟快照已应用';
+    const linked=oldPage.linkedTraces?.find(trace=>trace.id===oldPage.traces.items[0].id);if(linked)linked.detail='延迟快照已应用';
     try{
       for(let i=0;i<25;i++)streamChunk(`\n小片段 ${i} **加粗**\n`);
       await waitFor(async()=>await matchesReply('小片段 24')&&(await scrollInfo()).gap<=2);
     }finally{older.release();}
-    await waitFor(()=>evaluate('document.querySelector(".trace-list").textContent.includes("延迟快照已应用")'));
+    await waitFor(()=>evaluate('document.querySelector(".message-list").textContent.includes("延迟快照已应用")'));
     assert.equal(await matchesReply('小片段 24'),true);
-    assert.equal(await evaluate("document.querySelector('.message.assistant:last-of-type strong')?.textContent"),'加粗');
+    assert.equal(await evaluate("[...document.querySelectorAll('.turn-answer')].at(-1)?.querySelector('strong')?.textContent"),'加粗');
     assert.equal(await evaluate('document.querySelector(".trace-group").open'),false);
-    await click('.trace-group > summary');
     assert.deepEqual(await traceStates(),[{open:true,visible:true},...closedTraces.slice(1)]);
-    await click('.trace-group > summary');
     await evaluate('document.getElementById("messages").scrollTop=40');
     streamChunk('\n阅读历史时追加。\n'+'更多流式内容。\n'.repeat(20));
     await waitFor(()=>matchesReply('阅读历史时追加。'));
@@ -836,15 +986,9 @@ app.whenReady().then(async()=>{
 
     await goToHistoryChat('history-000');
     await waitFor(async()=>await phaseText()==='');
-    await waitFor(()=>evaluate('document.querySelectorAll(".trace").length===100'));
-    await click('.trace-group > summary');
-    await click('.trace:first-child > summary');
-    await click('[data-traces-more]');
-    await waitFor(()=>evaluate('document.querySelectorAll(".trace").length===200'));
-    const pagedTraces=await traceStates();
-    assert.deepEqual(pagedTraces.flatMap((row,index)=>row.open||row.visible?[index]:[]),[100]);
-    assert.deepEqual(pagedTraces[100],{open:true,visible:true});
-    await click('.trace-group > summary');
+    assert.equal(await evaluate('document.querySelectorAll(".trace").length'),0);
+    await click('[data-messages-more]');
+    await waitFor(()=>evaluate('document.querySelectorAll(".message.user").length===200'));
     await evaluate(`(()=>{const box=document.getElementById('messages');box.scrollTop=box.scrollHeight-box.clientHeight-40;})()`);
     const historyScroll=await scrollInfo();
     assert.ok(historyScroll.top>0&&historyScroll.gap>1);

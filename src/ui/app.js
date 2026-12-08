@@ -10,7 +10,9 @@ import {bindDropdown} from './dropdown.js';
 import {builtinSkillStatus,createSkillPicker} from './skill-picker.js';
 import {createCredentialEditor} from './credential-editor.js';
 import {createResponseTimer,responseTimingLabel} from './response-timing.js';
-import {createExecutionView,createExecutionLimits,traceTiming} from './execution-view.js';
+import {createExecutionView,createExecutionLimits} from './execution-view.js';
+import {createMessageProcess,mergeLinkedTraces} from './message-process.js';
+import {createTurnView} from './turn-view.js';
 import {createChatImages} from './chat-images.js';
 mountIcons();
 const api=window.agentBrowser,$=id=>document.getElementById(id);
@@ -129,7 +131,10 @@ function scheduleMessages(){
   messageFrame=requestAnimationFrame(()=>{
     messageFrame=null;
     readMessageScroll();
+    const anchor=!followBottom?[...messageList.children].find(node=>node.getBoundingClientRect().bottom>messageBox.getBoundingClientRect().top):null;
+    const anchorTop=anchor?.getBoundingClientRect().top;
     renderMessages();
+    if(anchor?.isConnected&&!followBottom)messageBox.scrollTop+=anchor.getBoundingClientRect().top-anchorTop;
     if(followBottom&&messageBox.clientHeight&&!isAtBottom())messageBox.scrollTop=messageBox.scrollHeight;
     if(messageBox.clientHeight)lastScrollTop=messageBox.scrollTop;
   });
@@ -249,6 +254,8 @@ async function refresh(){
         }
         if(controls!==controlRevision){refreshAgain=true;continue;}
         if(detail&&currentChat?.id===detail.id){
+          detail.turnRuns=mergeLinkedTraces((currentChat.turnRuns??[]).map(r=>({...r,id:r.runId})),(detail.turnRuns??[]).map(r=>({...r,id:r.runId})));
+          detail.linkedTraces=mergeLinkedTraces(currentChat.linkedTraces,detail.linkedTraces);
           for(const key of ['messages','traces']){const latest=detail[key];latest.items=[...currentChat[key].items.filter(v=>!latest.items.some(n=>n._position===v._position)),...latest.items].sort((a,b)=>a._position-b._position);latest.nextCursor=currentChat[key].nextCursor==null?null:Math.min(currentChat[key].nextCursor,latest.nextCursor??Infinity);if(!Number.isFinite(latest.nextCursor))latest.nextCursor=null;}
         }
         if(revision!==windowRevision)nextState.window={maximized:windowMaximized};
@@ -274,7 +281,9 @@ function render(){
   }).join('');
   if(document.activeElement!==$('url'))$('url').value=active?.url??'';
   $('back').disabled=!active?.back;$('forward').disabled=!active?.forward;$('reload').innerHTML=icon(active?.loading?'close':'reload');$('reload').title=active?.loading?'\u505c\u6b62\u52a0\u8f7d':'\u5237\u65b0';$('reload').setAttribute('aria-label',$('reload').title);
-  document.body.classList.toggle('side',state.side);$('ai-panel').hidden=!state.side;$('ai-toggle').classList.toggle('active',state.side);
+  const showAssistant=state.side&&!state.settingsOpen;
+  document.body.classList.toggle('side',showAssistant);$('ai-panel').hidden=!showAssistant;$('ai-toggle').classList.toggle('active',showAssistant);
+  $('ai-toggle').hidden=state.settingsOpen;
   $('new-page').hidden=!!active?.url||state.settingsOpen;$('page-error').hidden=!active?.error||state.settingsOpen;$('page-error-text').textContent=active?.error??'';
   $('settings-page').hidden=!state.settingsOpen;
   if(!state.settingsOpen)closeCredentialEditors();
@@ -303,57 +312,57 @@ const traceGroup=messageBox.querySelector('.trace-group'),traceList=traceGroup.l
 const executionGroup=document.createElement('details');executionGroup.className='execution-progress';executionGroup.hidden=true;traceGroup.before(executionGroup);
 const renderExecution=createExecutionView(executionGroup);
 const moreMessages=messageBox.querySelector('[data-messages-more]'),moreTraces=messageBox.querySelector('[data-traces-more]');
-let renderedChatId,traceRows;
+let renderedChatId;
 const messageNodes=new Map(),traceNodes=new Map();
 let activeTimingPosition=null;
+const turnView=createTurnView(messageList);
 const responseTimer=createResponseTimer({onTick:renderResponseTimings});
 window.addEventListener('pagehide',()=>responseTimer.dispose());
 function renderResponseTimings(){
   const timing=responseTimer.current(),live=timing?.chatId===chatId?timing:null;
-  for(const [position,entry] of messageNodes){
-    if(!entry.footer)continue;
-    const value=position===activeTimingPosition&&live?responseTimingLabel(live,true):responseTimingLabel(entry.message?.responseTiming);
-    if(entry.footer.textContent!==value)entry.footer.textContent=value;
-    entry.footer.hidden=!value;
-  }
-  const fallback=live&&activeTimingPosition===null?responseTimingLabel(live,true):'';
-  if(phaseTiming.textContent!==fallback)phaseTiming.textContent=fallback;
-  phaseTiming.hidden=!fallback;
+  turnView.tick(live);
+
 }
 function visibleMessages(chat){
   const items=chat?.messages.items??[];
   if(!chat||streamRun?.chatId!==chat.id)return items;
   const merged=items.map(message=>{
-    const content=streamRun.messages.get(message._position);
-    if(!content||message.role!=='assistant'||message.tool_calls||message.content?.startsWith(content))return message;
-    return {...message,content};
+    const live=streamRun.messages.get(message._position);
+    if(!live||message.role!=='assistant'||message.tool_calls)return message;
+    const merged={...message,...(live.runId?{runId:live.runId}:{}),...(Number.isFinite(live.reasoningElapsedMs)?{reasoningElapsedMs:live.reasoningElapsedMs}:{})};
+    for(const field of ['content','reasoning'])if(typeof live[field]==='string'&&live[field].length>(message[field]?.length??0))merged[field]=live[field];
+    if((!message.reasoningStatus||message.reasoningStatus==='thinking')&&live.reasoningStatus)merged.reasoningStatus=live.reasoningStatus;
+    return merged;
   });
   const position=(merged.at(-1)?._position??-1)+1;
-  const content=streamRun.messages.get(position);
-  if(content)merged.push({_position:position,role:'assistant',content});
+  const live=streamRun.messages.get(position);
+  if(live&&(live.content||live.reasoning))merged.push({_position:position,role:'assistant',...live});
   return merged;
 }
 function renderMessages(){
   renderExecution(currentChat?.execution);
   const chat=currentChat?.id===chatId?currentChat:null,run=runningChat();
   const messages=visibleMessages(chat),traces=chat?.traces.items??[],last=messages.at(-1);
+  const traceById=new Map(mergeLinkedTraces(traces,chat?.linkedTraces).map(trace=>[trace.id,trace]));
+  const associatedIds=new Set(messages.flatMap(message=>(message.tool_calls??[]).map(call=>call.id)));
+  const toolResults=new Map(messages.filter(message=>message.role==='tool').map(message=>[message.tool_call_id,message.content]));
   responseTimer.observe(state?.running,chatId);
   activeTimingPosition=run?messages.filter(message=>message.role==='assistant'&&message.content&&message._position>=run.messageStartIndex).at(-1)?._position??null:null;
   if(renderedChatId!==chatId){
     renderedChatId=chatId;
+    turnView.reset();
     messageList.replaceChildren();
     messageNodes.clear();
     traceList.replaceChildren();
     traceNodes.clear();
-    traceRows=undefined;
     traceGroup.open=false;
   }
   welcome.hidden=!!(messages.length||run);
   moreMessages.hidden=chat?.messages.nextCursor==null;
   moreTraces.hidden=chat?.traces.nextCursor==null;
-  let next=messageList.firstElementChild;
+  const visiblePositions=new Set();
   for(const message of messages){
-    if(message.role!=='user'&&(message.role!=='assistant'||!message.content))continue;
+    if(message.role!=='user'&&(message.role!=='assistant'||(!message.content&&!message.reasoning&&!message.tool_calls?.length)))continue;
     const position=message._position;
     let entry=messageNodes.get(position);
     if(!entry){
@@ -377,82 +386,58 @@ function renderMessages(){
         if(!entry.body){
           entry.body=document.createElement('div');entry.body.className='message-body';
           entry.footer=document.createElement('div');entry.footer.className='response-timing';entry.footer.hidden=true;
+          entry.process=createMessageProcess(node,entry.body,entry.footer);
         }
-        if(entry.body.parentNode!==node)node.replaceChildren(entry.body,entry.footer);
-        entry.body.innerHTML=markdown(message.content);
+        entry.body.innerHTML=markdown(message.content??'');
       }
     }
-    while(next&&Number(next.dataset.position)<position){
-      const obsolete=next;
-      next=next.nextElementSibling;
-      messageNodes.delete(Number(obsolete.dataset.position));
-      obsolete.remove();
+    if(message.role==='assistant'){
+      // Reasoning-only messages may arrive before the first content token.
+      if(!entry.process){
+        entry.body=document.createElement('div');entry.body.className='message-body';
+        entry.footer=document.createElement('div');entry.footer.className='response-timing';entry.footer.hidden=true;
+        entry.process=createMessageProcess(node,entry.body,entry.footer);
+      }
+      const thinking=run?.runId===message.runId&&!!run&&message.reasoningStatus==='thinking'&&!message.content&&!message.tool_calls?.length;
+      entry.process.render(message,traceById,{thinking,pending:!!run&&position>=run.messageStartIndex,results:toolResults});
     }
     node.dataset.position=position;
-    if(node!==next)messageList.insertBefore(node,next);
-    next=node.nextElementSibling;
+    visiblePositions.add(position);
   }
-  while(next){
-    const obsolete=next;
-    next=next.nextElementSibling;
-    messageNodes.delete(Number(obsolete.dataset.position));
-    obsolete.remove();
-  }
+  for(const [position,entry] of messageNodes)if(!visiblePositions.has(position)){entry.node.remove();messageNodes.delete(position);}
+  turnView.render(messages,messageNodes,chat?.turnRuns??[],run);
 
   const rawLast=chat?.messages.items.at(-1);
   const generating=last?.role==='assistant'&&!last.tool_calls&&(
     (chat?.streaming?.runId===run?.runId&&chat?.streaming?.messageIndex===last._position)||
     (streamRun?.runId===run?.runId&&streamRun?.messages.has(last._position))
   );
-  const streamPhase=streamRun?.runId===run?.runId&&streamRun.phase&&(!rawLast?.tool_calls||streamRun.phaseIndex>rawLast._position)?streamRun.phase:'';
+  let streamPhase='';
+  if(run){
+    if(streamRun?.runId===run.runId&&streamRun.phaseIndex>=(rawLast?._position??-1))streamPhase=streamRun.phase;
+    else if(chat?.streaming?.runId===run.runId&&chat.streaming.messageIndex>=(rawLast?._position??-1))streamPhase=chat.streaming.phase??'';
+  }
   let phase='';
   if(run){
     if(composer.phase()==='stopping')phase='正在停止';
     else if(state.permission||run.status==='waiting_permission')phase='等待授权';
     else if(traces.some(trace=>trace.runId===run.runId&&trace.status==='执行中'))phase='正在执行工具';
-    else if(generating||streamPhase==='generating')phase='正在生成';
     else if(streamPhase==='thinking')phase='模型思考中';
+    else if((generating&&last?.content)||streamPhase==='generating')phase='正在生成';
     else if(streamPhase==='tool_calls')phase='正在准备工具调用';
     else phase='等待模型回复';
   }
-  messagePhase.hidden=!phase;
+  messagePhase.hidden=true;
+  turnView.phase(phase);
   if(phaseLabel.textContent!==phase)phaseLabel.textContent=phase;
   renderResponseTimings();
 
-  if(traceGroup.hidden&&traces.length)traceGroup.open=!!run;
-  traceGroup.hidden=!traces.length;
-  if(traceRows!==chat?.traces.items){
-    traceRows=chat?.traces.items;
-    const summary=`工具执行记录 · ${traces.length}`;
-    if(traceGroup.firstElementChild.textContent!==summary)traceGroup.firstElementChild.textContent=summary;
-    const positions=new Set(traces.map(trace=>trace._position));
-    for(const [position,node] of traceNodes){
-      if(positions.has(position))continue;
-      node.remove();
-      traceNodes.delete(position);
-    }
-    let nextTrace=traceList.firstElementChild;
-    for(const trace of traces){
-      const position=trace._position;
-      let node=traceNodes.get(position);
-      if(!node){
-        node=document.createElement('details');
-        node.className='trace';
-        node.innerHTML='<summary><b></b><span></span></summary><pre></pre>';
-        traceNodes.set(position,node);
-      }
-      const header=node.firstElementChild,detail=node.lastElementChild;
-      const status=traceTiming(trace),result=`调用 ID：${trace.id}\n${trace.startedAt?'开始：'+new Date(trace.startedAt).toLocaleString()+'\n':''}${trace.arguments?'参数：'+JSON.stringify(trace.arguments,null,2)+'\n':''}${trace.detail||trace.target||''}`;
-      if(header.firstElementChild.textContent!==trace.name)header.firstElementChild.textContent=trace.name;
-      if(header.lastElementChild.textContent!==status)header.lastElementChild.textContent=status;
-      if(detail.textContent!==result)detail.textContent=result;
-      if(node!==nextTrace)traceList.insertBefore(node,nextTrace);
-      nextTrace=node.nextElementSibling;
-    }
-  }
+  traceGroup.hidden=true;
+  moreTraces.hidden=true;
+  executionGroup.hidden=true;
 }
 function renderConfigs(){
-  renderConfigCards('model-list','data-model-card',state.settings.models,m=>`<article class="config-card" data-model-card="${esc(m.id)}"><div class="config-top"><h3>${esc(m.name)}</h3><span class="badge">OpenAI 兼容</span></div><p>${esc(m.model)}</p><div class="meta">${esc(m.baseURL)}<br>上下文 · ${esc(formatTokens(m.contextWindow||DEFAULT_CONTEXT_WINDOW))} · API Key · ${m.hasKey?'••••••••':'未设置'}</div><div class="config-actions"><button data-model-edit="${esc(m.id)}">编辑</button><button data-model-test="${esc(m.id)}">测试连接</button><button data-model-remove="${esc(m.id)}">移除</button></div></article>`,'还没有模型连接<br>添加 Base URL、API Key 和模型 ID，即可开始。');
+  renderConfigCards('model-list','data-model-card',state.settings.models,m=>`<article class="config-card" data-model-card="${esc(m.id)}"><div class="config-top"><h3>${esc(m.name)}</h3><span class="badge">OpenAI 兼容</span></div><p>${esc(m.model)}</p><div class="meta">${esc(m.baseURL)}<br>上下文 · ${esc(formatTokens(m.contextWindow||DEFAULT_CONTEXT_WINDOW))}${m.reasoningEffort?` · 推理 · ${esc(m.reasoningEffort)}`:''} · API Key · ${m.hasKey?'••••••••':'未设置'}</div><div class="config-actions"><button data-model-edit="${esc(m.id)}">编辑</button><button data-model-test="${esc(m.id)}">测试连接</button><button data-model-remove="${esc(m.id)}">移除</button></div></article>`,'还没有模型连接<br>添加 Base URL、API Key 和模型 ID，即可开始。');
   $('builtin-skills').innerHTML=(state.builtinSkills??[]).map(skill=>{
     const server=state.settings.mcp.find(item=>item.id===skill.serviceId);
     const status=builtinSkillStatus(skill,state.settings.mcp)||state.mcp.find(item=>item.id===skill.serviceId)?.status||'未连接';
@@ -591,7 +576,8 @@ function placeEditor(formId,id=''){
   const parent=slot??section;
   if(form.parentElement!==parent)parent.appendChild(form);
 }
-function editModel(id){closeCredentialEditors();const m=state.settings.models.find(m=>m.id===id);$('model-form').hidden=false;$('model-id').value=m?.id??'';$('model-name').value=m?.name??'';$('model-base').value=m?.baseURL??'';$('model-name-id').value=m?.model??'';$('model-context').value=m?.contextWindow??DEFAULT_CONTEXT_WINDOW;$('model-key').placeholder='输入 API Key（可选）';$('model-form-title').textContent=m?'编辑模型':'添加模型';placeEditor('model-form',m?.id);void credentialEditors['model-form'].load(m?.id);$('model-form').scrollIntoView({behavior:'smooth',block:'nearest'});$('model-name').focus();}
+const modelReasoningPicker=bindDropdown($('model-reasoning-trigger'),$('model-reasoning-menu'),option=>{$('model-reasoning').value=option.dataset.value;});
+function editModel(id){closeCredentialEditors();const m=state.settings.models.find(m=>m.id===id);$('model-form').hidden=false;$('model-id').value=m?.id??'';$('model-name').value=m?.name??'';$('model-base').value=m?.baseURL??'';$('model-name-id').value=m?.model??'';$('model-context').value=m?.contextWindow??DEFAULT_CONTEXT_WINDOW;$('model-reasoning').value=m?.reasoningEffort??'';modelReasoningPicker.close();modelReasoningPicker.setValue($('model-reasoning').value);$('model-key').placeholder='输入 API Key（可选）';$('model-form-title').textContent=m?'编辑模型':'添加模型';placeEditor('model-form',m?.id);void credentialEditors['model-form'].load(m?.id);$('model-form').scrollIntoView({behavior:'smooth',block:'nearest'});$('model-name').focus();}
 const mcpTypePicker=bindDropdown($('mcp-type-trigger'),$('mcp-type-menu'),option=>{$('mcp-type').value=option.dataset.value;mcpType();});
 function mcpType(){const http=$('mcp-type').value==='http';$('mcp-http').hidden=!http;$('mcp-stdio').hidden=http;}
 function editMCP(id){closeCredentialEditors();const m=state.settings.mcp.find(m=>m.id===id);$('mcp-form').hidden=false;$('mcp-id').value=m?.id??'';$('mcp-name').value=m?.name??'';$('mcp-type').value=m?.type??'stdio';mcpTypePicker.close();mcpTypePicker.setValue($('mcp-type').value);$('mcp-command').value=m?.command??'';$('mcp-args').value=JSON.stringify(m?.args??[],null,2);$('mcp-url').value=m?.url??'';$('mcp-enabled').checked=m?.enabled??false;mcpType();placeEditor('mcp-form',m?.id);void credentialEditors['mcp-form'].load(m?.id);$('mcp-form').scrollIntoView({behavior:'smooth',block:'nearest'});$('mcp-name').focus();}
@@ -638,7 +624,7 @@ $('model-form').onsubmit=async e=>{
   const form=$('model-form'),editor=credentialEditors['model-form'],submit=form.querySelector('[type="submit"]');
   if(editor.loading||editor.saving)return;
   const id=$('model-id').value;
-  const value={id,name:$('model-name').value,baseURL:$('model-base').value,model:$('model-name-id').value,contextWindow:Number($('model-context').value||DEFAULT_CONTEXT_WINDOW)};
+  const value={id,name:$('model-name').value,baseURL:$('model-base').value,model:$('model-name-id').value,contextWindow:Number($('model-context').value||DEFAULT_CONTEXT_WINDOW),reasoningEffort:$('model-reasoning').value};
   if(!id||editor.changed&&$('model-key').value)value.key=$('model-key').value;
   editor.saving=true;if(submit)submit.disabled=true;
   try{modelChoice=await call('model.save',{value});closeCredentialEditor('model-form');toast('模型配置已保存');void refresh();}catch{}finally{editor.saving=false;if(submit)submit.disabled=false;}
@@ -717,7 +703,7 @@ document.addEventListener('click',async e=>{const b=e.target.closest('button');i
   if(d.pinChat){try{await call('chat.pin',{id:d.pinChat,pinned:d.pinned==='true'});await resetHistory();}catch{}}
   if(d.deleteChat){const id=d.deleteChat;historyMenu='';renderHistory();const dialog=$('history-delete');dialog.returnValue='';dialog.showModal();dialog.addEventListener('close',async()=>{if(dialog.returnValue!=='delete')return;try{await call('chat.remove',{id});if(chatId===id)showChat('');await resetHistory();await refresh();}catch{}},{once:true});}
   if('historyMore' in d&&historyLoadingMode!=='more'&&historyCursor){try{await loadHistory('more');}catch{}}
-  for(const [flag,key,arg] of [['messagesMore','messages','messageBefore'],['tracesMore','traces','traceBefore']])if(flag in d&&currentChat){const id=chatId,selection=selectionRevision,page=await call('chat.get',{id,[arg]:currentChat[key].nextCursor});if(selection===selectionRevision&&currentChat?.id===id&&page){currentChat[key]={items:[...page[key].items,...currentChat[key].items].filter((v,i,a)=>a.findIndex(n=>n._position===v._position)===i),nextCursor:page[key].nextCursor};scheduleMessages();}}
+  for(const [flag,key,arg] of [['messagesMore','messages','messageBefore'],['tracesMore','traces','traceBefore']])if(flag in d&&currentChat){const id=chatId,selection=selectionRevision,page=await call('chat.get',{id,[arg]:currentChat[key].nextCursor});if(selection===selectionRevision&&currentChat?.id===id&&page){currentChat[key]={items:[...page[key].items,...currentChat[key].items].filter((v,i,a)=>a.findIndex(n=>n._position===v._position)===i),nextCursor:page[key].nextCursor};currentChat.turnRuns=[...(page.turnRuns??[]),...(currentChat.turnRuns??[])].filter((r,i,a)=>a.findIndex(x=>x.runId===r.runId)===i);currentChat.linkedTraces=mergeLinkedTraces(currentChat.linkedTraces,page.linkedTraces);scheduleMessages();}}
   if(d.prompt){$('prompt').value=d.prompt;$('prompt').focus();renderComposer();}if('configure'in d)openSettings();
   if(d.permit&&state.permission)await act('permission',{id:state.permission.id,choice:d.permit});
 });
@@ -750,15 +736,16 @@ api.onEvent(event=>{
   }else if(event.type==='error')toast(event.message);
   else if(event.type==='focus-address'){$('url').focus();$('url').select();}
   else if(event.type==='delta'){
-    if(event.chatId!==chatId||(!event.content&&!event.phase))return;
+    if(event.chatId!==chatId||(!event.content&&!event.reasoning&&!event.phase))return;
     if(streamRun?.runId!==event.runId)streamRun={chatId,runId:event.runId,messages:new Map(),phase:'',phaseIndex:-1};
     if(event.phase){streamRun.phase=event.phase;streamRun.phaseIndex=event.messageIndex;}
-    if(event.content){
+    if(event.content||event.reasoning){
       const first=!streamRun.messages.has(event.messageIndex);
-      streamRun.messages.set(event.messageIndex,event.content);
+      streamRun.messages.set(event.messageIndex,{runId:event.runId,reasoningElapsedMs:event.reasoningElapsedMs??0,content:event.content??'',...(typeof event.reasoning==='string'?{reasoning:event.reasoning}:{}),...(event.reasoningStatus?{reasoningStatus:event.reasoningStatus}:{})});
       const last=currentChat?.messages.items.at(-1);
       if(first&&(!last||event.messageIndex>last._position+1))void refresh();
     }
+    else if(event.reasoningStatus&&streamRun.messages.has(event.messageIndex))streamRun.messages.get(event.messageIndex).reasoningStatus=event.reasoningStatus;
     streamRevision++;
     scheduleMessages();
   }else void refresh();

@@ -18,6 +18,7 @@ export function repair(data:Data){
       message.responseTiming={runId:run.runId,elapsedMs:run.timing.elapsedMs,status:'interrupted'};
   }
   for(const chat of data.chats){
+    for(const message of chat.messages)if(message.reasoningStatus==='thinking')message.reasoningStatus='interrupted';
     for(let i=0;i<chat.messages.length;i++){
       const calls=chat.messages[i].tool_calls??[];if(!calls.length)continue;
       let end=i+1;const found=new Set();

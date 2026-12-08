@@ -63,7 +63,30 @@ function listChats(args:any){
   const rows=all(`SELECT c.id,c.updated,c.body,coalesce(p.pinned,0) AS pinned FROM conversations c LEFT JOIN conversation_pins p ON p.chat_id=c.id WHERE ${conditions.join(' AND ')} ORDER BY pinned DESC,c.updated DESC,c.id DESC LIMIT 51`,...params),page=rows.slice(0,50),last=page.at(-1);
   return {items:page.map(r=>({...parse(r),pinned:!!r.pinned})),nextCursor:rows.length>50?[last.pinned,last.updated,last.id]:null};
 }
-function pageRows(table:'messages'|'traces',id:string,before:any){if(before!==undefined&&(!Number.isSafeInteger(before)||before<0))throw new Error('无效消息游标');const rows=all(`SELECT id,position,body FROM ${table} WHERE chat_id=? AND position<? ORDER BY position DESC LIMIT 101`,id,before??Number.MAX_SAFE_INTEGER),page=rows.slice(0,100).reverse();return {items:page.map(r=>({...parse(r),_id:r.id,_position:r.position})),nextCursor:rows.length>100?page[0].position:null};}
+function pageRows(table:'messages'|'traces',id:string,before:any){
+  if(before!==undefined&&(!Number.isSafeInteger(before)||before<0))throw new Error('无效消息游标');
+  const rows=all(`SELECT id,position,body FROM ${table} WHERE chat_id=? AND position<? ORDER BY position DESC LIMIT 101`,id,before??Number.MAX_SAFE_INTEGER);
+  const page=rows.slice(0,100).reverse();
+  if(table==='messages'&&page.length){
+    const runId=parse(page[0]).runId;
+    if(runId){
+      const earlier=all("SELECT id,position,body FROM messages WHERE chat_id=? AND position<? AND json_extract(body,'$.runId')=? ORDER BY position",id,page[0].position,runId);
+      page.unshift(...earlier);
+    }
+  }
+  const items=page.map(row=>({...parse(row),_id:row.id,_position:row.position}));
+  if(table==='traces'&&items.length){
+    const positions=new Map(all(`SELECT m.position,json_extract(c.value,'$.id') AS call_id FROM messages m,json_each(m.body,'$.tool_calls') c WHERE m.chat_id=? AND json_extract(c.value,'$.id') IN (SELECT value FROM json_each(?))`,id,JSON.stringify(items.map(item=>item.id))).map(row=>[row.call_id,row.position]));
+    for(const item of items)item.messagePosition=positions.get(item.id)??null;
+  }
+  return {items,nextCursor:rows.length>100&&page[0]?.position>0?page[0].position:null};
+}
+
+function linkedTraces(id:string,messages:any[]){
+  const ids=messages.flatMap(message=>(message.tool_calls??[]).map((call:any)=>call.id));
+  if(!ids.length)return [];
+  return all(`SELECT id,position,body FROM traces WHERE chat_id=? AND json_extract(body,'$.id') IN (SELECT value FROM json_each(?)) ORDER BY position`,id,JSON.stringify(ids)).map(row=>({...parse(row),_id:row.id,_position:row.position}));
+}
 
 const methods:Record<string,(args:any)=>any>={
   open(){const version=get('PRAGMA user_version').user_version;if(version>2)throw new Error('数据库版本高于当前程序支持版本');
@@ -106,7 +129,7 @@ const methods:Record<string,(args:any)=>any>={
   run:args=>{if(typeof args.id!=='string'||!args.id||args.id.length>100)throw new Error('无效任务 ID');return parse(get('SELECT body FROM runs WHERE id=?',args.id));},
   latestExecution:args=>parse(get('SELECT body FROM runs WHERE chat_id=? ORDER BY created DESC,rowid DESC LIMIT 1',args.chatId)),
   previousTaskState:args=>{const value=parse(get("SELECT body FROM runs WHERE chat_id=? AND json_type(body,'$.taskState')='object' AND (json_extract(body,'$.taskState.goal')<>'' OR json_extract(body,'$.taskState.currentStep')<>'' OR json_array_length(body,'$.taskState.completed')>0 OR json_array_length(body,'$.taskState.pending')>0 OR json_array_length(body,'$.taskState.blockers')>0) ORDER BY created DESC,rowid DESC LIMIT 1",args.chatId));return value?{runId:value.runId,updated:value.updated,state:value.taskState}:null;},
-  chatPage:args=>{if(typeof args.id!=='string'||!args.id||args.id.length>100)throw new Error('无效对话 ID');const value=parse(get('SELECT body FROM conversations WHERE id=?',args.id));if(!value)return null;return {...value,messages:pageRows('messages',args.id,args.messageBefore),traces:pageRows('traces',args.id,args.traceBefore)};},
+  chatPage:args=>{if(typeof args.id!=='string'||!args.id||args.id.length>100)throw new Error('无效对话 ID');const value=parse(get('SELECT body FROM conversations WHERE id=?',args.id));if(!value)return null;const messages=pageRows('messages',args.id,args.messageBefore);return {...value,messages,traces:pageRows('traces',args.id,args.traceBefore),linkedTraces:linkedTraces(args.id,messages.items),turnRuns:all("SELECT body FROM runs WHERE chat_id=? AND id IN (SELECT value FROM json_each(?))",args.id,JSON.stringify([...new Set(messages.items.map(m=>m.runId).filter(Boolean))])).map(row=>{const r=parse(row);return {runId:r.runId,status:r.status,timing:r.timing,answerMessageIndex:r.answerMessageIndex};})};},
   newChat:args=>transaction(()=>{saveChat(args);setMeta('activeChat',args.id);return args.id;}),
   compactChat:args=>transaction(()=>{
     const row=get('SELECT body FROM conversations WHERE id=?',args.id),value=parse(row);
@@ -117,9 +140,9 @@ const methods:Record<string,(args:any)=>any>={
     run('UPDATE conversations SET body=? WHERE id=?',JSON.stringify(value),args.id);return true;
   }),
   removeChat:args=>transaction(()=>{if(typeof args.id!=='string'||!args.id||args.id.length>100)throw new Error('无效对话 ID');run('DELETE FROM runs WHERE chat_id=?',args.id);run('DELETE FROM conversations WHERE id=?',args.id);if(meta('activeChat','')===args.id)setMeta('activeChat',get('SELECT id FROM conversations ORDER BY updated DESC,id DESC LIMIT 1')?.id??'');}),
-  start:args=>transaction(()=>{const value=chat(args.chatId);if(!value)throw new Error('对话不存在');value.modelId=args.modelId;value.updated=Date.now();if(!value.messages.length)value.title=args.text.trim().slice(0,30)||'图片对话';value.messages.push({role:'user',content:args.text,...(args.attachments?.length?{attachments:args.attachments}:{})});saveChat(value);saveRun(args.run);setMeta('selectedModel',args.modelId);return value;}),
+  start:args=>transaction(()=>{const value=chat(args.chatId);if(!value)throw new Error('对话不存在');value.modelId=args.modelId;value.updated=Date.now();if(!value.messages.length)value.title=args.text.trim().slice(0,30)||'图片对话';value.messages.push({role:'user',runId:args.run.runId,content:args.text,...(args.attachments?.length?{attachments:args.attachments}:{})});saveChat(value);saveRun(args.run);setMeta('selectedModel',args.modelId);return value;}),
   checkpoint:args=>transaction(()=>{const previous=parse(get('SELECT body FROM runs WHERE id=?',args.runId));if(!previous||previous.chatId!==args.chat.id)throw new Error('任务已失效');if(previous.checkpoint===args.sequence)return;if(previous.checkpoint+1!==args.sequence)throw new Error('检查点乱序');saveChat(args.chat);saveRun({...args.run,checkpoint:args.sequence});}),
-  stream:args=>transaction(()=>{const row=get('SELECT body FROM messages WHERE chat_id=? AND position=?',args.chatId,args.messageIndex),value=parse(row);if(value&&value.role!=='assistant')throw new Error('无效流式消息位置');if(!row){const count=get('SELECT count(*) AS n FROM messages WHERE chat_id=?',args.chatId).n;if(args.messageIndex!==count)throw new Error('无效流式消息位置');}run('INSERT INTO messages VALUES (?,?,?,?) ON CONFLICT(chat_id,position) DO UPDATE SET body=excluded.body',randomUUID(),args.chatId,args.messageIndex,JSON.stringify({...value,role:'assistant',content:args.content}));}),
+  stream:args=>transaction(()=>{const row=get('SELECT body FROM messages WHERE chat_id=? AND position=?',args.chatId,args.messageIndex),value=parse(row);if(value&&value.role!=='assistant')throw new Error('无效流式消息位置');if(!row){const count=get('SELECT count(*) AS n FROM messages WHERE chat_id=?',args.chatId).n;if(args.messageIndex!==count)throw new Error('无效流式消息位置');}run('INSERT INTO messages VALUES (?,?,?,?) ON CONFLICT(chat_id,position) DO UPDATE SET body=excluded.body',randomUUID(),args.chatId,args.messageIndex,JSON.stringify({...value,role:'assistant',runId:args.runId,content:args.content,...(Number.isFinite(args.reasoningElapsedMs)?{reasoningElapsedMs:args.reasoningElapsedMs}:{}),...(typeof args.reasoning==='string'?{reasoning:args.reasoning}:{}),...(args.reasoningStatus?{reasoningStatus:args.reasoningStatus}:{})}));}),
   close(){db.exec('PRAGMA wal_checkpoint(TRUNCATE)');db.close();return true;}
 };
 parentPort!.on('message',({id,method,args})=>{try{const fn=methods[method];if(!fn)throw new Error('未知存储操作');const result=fn(args??{});parentPort!.postMessage({id,result});if(method==='close')parentPort!.close();}catch(error:any){parentPort!.postMessage({id,error:error.message});}});

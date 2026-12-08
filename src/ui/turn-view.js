@@ -1,0 +1,79 @@
+export function formatWorkTime(milliseconds=0){
+  const seconds=Math.floor(Math.max(0,milliseconds)/1000);
+  return `${seconds>=60?`${Math.floor(seconds/60)}m `:''}${seconds%60}s`;
+}
+
+function reconcile(parent,children){
+  let next=parent.firstChild;
+  for(const child of children){
+    if(child!==next)parent.insertBefore(child,next);
+    next=child.nextSibling;
+  }
+  while(next){const obsolete=next;next=next.nextSibling;obsolete.remove();}
+}
+
+// A task owns one disclosure. Its answer is the only content outside it.
+export function createTurnView(root){
+  const turns=new Map();
+  let active=null;
+  function label(turn,timing){
+    const live=active?.runId===turn.id;
+    const status=live?active.status:turn.run?.status;
+    const suffix={waiting_permission:'等待授权',cancelled:'已停止',failed:'失败',interrupted:'已中断'}[status];
+    turn.label.textContent=`${live?'Working':'Worked'} for ${formatWorkTime(timing?.elapsedMs??turn.run?.timing?.elapsedMs??0)}${suffix?` · ${suffix}`:''}`;
+  }
+  return {
+    reset(){turns.clear();active=null;},
+    render(messages,entries,runs,run){
+      active=run;
+      const metadata=new Map(runs.map(value=>[value.runId,value]));
+      if(run)metadata.set(run.runId,run);
+      const groups=new Map(),order=[];
+      for(const message of messages){
+        const entry=entries.get(message._position);
+        if(message.role==='user'){
+          if(entry)order.push(entry.node);
+        }else if(message.role==='assistant'&&entry){
+          if(!message.runId){order.push(entry.node);continue;}
+          if(!groups.has(message.runId)){groups.set(message.runId,[]);order.push(message.runId);}
+          groups.get(message.runId).push(entry);
+        }
+      }
+      if(run&&!groups.has(run.runId)){groups.set(run.runId,[]);order.push(run.runId);}
+      for(const [id,items] of groups){
+        let turn=turns.get(id);
+        if(!turn){
+          const node=document.createElement('section');node.className='assistant-turn';node.dataset.runId=id;
+          const details=document.createElement('details');details.className='work-step';
+          const summary=document.createElement('summary'),text=document.createElement('span');summary.append(text);
+          const process=document.createElement('div');process.className='work-content';details.append(summary,process);
+          const answer=document.createElement('div');answer.className='turn-answer message assistant';
+          node.append(details,answer);turn={id,node,details,label:text,process,answer};turns.set(id,turn);
+        }
+        turn.run=metadata.get(id);
+        const last=items.at(-1),latest=messages.filter(m=>m.runId===id).at(-1);
+        const final=run?.runId===id
+          ?(latest===last?.message&&!last?.message.tool_calls?.length&&last?.message.content?last:null)
+          :items.find(entry=>entry.message._position===turn.run?.answerMessageIndex)
+            ??[...items].reverse().find(entry=>entry.message.content&&!entry.message.tool_calls?.length);
+        // Restore a former answer before moving the new answer outside the process.
+        for(const entry of items){
+          if(entry!==final&&entry.body?.parentNode!==entry.node)entry.node.insertBefore(entry.body,entry.footer.previousSibling??entry.footer);
+          entry.footer.hidden=true;
+          entry.node.hidden=entry===final&&!entry.message.reasoning&&!entry.message.tool_calls?.length;
+        }
+        reconcile(turn.process,items.map(entry=>entry.node));
+        reconcile(turn.answer,final?[final.body]:[]);
+        turn.answer.hidden=!final;
+        label(turn,run?.runId===id?run.timing:null);
+      }
+      reconcile(root,order.map(item=>typeof item==='string'?turns.get(item).node:item));
+      for(const id of turns.keys())if(!groups.has(id))turns.delete(id);
+    },
+    tick(timing){if(timing){const turn=turns.get(timing.runId);if(turn){
+      label(turn,timing);
+      for(const node of turn.process.querySelectorAll('.reasoning-step[data-status="thinking"]'))node.firstElementChild.firstElementChild.textContent=`Thinking for ${formatWorkTime(Number(node.dataset.elapsedMs)+Math.max(0,performance.now()-Number(node.dataset.sampledAt)))}`;
+    }}} ,
+    phase(text){const turn=turns.get(active?.runId);if(turn)turn.label.title=text;}
+  };
+}

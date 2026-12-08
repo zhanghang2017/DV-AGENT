@@ -21,7 +21,8 @@ export function createToolsView(root,onSaveLimit=()=>{}){
     if(signature!==nextSignature){
       signature=nextSignature;
       list.innerHTML=items.map(t=>{
-        return `<article class="config-card tool-card"><div class="config-top"><h3>${escape(t.name)}</h3><span class="badge ${t.sourceType==='mcp'?'mcp':''}">${escape(t.sourceLabel)}</span></div><div class="tool-card-row"><p>${escape(t.description||'暂无描述')}</p><form class="tool-limit-form" data-tool-name="${escape(t.name)}" data-limit-key="${escape(keyFor(t))}"><span>单轮上限</span><input type="number" min="1" max="500" step="1" value="${escape(limitFor(t))}" aria-label="${escape(t.name)} 单轮调用上限" required><span>次</span><button type="submit">保存</button></form></div></article>`;
+        const description=escape(t.description||'暂无描述');
+        return `<article class="config-card tool-card"><div class="config-top"><h3 title="${escape(t.name)}">${escape(t.name)}</h3><span class="badge ${t.sourceType==='mcp'?'mcp':''}" title="${escape(t.sourceLabel)}">${escape(t.sourceLabel)}</span><form class="tool-limit-form" data-tool-name="${escape(t.name)}" data-limit-key="${escape(keyFor(t))}"><span>单轮上限</span><input type="number" min="1" max="500" step="1" value="${escape(limitFor(t))}" aria-label="${escape(t.name)} 单轮调用上限" required><span>次</span><button type="submit">保存</button></form></div><details class="tool-description"><summary aria-label="${escape(t.name)} 的说明（展开或收起）"><span>${description}</span><span class="tool-description-toggle" aria-hidden="true"></span></summary><p>${description}</p></details></article>`;
       }).join('')||'<div class="empty-list">没有匹配的工具。</div>';
     }
     pager.hidden=!filtered.length;

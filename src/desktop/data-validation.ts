@@ -59,9 +59,13 @@ export function normalizeModels(entries:any,importing=false):any[]{
     let contextWindow=entry.contextWindow??DEFAULT_CONTEXT_WINDOW;
     if(typeof contextWindow==='string'&&contextWindow.trim())contextWindow=Number(contextWindow.trim());
     if(!Number.isInteger(contextWindow)||contextWindow<4096||contextWindow>10000000)throw new Error('上下文窗口须为 4096–10000000 之间的整数');
+    let reasoningEffort=entry.reasoningEffort;
+    if(typeof reasoningEffort==='string')reasoningEffort=reasoningEffort.trim().toLowerCase();
+    if(reasoningEffort===undefined||reasoningEffort===null||reasoningEffort==='')reasoningEffort=undefined;
+    else if(typeof reasoningEffort!=='string'||!['none','minimal','low','medium','high'].includes(reasoningEffort))throw new Error('推理强度须为 none、minimal、low、medium 或 high');
     if(entry.encryptedKey!==undefined&&!cipher(entry.encryptedKey))fail();
     if('key' in entry&&(!importing||typeof entry.key!=='string'))fail();
-    return {...model,contextWindow,...(entry.encryptedKey?{encryptedKey:entry.encryptedKey}:{}),...('key' in entry?{key:entry.key}:{}),default:!!entry.default};
+    return {...model,contextWindow,...(reasoningEffort?{reasoningEffort}:{}),...(entry.encryptedKey?{encryptedKey:entry.encryptedKey}:{}),...('key' in entry?{key:entry.key}:{}),default:!!entry.default};
   });
 }
 
@@ -125,6 +129,10 @@ export function validateData(data:Data){
     for(const message of chat.messages){
       if(!object(message)||!['system','user','assistant','tool'].includes(message.role)||!(message.content===null||typeof message.content==='string'))fail();
       if(message.role==='tool'&&!text(message.tool_call_id))fail();
+      if(message.reasoning!==undefined&&(message.role!=='assistant'||typeof message.reasoning!=='string'))fail();
+      if(message.runId!==undefined&&(typeof message.runId!=='string'||!message.runId))fail();
+      if(message.reasoningElapsedMs!==undefined&&(message.role!=='assistant'||!Number.isFinite(message.reasoningElapsedMs)||message.reasoningElapsedMs<0))fail();
+      if(message.reasoningStatus!==undefined&&(message.role!=='assistant'||!['thinking','completed','failed','cancelled','interrupted'].includes(message.reasoningStatus)))fail();
       if(message.attachments!==undefined){
         if(message.role!=='user'||!Array.isArray(message.attachments)||message.attachments.length>5)fail();
         const ids=new Set();

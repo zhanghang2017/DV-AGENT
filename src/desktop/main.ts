@@ -182,8 +182,8 @@ app.whenReady().then(async()=>{
         ]).popup({window:win});
         return;
       }
-      case 'side':tabs.side=!!args.open;tabs.layout();emit();return;
-      case 'settings':tabs.settings=!!args.open;if(tabs.settings)tabs.side=false;tabs.layout();emit();return;
+      case 'side':if(!tabs.settings)tabs.side=!!args.open;tabs.layout();emit();return;
+      case 'settings':tabs.settings=!!args.open;tabs.layout();emit();return;
       case 'window':if(args.action==='minimize')win.minimize();if(args.action==='maximize')win.isMaximized()?win.unmaximize():win.maximize();if(args.action==='close')win.close();return;
       case 'backend.restart':await service.stop();await service.start();emit();return;
       case 'permission':return host.answer(getId(args.id),String(args.choice));

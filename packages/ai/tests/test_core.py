@@ -493,7 +493,7 @@ class ToolLimitTests(unittest.IsolatedAsyncioTestCase):
                     await AgentExecutor().execute(context)
                 self.assertEqual(handler.await_count, expected_calls)
                 self.assertEqual(visible_tools, [['ping'], [] if limit == 1 else ['ping'], []])
-                self.assertEqual(chat['messages'][-1], {'role': 'assistant', 'content': TOOL_LIMIT_NOTICE})
+                self.assertEqual(chat['messages'][-1], {'role': 'assistant', 'content': TOOL_LIMIT_NOTICE, 'runId': 'run'})
                 self.assertEqual(sum(message['role'] == 'tool' for message in chat['messages']), 2)
 
     def test_mcp_limit_keys_distinguish_same_named_tools_and_fall_back_to_legacy(self):

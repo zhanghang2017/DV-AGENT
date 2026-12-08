@@ -16,6 +16,71 @@ const chat={id:'c',title:'History',modelId:'m',messages:[{role:'user',content:'h
 async function fixture(t,seed={}){const directory=await mkdtemp(path.join(tmpdir(),'dv-sqlite-')),repositories=[];t.after(async()=>{for(const r of repositories)await r.close().catch(()=>{});await rm(directory,{recursive:true,force:true,maxRetries:10});});for(const [name,value] of Object.entries(seed))await writeFile(path.join(directory,name),typeof value==='string'?value:JSON.stringify(value));const open=async(auth=credentials)=>{const repository=new Repository(directory,auth);repositories.push(repository);await repository.load();return repository;};return {directory,open};}
 const seed=()=>({'models.json':[{...model,default:true}],'browser-v2.json':{settings:{},conversations:[structuredClone(chat)]}});
 
+test('message pagination keeps whole task groups and their linked tools and timing',async t=>{
+  const files=seed(),value=files['browser-v2.json'].conversations[0];
+  value.messages=Array.from({length:230},(_,i)=>({role:'assistant',content:`step ${i}`,runId:i<20?'a':i<180?'b':'c'}));
+  value.messages[35].tool_calls=[{id:'early-tool',type:'function',function:{name:'read',arguments:'{}'}}];
+  value.messages[35].reasoning='Check evidence';value.messages[35].reasoningElapsedMs=1234;
+  value.traces=[{id:'early-tool',name:'read',status:'调用结束',detail:'ok'},...Array.from({length:150},(_,i)=>({id:`other-${i}`,name:'read',status:'调用结束',detail:'ok'}))];
+  const f=await fixture(t,files),r=await f.open();
+  const db=new DatabaseSync(path.join(f.directory,'dv-agent.sqlite'));
+  for(const [runId,answerMessageIndex] of [['a',19],['b',179],['c',229]]){
+    const run={runId,chatId:'c',modelId:'m',created:1,status:'succeeded',checkpoint:1,timing:{elapsedMs:42000,sampledAt:1},answerMessageIndex};
+    db.prepare('INSERT INTO runs VALUES (?,?,?,?)').run(runId,'c',1,JSON.stringify(run));
+  }
+  db.close();
+  const page=await r.call('chatPage',{id:'c'});
+  assert.equal(page.messages.items.length,210);
+  assert.equal(page.messages.items[0]._position,20);
+  assert.equal(page.messages.nextCursor,20);
+  assert.deepEqual(page.linkedTraces.map(trace=>trace.id),['early-tool']);
+  assert.equal(page.messages.items.find(message=>message.reasoning).reasoningElapsedMs,1234);
+  assert.deepEqual(page.turnRuns.map(run=>run.runId),['b','c']);
+  assert.equal(page.turnRuns[0].timing.elapsedMs,42000);
+  assert.equal(page.turnRuns[0].answerMessageIndex,179);
+  const older=await r.call('chatPage',{id:'c',messageBefore:20});
+  assert.equal(older.messages.items.length,20);assert.equal(older.messages.nextCursor,null);
+  assert.deepEqual(older.turnRuns.map(run=>run.runId),['a']);
+});
+
+test('message pages include referenced tool records independently of trace pagination',async t=>{
+  const files=seed(),value=files['browser-v2.json'].conversations[0];
+  value.messages=Array.from({length:240},(_,i)=>({role:'user',content:'message '+i}));
+  for(const [position,id] of [[230,'tool-0'],[100,'tool-202']]){
+    value.messages[position]={role:'assistant',content:null,reasoning:'需要查询',reasoningStatus:'completed',tool_calls:[{id,type:'function',function:{name:'read',arguments:'{}'}}]};
+    value.messages[position+1]={role:'tool',tool_call_id:id,content:'result'};
+  }
+  value.traces=Array.from({length:205},(_,i)=>({id:'tool-'+i,name:'read',status:'调用结束',detail:'result '+i}));
+  const {open}=await fixture(t,files),r=await open();
+  const latest=await r.call('chatPage',{id:'c'});
+  assert.equal(latest.messages.items.length,100);
+  assert.equal(latest.traces.items.some(trace=>trace.id==='tool-0'),false);
+  assert.deepEqual(latest.linkedTraces.map(trace=>trace.id),['tool-0']);
+  assert.equal(latest.traces.items.find(trace=>trace.id==='tool-202').messagePosition,100);
+  assert.equal(latest.traces.items.find(trace=>trace.id==='tool-204').messagePosition,null);
+  const older=await r.call('chatPage',{id:'c',messageBefore:latest.messages.nextCursor});
+  assert.deepEqual(older.linkedTraces.map(trace=>trace.id),['tool-202']);
+  assert.equal(older.messages.items.find(message=>message.reasoning)?.reasoning,'需要查询');
+});
+
+test('reasoning-only live overlays persist through interruption and remain separate from content',async t=>{
+  const {open}=await fixture(t,seed()),r=await open();
+  const service=new DesktopApplication(r,{status:'ready',state:{},request:async(_,args)=>({runId:args.run.runId}),stop:async()=>{}},()=>{},()=>{});
+  const {runId}=await service.request('chat.send',{chatId:'c',modelId:'m',text:'think'});
+  await service.event({event:'delta',runId,chatId:'c',messageIndex:2,content:'',reasoning:'第一段思考',reasoningStatus:'thinking',phase:'thinking'});
+  let page=await service.request('chat.get',{id:'c'});
+  assert.equal(page.messages.items.at(-1).content,'');
+  assert.equal(page.messages.items.at(-1).reasoning,'第一段思考');
+  assert.equal(page.streaming.phase,'thinking');
+  await service.event({event:'delta',runId,chatId:'c',messageIndex:2,content:'',reasoning:'第一段思考，第二段',reasoningStatus:'thinking',phase:'thinking'});
+  await service.interrupted();
+  await r.close();
+  const reopened=await open();page=await reopened.call('chatPage',{id:'c'});
+  assert.equal(page.messages.items.at(-1).reasoning,'第一段思考，第二段');
+  assert.equal(page.messages.items.at(-1).content,'');
+  assert.equal(page.messages.items.at(-1).reasoningStatus,'interrupted');
+});
+
 test('readImage limit migration persists, prefers the new key and preserves old tool history',async t=>{
   const files=seed();
   const messages=files['browser-v2.json'].conversations[0].messages;
@@ -422,6 +487,16 @@ test('model contextWindow defaults to 128K and validates bounds',async t=>{
   const id=await service.request('model.save',{value:{...model,id:'custom',contextWindow:65536}});
   assert.equal(r.publicSettings().models.find(m=>m.id===id).contextWindow,65536);
   await assert.rejects(service.request('model.save',{value:{...model,id:'bad',contextWindow:100}}),/上下文窗口/);
+});
+
+test('model reasoningEffort validates, persists, and clears to omitted',async t=>{
+  const {open}=await fixture(t,seed()),r=await open();
+  const service=new DesktopApplication(r,{status:'failed',message:'offline',state:{}},()=>{},()=>{});
+  const id=await service.request('model.save',{value:{...model,id:'effort',reasoningEffort:'medium'}});
+  assert.equal(r.publicSettings().models.find(m=>m.id===id).reasoningEffort,'medium');
+  await service.request('model.save',{value:{...model,id:'effort',reasoningEffort:''}});
+  assert.equal('reasoningEffort' in r.publicSettings().models.find(m=>m.id===id),false);
+  await assert.rejects(service.request('model.save',{value:{...model,id:'bad-effort',reasoningEffort:'ultra'}}),/推理强度/);
 });
 
 test('fresh repository seeds from defaultModelsPath without deleting seed file',async t=>{

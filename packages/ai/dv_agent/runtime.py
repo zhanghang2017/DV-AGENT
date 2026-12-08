@@ -1,4 +1,5 @@
 """Task execution is independent of Electron transport and of executor kind."""
+import time
 import asyncio
 import copy
 import inspect
@@ -280,15 +281,43 @@ class AgentExecutor:
                 await rt.checkpoint()
             if chat["context"]["tokens"] > chat["context"]["limit"]:
                 raise AppError("上下文已超过配置上限，请先手动压缩上下文或新建对话", "CONTEXT_LIMIT")
-            assistant = {"role": "assistant", "content": ""}
+            assistant = {"role": "assistant", "content": "", "runId": run["runId"]}
+            reasoning_anchor = None
+
+            def finish_reasoning():
+                nonlocal reasoning_anchor
+                if reasoning_anchor is not None:
+                    assistant["reasoningElapsedMs"] = assistant.get("reasoningElapsedMs", 0) + int((time.monotonic() - reasoning_anchor) * 1000)
+                    reasoning_anchor = None
             chat["messages"].append(assistant)
+            message_index = len(chat["messages"]) - 1
+
+            async def emit_delta(phase):
+                elapsed = assistant.get("reasoningElapsedMs", 0) + (int((time.monotonic() - reasoning_anchor) * 1000) if reasoning_anchor is not None else 0)
+                await rt.event("delta", runId=run["runId"], taskId=run["runId"], chatId=chat["id"],
+                               content=assistant["content"], reasoning=assistant.get("reasoning", ""),
+                               reasoningElapsedMs=elapsed, reasoningStatus=assistant.get("reasoningStatus"), messageIndex=message_index, phase=phase)
 
             async def delta(text):
+                finish_reasoning()
                 assistant["content"] += text
-                await rt.event("delta", runId=run["runId"], taskId=run["runId"], chatId=chat["id"], content=assistant["content"], messageIndex=len(chat["messages"]) - 1, phase="generating")
+                if assistant.get("reasoning"):
+                    assistant["reasoningStatus"] = "completed"
+                await emit_delta("generating")
+
+            async def on_reasoning(text):
+                nonlocal reasoning_anchor
+                if reasoning_anchor is None:
+                    reasoning_anchor = time.monotonic()
+                assistant["reasoning"] = assistant.get("reasoning", "") + text
+                assistant["reasoningStatus"] = "thinking"
+                await emit_delta("thinking")
 
             async def on_phase(phase_name):
-                await rt.event("delta", runId=run["runId"], taskId=run["runId"], chatId=chat["id"], content=assistant["content"], messageIndex=len(chat["messages"]) - 1, phase=phase_name)
+                if phase_name != "thinking" and assistant.get("reasoning"):
+                    finish_reasoning()
+                    assistant["reasoningStatus"] = "completed"
+                await emit_delta(phase_name)
 
             tools = [] if workflow or final_reply else [
                 definition for definition in context.tools.definitions if not exhausted(definition["function"]["name"])
@@ -338,11 +367,19 @@ class AgentExecutor:
                     kwargs["on_phase"] = on_phase
                 if "on_usage" in params or has_varkw:
                     kwargs["on_usage"] = lambda usage, req=request: ledger.record_usage(req, usage)
+                if "on_reasoning" in params or has_varkw:
+                    kwargs["on_reasoning"] = on_reasoning
                 response = await rt.model.complete(context.model, context.key, model_messages, tools, delta, **kwargs)
             except asyncio.CancelledError:
+                finish_reasoning()
+                if assistant.get("reasoningStatus") == "thinking":
+                    assistant["reasoningStatus"] = "cancelled"
                 ledger.finish(request, 'cancelled')
                 raise
             except Exception as error:
+                finish_reasoning()
+                if assistant.get("reasoningStatus") == "thinking":
+                    assistant["reasoningStatus"] = "failed"
                 ledger.finish(request, exception_status(error), error)
                 raise
             else:
@@ -354,7 +391,10 @@ class AgentExecutor:
                 if final_reply and (ignored or not response.get("content")):
                     content = response.get("content") or ""
                     response["content"] = (content + "\n\n" if content else "") + TOOL_LIMIT_NOTICE
+            finish_reasoning()
             assistant.update(response)
+            if assistant.get("reasoning"):
+                assistant["reasoningStatus"] = "completed"
             await rt.checkpoint()
             if not response.get("tool_calls"):
                 return
@@ -475,6 +515,8 @@ class TaskRuntime:
                     if run['status'] in ('succeeded', 'failed', 'cancelled'):
                         chat['messages'][positions[-1]]['responseTiming'] = {
                             'runId': run['runId'], 'elapsedMs': run['timing']['elapsedMs'], 'status': run['status']}
+            for message in chat['messages'][run.get('messageStartIndex', len(chat['messages'])):]:
+                message['runId'] = run['runId']
             sequence = self.sequence + 1
             cancelled = False
             try:
