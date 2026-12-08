@@ -103,6 +103,18 @@ export async function copyImportedSkill(profile:string,skill:{id:string;director
   }
 }
 
+const strictInside=(directory:string,target:string)=>{
+  const relative=path.relative(path.resolve(directory),path.resolve(target));
+  return Boolean(relative)&&!path.isAbsolute(relative)&&relative!=='..'&&!relative.startsWith('..'+path.sep);
+};
+
+export async function removeImportedSkill(profile:string,skill:{id:string;directory?:string}){
+  const root=externalRoot(profile);
+  const targets=new Set<string>([importedDirectory(profile,skill.id)]);
+  if(skill.directory&&strictInside(root,skill.directory))targets.add(path.resolve(skill.directory));
+  await Promise.all([...targets].map(target=>rm(target,{recursive:true,force:true})));
+}
+
 export async function migrateImportedSkills(repository:Repository){
   const issues:Record<string,string>=Object.create(null);
   const migrated=new Map<string,{sourceDirectory:string;directory:string}>();

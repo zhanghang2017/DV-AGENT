@@ -12,7 +12,7 @@ export const browserTools=[
       {type:'object',properties:{type:{const:'file'},path:str},required:['type','path'],additionalProperties:false}
     ]}
   },['source']),
-  tool('browser_screenshot','截取任务标签页并保存 PNG，同时提供图片用于视觉核对。默认可见区域，fullPage=true 截取当前已加载整页（需标签页可见、不触发懒加载）。元素操作仍需 browser_read。',{fullPage:{type:'boolean'}}),
+  tool('browser_screenshot','截取任务标签页并保存 PNG，同时提供图片用于视觉核对。核对局部画布或组件时可传 selector（CSS 选择器）仅截取目标元素区域；未传时默认截取可见区域，fullPage=true 截取当前已加载整页（需标签页可见、不触发懒加载）。元素操作仍需 browser_read。',{fullPage:{type:'boolean'},selector:{type:'string'}}),
   tool('browser_prepare_image','将当前聊天附件、本地图片或 HTTP(S) 图片传入当前网页，返回临时引用 ref。通过 browser_eval 读取 window.__DV_AGENT_IMAGES__[ref].file 和 .signal，调用目标系统自己的接口；使用后在 finally 删除记录。此工具不上传到业务服务。先 browser_read；切换标签、导航或任务结束后引用失效。',{
     source:{oneOf:[
       {type:'object',properties:{type:{const:'attachment'},id:str},required:['type','id'],additionalProperties:false},
@@ -79,10 +79,12 @@ export class BrowserTools {
     if(!/^https?:/.test(wc.getURL()))throw new Error('请先打开一个网页');
     const revision=t.revision;const currentURL=wc.getURL();
     if(name==='browser_screenshot'){
-      if(!args||typeof args!=='object'||Array.isArray(args)||Object.keys(args).some(key=>key!=='fullPage')||(args.fullPage!==undefined&&typeof args.fullPage!=='boolean'))throw new Error('无效截图参数');
+      if(!args||typeof args!=='object'||Array.isArray(args)||Object.keys(args).some(key=>key!=='fullPage'&&key!=='selector')||(args.fullPage!==undefined&&typeof args.fullPage!=='boolean')||(args.selector!==undefined&&(typeof args.selector!=='string'||!args.selector.trim()||args.selector.length>500)))throw new Error('无效截图参数');
+      const selector=typeof args.selector==='string'?args.selector.trim():undefined;
+      if(args.fullPage&&selector)throw new Error('无效截图参数：selector 与 fullPage 不能同时使用');
       if(!this.screenshotDirectory)throw new Error('截图保存目录未配置');
-      await authorize('web:'+new URL(currentURL).origin,`browser_screenshot · ${currentURL} · ${args.fullPage?'整页':'可见区域'}`);
-      return captureScreenshot({page:wc,directory:this.screenshotDirectory,fullPage:args.fullPage??false,url:currentURL,signal,checkPage:()=>{
+      await authorize('web:'+new URL(currentURL).origin,`browser_screenshot · ${currentURL} · ${selector?`局部(${selector})`:args.fullPage?'整页':'可见区域'}`);
+      return captureScreenshot({page:wc,directory:this.screenshotDirectory,fullPage:args.fullPage??false,selector,url:currentURL,signal,checkPage:()=>{
         if(wc.isDestroyed()||this.tabs.get(t.id)!==t||t.revision!==revision||wc.getURL()!==currentURL)throw new Error('页面已变化，请重新截图');
       }});
     }

@@ -208,6 +208,7 @@ const chatImages=createChatImages({input:$('prompt'),call,getChat:()=>chatId,
 function renderComposer(){
   const phase=composer.phase(),stopping=phase==='stopping',working=phase==='submitting'||stopping;
   const showStop=phase==='running'||stopping,button=$(showStop?'stop':'send');
+  if(!runningChat()){messagePhase.hidden=true;phaseLabel.textContent='';}
   $('send').hidden=showStop;$('stop').hidden=!showStop;
   $('send').disabled=phase!=='ready'||skillPicker.isOpen();$('stop').disabled=stopping||state?.backend?.status!=='ready';
   $('selected-skill').hidden=!selectedSkill;
@@ -398,16 +399,21 @@ function renderMessages(){
     obsolete.remove();
   }
 
+  const rawLast=chat?.messages.items.at(-1);
   const generating=last?.role==='assistant'&&!last.tool_calls&&(
     (chat?.streaming?.runId===run?.runId&&chat?.streaming?.messageIndex===last._position)||
     (streamRun?.runId===run?.runId&&streamRun?.messages.has(last._position))
   );
+  const streamPhase=streamRun?.runId===run?.runId&&streamRun.phase&&(!rawLast?.tool_calls||streamRun.phaseIndex>rawLast._position)?streamRun.phase:'';
   let phase='';
   if(run){
     if(composer.phase()==='stopping')phase='正在停止';
     else if(state.permission||run.status==='waiting_permission')phase='等待授权';
     else if(traces.some(trace=>trace.runId===run.runId&&trace.status==='执行中'))phase='正在执行工具';
-    else phase=generating?'正在生成':'等待模型回复';
+    else if(generating||streamPhase==='generating')phase='正在生成';
+    else if(streamPhase==='thinking')phase='模型思考中';
+    else if(streamPhase==='tool_calls')phase='正在准备工具调用';
+    else phase='等待模型回复';
   }
   messagePhase.hidden=!phase;
   if(phaseLabel.textContent!==phase)phaseLabel.textContent=phase;
@@ -517,7 +523,7 @@ const settingsRemovals=[
   {flag:'modelRemove',list:'models',method:'model.remove',title:'移除模型？',
     effect:'将移除此模型的连接配置和应用内保存的 API Key。对话历史会保留。'},
   {flag:'skillRemove',list:'skills',method:'skill.remove',title:'移除技能？',
-    effect:'将取消导入此技能。本地技能目录和文件会保留。'},
+    effect:'将移除此技能配置，并删除应用内已导入的技能文件（原导入源目录不受影响）。'},
   {flag:'mcpRemove',list:'mcp',method:'mcp.remove',title:'移除 MCP 服务？',
     effect:'将移除此服务的连接配置和保存的凭据。'}
 ];
@@ -744,13 +750,16 @@ api.onEvent(event=>{
   }else if(event.type==='error')toast(event.message);
   else if(event.type==='focus-address'){$('url').focus();$('url').select();}
   else if(event.type==='delta'){
-    if(event.chatId!==chatId||!event.content)return;
-    if(streamRun?.runId!==event.runId)streamRun={chatId,runId:event.runId,messages:new Map()};
-    const first=!streamRun.messages.has(event.messageIndex);
-    streamRun.messages.set(event.messageIndex,event.content);
+    if(event.chatId!==chatId||(!event.content&&!event.phase))return;
+    if(streamRun?.runId!==event.runId)streamRun={chatId,runId:event.runId,messages:new Map(),phase:'',phaseIndex:-1};
+    if(event.phase){streamRun.phase=event.phase;streamRun.phaseIndex=event.messageIndex;}
+    if(event.content){
+      const first=!streamRun.messages.has(event.messageIndex);
+      streamRun.messages.set(event.messageIndex,event.content);
+      const last=currentChat?.messages.items.at(-1);
+      if(first&&(!last||event.messageIndex>last._position+1))void refresh();
+    }
     streamRevision++;
-    const last=currentChat?.messages.items.at(-1);
-    if(first&&(!last||event.messageIndex>last._position+1))void refresh();
     scheduleMessages();
   }else void refresh();
 });

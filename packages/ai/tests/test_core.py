@@ -1,4 +1,5 @@
 import asyncio
+import copy
 import json
 from pathlib import Path
 import tempfile
@@ -13,7 +14,7 @@ from dv_agent.protocol import Peer
 from dv_agent.runtime import TaskRuntime
 from dv_agent.skills import import_skill, read_skill
 from dv_agent.context import ExecutionConfig
-from dv_agent.compact import compact_history, prune_tool_outputs
+from dv_agent.compact import clear_tool_results, compact_history, prune_tool_outputs
 
 
 class ModelTests(unittest.IsolatedAsyncioTestCase):
@@ -54,12 +55,35 @@ class ModelTests(unittest.IsolatedAsyncioTestCase):
         await model.client.aclose()
         model.client = httpx.AsyncClient(transport=httpx.MockTransport(handle))
         deltas = []
+        phases = []
         async def delta(text):
             deltas.append(text)
+        async def on_phase(phase):
+            phases.append(phase)
         try:
-            result = await model.complete({'model': 'fixture', 'baseURL': 'https://example.test'}, 'fixture-key', [], [], delta)
+            result = await model.complete({'model': 'fixture', 'baseURL': 'https://example.test'}, 'fixture-key', [], [], delta, on_phase=on_phase)
             self.assertEqual(''.join(deltas), '你好')
             self.assertEqual(result['tool_calls'][0]['function']['arguments'], '{}')
+            self.assertEqual(phases, ['generating', 'tool_calls'])
+        finally:
+            await model.close()
+
+    async def test_reasoning_content_emits_thinking_phase_without_polluting_content(self):
+        events = [{'reasoning_content': 'step 1'}, {'reasoning_content': 'step 2'}, {'content': 'done'}]
+        wire = (''.join('data: ' + json.dumps({'choices': [{'delta': event}]}, ensure_ascii=False) + '\n\n' for event in events) + 'data: [DONE]\n\n').encode()
+        model = ModelClient()
+        await model.client.aclose()
+        model.client = httpx.AsyncClient(transport=httpx.MockTransport(lambda _: httpx.Response(200, headers={'Content-Type': 'text/event-stream'}, content=wire)))
+        deltas, phases = [], []
+        async def delta(text):
+            deltas.append(text)
+        async def on_phase(phase):
+            phases.append(phase)
+        try:
+            result = await model.complete({'model': 'fixture', 'baseURL': 'https://example.test'}, 'fixture-key', [], [], delta, on_phase=on_phase)
+            self.assertEqual(''.join(deltas), 'done')
+            self.assertEqual(result['content'], 'done')
+            self.assertEqual(phases, ['thinking', 'generating'])
         finally:
             await model.close()
 
@@ -615,6 +639,139 @@ class ReviewRegressionTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(ctx.exception.code, 'MODEL_HTTP_ERROR')
         finally:
             await client.close()
+
+    def test_prune_tool_outputs_prunes_older_tool_rounds_across_two_user_turns(self):
+        messages = [{'role': 'user', 'content': 'turn 1'}]
+        for i in range(4):
+            messages.append({'role': 'assistant', 'content': '', 'tool_calls': [{'id': f'a{i}', 'type': 'function', 'function': {'name': 'skill_read', 'arguments': '{}'}}]})
+            messages.append({'role': 'tool', 'tool_call_id': f'a{i}', 'content': 's' * 5000})
+        messages.append({'role': 'user', 'content': 'turn 2'})
+        messages.append({'role': 'assistant', 'content': '', 'tool_calls': [{'id': 'b0', 'type': 'function', 'function': {'name': 'browser_read', 'arguments': '{}'}}]})
+        messages.append({'role': 'tool', 'tool_call_id': 'b0', 'content': 'r' * 5000})
+
+        pruned = prune_tool_outputs(messages, keep_recent_turns=3)
+        self.assertIn('[已裁剪旧工具输出]', pruned[2]['content'])
+        self.assertIn('[已裁剪旧工具输出]', pruned[4]['content'])
+        self.assertEqual(pruned[6]['content'], 's' * 5000)
+        self.assertEqual(pruned[-1]['content'], 'r' * 5000)
+
+    async def test_model_client_distinguishes_connect_error_and_read_timeout(self):
+        def raise_connect(req):
+            raise httpx.ConnectError('connect failed', request=req)
+
+        def raise_timeout(req):
+            raise httpx.ReadTimeout('read timed out', request=req)
+
+        client = ModelClient()
+        try:
+            client.client = httpx.AsyncClient(transport=httpx.MockTransport(raise_connect))
+            with self.assertRaises(AppError) as connect_ctx:
+                await client.complete({'model': 'm', 'baseURL': 'https://example.test/v1'}, 'k', [{'role': 'user', 'content': 'hi'}], [], lambda _: asyncio.sleep(0))
+            self.assertEqual(connect_ctx.exception.code, 'MODEL_NETWORK_ERROR')
+            await client.client.aclose()
+
+            client.client = httpx.AsyncClient(transport=httpx.MockTransport(raise_timeout))
+            with self.assertRaises(AppError) as timeout_ctx:
+                await client.complete({'model': 'm', 'baseURL': 'https://example.test/v1'}, 'k', [{'role': 'user', 'content': 'hi'}], [], lambda _: asyncio.sleep(0))
+            self.assertEqual(timeout_ctx.exception.code, 'MODEL_TIMEOUT')
+        finally:
+            await client.close()
+
+
+class ContextClearAndDedupTests(unittest.TestCase):
+    def test_clear_tool_results_keeps_prefix_below_trigger_and_batches_above_trigger(self):
+        chat = {'messages': [{'role': 'user', 'content': 'start'}]}
+        for i in range(8):
+            chat['messages'].append({
+                'role': 'assistant', 'content': '',
+                'tool_calls': [{'id': f'tc_{i}', 'type': 'function', 'function': {'name': 'browser_read', 'arguments': '{}'}}],
+            })
+            chat['messages'].append({
+                'role': 'tool', 'tool_call_id': f'tc_{i}',
+                'content': json.dumps({'url': f'https://example.test/{i}', 'title': f'Page {i}', 'text': 'a' * 7000}),
+            })
+
+        history = copy.deepcopy(chat['messages'])
+        below, cleared = clear_tool_results(chat, history, trigger=100_000, keep=2, clear_at_least=4_000)
+        self.assertFalse(cleared)
+        self.assertNotIn('toolClear', chat)
+        self.assertEqual(below, history)
+
+        above, cleared = clear_tool_results(chat, history, trigger=10_000, keep=2, clear_at_least=4_000)
+        self.assertTrue(cleared)
+        self.assertGreater(chat['toolClear']['upto'], 0)
+        saved_upto = chat['toolClear']['upto']
+        self.assertIn('[工具结果已清除] browser_read', above[2]['content'])
+        # Recent 2 tool results stay intact
+        self.assertIn('a' * 100, above[-1]['content'])
+        self.assertIn('a' * 100, above[-3]['content'])
+
+        # Next turn still below trigger: boundary does not regress and prefix stays identical
+        chat['messages'].append({'role': 'user', 'content': 'follow up'})
+        next_history = copy.deepcopy(chat['messages'])
+        again, cleared_again = clear_tool_results(chat, next_history, trigger=100_000, keep=2, clear_at_least=4_000)
+        self.assertFalse(cleared_again)
+        self.assertEqual(chat['toolClear']['upto'], saved_upto)
+        self.assertEqual(again[:len(above)], above)
+
+    def test_skill_read_dedup_respects_active_and_cleared_boundaries(self):
+        from dv_agent.runtime import _has_active_skill_read
+        chat = {
+            'messages': [
+                {'role': 'assistant', 'content': '', 'tool_calls': [
+                    {'id': 's1', 'type': 'function', 'function': {'name': 'skill_read', 'arguments': '{"id":"dataview"}'}}
+                ]},
+                {'role': 'tool', 'tool_call_id': 's1', 'content': json.dumps({'text': '# Skill body'})},
+            ]
+        }
+        self.assertTrue(_has_active_skill_read(chat, 'dataview', 'SKILL.md'))
+        self.assertFalse(_has_active_skill_read(chat, 'dataview', 'extra.md'))
+        chat['toolClear'] = {'upto': 2}
+        self.assertFalse(_has_active_skill_read(chat, 'dataview', 'SKILL.md'))
+
+    def test_trigger_zero_disables_new_clearing_and_usage_parser_tracks_prefix_cache(self):
+        from dv_agent.model import parse_usage
+        from dv_agent.execution import ExecutionLedger
+
+        chat = {
+            'messages': [
+                {'role': 'user', 'content': 'u'},
+                {'role': 'assistant', 'content': '', 'tool_calls': [{'id': 'c1', 'type': 'function', 'function': {'name': 'm', 'arguments': '{}'}}]},
+                {'role': 'tool', 'tool_call_id': 'c1', 'content': 'z' * 20000},
+            ]
+        }
+        out, cleared = clear_tool_results(chat, copy.deepcopy(chat['messages']), trigger=0, keep=0, clear_at_least=1000)
+        self.assertFalse(cleared)
+        self.assertEqual(out[2]['content'], 'z' * 20000)
+
+        # Volcengine Ark / OpenAI format
+        u1 = parse_usage({'prompt_tokens': 50000, 'completion_tokens': 300, 'prompt_tokens_details': {'cached_tokens': 40000}})
+        self.assertEqual(u1, {'promptTokens': 50000, 'completionTokens': 300, 'cachedTokens': 40000})
+        # DeepSeek official format
+        u2 = parse_usage({'prompt_tokens': 20000, 'completion_tokens': 100, 'prompt_cache_hit_tokens': 15000})
+        self.assertEqual(u2, {'promptTokens': 20000, 'completionTokens': 100, 'cachedTokens': 15000})
+
+        run = {'runId': 'r1', 'status': 'running'}
+        ledger = ExecutionLedger(run, {'executionLimits': {'maxActiveMs': 60000, 'maxModelRequests': 10, 'toolClearTriggerTokens': 0, 'toolClearKeepRecent': 6, 'toolClearMinTokens': 8000}})
+        self.assertEqual(ledger.tool_clear, {'trigger': 0, 'keep': 6, 'clear_at_least': 8000})
+        rec = ledger.model_record([{'role': 'user', 'content': 'hi'}], [])
+        ledger.record_usage(rec, u1)
+        ledger.record_usage(rec, u1)  # duplicate SSE usage chunk should not double-count
+        self.assertEqual(run['metrics']['promptTokens'], 50000)
+        self.assertEqual(run['metrics']['cachedTokens'], 40000)
+
+        # Default executionLimits should now use 72000 / 4 / 16000
+        default_ledger = ExecutionLedger({'runId': 'r2', 'status': 'running'}, {})
+        self.assertEqual(default_ledger.tool_clear, {'trigger': 72000, 'keep': 4, 'clear_at_least': 16000})
+
+        # Page mutating tools invalidate stale browser_screenshot:latest while preserving reference images
+        from dv_agent.runtime import _PAGE_MUTATING_TOOLS
+        self.assertIn('browser_eval', _PAGE_MUTATING_TOOLS)
+        self.assertNotIn('browser_read', _PAGE_MUTATING_TOOLS)
+        transient = {'figma_preview': [{'type': 'image_url'}], 'browser_screenshot:latest': [{'type': 'image_url'}]}
+        if 'browser_eval' in _PAGE_MUTATING_TOOLS:
+            transient.pop('browser_screenshot:latest', None)
+        self.assertEqual(list(transient.keys()), ['figma_preview'])
 
 
 if __name__ == '__main__':

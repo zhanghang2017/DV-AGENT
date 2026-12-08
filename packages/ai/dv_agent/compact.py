@@ -55,16 +55,109 @@ def _prune_tool_content(raw: str) -> str:
 def prune_tool_outputs(messages: list[dict], keep_recent_turns: int = 2) -> list[dict]:
     """Prune verbose tool outputs in older turns while keeping recent turns intact."""
     user_indices = [i for i, m in enumerate(messages) if m.get("role") == "user"]
-    if len(user_indices) >= keep_recent_turns:
-        protected_from = user_indices[-keep_recent_turns]
-    else:
-        round_indices = [i for i, m in enumerate(messages) if m.get("role") == "assistant" and m.get("tool_calls")]
-        protected_from = round_indices[-keep_recent_turns] if len(round_indices) > keep_recent_turns else 0
+    round_indices = [i for i, m in enumerate(messages) if m.get("role") == "assistant" and m.get("tool_calls")]
+    user_cut = user_indices[-keep_recent_turns] if len(user_indices) >= keep_recent_turns else 0
+    round_cut = round_indices[-keep_recent_turns] if len(round_indices) > keep_recent_turns else 0
+    protected_from = max(user_cut, round_cut)
     pruned = copy.deepcopy(messages)
     for i in range(protected_from):
         if pruned[i].get("role") == "tool" and isinstance(pruned[i].get("content"), str):
             pruned[i]["content"] = _prune_tool_content(pruned[i]["content"])
     return pruned
+
+
+def _mask_tool_observation(raw: str, tool_name: str) -> str:
+    if len(raw) <= 300:
+        return raw
+    status = "调用成功"
+    extra = ""
+    try:
+        data = json.loads(raw)
+        if isinstance(data, dict):
+            if data.get("error") or data.get("isError") is True:
+                status = "调用失败"
+            url = data.get("url")
+            title = data.get("title")
+            if isinstance(url, str) and url:
+                extra += f" · url={url[:120]}"
+            if isinstance(title, str) and title:
+                extra += f" · title={title[:80]}"
+    except (ValueError, TypeError):
+        pass
+    return f"[工具结果已清除] {tool_name} · {len(raw)} 字符 · {status}{extra}；如需原文请重新调用"
+
+
+def clear_tool_results(
+    chat: dict,
+    history: list[dict],
+    *,
+    system: dict | None = None,
+    trigger: int = 72_000,
+    keep: int = 4,
+    clear_at_least: int = 16_000,
+    exclude: tuple[str, ...] = (),
+) -> tuple[list[dict], bool]:
+    """Prefix-cache-friendly threshold-triggered batch tool-result clearing."""
+    raw_messages = chat.get("messages") or []
+    upto, _, _ = history_parts(chat)
+    prefix_len = max(0, len(history) - (len(raw_messages) - upto))
+    tc_state = chat.get("toolClear") if isinstance(chat.get("toolClear"), dict) else {}
+    raw_upto = tc_state.get("upto", 0)
+    if not isinstance(raw_upto, int) or isinstance(raw_upto, bool) or not 0 <= raw_upto <= len(raw_messages):
+        raw_upto = 0
+
+    call_names: dict[str, str] = {}
+    for msg in history:
+        for tc in msg.get("tool_calls") or []:
+            if isinstance(tc, dict) and tc.get("id"):
+                call_names[tc["id"]] = (tc.get("function") or {}).get("name") or "tool"
+
+    excluded = set(exclude)
+    result = copy.deepcopy(history)
+    active_bound = prefix_len + max(0, raw_upto - upto)
+    for idx in range(prefix_len, min(len(result), active_bound)):
+        msg = result[idx]
+        if msg.get("role") == "tool" and isinstance(msg.get("content"), str):
+            tname = call_names.get(msg.get("tool_call_id", ""), "tool")
+            if tname not in excluded:
+                msg["content"] = _mask_tool_observation(msg["content"], tname)
+
+    base = ([system] if system else []) + result
+    current_tokens = estimate_messages_tokens(base)
+    if trigger <= 0 or current_tokens <= trigger:
+        return result, False
+
+    tool_indices = [i for i in range(prefix_len, len(result)) if result[i].get("role") == "tool"]
+    if keep > 0:
+        candidates = tool_indices[:-keep] if len(tool_indices) > keep else []
+    else:
+        candidates = tool_indices
+
+    freed = 0
+    new_raw_upto = raw_upto
+    for idx in candidates:
+        raw_idx = upto + (idx - prefix_len)
+        if raw_idx < raw_upto:
+            continue
+        msg = result[idx]
+        content = msg.get("content")
+        tname = call_names.get(msg.get("tool_call_id", ""), "tool")
+        if tname in excluded or not isinstance(content, str) or len(content) <= 300:
+            new_raw_upto = max(new_raw_upto, raw_idx + 1)
+            continue
+        masked = _mask_tool_observation(content, tname)
+        saved = max(0, estimate_text_tokens(content) - estimate_text_tokens(masked))
+        msg["content"] = masked
+        freed += saved
+        current_tokens -= saved
+        new_raw_upto = max(new_raw_upto, raw_idx + 1)
+        if freed >= clear_at_least and current_tokens <= trigger:
+            break
+
+    if new_raw_upto > raw_upto:
+        chat["toolClear"] = {"upto": new_raw_upto}
+        return result, True
+    return result, False
 
 
 def _format_for_summary(previous_summary: str, messages: list[dict]) -> str:

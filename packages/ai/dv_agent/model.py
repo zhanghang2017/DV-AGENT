@@ -1,4 +1,5 @@
 import asyncio
+import inspect
 import json
 import re
 from urllib.parse import urlsplit
@@ -6,6 +7,29 @@ from urllib.parse import urlsplit
 import httpx
 
 from .errors import AppError
+
+
+def parse_usage(usage):
+    if not isinstance(usage, dict):
+        return None
+    prompt = usage.get("prompt_tokens")
+    completion = usage.get("completion_tokens")
+    details = usage.get("prompt_tokens_details")
+    cached = None
+    if isinstance(details, dict) and type(details.get("cached_tokens")) is int:
+        cached = details["cached_tokens"]
+    elif type(usage.get("prompt_cache_hit_tokens")) is int:
+        cached = usage["prompt_cache_hit_tokens"]
+    elif type(usage.get("cached_tokens")) is int:
+        cached = usage["cached_tokens"]
+    out = {}
+    if type(prompt) is int and prompt >= 0:
+        out["promptTokens"] = prompt
+    if type(completion) is int and completion >= 0:
+        out["completionTokens"] = completion
+    if type(cached) is int and cached >= 0:
+        out["cachedTokens"] = cached
+    return out or None
 
 
 def endpoint(base):
@@ -23,20 +47,46 @@ def endpoint(base):
 
 class ModelClient:
     def __init__(self):
-        self.client = httpx.AsyncClient(timeout=httpx.Timeout(120), follow_redirects=False)
+        self.client = httpx.AsyncClient(timeout=httpx.Timeout(connect=20.0, read=120.0, write=30.0, pool=20.0), follow_redirects=False)
+        self._no_stream_options = set()
 
     async def close(self):
         await self.client.aclose()
 
-    async def complete(self, config, key, messages, tools, delta):
-        content, calls, finish_reason = "", {}, None
+    async def complete(self, config, key, messages, tools, delta, *, on_phase=None, on_usage=None):
+        content, calls, finish_reason, current_phase = "", {}, None, None
+        no_stream_opts = getattr(self, "_no_stream_options", None)
+        if no_stream_opts is None:
+            no_stream_opts = self._no_stream_options = set()
+
+        async def emit_usage(raw_usage):
+            if not on_usage:
+                return
+            parsed = parse_usage(raw_usage)
+            if parsed:
+                res = on_usage(parsed)
+                if inspect.isawaitable(res):
+                    await res
+
+        async def notify_phase(phase):
+            nonlocal current_phase
+            if on_phase and phase != current_phase:
+                current_phase = phase
+                await on_phase(phase)
 
         async def add(part):
             nonlocal content
-            if isinstance(part.get("content"), str):
+            reasoning = part.get("reasoning_content")
+            if isinstance(reasoning, str) and reasoning:
+                await notify_phase("thinking")
+            if isinstance(part.get("content"), str) and part["content"]:
+                await notify_phase("generating")
                 content += part["content"]
                 await delta(part["content"])
-            for item in part.get("tool_calls") or []:
+            tool_deltas = part.get("tool_calls") or []
+            if tool_deltas:
+                await notify_phase("tool_calls")
+            for item in tool_deltas:
                 index = item.get("index", 0)
                 if not isinstance(index, int) or isinstance(index, bool) or not 0 <= index <= 50:
                     raise AppError("模型返回无效工具索引", "MODEL_PROTOCOL")
@@ -51,59 +101,82 @@ class ModelClient:
             body = json.loads(value)
             if body.get("error"):
                 raise AppError("模型流返回错误", "MODEL_STREAM_ERROR")
+            if body.get("usage"):
+                await emit_usage(body["usage"])
             for choice in body.get("choices") or []:
                 await add(choice.get("delta") or {})
                 if choice.get("finish_reason") is not None:
                     finish_reason = choice["finish_reason"]
 
+        url = endpoint(config["baseURL"])
         payload = {"model": config["model"], "messages": messages, "stream": True}
+        reasoning_effort = config.get("reasoningEffort")
+        if isinstance(reasoning_effort, str) and reasoning_effort.strip():
+            payload["reasoning_effort"] = reasoning_effort.strip()
+        if on_usage is not None and url not in no_stream_opts:
+            payload["stream_options"] = {"include_usage": True}
         if tools:
             payload.update(tools=tools, tool_choice="auto")
+        headers = {"Authorization": "Bearer " + key} if key else {}
         try:
-            async with asyncio.timeout(120):
-                async with self.client.stream("POST", endpoint(config["baseURL"]), json=payload, headers={"Authorization": "Bearer " + key} if key else {}) as response:
-                    if response.is_error:
-                        raw = await response.aread()
-                        code = ""
-                        try:
-                            candidate = json.loads(raw).get("error", {}).get("code", "")
-                            if isinstance(candidate, str) and re.fullmatch(r"[A-Za-z][A-Za-z0-9_.]{0,63}", candidate) and (not key or candidate not in key):
-                                code = candidate
-                        except (ValueError, AttributeError):
-                            pass
-                        hint = "：请在火山方舟控制台开通该模型服务" if code == "ModelNotOpen" else "：请检查 API Key" if response.status_code == 401 else ""
-                        if not hint and response.status_code in (400, 415, 422) and any(isinstance(message.get('content'), list) and any(part.get('type') == 'image_url' for part in message['content']) for message in messages):
-                            hint = '：当前请求包含图片，请确认所选模型和服务支持图片输入；图片仍保留在聊天中，可切换模型重试'
-                        raise AppError(f"模型请求失败 HTTP {response.status_code}" + (f" ({code})" if code else "") + hint, "MODEL_HTTP_ERROR")
-                    if "application/json" in response.headers.get("content-type", ""):
-                        body = json.loads(await response.aread())
-                        choices = body.get("choices") or []
-                        choice = choices[0] if choices else {}
-                        finish_reason = choice.get("finish_reason")
-                        message = choice.get("message") or {}
-                        await add({**message, "tool_calls": [{**call, "index": i} for i, call in enumerate(message.get("tool_calls") or [])]})
-                    else:
-                        data, done = [], False
-                        async for line in response.aiter_lines():
-                            if line.startswith("data:"):
-                                data.append(line[5:].lstrip())
-                            elif not line and data:
-                                value, data = "\n".join(data), []
-                                if value == "[DONE]":
-                                    done = True
-                                    break
-                                await read_event(value)
-                        if data:
-                            value = "\n".join(data)
-                            done = value == "[DONE]"
-                            if not done:
-                                await read_event(value)
-                        if not done and finish_reason not in ("stop", "tool_calls", "function_call", "length"):
-                            raise AppError("模型连接提前结束，回复未完成", "MODEL_STREAM_INCOMPLETE")
+            async with asyncio.timeout(600):
+                for attempt in range(2):
+                    async with self.client.stream("POST", url, json=payload, headers=headers) as response:
+                        if response.is_error:
+                            raw = await response.aread()
+                            if attempt == 0 and "stream_options" in payload and response.status_code in (400, 422) and b"stream_options" in raw:
+                                no_stream_opts.add(url)
+                                payload.pop("stream_options", None)
+                                continue
+                            code = ""
+                            try:
+                                candidate = json.loads(raw).get("error", {}).get("code", "")
+                                if isinstance(candidate, str) and re.fullmatch(r"[A-Za-z][A-Za-z0-9_.]{0,63}", candidate) and (not key or candidate not in key):
+                                    code = candidate
+                            except (ValueError, AttributeError):
+                                pass
+                            hint = "：请在火山方舟控制台开通该模型服务" if code == "ModelNotOpen" else "：请检查 API Key" if response.status_code == 401 else ""
+                            if not hint and response.status_code in (400, 415, 422) and any(isinstance(message.get('content'), list) and any(part.get('type') == 'image_url' for part in message['content']) for message in messages):
+                                hint = '：当前请求包含图片，请确认所选模型和服务支持图片输入；图片仍保留在聊天中，可切换模型重试'
+                            raise AppError(f"模型请求失败 HTTP {response.status_code}" + (f" ({code})" if code else "") + hint, "MODEL_HTTP_ERROR")
+                        if "application/json" in response.headers.get("content-type", ""):
+                            body = json.loads(await response.aread())
+                            if body.get("usage"):
+                                await emit_usage(body["usage"])
+                            choices = body.get("choices") or []
+                            choice = choices[0] if choices else {}
+                            finish_reason = choice.get("finish_reason")
+                            message = choice.get("message") or {}
+                            await add({**message, "tool_calls": [{**call, "index": i} for i, call in enumerate(message.get("tool_calls") or [])]})
+                        else:
+                            data, done = [], False
+                            async for line in response.aiter_lines():
+                                if line.startswith("data:"):
+                                    data.append(line[5:].lstrip())
+                                elif not line and data:
+                                    value, data = "\n".join(data), []
+                                    if value == "[DONE]":
+                                        done = True
+                                        break
+                                    await read_event(value)
+                            if data:
+                                value = "\n".join(data)
+                                done = value == "[DONE]"
+                                if not done:
+                                    await read_event(value)
+                            if not done and finish_reason not in ("stop", "tool_calls", "function_call", "length"):
+                                raise AppError("模型连接提前结束，回复未完成", "MODEL_STREAM_INCOMPLETE")
+                        break
                     if finish_reason == "length":
                         raise AppError("回复达到模型的输出长度上限，内容已截断", "MODEL_OUTPUT_TRUNCATED")
-        except (httpx.HTTPError, TimeoutError):
-            raise AppError("模型连接失败或超时，请检查网络与服务地址", "MODEL_NETWORK_ERROR") from None
+                if finish_reason == "length":
+                    raise AppError("回复达到模型的输出长度上限，内容已截断", "MODEL_OUTPUT_TRUNCATED")
+        except (httpx.ConnectTimeout, httpx.ConnectError):
+            raise AppError("模型服务连接失败，请检查网络与服务地址", "MODEL_NETWORK_ERROR") from None
+        except (httpx.ReadTimeout, TimeoutError):
+            raise AppError("模型响应超时，可尝试压缩对话或减少上下文图片后重试", "MODEL_TIMEOUT") from None
+        except httpx.HTTPError:
+            raise AppError("模型连接意外中断，请稍后重试", "MODEL_NETWORK_ERROR") from None
         except (ValueError, TypeError, KeyError):
             raise AppError("模型响应格式无效", "MODEL_PROTOCOL") from None
         result = {"role": "assistant", "content": content or None}

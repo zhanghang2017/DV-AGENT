@@ -204,3 +204,207 @@ class ExecutionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(final['run']['metrics']['modelRequests'], 1)
         self.assertEqual(final['run']['stopReason'], 'budget_exhausted')
         self.assertTrue(any('previous goal' in m.get('content', '') for m in final['chat']['messages'] if m['role'] == 'tool'))
+
+    def test_tool_streak_and_budget_watermark(self):
+        seconds = 0
+        run = {'runId': 'r', 'status': 'running'}
+        settings = {'executionLimits': {'maxActiveMs': 1000, 'maxModelRequests': 10}}
+        with patch('dv_agent.execution.time', SimpleNamespace(monotonic=lambda: seconds)):
+            ledger = ExecutionLedger(run, settings)
+            for i in range(1, 6):
+                self.assertFalse(ledger.record_tool_streak('eval'))
+            self.assertTrue(ledger.record_tool_streak('eval'))
+            self.assertFalse(ledger.record_tool_streak('other'))
+            self.assertFalse(ledger.record_tool_streak('eval'))
+            self.assertIsNone(ledger.check_budget_watermark())
+            seconds = 0.8
+            msg = ledger.check_budget_watermark()
+            self.assertIsNotNone(msg)
+            self.assertIn('80%', msg)
+            self.assertIsNone(ledger.check_budget_watermark())
+
+    def test_has_active_skill_read_supports_strings_and_truncated_json(self):
+        from dv_agent.runtime import _has_active_skill_read
+
+        def make_chat(file_name, content):
+            return {
+                'messages': [
+                    {'role': 'assistant', 'content': '', 'tool_calls': [{'id': 'c1', 'function': {'name': 'skill_read', 'arguments': json.dumps({'id': 's1', 'file': file_name})}}]},
+                    {'role': 'tool', 'tool_call_id': 'c1', 'content': content},
+                ]
+            }
+
+        self.assertTrue(_has_active_skill_read(make_chat('SKILL.md', json.dumps({'text': 'hello'})), 's1', 'SKILL.md'))
+        self.assertTrue(_has_active_skill_read(make_chat('ref.md', json.dumps('# Markdown')), 's1', 'ref.md'))
+        self.assertTrue(_has_active_skill_read(make_chat('schema.json', '"' + 'x' * 29999), 's1', 'schema.json'))
+        self.assertFalse(_has_active_skill_read(make_chat('err.md', json.dumps({'error': 'missing'})), 's1', 'err.md'))
+        self.assertFalse(_has_active_skill_read(make_chat('dup.md', json.dumps({'deduplicated': True})), 's1', 'dup.md'))
+
+    async def test_transient_images_provenance_transitions_from_new_to_cached(self):
+        registry = ToolRegistry()
+        async def img_tool(_):
+            return {'content': [{'type': 'image', 'data': 'AAAA', 'mimeType': 'image/png'}], 'meta': {'id': 'img-1'}}
+        async def noop_tool(_):
+            return {'ok': True}
+        registry.register({'type': 'function', 'function': {'name': 'mcp_img'}}, img_tool, protocol='mcp')
+        registry.register({'type': 'function', 'function': {'name': 'other'}}, noop_tool)
+        rounds, requests = 0, []
+        async def complete(config, key, messages, tools, delta):
+            nonlocal rounds
+            requests.append(copy.deepcopy(messages)); rounds += 1
+            if rounds == 1:
+                return {'role': 'assistant', 'content': '', 'tool_calls': [{'id': '1', 'function': {'name': 'mcp_img', 'arguments': '{}'}}]}
+            if rounds == 2:
+                return {'role': 'assistant', 'content': '', 'tool_calls': [{'id': '2', 'function': {'name': 'other', 'arguments': '{}'}}]}
+            return {'role': 'assistant', 'content': 'done'}
+        async def noop(*_, **__):
+            pass
+        rt = SimpleNamespace(config=SimpleNamespace(settings={'skills': []}), model=SimpleNamespace(complete=complete), checkpoint=noop, event=noop)
+        chat = {'id': 'c', 'messages': [{'role': 'user', 'content': 'go'}], 'traces': []}
+        await AgentExecutor().execute(RunContext({'runId': 'r', 'tabId': 't'}, chat, {}, '', registry, rt))
+        req2_texts = [p['text'] for p in requests[1][-1]['content'] if p.get('type') == 'text']
+        req3_texts = [p['text'] for p in requests[2][-1]['content'] if p.get('type') == 'text']
+        self.assertTrue(any('本轮工具新产出图像' in t for t in req2_texts))
+        self.assertTrue(any('历史视觉上下文缓存' in t for t in req3_texts))
+
+    async def test_tool_result_spill_threshold_is_24000_with_4000_preview(self):
+        registry = ToolRegistry()
+        async def mid_tool(_):
+            return {'data': 'm' * 15000}
+        async def big_tool(_):
+            return {'data': 'b' * 25000}
+        registry.register({'type': 'function', 'function': {'name': 'mid'}}, mid_tool)
+        registry.register({'type': 'function', 'function': {'name': 'big'}}, big_tool)
+        saved_calls, rounds = [], 0
+        async def complete(config, key, messages, tools, delta):
+            nonlocal rounds
+            rounds += 1
+            if rounds == 1:
+                return {'role': 'assistant', 'content': '', 'tool_calls': [{'id': '1', 'function': {'name': 'mid', 'arguments': '{}'}}]}
+            if rounds == 2:
+                return {'role': 'assistant', 'content': '', 'tool_calls': [{'id': '2', 'function': {'name': 'big', 'arguments': '{}'}}]}
+            return {'role': 'assistant', 'content': 'done'}
+        async def host(method, params):
+            if method == 'toolResult.save':
+                saved_calls.append(params)
+                return {'ref': 'ref-1', 'totalChars': len(params['content'])}
+            return {}
+        async def noop(*_, **__):
+            pass
+        rt = SimpleNamespace(config=SimpleNamespace(settings={'skills': []}), model=SimpleNamespace(complete=complete), checkpoint=noop, event=noop, host=host)
+        chat = {'id': 'c', 'messages': [{'role': 'user', 'content': 'go'}], 'traces': []}
+        await AgentExecutor().execute(RunContext({'runId': 'r', 'tabId': 't'}, chat, {}, '', registry, rt))
+        self.assertEqual(len(saved_calls), 1)
+        self.assertEqual(saved_calls[0]['tool'], 'big')
+        tool_msgs = [m for m in chat['messages'] if m.get('role') == 'tool']
+        self.assertEqual(json.loads(tool_msgs[0]['content'])['data'], 'm' * 15000)
+        spilled = json.loads(tool_msgs[1]['content'])
+        self.assertEqual(spilled['previewChars'], 4000)
+        self.assertEqual(len(spilled['preview']), 4000)
+
+    async def test_model_client_passes_reasoning_effort_when_configured(self):
+        from dv_agent.model import ModelClient
+
+        captured = []
+        class FakeResponse:
+            is_error = False
+            headers = {'content-type': 'application/json'}
+            async def __aenter__(self):
+                return self
+            async def __aexit__(self, *args):
+                return False
+            async def aread(self):
+                return json.dumps({'choices': [{'message': {'content': 'ok'}, 'finish_reason': 'stop'}]}).encode('utf-8')
+
+        client = ModelClient()
+        client.client = SimpleNamespace(stream=lambda method, url, json, headers: captured.append(json) or FakeResponse())
+        async def noop(*_, **__):
+            pass
+        await client.complete({'baseURL': 'https://example.com/v1', 'model': 'm1'}, 'k', [{'role': 'user', 'content': 'hi'}], [], noop)
+        self.assertNotIn('reasoning_effort', captured[0])
+        await client.complete({'baseURL': 'https://example.com/v1', 'model': 'm1', 'reasoningEffort': 'low'}, 'k', [{'role': 'user', 'content': 'hi'}], [], noop)
+        self.assertEqual(captured[1]['reasoning_effort'], 'low')
+
+    async def test_ephemeral_warnings_and_task_state_follow_history_for_prefix_cache(self):
+        registry = ToolRegistry()
+        async def noop_tool(_):
+            return {'ok': True}
+        registry.register({'type': 'function', 'function': {'name': 'ping'}}, noop_tool)
+        requests, rounds = [], 0
+        async def complete(config, key, messages, tools, delta):
+            nonlocal rounds
+            requests.append(copy.deepcopy(messages))
+            rounds += 1
+            if rounds <= 6:
+                return {'role': 'assistant', 'content': '', 'tool_calls': [{'id': str(rounds), 'function': {'name': 'ping', 'arguments': '{}'}}]}
+            return {'role': 'assistant', 'content': 'done'}
+        async def noop(*_, **__):
+            pass
+        rt = SimpleNamespace(config=SimpleNamespace(settings={'skills': []}), model=SimpleNamespace(complete=complete), checkpoint=noop, event=noop)
+        run = {'runId': 'r', 'tabId': 't', 'taskState': {'step': 'check'}}
+        chat = {'id': 'c', 'messages': [{'role': 'user', 'content': 'go'}], 'traces': []}
+        await AgentExecutor().execute(RunContext(run, chat, {}, '', registry, rt))
+        # Round 7 has streakWarning injected; history must still immediately follow system prompt
+        last_req = requests[-1]
+        self.assertEqual(last_req[0]['role'], 'system')
+        self.assertEqual(last_req[1], {'role': 'user', 'content': 'go'})
+        self.assertTrue(any('[模型记录的任务笔记' in str(m.get('content', '')) for m in last_req[2:]))
+        self.assertTrue(any('[执行反馈]' in str(m.get('content', '')) for m in last_req[2:]))
+
+    async def test_parallel_tasks_runs_concurrently_isolates_mutating_tools_and_handles_partial_failure(self):
+        from dv_agent.runtime import _run_parallel_tasks
+
+        registry = ToolRegistry()
+        active = 0
+        max_seen = 0
+
+        async def read_tool(args):
+            nonlocal active, max_seen
+            active += 1
+            max_seen = max(max_seen, active)
+            await asyncio.sleep(0.05)
+            active -= 1
+            return {'val': args.get('v')}
+
+        async def mutating_tool(_):
+            return {'mutated': True}
+
+        registry.register({'type': 'function', 'function': {'name': 'mcp_read', 'parameters': {'type': 'object', 'properties': {'v': {'type': 'string'}}}}}, read_tool)
+        registry.register({'type': 'function', 'function': {'name': 'browser_eval', 'parameters': {'type': 'object', 'properties': {}}}}, mutating_tool)
+        registry.register({'type': 'function', 'function': {'name': 'parallel_tasks', 'parameters': {'type': 'object', 'properties': {}}}}, mutating_tool)
+
+        seen_tool_lists = []
+
+        async def complete(config, key, messages, tools, delta):
+            seen_tool_lists.append([t['function']['name'] for t in tools])
+            prompt = messages[1]['content']
+            if 'fail-me' in prompt:
+                raise AppError('worker boom', 'WORKER_ERR')
+            if len(messages) == 2:
+                return {'role': 'assistant', 'content': '', 'tool_calls': [{'id': 'c1', 'function': {'name': 'mcp_read', 'arguments': json.dumps({'v': prompt})}}]}
+            return {'role': 'assistant', 'content': f'plan:{prompt}'}
+
+        async def noop(*_, **__):
+            pass
+
+        rt = SimpleNamespace(config=SimpleNamespace(settings={'skills': []}), model=SimpleNamespace(complete=complete), checkpoint=noop, event=noop)
+        parent_ctx = RunContext({'runId': 'r', 'tabId': 't'}, {'id': 'c', 'messages': [], 'traces': [], 'context': {'limit': 64000}}, {}, '', registry, rt)
+        out = await _run_parallel_tasks(parent_ctx, {
+            'maxConcurrency': 2,
+            'tasks': [
+                {'id': 'm1', 'prompt': 'mod-1'},
+                {'id': 'm2', 'prompt': 'mod-2'},
+                {'id': 'm3', 'prompt': 'fail-me'},
+                {'id': 'm4', 'prompt': 'mod-4'},
+            ],
+        })
+        self.assertEqual(max_seen, 2)
+        for tool_names in seen_tool_lists:
+            self.assertIn('mcp_read', tool_names)
+            self.assertNotIn('browser_eval', tool_names)
+            self.assertNotIn('parallel_tasks', tool_names)
+        by_id = {r['id']: r for r in out['results']}
+        self.assertEqual(by_id['m1'], {'id': 'm1', 'ok': True, 'output': 'plan:mod-1'})
+        self.assertEqual(by_id['m2'], {'id': 'm2', 'ok': True, 'output': 'plan:mod-2'})
+        self.assertEqual(by_id['m3'], {'id': 'm3', 'ok': False, 'error': 'worker boom'})
+        self.assertEqual(by_id['m4'], {'id': 'm4', 'ok': True, 'output': 'plan:mod-4'})

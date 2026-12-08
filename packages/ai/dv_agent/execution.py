@@ -10,6 +10,7 @@ from .errors import AppError
 from .compact import estimate_messages_tokens, estimate_text_tokens
 
 DEFAULT_LIMITS = {"maxActiveMs": 900000, "maxModelRequests": 100}
+DEFAULT_TOOL_CLEAR = {"toolClearTriggerTokens": 72000, "toolClearKeepRecent": 4, "toolClearMinTokens": 16000}
 NOTE_FIELDS = {"goal", "currentStep", "completed", "pending", "blockers", "references"}
 
 
@@ -48,6 +49,16 @@ class ExecutionLedger:
             value = self.limits[key]
             if type(value) is not int or value < (1 if key == "maxModelRequests" else 0):
                 self.limits[key] = default
+        trigger = limits.get("toolClearTriggerTokens", DEFAULT_TOOL_CLEAR["toolClearTriggerTokens"])
+        if type(trigger) is not int or (trigger != 0 and not 4000 <= trigger <= 1000000):
+            trigger = DEFAULT_TOOL_CLEAR["toolClearTriggerTokens"]
+        keep = limits.get("toolClearKeepRecent", DEFAULT_TOOL_CLEAR["toolClearKeepRecent"])
+        if type(keep) is not int or not 0 <= keep <= 50:
+            keep = DEFAULT_TOOL_CLEAR["toolClearKeepRecent"]
+        min_tokens = limits.get("toolClearMinTokens", DEFAULT_TOOL_CLEAR["toolClearMinTokens"])
+        if type(min_tokens) is not int or not 1000 <= min_tokens <= 500000:
+            min_tokens = DEFAULT_TOOL_CLEAR["toolClearMinTokens"]
+        self.tool_clear = {"trigger": trigger, "keep": keep, "clear_at_least": min_tokens}
         run["executionLimits"] = self.limits.copy()
         run["metrics"] = {"modelMs": 0, "toolMs": 0, "authorizationMs": 0, "modelRequests": 0, "toolCalls": 0, "systemPreloads": 0}
         run["modelRequests"] = []
@@ -55,6 +66,9 @@ class ExecutionLedger:
         self.waiting_since = None
         self.authorization_ms = 0
         self.origin = time.monotonic()
+        self.last_tool_identity = None
+        self.tool_streak = 0
+        self.watermark_notified = False
 
     def waiting_ms(self):
         return self.authorization_ms + (max(0, time.monotonic() - self.waiting_since) * 1000 if self.waiting_since is not None else 0)
@@ -111,11 +125,43 @@ class ExecutionLedger:
         self.run["modelRequests"].append(record)
         return record
 
+    def record_usage(self, record, usage):
+        if not isinstance(usage, dict):
+            return
+        for key in ("promptTokens", "completionTokens", "cachedTokens"):
+            val = usage.get(key)
+            if type(val) is int and val >= 0:
+                prev = record.get(key)
+                record[key] = val
+                if key in ("promptTokens", "cachedTokens"):
+                    delta_val = val - (prev if type(prev) is int else 0)
+                    self.run["metrics"][key] = self.run["metrics"].get(key, 0) + delta_val
+
     def repeat_notice(self, identity, args, failed):
         raw = json.dumps([identity, args], sort_keys=True, ensure_ascii=False, separators=(",", ":"))
         key = hashlib.sha256(raw.encode("utf-8")).hexdigest()
         self.failures[key] = self.failures.get(key, 0) + 1 if failed else 0
         return self.failures[key] == 3
+
+    def record_tool_streak(self, identity):
+        if identity == self.last_tool_identity:
+            self.tool_streak += 1
+        else:
+            self.last_tool_identity = identity
+            self.tool_streak = 1
+        return self.tool_streak in (6, 12)
+
+    def check_budget_watermark(self):
+        if self.watermark_notified:
+            return None
+        max_ms = self.limits["maxActiveMs"]
+        max_reqs = self.limits["maxModelRequests"]
+        if (max_ms and self.active_ms() >= int(max_ms * 0.8)) or (
+            max_reqs and self.run["metrics"]["modelRequests"] >= int(max_reqs * 0.8)
+        ):
+            self.watermark_notified = True
+            return "当前执行预算（时长或请求次数）已使用超过 80%。请停止局部微调或重复试探，优先完成必要校验并汇总当前已验证结果结束。"
+        return None
 
 
 def exception_status(error):

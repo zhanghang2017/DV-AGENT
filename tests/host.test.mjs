@@ -1,6 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import {mkdtemp,rm} from 'node:fs/promises';
+import {tmpdir} from 'node:os';
+import path from 'node:path';
 import {DesktopHost} from '../dist/desktop/host.js';
+import {ToolResults} from '../dist/desktop/tool-results.js';
 import {address} from '../dist/desktop/tabs.js';
 import {bounded} from '../dist/desktop/control.js';
 
@@ -315,4 +319,28 @@ test('full_access skips authorization prompts and grantPending resolves an activ
   assert.equal(host.permission.scope,'mcp:another');
   host.answer(host.permission.id,'deny');
   await assert.rejects(promptAgain,/用户拒绝/);
+});
+
+test('host offloads large tool results, supports slicing/querying and isolates across conversations',async t=>{
+  const dir=await mkdtemp(path.join(tmpdir(),'dv-tool-results-'));
+  t.after(()=>rm(dir,{recursive:true,force:true}));
+  const store=new ToolResults(dir);
+  const host=new DesktopHost(tabs(),()=>{},()=>{},()=>false,undefined,undefined,()=>true,undefined,undefined,store);
+  host.register({runId:'r1',chatId:'chat-a',tabId:'t'});
+  const body='prefix '.repeat(500)+'TARGET_COLOR:#ea8c26 '+'suffix '.repeat(500);
+  const saved=await host.execute('toolResult.save',{runId:'r1',tool:'figma_get_node',content:body});
+  assert.equal(saved.totalChars,body.length);
+
+  const page1=await host.execute('toolResult.read',{runId:'r1',ref:saved.ref,offset:0,limit:400});
+  assert.equal(page1.content.length,400);
+  assert.equal(page1.hasMore,true);
+
+  const searched=await host.execute('toolResult.read',{runId:'r1',ref:saved.ref,query:'target_color'});
+  assert.equal(searched.matchCount,1);
+  assert.match(searched.content,/TARGET_COLOR:#ea8c26/);
+  host.finish('r1');
+
+  host.register({runId:'r2',chatId:'chat-b',tabId:'t'});
+  await assert.rejects(host.execute('toolResult.read',{runId:'r2',ref:saved.ref}),/不存在/);
+  host.finish('r2');
 });

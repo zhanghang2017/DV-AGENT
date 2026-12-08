@@ -8,6 +8,12 @@ export function traceTiming(trace){
 export function requestDiagnostics(request){
   const parts=[];
   if(Number.isFinite(request.inputTextTokensEstimate))parts.push(`输入文本约 ${request.inputTextTokensEstimate} tokens`);
+  if(Number.isFinite(request.cachedTokens)&&Number.isFinite(request.promptTokens)&&request.promptTokens>0){
+    const pct=Math.min(100,Math.round((request.cachedTokens/request.promptTokens)*100));
+    parts.push(`缓存命中 ${request.cachedTokens}/${request.promptTokens} (${pct}%)`);
+  }else if(Number.isFinite(request.promptTokens)&&request.promptTokens>0){
+    parts.push(`实际输入 ${request.promptTokens} tokens`);
+  }
   if(Number.isFinite(request.inputImageCount))parts.push(`图片 ${request.inputImageCount} 张`);
   if(Number.isFinite(request.outputToolCount))parts.push(`发出工具 ${request.outputToolCount} 次${request.outputToolNames?.length?'（'+request.outputToolNames.join('、')+'）':''}`);
   return parts.length?' · '+parts.join(' · '):'';
@@ -22,7 +28,11 @@ export function createExecutionView(root){
     const summary=document.createElement('summary');summary.textContent=execution.stopReason==='budget_exhausted'?'执行预算已用尽 · 任务进度':'任务进度与耗时';
     const content=document.createElement('div');content.className='execution-content';
     const line=text=>{const p=document.createElement('p');p.textContent=text;content.append(p);};
-    if(execution.metrics){const m=execution.metrics;line(`模型请求 ${m.modelRequests} 次 · ${duration(m.modelMs)}；工具执行 ${m.toolCalls} 次 · ${duration(m.toolMs)}${Number.isFinite(m.systemPreloads)?'；系统预加载 '+m.systemPreloads+' 次':''}；授权等待 ${duration(m.authorizationMs)}（单独统计）`);}
+    if(execution.metrics){
+      const m=execution.metrics;
+      const cacheInfo=Number.isFinite(m.cachedTokens)&&Number.isFinite(m.promptTokens)&&m.promptTokens>0?`；前缀缓存命中 ${Math.min(100,Math.round((m.cachedTokens/m.promptTokens)*100))}%（${m.cachedTokens}/${m.promptTokens} tokens）`:'';
+      line(`模型请求 ${m.modelRequests} 次 · ${duration(m.modelMs)}${cacheInfo}；工具执行 ${m.toolCalls} 次 · ${duration(m.toolMs)}${Number.isFinite(m.systemPreloads)?'；系统预加载 '+m.systemPreloads+' 次':''}；授权等待 ${duration(m.authorizationMs)}（单独统计）`);
+    }
     const notes=execution.taskState;
     line('任务笔记由模型记录，结论需要结合工具结果核对。');
     for(const [key,label] of [['goal','目标'],['currentStep','当前步骤'],['completed','已完成'],['pending','待处理'],['blockers','阻塞项'],['references','工具调用引用']]){
@@ -38,12 +48,37 @@ export function createExecutionView(root){
 
 export function createExecutionLimits(root,save){
   const form=document.createElement('form');form.className='execution-limits config-card';
-  form.innerHTML='<h3>任务执行预算</h3><label>有效执行时限（分钟，0 为不限时）<input name="minutes" type="number" min="0" max="10080" step="0.001" required></label><label>模型请求上限<input name="requests" type="number" min="1" max="10000" step="1" required></label><p>授权等待不计时。预算耗尽后等待已发出的调用返回，再结束本轮。修改仅影响下一轮任务。</p><button type="submit">保存执行预算</button>';
+  form.innerHTML='<h3>任务执行预算</h3><div class="execution-limits-fields"><label><span>有效执行时限（分钟，0 为不限时）</span><input name="minutes" type="number" min="0" max="10080" step="0.001" required></label><label><span>模型请求上限</span><input name="requests" type="number" min="1" max="10000" step="1" required></label><label><span>工具清理阈值（Tokens，0 关闭）</span><input name="clearTrigger" type="number" min="0" max="1000000" step="1000" required></label><label><span>保留最近工具数</span><input name="clearKeep" type="number" min="0" max="50" step="1" required></label><label><span>单次最少清理（Tokens）</span><input name="clearMin" type="number" min="1000" max="500000" step="1000" required></label><button type="submit">保存执行预算</button></div><p>授权等待不计时；超过清理阈值时批量清理最早的工具大输出（保前缀缓存）。修改仅影响下一轮任务。</p>';
   root.prepend(form);
   let signature='',saving=false;
   form.onsubmit=async event=>{
     event.preventDefault();if(saving)return;saving=true;const button=form.querySelector('button');button.disabled=true;
-    try{await save({maxActiveMs:Math.round(Number(form.elements.minutes.value)*60000),maxModelRequests:Number(form.elements.requests.value)});}catch{}finally{saving=false;button.disabled=false;}
+    try{
+      await save({
+        maxActiveMs:Math.round(Number(form.elements.minutes.value)*60000),
+        maxModelRequests:Number(form.elements.requests.value),
+        toolClearTriggerTokens:Number(form.elements.clearTrigger.value),
+        toolClearKeepRecent:Number(form.elements.clearKeep.value),
+        toolClearMinTokens:Number(form.elements.clearMin.value)
+      });
+    }catch{}finally{saving=false;button.disabled=false;}
   };
-  return limits=>{const value=limits??{maxActiveMs:900000,maxModelRequests:100},next=JSON.stringify(value);if(signature===next)return;signature=next;form.elements.minutes.value=value.maxActiveMs/60000;form.elements.requests.value=value.maxModelRequests;};
+  return limits=>{
+    const value=limits??{maxActiveMs:900000,maxModelRequests:100};
+    const normalized={
+      maxActiveMs:value.maxActiveMs??900000,
+      maxModelRequests:value.maxModelRequests??100,
+      toolClearTriggerTokens:value.toolClearTriggerTokens??72000,
+      toolClearKeepRecent:value.toolClearKeepRecent??4,
+      toolClearMinTokens:value.toolClearMinTokens??16000
+    };
+    const next=JSON.stringify(normalized);
+    if(signature===next)return;
+    signature=next;
+    form.elements.minutes.value=normalized.maxActiveMs/60000;
+    form.elements.requests.value=normalized.maxModelRequests;
+    form.elements.clearTrigger.value=normalized.toolClearTriggerTokens;
+    form.elements.clearKeep.value=normalized.toolClearKeepRecent;
+    form.elements.clearMin.value=normalized.toolClearMinTokens;
+  };
 }

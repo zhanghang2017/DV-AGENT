@@ -1,5 +1,6 @@
 import {app,BrowserWindow,Menu,WebContentsView,ipcMain,session,dialog,safeStorage,shell} from 'electron';
 import {ChatImages} from './chat-images.js';
+import {ToolResults} from './tool-results.js';
 import {decodeChatImage} from './image-codec.js';
 import path from 'node:path';
 import {mkdirSync,existsSync,readFileSync} from 'node:fs';
@@ -50,6 +51,7 @@ app.whenReady().then(async()=>{
     process.execPath,skillResources),path.join(__dirname,'../defaults/models.json'),true);
   await repository.load();
   const images=new ChatImages(path.join(profile,'chat-images'),bytes=>decodeChatImage(win.webContents,bytes));
+  const toolResults=new ToolResults(path.join(profile,'tool-results'));
   await initializeFilesystem(repository);
   await initializePackageServices(repository);
   repository.onFailure=error=>{host?.reset();void backend?.stop().catch(()=>{});dialog.showErrorBox("Storage unavailable",error.message);};
@@ -57,7 +59,19 @@ app.whenReady().then(async()=>{
   win=new BrowserWindow({width:1440,height:960,minWidth:980,minHeight:640,show:process.env.DV_AGENT_SMOKE!=='1',frame:false,backgroundColor:'#ffffff',webPreferences:{preload:path.join(__dirname,'panel-preload.js'),contextIsolation:true,nodeIntegration:false,sandbox:true}});
   const downloadsView=new WebContentsView({webPreferences:{preload:path.join(__dirname,'panel-preload.js'),contextIsolation:true,nodeIntegration:false,sandbox:true}});
   downloadsView.setBackgroundColor('#00000000');downloadsView.setVisible(false);win.contentView.addChildView(downloadsView);
-  let downloadsOpen=false,downloadsAnchorRight=0,downloadsHeight=140;
+  const imagePreviewView=new WebContentsView({webPreferences:{preload:path.join(__dirname,'panel-preload.js'),contextIsolation:true,nodeIntegration:false,sandbox:true}});
+  imagePreviewView.setBackgroundColor('#00000000');imagePreviewView.setVisible(false);win.contentView.addChildView(imagePreviewView);
+  let downloadsOpen=false,downloadsAnchorRight=0,downloadsHeight=140,imagePreviewOpen=false;
+  const positionImagePreview=()=>{
+    if(win.isDestroyed())return;
+    const [w,h]=win.getContentSize();
+    imagePreviewView.setBounds({x:0,y:0,width:w,height:h});
+  };
+  const setImagePreviewOpen=(open:boolean)=>{
+    imagePreviewOpen=!!open;
+    if(imagePreviewOpen){win.contentView.addChildView(imagePreviewView);positionImagePreview();imagePreviewView.setVisible(true);imagePreviewView.webContents.focus();}
+    else{imagePreviewView.setVisible(false);if(!imagePreviewView.webContents.isDestroyed())imagePreviewView.webContents.send('app:event',{type:'image-preview-clear'});}
+  };
   const positionDownloads=()=>{
     if(win.isDestroyed())return;
     const [w]=win.getContentSize(),width=348,height=Math.min(410,Math.max(96,downloadsHeight+24));
@@ -83,12 +97,12 @@ app.whenReady().then(async()=>{
   tabs=new Tabs(win,tabStore,()=>{tabs.layout();emit();},id=>{
     host?.forget(id);
     if(host?.active?.target.tabId===id){host.cancel(host.active.runId);void backend.request('chat.stop').catch(()=>{});}
-  },error=>dialog.showErrorBox('Tab save failed',error.message),()=>{if(downloadsOpen)win.contentView.addChildView(downloadsView);},()=>{if(downloadsOpen)setDownloadsOpen(false);});
+  },error=>dialog.showErrorBox('Tab save failed',error.message),()=>{if(downloadsOpen)win.contentView.addChildView(downloadsView);if(imagePreviewOpen)win.contentView.addChildView(imagePreviewView);},()=>{if(downloadsOpen)setDownloadsOpen(false);});
   tabs.selectionChanged=()=>{void host?.clearImages();};
   host=new DesktopHost(tabs,()=>emit(),(runId,waiting)=>{if(backend?.status==='ready')void backend.request('run.permission',{runId,waiting}).catch(()=>{});},
     id=>!!repository.publicSettings().mcp.some((config:any)=>config.id===id&&config.enabled),{
       directory:()=>app.getPath('downloads'),save:(url,filename,signal)=>downloads.savePng(url,filename,signal)
-    },undefined,()=>repository.publicSettings().approvalMode==='full_access',path.join(profile,'screenshots'),images);
+    },undefined,()=>repository.publicSettings().approvalMode==='full_access',path.join(profile,'screenshots'),images,toolResults);
   backend=new BackendBridge({root,profile,packaged:app.isPackaged,resources:process.resourcesPath,tools:browserTools,
     config:()=>repository.runtimeConfig(),
     event:event=>{void service.event(event).catch(()=>{});emit(event);},
@@ -99,10 +113,11 @@ app.whenReady().then(async()=>{
       if(method==='run.end')await service.host(method,args);
       return result;
     }});
-  service=new DesktopApplication(repository,backend,()=>emit(),()=>host.reset(),id=>host.revokeMcp(id),skillResources,images);
+  service=new DesktopApplication(repository,backend,()=>emit(),()=>host.reset(),id=>host.revokeMcp(id),skillResources,images,toolResults);
   const builtinTools=[
     ...browserTools.map(t=>({name:t.function.name,description:t.function.description,sourceType:'builtin',sourceLabel:t.function.name==='readImage'?'内置 · 图片':'内置 · 浏览器'})),
     {name:'skill_read',description:'按需读取已启用技能的 SKILL.md 或目录内文本资源',sourceType:'builtin',sourceLabel:'内置 · 技能'},
+    {name:'tool_result_read',description:'按句柄分段读取或按关键词检索已外存的大型工具返回结果',sourceType:'builtin',sourceLabel:'内置 · 任务'},
     {name:'task_state_read',description:'读取本轮及同一对话此前的模型任务笔记',sourceType:'builtin',sourceLabel:'内置 · 任务'},
     {name:'task_state_update',description:'完整替换本轮模型任务笔记，结论仍需工具验证',sourceType:'builtin',sourceLabel:'内置 · 任务'}
   ];
@@ -131,7 +146,8 @@ app.whenReady().then(async()=>{
     if(quitting)return;
     const isMain=event.sender===win.webContents&&event.senderFrame===win.webContents.mainFrame;
     const isDownloads=event.sender===downloadsView.webContents&&event.senderFrame===downloadsView.webContents.mainFrame;
-    if(!isMain&&!(isDownloads&&downloadMethods.has(method)))throw new Error('Untrusted caller');
+    const isImagePreview=event.sender===imagePreviewView.webContents&&event.senderFrame===imagePreviewView.webContents.mainFrame;
+    if(!isMain&&!(isDownloads&&downloadMethods.has(method))&&!(isImagePreview&&method==='image.preview.close'))throw new Error('Untrusted caller');
     if(!args||typeof args!=='object'||Array.isArray(args))throw new Error('无效参数');
     if(method==='model.key.get'||method==='mcp.secrets.get')return service.request(method,args);
     if(method==='dev.restore'&&development)return dev?.restore()??null;
@@ -167,7 +183,7 @@ app.whenReady().then(async()=>{
         return;
       }
       case 'side':tabs.side=!!args.open;tabs.layout();emit();return;
-      case 'settings':tabs.settings=!!args.open;tabs.layout();emit();return;
+      case 'settings':tabs.settings=!!args.open;if(tabs.settings)tabs.side=false;tabs.layout();emit();return;
       case 'window':if(args.action==='minimize')win.minimize();if(args.action==='maximize')win.isMaximized()?win.unmaximize():win.maximize();if(args.action==='close')win.close();return;
       case 'backend.restart':await service.stop();await service.start();emit();return;
       case 'permission':return host.answer(getId(args.id),String(args.choice));
@@ -215,6 +231,13 @@ app.whenReady().then(async()=>{
       if(picked.canceled)return;
       return service.request('skill.import',{directory:picked.filePaths[0]});
     }
+    if(method==='image.preview.open'){
+      const result=await service.request('image.preview',{...args,fullSize:true});
+      if(!imagePreviewView.webContents.isDestroyed())imagePreviewView.webContents.send('app:event',{type:'image-preview',url:result.url,name:result.meta?.name});
+      setImagePreviewOpen(true);
+      return true;
+    }
+    if(method==='image.preview.close'){setImagePreviewOpen(false);return true;}
     if(method==='image.stage'||method==='image.preview')return service.request(method,args);
     if(aiMethods.has(method))return service.request(method,args,method==='mcp.test'?45000:30000);
     throw new Error('未知应用操作');
@@ -222,9 +245,9 @@ app.whenReady().then(async()=>{
   const browserSession=session.fromPartition('persist:browser');
   browserSession.setPermissionRequestHandler((_wc,_permission,callback)=>callback(false));downloads.attach(browserSession);
   win.webContents.setWindowOpenHandler(()=>({action:'deny'}));win.webContents.on('will-navigate',event=>event.preventDefault());
-  win.webContents.on('before-input-event',(event,input)=>{if(tabs.shortcut(input))event.preventDefault();});win.on('resize',()=>{tabs.layout();if(downloadsOpen)positionDownloads();});
+  win.webContents.on('before-input-event',(event,input)=>{if(tabs.shortcut(input))event.preventDefault();});win.on('resize',()=>{tabs.layout();if(downloadsOpen)positionDownloads();if(imagePreviewOpen)positionImagePreview();});
   win.on('blur',()=>{if(downloadsOpen)setDownloadsOpen(false);});
-  win.on('closed',()=>{host.reset();tabs.destroy();if(!downloadsView.webContents.isDestroyed())downloadsView.webContents.close();});
+  win.on('closed',()=>{host.reset();tabs.destroy();if(!downloadsView.webContents.isDestroyed())downloadsView.webContents.close();if(!imagePreviewView.webContents.isDestroyed())imagePreviewView.webContents.close();});
   const restored={urls:[...tabStore.tabs.urls],active:tabStore.tabs.active};
   for(const url of restored.urls.length?restored.urls:[''])tabs.create(/^https?:/.test(url)?url:'');
   if(tabs.items[restored.active])tabs.select(tabs.items[restored.active].id);
@@ -232,6 +255,7 @@ app.whenReady().then(async()=>{
     restartBackend:async()=>{await service.stop();await service.start();emit();}});
   await win.loadFile(path.join(__dirname,'../ui/index.html'));
   await downloadsView.webContents.loadFile(path.join(__dirname,'../ui/downloads.html'));
+  await imagePreviewView.webContents.loadFile(path.join(__dirname,'../ui/image-preview.html'));
   void service.start().catch(()=>{}).finally(()=>dev?.ready());
 }).catch(error=>{dialog.showErrorBox('DV-AGENT 启动失败',String(error.message));app.exit(1);});
 app.on('before-quit',event=>{if(!quitting&&backend){event.preventDefault();quitting=true;host.reset();void (async()=>{await service.stop();await tabStore.save();await repository.close();})().catch(error=>dialog.showErrorBox('Data save failed',error.message)).finally(()=>app.quit());}});

@@ -16,11 +16,6 @@ export function createChatImages({input,call,ensureChat,getChat,changed,error}){
   input.placeholder='输入消息，或粘贴图片…';input.title='Ctrl+V 粘贴图片，最多 5 张，每张不超过 20 MiB';
   const drafts=new Map(),cache=new Map();let pending=0,rendered='';
   const row=document.createElement('div');row.id='image-attachments';row.className='image-attachments';row.hidden=true;input.before(row);
-  const dialog=document.createElement('dialog');dialog.className='image-preview';
-  const close=document.createElement('button');close.type='button';close.textContent='关闭预览';close.onclick=()=>dialog.close();
-  const large=document.createElement('img');large.alt='图片预览';dialog.append(close,large);document.body.append(dialog);
-  dialog.addEventListener('click',event=>{if(event.target===dialog)dialog.close();});
-  dialog.addEventListener('close',()=>large.removeAttribute('src'));
   const list=()=>drafts.get(getChat())??[];
   async function preview(meta,chatId){
     const key=chatId+':'+meta.id;
@@ -32,7 +27,7 @@ export function createChatImages({input,call,ensureChat,getChat,changed,error}){
     const wrap=document.createElement('div');wrap.className='image-attachment';
     const button=document.createElement('button');button.type='button';button.title=`${meta.name} · ${meta.width} × ${meta.height} · 点击预览`;
     const img=document.createElement('img');img.alt=meta.name;button.append(img);wrap.append(button);
-    void preview(meta,chatId).then(url=>{img.src=url;button.onclick=()=>{void call('image.preview',{chatId,id:meta.id,fullSize:true}).then(result=>{large.src=result.url;if(!dialog.open)dialog.showModal();}).catch(reason=>error(reason.message));};}).catch(reason=>{button.textContent='图片不可用';button.title=reason.message;});
+    void preview(meta,chatId).then(url=>{img.src=url;button.onclick=()=>{void call('image.preview.open',{chatId,id:meta.id}).catch(reason=>error(reason.message));};}).catch(reason=>{button.textContent='图片不可用';button.title=reason.message;});
     if(remove){const x=document.createElement('button');x.type='button';x.className='remove-image';x.textContent='×';x.title='移除图片';x.onclick=remove;wrap.append(x);}
     return wrap;
   }

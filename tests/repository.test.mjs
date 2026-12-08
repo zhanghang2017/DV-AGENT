@@ -553,3 +553,63 @@ test('re-import updates skill resources and metadata while retaining ID and enab
   assert.equal(await readFile(path.join(records[0].directory,'SKILL.md'),'utf8'),'version two');
   assert.equal(await readFile(path.join(records[0].directory,'extra.json'),'utf8'),'{}');assert.equal(updates,2);
 });
+
+test('skill.remove deletes database record and copied skill directory while preserving source directory',async t=>{
+  const {directory,open}=await fixture(t),repository=await open();
+  const source=path.join(directory,'source-skill');await mkdir(source,{recursive:true});
+  await writeFile(path.join(source,'SKILL.md'),'skill body');
+  const backend={status:'ready',state:{},request:async(method)=>{
+    if(method==='skill.inspect')return {id:'removable-skill',name:'Removable',description:'desc',directory:source,enabled:true};
+    if(method==='config.update')return true;throw new Error(method);
+  }};
+  const service=new DesktopApplication(repository,backend,()=>{},()=>{});
+  const id=await service.request('skill.import',{directory:source});
+  const copiedDir=repository.publicSettings().skills[0].directory;
+  assert.equal(await readFile(path.join(copiedDir,'SKILL.md'),'utf8'),'skill body');
+
+  await service.request('skill.remove',{id});
+  assert.equal(repository.publicSettings().skills.length,0);
+  await assert.rejects(()=>readdir(copiedDir),{code:'ENOENT'});
+  assert.equal(await readFile(path.join(source,'SKILL.md'),'utf8'),'skill body');
+});
+
+test('skill.remove never deletes external user directory outside skills/external',async t=>{
+  const {directory,open}=await fixture(t),repository=await open();
+  const externalUserDir=path.join(directory,'user-original-skill');await mkdir(externalUserDir,{recursive:true});
+  await writeFile(path.join(externalUserDir,'SKILL.md'),'keep me');
+  await repository.editConfig(data=>{
+    data.settings.skills.push({id:'legacy-skill',name:'Legacy',description:'desc',directory:externalUserDir,enabled:true});
+  });
+  const backend={status:'ready',state:{},request:async(method)=>{
+    if(method==='config.update')return true;throw new Error(method);
+  }};
+  const service=new DesktopApplication(repository,backend,()=>{},()=>{});
+  await service.request('skill.remove',{id:'legacy-skill'});
+  assert.equal(repository.publicSettings().skills.length,0);
+  assert.equal(await readFile(path.join(externalUserDir,'SKILL.md'),'utf8'),'keep me');
+});
+
+test('execution.limits persists custom tool-clear thresholds, omits default values and chat.remove cleans ToolResults',async t=>{
+  const {directory,open}=await fixture(t),repository=await open();
+  const {ToolResults}=await import('../dist/desktop/tool-results.js');
+  const toolResults=new ToolResults(path.join(directory,'tool-results'));
+  const backend={status:'ready',state:{},request:async(method)=>{
+    if(method==='config.update')return true;throw new Error(method);
+  }};
+  const service=new DesktopApplication(repository,backend,()=>{},()=>{},()=>{},undefined,undefined,toolResults);
+
+  await assert.rejects(service.request('execution.limits',{value:{maxActiveMs:60000,maxModelRequests:50,toolClearTriggerTokens:1000}}),/清理阈值/);
+  await service.request('execution.limits',{value:{maxActiveMs:60000,maxModelRequests:50,toolClearTriggerTokens:60000,toolClearKeepRecent:6,toolClearMinTokens:20000}});
+  assert.deepEqual(repository.publicSettings().executionLimits,{
+    maxActiveMs:60000,maxModelRequests:50,toolClearTriggerTokens:60000,toolClearKeepRecent:6,toolClearMinTokens:20000
+  });
+  await service.request('execution.limits',{value:{maxActiveMs:60000,maxModelRequests:50,toolClearTriggerTokens:72000,toolClearKeepRecent:4,toolClearMinTokens:16000}});
+  assert.deepEqual(repository.publicSettings().executionLimits,{maxActiveMs:60000,maxModelRequests:50});
+
+  const chatId=await service.request('chat.new',{});
+  const saved=await toolResults.save(chatId,'figma_node','x'.repeat(10000));
+  const slice=await toolResults.read(chatId,saved.ref,{offset:0,limit:500});
+  assert.equal(slice.content.length,500);
+  await service.request('chat.remove',{id:chatId});
+  await assert.rejects(toolResults.read(chatId,saved.ref),/不存在/);
+});

@@ -50,6 +50,34 @@ class BrowserScreenshotTests(unittest.IsolatedAsyncioTestCase):
                 self.assertNotIn('base64', persisted)
                 self.assertIn('/data/screenshots/test.png', persisted)
 
+    async def test_consecutive_screenshots_only_keep_latest_image(self):
+        requests = []
+        shots = ['FIRST_SHOT', 'SECOND_SHOT']
+
+        async def complete(model, key, messages, tools, delta):
+            requests.append(messages)
+            if len(requests) <= 2:
+                return {'role': 'assistant', 'content': '', 'tool_calls': [{
+                    'id': f'cap_{len(requests)}', 'type': 'function', 'function': {
+                        'name': 'browser_screenshot', 'arguments': '{}'}}]}
+            return {'role': 'assistant', 'content': 'done'}
+
+        registry = ToolRegistry()
+        registry.register({'type': 'function', 'function': {
+            'name': 'browser_screenshot', 'parameters': {'type': 'object', 'properties': {}}}},
+            AsyncMock(side_effect=[
+                {'path': '/1.png', 'content': [{'type': 'image', 'mimeType': 'image/png', 'data': shots[0]}]},
+                {'path': '/2.png', 'content': [{'type': 'image', 'mimeType': 'image/png', 'data': shots[1]}]},
+            ]))
+        runtime = SimpleNamespace(
+            config=SimpleNamespace(settings={'skills': []}),
+            model=SimpleNamespace(complete=complete), checkpoint=AsyncMock(), event=AsyncMock())
+        chat = {'id': 'chat', 'messages': [{'role': 'user', 'content': 'check'}], 'traces': []}
+        context = RunContext({'runId': 'run', 'tabId': 'bound'}, chat, {'contextWindow': 131072}, '', registry, runtime)
+        await AgentExecutor().execute(context)
+        final_images = [p['image_url']['url'] for p in requests[-1][-1]['content'] if p.get('type') == 'image_url']
+        self.assertEqual(final_images, ['data:image/png;base64,SECOND_SHOT'])
+
 
 if __name__ == '__main__':
     unittest.main()

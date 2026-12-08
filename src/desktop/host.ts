@@ -3,6 +3,7 @@ import {BrowserTools} from './browser-tools.js';
 import type {Tabs} from './tabs.js';
 import {builtinPackages,type BuiltinSkillPackage,type PngToolEffect} from './builtin-packages.js';
 import type {ChatImages} from './chat-images.js';
+import type {ToolResults} from './tool-results.js';
 
 interface PngDownloads {
   directory():string;
@@ -17,7 +18,7 @@ export class DesktopHost {
   private grants=new Map<string,Set<string>>();
   private tools:BrowserTools;
   constructor(private tabs:Tabs,private changed:()=>void,private waiting:(runId:string,waiting:boolean)=>void,private mcpEnabled:(id:string)=>boolean,
-    private downloads?:PngDownloads,private packages:readonly BuiltinSkillPackage[]=builtinPackages,private isFullAccess:()=>boolean=()=>false,private screenshotDirectory?:string,private images?:ChatImages){this.tools=new BrowserTools(tabs,screenshotDirectory);}
+    private downloads?:PngDownloads,private packages:readonly BuiltinSkillPackage[]=builtinPackages,private isFullAccess:()=>boolean=()=>false,private screenshotDirectory?:string,private images?:ChatImages,private toolResults?:ToolResults){this.tools=new BrowserTools(tabs,screenshotDirectory);}
   register(args:any){
     if(this.active)throw new Error('请先停止正在执行的任务');
     if(typeof args.runId!=='string'||typeof args.chatId!=='string'||typeof args.tabId!=='string')throw new Error('无效任务注册');
@@ -71,6 +72,14 @@ export class DesktopHost {
     if(method==='image.resolve'){
       if(!this.images||!Array.isArray(args.attachmentIds)||args.attachmentIds.length>5)throw new Error('无效图片请求');
       return Promise.all(args.attachmentIds.map((id:string)=>this.images!.image(active.chatId,id)));
+    }
+    if(method==='toolResult.save'){
+      if(!this.toolResults)throw new Error('结果外存功能未配置');
+      return this.toolResults.save(active.chatId,args.tool,args.content);
+    }
+    if(method==='toolResult.read'){
+      if(!this.toolResults)throw new Error('结果外存功能未配置');
+      return this.toolResults.read(active.chatId,args.ref,{offset:args.offset,limit:args.limit,query:args.query});
     }
     if(method==='browser.run'){
       if(typeof args.name!=='string'||!args.args||typeof args.args!=='object'||Array.isArray(args.args))throw new Error('无效网页工具参数');

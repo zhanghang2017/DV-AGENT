@@ -127,3 +127,44 @@ test('changed/closed page, invalid image and failed persistence do not report su
   await assert.rejects(captureScreenshot({...f.options,directory:blocker}));
   assert.deepEqual(await readdir(f.directory),['file']);
 });
+
+test('selector captures clipped element bounds and rejects missing or conflicting selectors',async t=>{
+  const f=await fixture(t);
+  let capturedRect;
+  f.page.executeJavaScriptInIsolatedWorld=async()=>({x:10,y:20,width:300,height:200});
+  f.page.capturePage=async(rect)=>{capturedRect=rect;return {getSize:()=>({width:300,height:200}),toPNG:()=>png};};
+  const result=await f.tools.run('browser_screenshot',{selector:'#chart-1'},{tabId:'bound'},async()=>{});
+  assert.deepEqual(capturedRect,{x:10,y:20,width:300,height:200});
+  assert.deepEqual([result.width,result.height],[1,1]);
+
+  await assert.rejects(f.tools.run('browser_screenshot',{selector:'#chart-1',fullPage:true},{tabId:'bound'},async()=>{}),/不能同时使用/);
+  await assert.rejects(f.tools.run('browser_screenshot',{selector:'   '},{tabId:'bound'},async()=>{}),/无效截图参数/);
+
+  f.page.executeJavaScriptInIsolatedWorld=async()=>null;
+  await assert.rejects(f.tools.run('browser_screenshot',{selector:'#missing'},{tabId:'bound'},async()=>{}),/未找到可见的目标元素/);
+});
+
+function fakePngWithDims(w,h){
+  const buf=Buffer.from(png);
+  buf.writeUInt32BE(w,16);
+  buf.writeUInt32BE(h,20);
+  return buf;
+}
+
+test('large screenshots save original PNG on disk while sending downscaled 1280px PNG to model',async t=>{
+  const f=await fixture(t);
+  const fullBuf=fakePngWithDims(2560,1600);
+  const smallBuf=fakePngWithDims(1280,800);
+  let resizeOpts;
+  f.page.capturePage=async()=>({
+    getSize:()=>({width:2560,height:1600}),
+    toPNG:()=>fullBuf,
+    resize:opts=>{resizeOpts=opts;return {toPNG:()=>smallBuf};}
+  });
+  const result=await f.tools.run('browser_screenshot',{},{tabId:'bound'},async()=>{});
+  assert.equal(resizeOpts.width,1280);
+  assert.equal(resizeOpts.height,800);
+  assert.deepEqual(await readFile(result.path),fullBuf);
+  assert.equal(result.content[0].data,smallBuf.toString('base64'));
+  assert.deepEqual([result.width,result.height,result.modelWidth,result.modelHeight,result.scale],[2560,1600,1280,800,0.5]);
+});

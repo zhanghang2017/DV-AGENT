@@ -17,4 +17,7 @@ test('new diagnostics identify preloads and remain compatible with old request r
   assert.match(text,/图片 2 张/);
   assert.match(text,/readA、readB/);
   assert.match(requestDiagnostics({outputToolCount:0}),/发出工具 0 次/);
+  const cached=requestDiagnostics({inputTextTokensEstimate:50000,promptTokens:52000,cachedTokens:39000,inputImageCount:1});
+  assert.match(cached,/缓存命中 39000\/52000 \(75%\)/);
+  assert.match(requestDiagnostics({promptTokens:1200}),/实际输入 1200 tokens/);
 });

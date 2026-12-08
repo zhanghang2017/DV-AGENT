@@ -5,8 +5,9 @@ import {Repository,clone,now,activeStatuses} from './repository.js';
 import {normalizeModels,normalizeExecutionLimits} from './data-validation.js';
 import {FILESYSTEM_ID,filesystemDirectory} from './filesystem.js';
 import {builtinServiceDetails,builtinSkillRecords,installedSkillDirectory,packageById} from './builtin-packages.js';
-import {copyImportedSkill,installBuiltinSkills,migrateImportedSkills,sameSkillSource} from './skills.js';
+import {copyImportedSkill,installBuiltinSkills,migrateImportedSkills,removeImportedSkill,sameSkillSource} from './skills.js';
 import {ChatImages,MAX_CHAT_IMAGES} from './chat-images.js';
+import type {ToolResults} from './tool-results.js';
 
 export class DesktopApplication {
   private active?:{runId:string;chatId:string;modelId:string;sequence:number};
@@ -25,7 +26,7 @@ export class DesktopApplication {
   private incompleteBuiltinSkills=new Set<string>();
   private skillMigrationIssues:Record<string,string>={};
   constructor(readonly repository:Repository,readonly backend:BackendBridge,private changed:()=>void,private reset:()=>void,
-    private mcpChanged:(id:string)=>void=()=>{},private builtinSkillRoot=path.join(__dirname,'../defaults/skills'),private images?:ChatImages){}
+    private mcpChanged:(id:string)=>void=()=>{},private builtinSkillRoot=path.join(__dirname,'../defaults/skills'),private images?:ChatImages,private toolResults?:ToolResults){}
   async snapshot(){
     const settings=this.repository.publicSettings();
     settings.mcp=settings.mcp.map(server=>({...server,package:server.type==='builtin'?builtinServiceDetails(server.id):undefined}));
@@ -249,7 +250,8 @@ export class DesktopApplication {
     if(method.startsWith('mcp.')||method.startsWith('skill.')||method==='model.remove')this.idle();
     if(method==='chat.remove'&&(this.startPending||args.id===this.active?.chatId))throw new Error('请先停止任务');
     if(method==='chat.new'){const id=randomUUID();await this.repository.call('newChat',{id,title:'新对话',modelId:this.repository.publicSettings().selectedModel,messages:[],traces:[],updated:now()});this.changed();return id;}
-    if(method==='chat.remove'){await this.repository.call('removeChat',args);await this.images?.removeChat(args.id);this.changed();return true;}
+    if(method==='chat.remove'){await this.repository.call('removeChat',args);await this.images?.removeChat(args.id);await this.toolResults?.removeChat(args.id);this.changed();return true;}
+    let removedSkill:{id:string;directory?:string}|undefined;
     const result=await this.repository.editConfig(async data=>{
       const settings=data.settings;
       const putSecret=async(key:string,value:string)=>{if(value)data.secrets[key]=await this.repository.credentials.encrypt(value);else delete data.secrets[key];};
@@ -261,7 +263,7 @@ export class DesktopApplication {
         settings.models=settings.models.filter(m=>m.id!==model.id).concat(model);settings.selectedModel||=model.id;return model.id;
       }
       if(method==='model.remove'){settings.models=settings.models.filter(m=>m.id!==args.id);delete data.secrets['model:'+args.id];if(settings.selectedModel===args.id)settings.selectedModel=settings.models[0]?.id??'';return true;}
-      if(method==='skill.toggle'||method==='skill.remove'){const skill=settings.skills.find(s=>s.id===args.id);if(!skill)throw new Error('技能不存在');if(method.endsWith('remove'))settings.skills=settings.skills.filter(s=>s.id!==args.id);else skill.enabled=!!args.enabled;return true;}
+      if(method==='skill.toggle'||method==='skill.remove'){const skill=settings.skills.find(s=>s.id===args.id);if(!skill)throw new Error('技能不存在');if(method.endsWith('remove')){removedSkill={id:skill.id,directory:skill.directory};settings.skills=settings.skills.filter(s=>s.id!==args.id);}else skill.enabled=!!args.enabled;return true;}
       if(method==='mcp.save'){
         const v=args.value??{},config:any={id:v.id||randomUUID(),name:v.name,type:v.type,enabled:!!v.enabled};
         if(v.type==='builtin'){
@@ -310,6 +312,7 @@ export class DesktopApplication {
         server.enabled=!!args.enabled;
       }return true;
     });
+    if(method==='skill.remove'&&removedSkill)await removeImportedSkill(this.repository.directory,removedSkill);
     if(method.startsWith('mcp.'))this.mcpChanged(method==='mcp.save'?result:args.id);
     this.changed();if(!method.startsWith('chat.'))await this.sync(method.startsWith('mcp.')?[method==='mcp.save'?result:args.id]:[]);return result;
   }

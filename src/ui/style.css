@@ -209,6 +209,7 @@ html.downloads-overlay .downloads-menu{position:static;margin:6px 14px 18px;widt
 .composer{position:relative}
 .messages{overflow-anchor:none;scrollbar-gutter:stable}
 .message-phase{display:flex;align-items:center;margin:10px 0 16px;color:#647563;font-size:12px}
+.message-phase[hidden]{display:none}
 .response-timing{margin-top:8px;color:#89958e;font-size:11px;line-height:1.5;font-variant-numeric:tabular-nums}
 .phase-timing{margin-top:0;margin-left:10px}
 @media(prefers-reduced-motion:reduce){.message-phase .busy-dot{animation:none}}
@@ -220,7 +221,7 @@ html.downloads-overlay .downloads-menu{position:static;margin:6px 14px 18px;widt
 .skill-option{display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:center;gap:3px 8px;padding:7px 9px;border-radius:7px;cursor:pointer}
 .skill-option:hover,.skill-option[aria-selected=true]{background:#eef5f1}
 .skill-option-title{font-weight:600;overflow-wrap:anywhere}
-.skill-option-detail{grid-column:1/-1;color:#54665e;font-size:11px;overflow-wrap:anywhere}
+.skill-option-detail{grid-column:1/-1;min-width:0;color:#54665e;font-size:11px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .skill-search-status{margin:4px 9px;color:#54665e;font-size:11px}
 .selected-skill{position:relative;display:inline-flex;max-width:calc(100% - 4px);align-items:center;margin-bottom:4px;padding:2px 12px 2px 7px;border-radius:5px;background:#eef5f1;color:#295e4e;font-size:12px;line-height:18px}
 #selected-skill-name{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:600}
@@ -232,14 +233,14 @@ html.downloads-overlay .downloads-menu{position:static;margin:6px 14px 18px;widt
 @media(prefers-reduced-motion:reduce){.composer #send,.composer #stop,#new-tab{transition:none}.composer #send:active:enabled,.composer #stop:active:enabled,#new-tab:active{transform:none}.composer #stop[data-phase=running] .svg-icon{animation:none}}
 .execution-progress{margin:10px 0;color:#56665d;font-size:12px;border-top:1px solid var(--line);padding-top:10px}
 .execution-content{padding:6px 0;overflow-wrap:anywhere}.execution-content p{margin:6px 0;white-space:pre-wrap}
-.execution-limits{display:grid;gap:10px}.execution-limits label{display:flex;align-items:center;justify-content:space-between;gap:12px}.execution-limits input{width:100px;padding:5px}.execution-limits button{justify-self:start}.execution-limits p{color:var(--muted)}
+.execution-limits{display:flex;flex-direction:column;gap:10px;min-width:0;margin:0 0 20px;padding:14px 16px}.execution-limits h3{margin:0;font-size:14px;font-weight:600}.execution-limits-fields{display:flex;flex-wrap:wrap;align-items:center;gap:10px 18px;min-width:0}.execution-limits label{display:inline-flex;flex-wrap:wrap;align-items:center;gap:8px;min-width:0;max-width:100%;font-size:12px;color:#4d5752}.execution-limits input{width:84px;height:32px;border:1px solid #dde5e0;border-radius:7px;padding:4px 8px;background:#fcfdfc;color:#344b3d;text-align:center}.execution-limits button{height:32px;padding:0 12px;font-size:12px;flex-shrink:0}.execution-limits p{margin:0;font-size:12px;line-height:1.6;color:var(--muted);overflow-wrap:anywhere}
 .image-attachments,.message-images{display:flex;gap:8px;flex-wrap:wrap;padding:8px 0}
 .image-attachments[hidden]{display:none}
 .image-attachment{position:relative;width:72px;height:72px}
 .image-attachment>button:first-child{width:100%;height:100%;padding:0;overflow:hidden;border:1px solid #dce1e7;border-radius:8px;background:#f4f6f8;cursor:zoom-in}
 .image-attachment img{width:100%;height:100%;object-fit:cover;display:block}
 .image-attachment .remove-image{position:absolute;right:-5px;top:-5px;width:21px;height:21px;padding:0;border-radius:50%;border:1px solid #dce1e7;background:white;color:#323b49;cursor:pointer}
-.image-preview{max-width:90vw;max-height:90vh;border:1px solid #dce1e7;border-radius:12px;padding:12px}
-.image-preview::backdrop{background:#0009}
-.image-preview>button{display:block;margin-bottom:8px}
-.image-preview>img{display:block;max-width:85vw;max-height:78vh;object-fit:contain}
+html.image-preview-overlay,html.image-preview-overlay body{background:transparent;width:100%;height:100%}
+.image-preview-backdrop{position:fixed;inset:0;background:#0009;display:flex;align-items:center;justify-content:center;padding:24px}
+.image-preview{max-width:90vw;max-height:90vh;border:1px solid #dce1e7;border-radius:12px;padding:12px;background:#fff;box-shadow:0 12px 40px #0004}
+.image-preview>img{display:block;max-width:85vw;max-height:82vh;object-fit:contain}
