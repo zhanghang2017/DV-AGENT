@@ -41,7 +41,7 @@ export class DesktopHost {
   get active():ActiveRun|undefined{return this.actives.values().next().value;}
   get activeRuns():ActiveRun[]{return [...this.actives.values()];}
   get permission():PendingPermission|undefined{return this.permissions[0];}
-  permissionFor(tabId?:string):PendingPermission|undefined{return (tabId?this.permissions.find(p=>p.tabId===tabId):undefined)??this.permissions[0];}
+  permissionFor(tabId?:string,chatId?:string):PendingPermission|undefined{return this.permissions.find(p=>(chatId&&p.chatId===chatId)||(tabId&&p.tabId===tabId));}
   pendingPermissions(){return this.permissions.map(({id,runId,tabId,chatId,scope,detail})=>({id,runId,tabId,chatId,scope,detail}));}
   register(args:any){
     if(typeof args.runId!=='string'||typeof args.chatId!=='string'||typeof args.tabId!=='string')throw new Error('无效任务注册');

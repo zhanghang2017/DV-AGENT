@@ -113,6 +113,9 @@ class Application:
         if method == "run.permission":
             await self.runtime.permission(bool(args.get("waiting")), run_id=args.get("runId"))
             return True
+        if method == "run.plan.confirm":
+            await self.runtime.confirm_plan(bool(args.get("approved")), str(args.get("feedback") or ""), run_id=args.get("runId"))
+            return True
         if method == "model.test":
             model = next((m for m in self.config.settings["models"] if m["id"] == args.get("id")), None)
             if not model:

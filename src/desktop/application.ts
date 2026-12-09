@@ -240,6 +240,8 @@ export class DesktopApplication {
         if(ids.length&&!this.images)throw new Error('图片功能未配置');
         const attachments=await Promise.all(ids.map(id=>this.images!.meta(args.chatId,id)));
         if(args.kind&&args.kind!=='agent')throw new Error('未知任务执行类型');
+        const mode=args.mode??'craft';
+        if(!['ask','plan','craft'].includes(mode))throw new Error('无效任务执行模式');
         const settings=this.repository.publicSettings();
         const model=settings.models.find(m=>m.id===args.modelId);
         if(!model)throw new Error('模型不存在');
@@ -248,7 +250,7 @@ export class DesktopApplication {
           selectedSkill=await this.backend.request('skill.prepare',{id:args.skillId});
         }
         const created=now();
-        const run={runId,kind:args.kind??'agent',chatId:args.chatId,modelId:args.modelId,tabId,status:'pending',created,updated:created,checkpoint:0,timing:{elapsedMs:0,sampledAt:created}};
+        const run={runId,kind:args.kind??'agent',mode,chatId:args.chatId,modelId:args.modelId,tabId,status:'pending',created,updated:created,checkpoint:0,timing:{elapsedMs:0,sampledAt:created}};
         this.liveTimings.set(runId,{runId,elapsedMs:0,anchor:performance.now(),status:'pending'});
         const chat=await this.repository.startRun({...args,attachments,run});
         const previousTaskState=await this.repository.call('previousTaskState',{chatId:args.chatId});
@@ -261,6 +263,7 @@ export class DesktopApplication {
     }
     if(method==='chat.stop'){if(this.actives.size>0)return this.backend.request(method,args,timeout);return true;}
     if(method==='run.permission'){if(!this.actives.has(args.runId))return true;return this.backend.request(method,args,timeout);}
+    if(method==='run.plan.confirm'){if(!this.actives.has(args.runId))return true;return this.backend.request(method,args,timeout);}
     if(['model.test','mcp.test','skill.read'].includes(method)){
       this.ready();
       if(method==='mcp.test'){this.idle();this.startPending++;try{return await this.backend.request(method,args,timeout);}finally{this.startPending--;}}

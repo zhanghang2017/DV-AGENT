@@ -83,7 +83,7 @@ export class Tabs {
   set side(value:boolean){const tab=this.items.find(t=>t.id===this.active);if(tab){tab.sideOpen=!!value;this.persist();}}
   state(){return this.items.map(t=>({id:t.id,title:t.title,url:t.url,favicon:t.favicon,error:t.error,chatId:t.chatId??'',sideOpen:!!t.sideOpen,loading:t.view.webContents.isLoading(),back:t.view.webContents.navigationHistory.canGoBack(),forward:t.view.webContents.navigationHistory.canGoForward()}));}
   get(id=this.active){const t=this.items.find(t=>t.id===id);if(!t)throw new Error('目标标签已关闭');return t;}
-  create(url='',options?:{afterId?:string;chatId?:string;sideOpen?:boolean}) {
+  create(url='',options?:{afterId?:string;chatId?:string;sideOpen?:boolean;activate?:boolean}) {
     const view=new WebContentsView({webPreferences:{partition:'persist:browser',contextIsolation:true,nodeIntegration:false,sandbox:true}});
     const t:Tab={id:randomUUID(),view,title:'新标签页',url:'',favicon:'',revision:0,error:'',chatId:options?.chatId??'',sideOpen:!!options?.sideOpen};
     const afterIndex=options?.afterId?this.items.findIndex(item=>item.id===options.afterId):-1;
@@ -127,7 +127,9 @@ export class Tabs {
     wc.on('will-redirect',(event,href)=>{try{httpOnly(href);}catch{event.preventDefault();}});
     wc.setWindowOpenHandler(({url})=>{try{const href=httpOnly(url);setImmediate(()=>this.create(href));}catch{}return {action:'deny'};});
     wc.on('before-input-event',(event,input)=>{if(this.shortcut(input)){event.preventDefault();}});
-    this.select(t.id);if(url)void this.navigate(t.id,url).catch(()=>{});return t.id;
+    if(options?.activate!==false)this.select(t.id);
+    else{this.layout();this.persist();this.emit();}
+    if(url)void this.navigate(t.id,url).catch(()=>{});return t.id;
   }
   selectionChanged?:()=>void;
   select(id:string){this.get(id);if(this.active!==id)this.selectionChanged?.();this.active=id;this.settings=false;this.layout();this.persist();this.emit();}

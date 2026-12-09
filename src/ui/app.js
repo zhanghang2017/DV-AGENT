@@ -5,6 +5,7 @@ import {icon,mountIcons} from './icons.js';
 import {createComposer} from './composer.js';
 import {createModelPicker} from './model-picker.js';
 import {createApprovalPicker} from './approval-picker.js';
+import {createModePicker} from './mode-picker.js';
 import {createToolsView} from './tools-view.js';
 import {bindDropdown} from './dropdown.js';
 import {builtinSkillStatus,createSkillPicker} from './skill-picker.js';
@@ -73,7 +74,7 @@ async function loadHistory(mode='refresh'){
 }
 async function resetHistory(){historyRevision++;historyExpanded=false;historyCursor=null;chatItems=[];historyMenu='';$('history-list').scrollTop=0;const loading=loadHistory('reset');renderHistory();await loading;}
 function showHistory(open){
-  if(open){modelPicker.close(false);approvalPicker.close(false);}
+  if(open){modelPicker.close(false);approvalPicker.close(false);modePicker.close(false);}
   else{historyBatchMode=false;historySelected.clear();}
   $('history').hidden=!open;$('ai-panel').classList.toggle('history-open',open);historyMenu='';
   if(open){renderHistory();$('history-search').focus();}
@@ -109,7 +110,7 @@ function renderContextMeter(){
   $('context-meter').dataset.level=pct>=85?'high':pct>=65?'warn':'ok';
   $('context-meter').title=`上下文约 ${formatTokens(used)} / ${formatTokens(limit)} tokens (${pct}%)${currentChat?.context?.compacted||currentChat?.compact?.summary?' · 已压缩':''} · 发送 /compact 可压缩`;
 }
-let state,chatId='',section='models',modelChoice='',toastTimer,refreshPromise=null,refreshAgain=false;
+let state,chatId='',section='models',modelChoice='',execMode=localStorage.getItem('dv.execMode')||'craft',toastTimer,refreshPromise=null,refreshAgain=false;
 let compacting=false;
 async function compactContext(){
   if(compacting||state?.running){const msg='请等待当前任务结束后再压缩';toast(msg);throw new Error(msg);}
@@ -123,8 +124,8 @@ async function compactContext(){
 let windowMaximized=false,windowRevision=0,controlRevision=0;
 const messageBox=$('messages');
 const runningChat=()=>{
-  const run=state?.running;
-  return run?.chatId===chatId&&!['succeeded','failed','cancelled','interrupted'].includes(run.status)?run:null;
+  const runs=state?.runs??(state?.running?[state.running]:[]);
+  return runs.find(run=>run?.chatId===chatId&&!['succeeded','failed','cancelled','interrupted'].includes(run.status))??null;
 };
 const isAtBottom=()=>messageBox.scrollHeight-messageBox.scrollTop-messageBox.clientHeight<=2;
 let followBottom=true,lastScrollTop=messageBox.scrollTop,messageFrame=null,selectionRevision=0;
@@ -171,6 +172,8 @@ const modelPicker=createModelPicker({button:$('chat-model'),menu:$('model-menu')
   select:id=>{modelChoice=id;renderComposer();},configure:()=>openSettings()});
 const approvalPicker=createApprovalPicker({button:$('chat-approval'),menu:$('approval-menu'),
   select:async mode=>{await call('approval.mode',{mode});await syncComposerState();}});
+const modePicker=createModePicker({button:$('chat-mode'),menu:$('mode-menu'),
+  select:mode=>{execMode=mode;localStorage.setItem('dv.execMode',mode);renderComposer();}});
 function renderWindow(){
   const button=document.querySelector('[data-window="maximize"]'),label=windowMaximized?'还原':'最大化';
   button.innerHTML=icon(windowMaximized?'restore':'maximize');button.title=label;button.setAttribute('aria-label',label);
@@ -209,7 +212,7 @@ const composer=createComposer({
     const skill=selectedSkill,draft=$('prompt').value;
     const modelId=modelChoice,attachmentIds=chatImages.ids();
     if(chatId)scrollMessagesToBottom();
-    const sent=await call('chat.send',{...(chatId?{chatId}:{}),text,modelId,attachmentIds,...(skill?{skillId:skill.id}:{})});
+    const sent=await call('chat.send',{...(chatId?{chatId}:{}),text,modelId,mode:execMode,attachmentIds,...(skill?{skillId:skill.id}:{})});
     const target=sent?.chatId||chatId;
     if(target&&chatId!==target)showChat(target);
     if(target)chatImages.consume(target,attachmentIds);
@@ -224,15 +227,16 @@ const chatImages=createChatImages({input:$('prompt'),call,getChat:()=>chatId,
 function renderComposer(){
   const phase=composer.phase(),stopping=phase==='stopping',working=phase==='submitting'||stopping;
   const showStop=phase==='running'||stopping,button=$(showStop?'stop':'send');
-  if(!runningChat()){messagePhase.hidden=true;phaseLabel.textContent='';}
   $('send').hidden=showStop;$('stop').hidden=!showStop;
   $('send').disabled=phase!=='ready'||skillPicker.isOpen();$('stop').disabled=stopping||state?.backend?.status!=='ready';
   $('selected-skill').hidden=!selectedSkill;
   $('selected-skill-name').textContent=selectedSkill?.label??'';
   if(state){
     approvalPicker.render(state.settings.approvalMode??'approval');
+    modePicker.render(execMode);
+    $('chat-mode').disabled=!!state.running||compacting||phase==='submitting';
     modelPicker.render(state.settings.models,modelChoice,!!state.running||compacting||phase==='submitting'||state.backend?.status!=='ready');
-    if(!state.side||state.settingsOpen){modelPicker.close(false);approvalPicker.close(false);}
+    if(!state.side||state.settingsOpen){modelPicker.close(false);approvalPicker.close(false);modePicker.close(false);}
   }
   renderContextMeter();
   chatImages.render();
@@ -347,10 +351,14 @@ function render(){
   renderHistory();
   scheduleMessages();
   if(skillPicker.isOpen())skillPicker.update();
-  const busy=!!state.running;renderComposer();
+  const activeRun=runningChat(),busy=!!activeRun;renderComposer();
+  modePicker.render(execMode);
+  renderTodoPanel();
   renderDownloads();
-  $('task-status').textContent=busy?`执行中 · ${state.tabs.find(t=>t.id===state.running.tabId)?.title??'目标标签'}`:'以当前标签页为任务起点';
-  const permission=state.permission;$('permission').hidden=!permission;
+  $('task-status').textContent=busy?`执行中 · ${state.tabs.find(t=>t.id===activeRun.tabId)?.title??'目标标签'}`:'以当前标签页为任务起点';
+  const rawPerm=state.permission;
+  const permission=rawPerm&&(rawPerm.chatId?rawPerm.chatId===chatId:rawPerm.tabId===state.active)?rawPerm:null;
+  $('permission').hidden=!permission;
   const permTabTitle=permission?.tabId&&permission.tabId!==state.active?state.tabs.find(t=>t.id===permission.tabId)?.title:'';
   $('permission-detail').textContent=permission?(permTabTitle?`[来自后台标签页: ${permTabTitle}]\n${permission.detail??''}`:(permission.detail??'')):'';
 }
@@ -385,7 +393,29 @@ function visibleMessages(chat){
   if(live&&(live.content||live.reasoning))merged.push({_position:position,role:'assistant',...live});
   return merged;
 }
+function renderTodoPanel(){
+  const panel=$('todo-panel');
+  if(!panel)return;
+  const active=runningChat();
+  const latestTurn=currentChat?.id===chatId?currentChat?.turnRuns?.at(-1):null;
+  const run=active??latestTurn;
+  const todos=Array.isArray(run?.todos)?run.todos:[];
+  const plan=run?.plan;
+  const nodeLabels={qa_node:'只读问答',planner_node:'规划中',await_confirm:'等待确认',executor_node:'分步执行',replanner_node:'重规划',verify_node:'质量验收',visual_verify_node:'视觉验收',finalize_node:'总结收尾'};
+  const nodeLabel=active&&run?.graphNode&&nodeLabels[run.graphNode]?nodeLabels[run.graphNode]:'';
+  if(!todos.length&&plan?.status!=='pending'&&!nodeLabel){panel.hidden=true;panel.innerHTML='';return;}
+  const statusLabels={pending:'待处理',in_progress:'进行中',done:'已完成',failed:'失败'};
+  const doneCount=todos.filter(t=>t.status==='done').length;
+  const header=plan?.status==='pending'?'待确认执行计划':todos.length?`任务步骤 (${doneCount}/${todos.length})`:'当前状态';
+  const nodeBadgeHTML=nodeLabel?`<span class="todo-node-badge">${esc(nodeLabel)}</span>`:'';
+  const summaryHTML=plan?.summary?`<p class="todo-summary">${esc(plan.summary)}</p>`:'';
+  const listHTML=todos.length?`<ul class="todo-list">${todos.map(t=>`<li class="todo-item" data-status="${esc(t.status||'pending')}"><span class="todo-badge">${esc(statusLabels[t.status]??'待处理')}</span><span>${esc(t.title||'')}</span></li>`).join('')}</ul>`:'';
+  const actionsHTML=plan?.status==='pending'&&active?`<div class="plan-actions"><button type="button" data-plan-reject="${esc(active.runId)}">取消</button><button type="button" class="primary" data-plan-approve="${esc(active.runId)}">开始执行</button></div>`:'';
+  panel.innerHTML=`<div class="todo-header"><span>${esc(header)}</span>${nodeBadgeHTML}</div>${summaryHTML}${listHTML}${actionsHTML}`;
+  panel.hidden=false;
+}
 function renderMessages(){
+  renderTodoPanel();
   const chat=currentChat?.id===chatId?currentChat:null,run=runningChat();
   const messages=visibleMessages(chat),traces=chat?.traces.items??[],last=messages.at(-1);
   const traceById=new Map(mergeLinkedTraces(traces,chat?.linkedTraces).map(trace=>[trace.id,trace]));
@@ -882,6 +912,8 @@ document.addEventListener('click',async e=>{const b=e.target.closest('button');i
   if('messagesMore' in d&&currentChat){const id=chatId,selection=selectionRevision,page=await call('chat.get',{id,messageBefore:currentChat.messages.nextCursor});if(selection===selectionRevision&&currentChat?.id===id&&page){currentChat.messages={items:[...page.messages.items,...currentChat.messages.items].filter((v,i,a)=>a.findIndex(n=>n._position===v._position)===i),nextCursor:page.messages.nextCursor};currentChat.turnRuns=[...(page.turnRuns??[]),...(currentChat.turnRuns??[])].filter((r,i,a)=>a.findIndex(x=>x.runId===r.runId)===i);currentChat.linkedTraces=mergeLinkedTraces(currentChat.linkedTraces,page.linkedTraces);scheduleMessages();}}
   if(d.prompt){$('prompt').value=d.prompt;$('prompt').focus();renderComposer();}if('configure'in d)openSettings();
   if(d.permit&&state.permission)await act('permission',{id:state.permission.id,choice:d.permit});
+  if(d.planApprove){b.disabled=true;try{await call('run.plan.confirm',{runId:d.planApprove,approved:true});await refresh();}catch{}finally{b.disabled=false;}}
+  if(d.planReject){b.disabled=true;try{await call('run.plan.confirm',{runId:d.planReject,approved:false,feedback:'用户取消了该执行计划'});await refresh();}catch{}finally{b.disabled=false;}}
 });
 // Markdown links are rendered as anchors; keep their navigation inside the browser.
 document.addEventListener('click',e=>{const link=e.target.closest('a');if(link){e.preventDefault();if(/^https?:/.test(link.href))act('navigate',{url:link.href});}});

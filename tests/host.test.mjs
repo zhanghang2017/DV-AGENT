@@ -344,3 +344,27 @@ test('host offloads large tool results, supports slicing/querying and isolates a
   await assert.rejects(host.execute('toolResult.read',{runId:'r2',ref:saved.ref}),/不存在/);
   host.finish('r2');
 });
+
+test('host permissionFor isolates pending prompts per tab and chat and opens search tabs in background',async()=>{
+  const createCalls=[];
+  const pages=new Map([['tab-1','https://example.test/']]);
+  const fakeTabs={
+    get:(id)=>({id,revision:1,view:{webContents:{getURL:()=>pages.get(id)??'https://example.test/'}}}),
+    create:(url,options)=>{createCalls.push({url,options});return 'bg-tab';},
+    navigate:async(id,url)=>{pages.set(id,url);},
+    select:()=>{throw new Error('should not select background tab');},
+  };
+  const host=new DesktopHost(fakeTabs,()=>{},()=>{},()=>false);
+  host.register({runId:'run-1',chatId:'chat-1',tabId:'tab-1'});
+  const pending=host.execute('browser.run',{runId:'run-1',name:'browser_open',args:{url:'https://bg.example/'}});
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(host.permissionFor('tab-1','chat-1')?.runId,'run-1');
+  assert.equal(host.permissionFor('tab-2','chat-2'),undefined);
+  assert.equal(host.permissionFor('tab-2'),undefined);
+  host.answer(host.permission.id,'once');
+  const res=await pending;
+  assert.equal(res.tabId,'bg-tab');
+  assert.deepEqual(createCalls,[{url:'',options:{activate:false}}]);
+  assert.equal(host.permissionFor('tab-1','chat-1'),undefined);
+  host.finish('run-1');
+});

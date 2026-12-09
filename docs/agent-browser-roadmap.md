@@ -65,10 +65,10 @@ flowchart TB
 
 ### Phase 3：WorkBuddy 级智能体内核与工作台（P1 - 从“问答”到“交付”）
 
-1. **Ask / Plan / Craft 三模式 + 可视化 Todo 面板**（`packages/ai/dv_agent/runtime.py`、`src/ui/`）
-   - **Ask 模式**：仅允许只读读取/搜索工具，快速解答与页面总结。
-   - **Plan 模式**：先输出结构化子任务计划（Todo List）并等待用户点击“开始执行”或修改后再执行。
-   - **Craft 模式**：自主拆解任务、更新可视化 Todo 进度条并端到端执行交付。
+1. **Ask / Plan / Craft 三模式 + 统一 Plan-and-Execute 状态机 + 可视化 Todo 面板**（`packages/ai/dv_agent/state_machine.py`、`runtime.py`、`src/ui/`）
+   - **Ask 模式**：入口直通 `qa_node`，仅允许只读读取/搜索工具，快速解答与页面总结。
+   - **Plan 模式**：经过 `planner_node` → `await_confirm`（等待用户点击“开始执行”）→ `executor_node`，`replanner_node` 仅在异常时被动唤醒，关闭多轮视觉微调。
+   - **Craft 模式**：开启 `planner_node`（自动推进，简单问答可直通）→ `executor_node` + 主动 `replanner_node`（支持 3 次重试退化熔断）+ `visual_verify_node`（网页变更后视觉核对）+ `finalize_node`（预留 `artifact_landing` 扩展口子，待 Phase 3B 接入 `.md` 报告落盘或固化为 `SKILL.md`）。
 2. **受控本地 Shell 与脚本执行工具（`workspace_exec`）**
    - 在授权确认与超时/Job Object 约束下，允许在工作目录运行 Python/Node/PowerShell 脚本（如批量处理数据、运行自动化脚本、Git 操作），与现有 Filesystem MCP 形成闭环。
 3. **多格式文档读写与成果交付卡片（Artifacts）**
@@ -93,4 +93,5 @@ flowchart TB
 
 ## 4. 关联架构文档
 
-- **Harness 运行时架构（四层熔断、自适应上下文与并发隔离）**：详见 [harness-architecture.md](file:///d:/project15/DV-AGENT/docs/harness-architecture.md)
+- **Harness 运行时架构（四层熔断、自适应上下文与并发隔离）**：详见 [harness-architecture.md](file:///d:/DV-AGENT/docs/harness-architecture.md)
+- **多子智能体（Multi-Subagent）与任务分发规划**：详见 [multi-subagent-architecture.md](file:///d:/DV-AGENT/docs/multi-subagent-architecture.md)

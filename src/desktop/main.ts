@@ -277,8 +277,9 @@ app.whenReady().then(async()=>{
       return h?{...r,chatId:h.chatId,tabId:h.target.tabId}:r;
     });
     const activeTab=tabs.items.find(t=>t.id===tabs.active);
-    const running=runs.find((r:any)=>r.tabId===tabs.active)??null;
-    const perm=host.permissionFor(tabs.active);
+    const activeChatId=activeTab?.chatId||undefined;
+    const running=runs.find((r:any)=>(activeChatId&&r.chatId===activeChatId)||r.tabId===tabs.active)??null;
+    const perm=host.permissionFor(tabs.active,activeChatId);
     const settingsOpen=!!activeTab&&isInternalUrl(activeTab.url);
     return {...state,...(development?{development:true}:{}),window:{maximized:win.isMaximized()},tabs:tabs.state(),active:tabs.active,activeTabChatId:activeTab?.chatId??'',side:tabs.side,settingsOpen,findOpen:tabs.findOpen,bookmarked:!!activeTab?.url&&!settingsOpen&&bookmarkedUrls.has(activeTab.url),running,runs,builtinTools,
       aiFloating:!!aiFloatWin&&!aiFloatWin.isDestroyed(),aiFloatPinned,
@@ -297,7 +298,7 @@ app.whenReady().then(async()=>{
     emit();
   },file=>shell.openPath(file),file=>shell.showItemInFolder(file),message=>emit({type:'error',message}));
   const getId=(value:any)=>{if(typeof value!=='string'||value.length>100)throw new Error('无效 ID');return value;};
-  const aiMethods=new Set(['model.save','model.remove','model.test','skill.toggle','skill.read','skill.remove','mcp.save','mcp.test','mcp.toggle','mcp.remove','tools.limit','execution.limits','chat.new','chat.remove','chat.removeMany','chat.compact','chat.pin','chat.list','chat.get','chat.select','run.list','run.get']);
+  const aiMethods=new Set(['model.save','model.remove','model.test','skill.toggle','skill.read','skill.remove','mcp.save','mcp.test','mcp.toggle','mcp.remove','tools.limit','execution.limits','chat.new','chat.remove','chat.removeMany','chat.compact','chat.pin','chat.list','chat.get','chat.select','run.list','run.get','run.plan.confirm']);
   const downloadMethods=new Set(['state','download.cancel','download.open','download.reveal','download.clear','downloads.toggle','downloads.resize']);
   const omniboxMethods=new Set(['omnibox.pick','omnibox.preview','omnibox.close']);
   const findMethods=new Set(['find.query','find.open']);

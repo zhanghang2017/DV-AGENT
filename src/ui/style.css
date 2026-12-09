@@ -213,7 +213,21 @@ button .svg-icon{vertical-align:middle}
 .composer #send,.composer #stop{display:inline-flex;align-items:center;justify-content:center;flex:0 0 34px;width:34px;height:34px;padding:0;gap:0;border:0;border-radius:10px;background:#347e68;color:#fff;box-shadow:0 1px 2px #214d3810;transition:background .14s,transform .14s}
 .composer #send .svg-icon,.composer #stop .svg-icon{width:18px;height:18px}
 .composer-footer #send,.composer-footer #stop{flex-shrink:0}
-.composer-approval{flex:1;min-width:0;display:flex;align-items:center}
+.composer-mode{flex:0 0 auto;display:flex;align-items:center}
+.composer-approval{flex:0 0 auto;display:flex;align-items:center}
+.composer-mode .approval-trigger,.composer-approval .approval-trigger{padding:0 8px}
+.todo-panel{margin:0 14px 8px;padding:10px 12px;border:1px solid #e1e6e2;border-radius:12px;background:#f8faf8;font-size:12px;color:#2e3832}
+.todo-header{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:6px;font-weight:600;font-size:12px}
+.todo-node-badge{font-size:10.5px;font-weight:500;padding:1px 7px;border-radius:10px;background:#e5efe8;color:#1f5e39}
+.todo-summary{margin:0 0 6px;color:#556159;font-size:11.5px;line-height:1.4}
+.todo-list{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:4px;max-height:150px;overflow-y:auto}
+.todo-item{display:flex;align-items:flex-start;gap:6px;line-height:1.35}
+.todo-badge{flex:0 0 auto;font-size:11px;padding:1px 6px;border-radius:10px;background:#e8ece9;color:#556159}
+.todo-item[data-status=in_progress] .todo-badge{background:#e3f0ff;color:#1d5fa8}
+.todo-item[data-status=done] .todo-badge{background:#e2f3e8;color:#1e6f3d}
+.todo-item[data-status=failed] .todo-badge{background:#fde8e8;color:#a62828}
+.plan-actions{display:flex;justify-content:flex-end;gap:8px;margin-top:8px}
+.plan-actions button{height:28px;padding:0 12px;border-radius:8px;font-size:12px}
 .approval-trigger{display:inline-flex;align-items:center;gap:5px;min-width:0;max-width:100%;height:30px;padding:0 10px;border:0;border-radius:18px;background:#f0f1f0;color:#4d5752;font-size:11px}
 .approval-trigger:hover:enabled,.approval-trigger[aria-expanded=true]{background:#e5e9e6}
 .approval-trigger[data-mode=full_access]{background:#fbf3e4;color:#8a5a14}
