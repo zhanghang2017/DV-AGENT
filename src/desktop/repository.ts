@@ -50,8 +50,8 @@ export class Repository {
     await mkdir(this.directory,{recursive:true});
     this.worker=new Worker(path.join(__dirname,'storage-worker.js'),{workerData:{file:path.join(this.directory,'dv-agent.sqlite')}});
     this.worker.on('message',message=>{const request=this.pending.get(message.id);if(!request)return;this.pending.delete(message.id);if(message.error)request.reject(new Error(message.error));else request.resolve(message.result);});
-    this.worker.on('error',()=>this.failed(new Error('数据库进程异常退出，请重启应用')));
-    this.worker.on('exit',()=>this.failed(new Error('数据库已关闭，请重启应用')));
+    this.worker.on('error',()=>{if(!this.closing)this.failed(new Error('数据库进程异常退出，请重启应用'));});
+    this.worker.on('exit',()=>{if(!this.closing)this.failed(new Error('数据库已关闭，请重启应用'));});
     try{
       const {initialized,credentialStorageVersion}=await this.call('open');
       if(!initialized)await this.migrate();

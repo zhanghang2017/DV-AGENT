@@ -132,7 +132,7 @@ class ModelClient:
             async with asyncio.timeout(600):
                 for attempt in range(3):
                     async with self.client.stream("POST", url, json=payload, headers=headers) as response:
-                        if response.is_error:
+                        if response.is_error or 300 <= getattr(response, "status_code", 200) < 400:
                             raw = await response.aread()
                             if attempt < 2 and response.status_code in (400, 422):
                                 retried = False
@@ -185,8 +185,6 @@ class ModelClient:
                             if not done and finish_reason not in ("stop", "tool_calls", "function_call", "length"):
                                 raise AppError("模型连接提前结束，回复未完成", "MODEL_STREAM_INCOMPLETE")
                         break
-                    if finish_reason == "length":
-                        raise AppError("回复达到模型的输出长度上限，内容已截断", "MODEL_OUTPUT_TRUNCATED")
                 if finish_reason == "length":
                     raise AppError("回复达到模型的输出长度上限，内容已截断", "MODEL_OUTPUT_TRUNCATED")
         except (httpx.ConnectTimeout, httpx.ConnectError):

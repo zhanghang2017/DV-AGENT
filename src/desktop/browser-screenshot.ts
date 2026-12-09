@@ -14,8 +14,8 @@ function checkSize(width:number,height:number){
     throw new Error('截图尺寸超限或无效，请改用较小的可见区域');
 }
 
-export async function captureScreenshot(options:{page:WebContents;directory:string;fullPage:boolean;selector?:string;url:string;signal:AbortSignal;checkPage:()=>void}){
-  const {page,directory,fullPage,selector,url,signal,checkPage}=options;
+export async function captureScreenshot(options:{page:WebContents;directory:string;fullPage:boolean;selector?:string;url:string;signal:AbortSignal;checkPage:()=>void;beforeCapture?:()=>Promise<void>;afterCapture?:()=>Promise<void>}){
+  const {page,directory,fullPage,selector,url,signal,checkPage,beforeCapture,afterCapture}=options;
   // One deadline covers capture and persistence. Late native results cannot save files.
   const controller=new AbortController();
   const abort=()=>controller.abort();
@@ -23,9 +23,10 @@ export async function captureScreenshot(options:{page:WebContents;directory:stri
   if(signal.aborted)abort();
   const timer=setTimeout(abort,30000);
   const check=()=>{controller.signal.throwIfAborted();checkPage();};
-  let attached=false,file:string|undefined;
+  let attached=false,file:string|undefined,hookRan=false;
   try{
     check();
+    if(beforeCapture){await beforeCapture();hookRan=true;check();}
     let png:Buffer,modelPng:Buffer|undefined;
     if(fullPage){
       if(page.isDevToolsOpened()||page.debugger.isAttached())throw new Error('整页截图需要空闲的调试连接，请关闭开发者工具后重试');
@@ -112,6 +113,7 @@ export async function captureScreenshot(options:{page:WebContents;directory:stri
     if(controller.signal.aborted)throw Object.assign(new Error(signal.aborted?'截图已停止':'截图超时，请重试'),{code:signal.aborted?'TOOL_CANCELLED':'TOOL_TIMEOUT'});
     throw error;
   }finally{
+    if(hookRan&&afterCapture){try{await afterCapture();}catch{}}
     clearTimeout(timer);signal.removeEventListener('abort',abort);
     if(attached){try{if(page.debugger.isAttached())page.debugger.detach();}catch{/* Page may have closed. */}}
   }

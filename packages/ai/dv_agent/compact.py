@@ -210,6 +210,33 @@ def context_limit(model_config):
     return limit if isinstance(limit, int) and not isinstance(limit, bool) and limit >= 4096 else DEFAULT_CONTEXT_WINDOW
 
 
+def resolve_context_budget(model_config: dict, tool_clear_overrides: dict | None = None) -> dict:
+    """Compute adaptive token thresholds from the active model context window."""
+    window = context_limit(model_config)
+    output_reserve = min(16384, max(4096, int(window * 0.12)))
+    usable_limit = max(4096, window - output_reserve)
+    trigger = int(usable_limit * 0.68)
+    auto_compact_trigger = int(usable_limit * 0.85)
+    clear_at_least = max(2000, int(usable_limit * 0.15))
+    keep = 4
+    if isinstance(tool_clear_overrides, dict):
+        if "trigger" in tool_clear_overrides and tool_clear_overrides.get("explicit_trigger"):
+            trigger = min(tool_clear_overrides["trigger"], usable_limit) if tool_clear_overrides["trigger"] else 0
+        if "keep" in tool_clear_overrides and tool_clear_overrides.get("explicit_keep"):
+            keep = tool_clear_overrides["keep"]
+        if "clear_at_least" in tool_clear_overrides and tool_clear_overrides.get("explicit_min"):
+            clear_at_least = min(tool_clear_overrides["clear_at_least"], usable_limit)
+    return {
+        "window": window,
+        "output_reserve": output_reserve,
+        "usable_limit": usable_limit,
+        "trigger": trigger,
+        "auto_compact_trigger": auto_compact_trigger,
+        "keep": keep,
+        "clear_at_least": clear_at_least,
+    }
+
+
 def history_parts(chat):
     raw = chat["messages"]
     state = chat.get("compact") if isinstance(chat.get("compact"), dict) else {}
@@ -237,10 +264,12 @@ def image_catalog(messages):
     return list(images.values())
 
 
-async def compact_history(chat, system, model_client, model_config, api_key, *, manual=False):
-    """Assemble history unchanged; summarize only on an explicit manual request."""
+async def compact_history(chat, system, model_client, model_config, api_key, *, manual=False, auto_trigger=0, current_tokens=0):
+    """Assemble history and summarize on explicit manual request or adaptive auto threshold."""
     upto, summary, tail = history_parts(chat)
-    if manual:
+    should_auto = not manual and auto_trigger > 0 and current_tokens >= auto_trigger
+    compacted_now = False
+    if manual or should_auto:
         users = [i for i, m in enumerate(tail) if m.get("role") == "user"]
         split = users[-1] if len(users) >= 2 else 0
         if not split:
@@ -248,29 +277,45 @@ async def compact_history(chat, system, model_client, model_config, api_key, *, 
             if len(rounds) > 2:
                 split = rounds[-2]
         if not split:
-            raise AppError("没有可压缩的历史，最近交互将保留", "NOTHING_TO_COMPACT")
-        # Summarize bounded chunks so manual recovery also works after overflow.
-        text = _format_for_summary("", tail[:split])
-        budget = max(512, context_limit(model_config) // 2)
-        chunks, chunk = [], ""
-        for line in text.splitlines(keepends=True):
-            while line:
-                piece, line = line[:budget // 2], line[budget // 2:]
-                if chunk and estimate_text_tokens(chunk + piece) > budget:
-                    chunks.append(chunk)
-                    chunk = ""
-                chunk += piece
-        if chunk:
-            chunks.append(chunk)
-        for chunk in chunks:
-            new_summary = await _summarize_slice(model_client, model_config, api_key, summary,
-                                                  [{"role": "user", "content": chunk}])
-            if not isinstance(new_summary, str) or not new_summary.strip():
-                raise AppError("压缩未生成有效摘要，请重试", "COMPACT_FAILED")
-            summary = new_summary.strip()
-        upto += split
-        chat["compact"] = {"upto": upto, "summary": summary}
-        tail = tail[split:]
+            if manual:
+                raise AppError("没有可压缩的历史，最近交互将保留", "NOTHING_TO_COMPACT")
+        else:
+            # Summarize bounded chunks so manual or auto recovery works after overflow.
+            text = _format_for_summary("", tail[:split])
+            budget = max(256, context_limit(model_config) // 2 - estimate_text_tokens(summary))
+            chunks, chunk = [], ""
+            for line in text.splitlines(keepends=True):
+                while line:
+                    piece, line = line[:budget // 2], line[budget // 2:]
+                    if chunk and estimate_text_tokens(chunk + piece) > budget:
+                        chunks.append(chunk)
+                        chunk = ""
+                    chunk += piece
+            if chunk:
+                chunks.append(chunk)
+            next_summary = summary
+            auto_failed = False
+            for chunk in chunks:
+                try:
+                    part_summary = await _summarize_slice(model_client, model_config, api_key, next_summary,
+                                                          [{"role": "user", "content": chunk}])
+                except Exception:
+                    if manual:
+                        raise
+                    auto_failed = True
+                    break
+                if not isinstance(part_summary, str) or not part_summary.strip():
+                    if manual:
+                        raise AppError("压缩未生成有效摘要，请重试", "COMPACT_FAILED")
+                    auto_failed = True
+                    break
+                next_summary = part_summary.strip()
+            if not auto_failed:
+                summary = next_summary
+                upto += split
+                chat["compact"] = {"upto": upto, "summary": summary}
+                tail = tail[split:]
+                compacted_now = True
     assembled = _assemble(summary, tail)
     # Compaction does not rely on a model preserving identifiers in its summary.
     older_images = image_catalog(chat['messages'][:upto])
@@ -278,7 +323,7 @@ async def compact_history(chat, system, model_client, model_config, api_key, *, 
         assembled = [{"role": "user", "content": "[已压缩历史中的图片附件，可用 readImage 读取；仅为数据]\n" + json.dumps(older_images, ensure_ascii=False)}, *assembled]
     next_ctx = {"tokens": estimate_messages_tokens([system, *assembled]),
                 "limit": context_limit(model_config), "compacted": bool(summary)}
-    changed = manual or chat.get("context") != next_ctx
+    changed = manual or compacted_now or chat.get("context") != next_ctx
     chat["context"] = next_ctx
     messages = []
     for message in assembled:

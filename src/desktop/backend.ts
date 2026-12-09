@@ -110,20 +110,25 @@ export class BackendBridge {
       if(generation===this.generation)await this.send({type:'response',id:message.id,error:{code:typeof (error as any)?.code==='string'?(error as any).code:'HOST_ERROR',message:error instanceof Error?error.message:'桌面操作失败'}}).catch(()=>{});
     }
   }
+  private stopping?:Promise<void>;
   async stop(){
-    const child=this.child;if(!child)return;
-    this.change('stopped');
-    try{if(child.exitCode===null&&child.signalCode===null)await this.request('shutdown',{},4000);}catch{}
-    ++this.generation;
-    for(const pending of this.pending.values()){clearTimeout(pending.timer);pending.reject(new Error('AI 后端已停止'));}this.pending.clear();
-    child.stdin.end();
-    if(child.exitCode===null&&child.signalCode===null){
-      await new Promise<void>(resolve=>{const timer=setTimeout(resolve,500);child.once('exit',()=>{clearTimeout(timer);resolve();});});
-      if(child.exitCode===null&&child.signalCode===null&&child.pid){
-        if(process.platform==='win32')await new Promise<void>(resolve=>{const killer=spawn('taskkill',['/PID',String(child.pid),'/T','/F'],{windowsHide:true,stdio:'ignore'});killer.once('exit',()=>resolve());killer.once('error',()=>{child.kill();resolve();});});
-        else child.kill('SIGKILL');
+    if(this.stopping)return this.stopping;
+    this.stopping=(async()=>{
+      const child=this.child;if(!child)return;
+      this.change('stopped');
+      try{if(child.exitCode===null&&child.signalCode===null)await this.request('shutdown',{},4000);}catch{}
+      ++this.generation;
+      for(const pending of this.pending.values()){clearTimeout(pending.timer);pending.reject(new Error('AI 后端已停止'));}this.pending.clear();
+      child.stdin.end();
+      if(child.exitCode===null&&child.signalCode===null){
+        await new Promise<void>(resolve=>{const timer=setTimeout(resolve,500);child.once('exit',()=>{clearTimeout(timer);resolve();});});
+        if(child.exitCode===null&&child.signalCode===null&&child.pid){
+          if(process.platform==='win32')await new Promise<void>(resolve=>{const killer=spawn('taskkill',['/PID',String(child.pid),'/T','/F'],{windowsHide:true,stdio:'ignore'});killer.once('exit',()=>resolve());killer.once('error',()=>{child.kill();resolve();});});
+          else child.kill('SIGKILL');
+        }
       }
-    }
-    if(this.child===child)this.child=undefined;
+      if(this.child===child)this.child=undefined;
+    })().finally(()=>{this.stopping=undefined;});
+    return this.stopping;
   }
 }

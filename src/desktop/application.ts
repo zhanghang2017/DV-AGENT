@@ -10,23 +10,29 @@ import {ChatImages,MAX_CHAT_IMAGES} from './chat-images.js';
 import type {ToolResults} from './tool-results.js';
 
 export class DesktopApplication {
-  private active?:{runId:string;chatId:string;modelId:string;sequence:number};
-  private startPending=false;
-  private stream?:any;
-  private pendingStream?:any;
-  private streamTimer?:NodeJS.Timeout;
+  private actives=new Map<string,{runId:string;chatId:string;modelId:string;tabId:string;sequence:number}>();
+  private startPending=0;
+  private compacting=false;
+  get active():{runId:string;chatId:string;modelId:string;sequence:number}|undefined{return this.actives.values().next().value;}
+  set active(value:{runId:string;chatId:string;modelId:string;tabId?:string;sequence:number}|undefined){
+    this.actives.clear();
+    if(value)this.actives.set(value.runId,{runId:value.runId,chatId:value.chatId,modelId:value.modelId,tabId:value.tabId??'',sequence:value.sequence});
+  }
+  private streams=new Map<string,any>();
+  private pendingStreams=new Map<string,any>();
+  private streamTimers=new Map<string,NodeJS.Timeout>();
   private streamError='';
   private completed=new Map<string,number>();
   private interrupting?:Promise<void>;
   private checkpoints:Promise<unknown>=Promise.resolve();
-  private ending='';
-  private stateEnded='';
-  private liveTiming?:{runId:string;elapsedMs:number;anchor:number;status:string};
+  private endingRuns=new Set<string>();
+  private stateEndedRuns=new Set<string>();
+  private liveTimings=new Map<string,{runId:string;elapsedMs:number;anchor:number;status:string}>();
   private starting?:Promise<void>;
   private incompleteBuiltinSkills=new Set<string>();
   private skillMigrationIssues:Record<string,string>={};
   constructor(readonly repository:Repository,readonly backend:BackendBridge,private changed:()=>void,private reset:()=>void,
-    private mcpChanged:(id:string)=>void=()=>{},private builtinSkillRoot=path.join(__dirname,'../defaults/skills'),private images?:ChatImages,private toolResults?:ToolResults){}
+    private mcpChanged:(id:string)=>void=()=>{},private builtinSkillRoot=path.join(__dirname,'../defaults/skills'),private images?:ChatImages,private toolResults?:ToolResults,private finishHostRun:(runId:string)=>void=()=>{}){}
   async snapshot(){
     const settings=this.repository.publicSettings();
     settings.mcp=settings.mcp.map(server=>({...server,package:server.type==='builtin'?builtinServiceDetails(server.id):undefined}));
@@ -35,16 +41,24 @@ export class DesktopApplication {
       const skill=loaded.find((item:any)=>item.id===id)??{id,name,command,serviceId,requiresCredentials,error:'未加载'};
       return this.incompleteBuiltinSkills.has(id)?{...skill,error:'无法完整安装技能包'}:skill;
     });
-    const running=this.active?await this.repository.run(this.active.runId):null;
-    if(running&&this.liveTiming&&running.runId===this.liveTiming.runId){
-      const timing=this.liveTiming!;
-      running.timing={elapsedMs:Math.floor(timing.elapsedMs+(['pending','running'].includes(timing.status)?Math.max(0,performance.now()-timing.anchor):0)),sampledAt:Date.now()};
+    const runs=(await Promise.all([...this.actives.values()].map(a=>this.repository.run(a.runId)))).filter(Boolean);
+    for(const r of runs){
+      const timing=this.liveTimings.get(r.runId);
+      if(timing)r.timing={elapsedMs:Math.floor(timing.elapsedMs+(['pending','running'].includes(timing.status)?Math.max(0,performance.now()-timing.anchor):0)),sampledAt:Date.now()};
     }
     return {settings,builtinSkills,skillMigrationIssues:this.skillMigrationIssues,mcp:this.backend.state.mcp??[],
-      running,activeChat:await this.repository.call('selection')};
+      running:runs[0]??null,activeChat:await this.repository.call('selection')};
+  }
+  async activeRunsSnapshot(){
+    const runs=(await Promise.all([...this.actives.values()].map(a=>this.repository.run(a.runId)))).filter(Boolean);
+    for(const r of runs){
+      const timing=this.liveTimings.get(r.runId);
+      if(timing)r.timing={elapsedMs:Math.floor(timing.elapsedMs+(['pending','running'].includes(timing.status)?Math.max(0,performance.now()-timing.anchor):0)),sampledAt:Date.now()};
+    }
+    return runs;
   }
   async chatPage(args:any){
-    const value=await this.repository.call('chatPage',args),stream=this.stream;
+    const value=await this.repository.call('chatPage',args),stream=value?this.streams.get(value.id):undefined;
     if(value){
       const execution=await this.repository.call('latestExecution',{chatId:value.id});
       if(execution)value.execution={runId:execution.runId,status:execution.status,stopReason:execution.stopReason,metrics:execution.metrics,taskState:execution.taskState,modelRequests:execution.modelRequests,executionLimits:execution.executionLimits};
@@ -59,7 +73,7 @@ export class DesktopApplication {
     return value;
   }
   get status(){return this.backend.status;}
-  get busy(){return !!this.active||this.startPending;}
+  get busy(){return this.actives.size>0||this.startPending>0;}
   get message(){return this.streamError||this.backend.message;}
   get child(){return this.backend.child;}
   start(){
@@ -73,34 +87,61 @@ export class DesktopApplication {
   }
   async stop(){await this.backend.stop();await this.interrupted();}
   private ready(){if(this.streamError)throw new Error(this.streamError);if(this.backend.status!=='ready')throw new Error(this.backend.message||'AI 后端尚未就绪');}
-  private storageFailed(error:Error){this.streamError=error.message;this.reset();this.active=undefined;this.changed();setTimeout(()=>{void this.stop().catch(()=>{});},0);}
-  private idle(){if(this.active||this.startPending)throw new Error('请先停止任务');}
+  private storageFailed(error:Error){this.streamError=error.message;this.reset();this.actives.clear();this.liveTimings.clear();this.changed();setTimeout(()=>{void this.stop().catch(()=>{});},0);}
+  private idle(){if(this.actives.size>0||this.startPending>0)throw new Error('请先停止任务');}
   private async sync(reconnect:string[]=[]){if(this.backend.status==='ready')try{await this.backend.request('config.update',{config:this.repository.runtimeConfig(),reconnect});}catch{await this.backend.stop();await this.interrupted();throw new Error('配置已保存，但 AI 后端同步失败，请重新连接');}}
-  async event(event:any){
-    if(event.event==='state'&&!event.state?.running&&this.active){
-      if(this.active.runId===this.ending){this.active=undefined;this.ending='';this.stateEnded='';this.changed();}
-      else this.stateEnded=this.active.runId;
-    }
-    if(event.event!=='delta'||event.runId!==this.active?.runId||event.chatId!==this.active?.chatId||typeof event.content!=='string')return;
-    this.pendingStream=this.stream=clone(event);
-    if(!this.streamTimer)this.streamTimer=setTimeout(()=>{this.streamTimer=undefined;void this.flushStream().catch(error=>this.storageFailed(error));},500);
+  private finishActive(runId:string){
+    const a=this.actives.get(runId);
+    if(!a)return;
+    this.actives.delete(runId);
+    this.liveTimings.delete(runId);
+    if(this.streams.get(a.chatId)?.runId===runId)this.streams.delete(a.chatId);
+    this.endingRuns.delete(runId);
+    this.stateEndedRuns.delete(runId);
+    this.changed();
   }
-  private async flushStream(){
-    if(this.streamTimer){clearTimeout(this.streamTimer);this.streamTimer=undefined;}
-    const stream=this.pendingStream;this.pendingStream=undefined;
-    if(stream&&stream.runId===this.active?.runId)await this.repository.call('stream',stream);
+  async event(event:any){
+    if(event.event==='state'){
+      const backendRunIds=new Set<string>(Array.isArray(event.state?.runs)?event.state.runs.map((r:any)=>r.runId):event.state?.running?.runId?[event.state.running.runId]:[]);
+      for(const runId of [...this.actives.keys()]){
+        if(!backendRunIds.has(runId)){
+          if(this.endingRuns.has(runId))this.finishActive(runId);
+          else this.stateEndedRuns.add(runId);
+        }
+      }
+      return;
+    }
+    if(event.event!=='delta'||typeof event.content!=='string')return;
+    const active=this.actives.get(event.runId);
+    if(!active||event.chatId!==active.chatId)return;
+    const copy=clone(event);
+    this.streams.set(active.chatId,copy);
+    this.pendingStreams.set(active.runId,copy);
+    if(!this.streamTimers.has(active.runId)){
+      const runId=active.runId;
+      this.streamTimers.set(runId,setTimeout(()=>{this.streamTimers.delete(runId);void this.flushStream(runId).catch(error=>this.storageFailed(error));},500));
+    }
+  }
+  private async flushStream(runId?:string,force=false){
+    const targets=runId?[runId]:[...new Set([...this.streamTimers.keys(),...this.pendingStreams.keys()])];
+    for(const id of targets){
+      const timer=this.streamTimers.get(id);
+      if(timer){clearTimeout(timer);this.streamTimers.delete(id);}
+      const stream=this.pendingStreams.get(id);this.pendingStreams.delete(id);
+      if(stream&&(force||this.actives.has(id)))await this.repository.call('stream',stream);
+    }
   }
   interrupted():Promise<void>{
     if(this.interrupting)return this.interrupting;
-    this.reset();const flushing=this.flushStream();this.stream=undefined;this.active=undefined;this.ending='';this.stateEnded='';
+    this.reset();const flushing=this.flushStream(undefined,true);this.streams.clear();this.actives.clear();this.liveTimings.clear();this.endingRuns.clear();this.stateEndedRuns.clear();
     this.interrupting=(async()=>{await flushing;await this.repository.call('recover');this.changed();})().finally(()=>{this.interrupting=undefined;});
     return this.interrupting;
   }
   async host(method:string,args:any){
     if(method==='run.end'){
-      if(this.active?.runId===args.runId){
-        if(this.stateEnded===args.runId){this.active=undefined;this.ending='';this.stateEnded='';this.changed();}
-        else this.ending=args.runId;
+      if(this.actives.has(args.runId)){
+        if(this.stateEndedRuns.has(args.runId))this.finishActive(args.runId);
+        else this.endingRuns.add(args.runId);
       }
       return true;
     }
@@ -117,15 +158,16 @@ export class DesktopApplication {
     this.checkpoints=operation;return operation;
   }
   private async checkpoint(args:any){
-    const a=this.active;
-    if(!a||a.runId!==args.runId){if(this.completed.get(args.runId)===args.sequence)return {sequence:args.sequence};throw new Error('任务已失效');}
+    const a=this.actives.get(args.runId);
+    if(!a){if(this.completed.get(args.runId)===args.sequence)return {sequence:args.sequence};throw new Error('任务已失效');}
     if(args.sequence===a.sequence)return {sequence:a.sequence};
     if(!Number.isInteger(args.sequence)||args.sequence!==a.sequence+1||args.chat?.id!==a.chatId||args.run?.runId!==a.runId||args.run?.chatId!==a.chatId||args.run?.modelId!==a.modelId||!Array.isArray(args.chat.messages)||!Array.isArray(args.chat.traces)||!['running','waiting_permission','succeeded','failed','cancelled'].includes(args.run.status))throw new Error('任务检查点无效或乱序');
-    if(this.streamTimer)clearTimeout(this.streamTimer);this.streamTimer=undefined;this.pendingStream=undefined;
+    const timer=this.streamTimers.get(a.runId);if(timer){clearTimeout(timer);this.streamTimers.delete(a.runId);}
+    this.pendingStreams.delete(a.runId);
     const timingAnchor=performance.now();
     try{await this.repository.checkpoint(args);}catch(error){this.storageFailed(error as Error);throw error;}
-    if(Number.isFinite(args.run.timing?.elapsedMs))this.liveTiming={runId:a.runId,elapsedMs:args.run.timing.elapsedMs,anchor:timingAnchor,status:args.run.status};
-    this.stream=undefined;
+    if(Number.isFinite(args.run.timing?.elapsedMs))this.liveTimings.set(a.runId,{runId:a.runId,elapsedMs:args.run.timing.elapsedMs,anchor:timingAnchor,status:args.run.status});
+    if(this.streams.get(a.chatId)?.runId===a.runId)this.streams.delete(a.chatId);
     a.sequence=args.sequence;
     if(!activeStatuses.includes(args.run.status)){this.completed.set(a.runId,a.sequence);if(this.completed.size>128)this.completed.delete(this.completed.keys().next().value!);}
     this.changed();return {sequence:args.sequence};
@@ -158,7 +200,7 @@ export class DesktopApplication {
     if(method==='chat.select'){await this.repository.call('select',args);this.changed();return true;}
     if(method==='run.get')return this.repository.run(args.runId);
     if(method==='chat.compact'){
-      this.ready();this.idle();this.startPending=true;
+      this.ready();this.idle();this.compacting=true;this.startPending++;
       try{
         const chat=await this.repository.chat(args.chatId);
         if(!chat)throw new Error('对话不存在');
@@ -167,7 +209,7 @@ export class DesktopApplication {
         const result=await this.backend.request('chat.compact',{chat,model},100000);
         await this.repository.call('compactChat',{id:chat.id,...result});
         this.changed();return result;
-      }finally{this.startPending=false;}
+      }finally{this.compacting=false;this.startPending--;}
     }
     if(method==='skill.directory'){
       if(args.source==='builtin'){
@@ -180,7 +222,15 @@ export class DesktopApplication {
       return skill.directory;
     }
     if(method==='chat.send'||method==='run.start'){
-      this.ready();this.idle();this.startPending=true;
+      this.ready();
+      if(this.compacting)throw new Error('请先停止任务');
+      if(this.actives.size>=5)throw new Error('最多同时运行 5 个任务，请稍候或停止部分任务');
+      const tabId=args.tabId??'';
+      for(const active of this.actives.values()){
+        if(tabId&&active.tabId===tabId)throw new Error('当前标签页已有任务正在执行');
+        if(args.chatId&&active.chatId===args.chatId)throw new Error('当前对话已有任务正在执行');
+      }
+      this.startPending++;
       try{
         const runId=randomUUID();
         if(typeof args.text!=='string'||args.text.length>30000)throw new Error('消息不能超过 30000 字');
@@ -198,22 +248,26 @@ export class DesktopApplication {
           selectedSkill=await this.backend.request('skill.prepare',{id:args.skillId});
         }
         const created=now();
-        const run={runId,kind:args.kind??'agent',chatId:args.chatId,modelId:args.modelId,tabId:args.tabId??'',status:'pending',created,updated:created,checkpoint:0,timing:{elapsedMs:0,sampledAt:created}};
-        this.liveTiming={runId,elapsedMs:0,anchor:performance.now(),status:'pending'};
+        const run={runId,kind:args.kind??'agent',chatId:args.chatId,modelId:args.modelId,tabId,status:'pending',created,updated:created,checkpoint:0,timing:{elapsedMs:0,sampledAt:created}};
+        this.liveTimings.set(runId,{runId,elapsedMs:0,anchor:performance.now(),status:'pending'});
         const chat=await this.repository.startRun({...args,attachments,run});
         const previousTaskState=await this.repository.call('previousTaskState',{chatId:args.chatId});
         const {skills,mcp,toolLimits,executionLimits}=this.repository.runtimeConfig();
-        run.timing.elapsedMs=Math.floor(Math.max(0,performance.now()-this.liveTiming.anchor));
+        run.timing.elapsedMs=Math.floor(Math.max(0,performance.now()-this.liveTimings.get(runId)!.anchor));
         const input=clone({run,chat,model,tabUrl:args.tabUrl,selectedSkill,previousTaskState,config:{skills,mcp,toolLimits,executionLimits}});
-        this.active={runId,chatId:args.chatId,modelId:args.modelId,sequence:0};this.changed();
-        try{return await this.backend.request('run.start',input,timeout);}catch(error){void this.backend.request('chat.stop').catch(()=>{});await this.interrupted();throw error;}
-      }finally{this.startPending=false;}
+        this.actives.set(runId,{runId,chatId:args.chatId,modelId:args.modelId,tabId,sequence:0});this.changed();
+        try{return await this.backend.request('run.start',input,timeout);}catch(error){this.finishActive(runId);this.finishHostRun(runId);void this.backend.request('chat.stop',{runId}).catch(()=>{});await this.repository.call('recover',{runId}).catch(()=>{});throw error;}
+      }finally{this.startPending--;}
     }
-    if(method==='chat.stop'){if(this.active)return this.backend.request(method,args,timeout);return true;}
-    if(method==='run.permission'){if(args.runId!==this.active?.runId)return true;return this.backend.request(method,args,timeout);}
-    if(['model.test','mcp.test','skill.read'].includes(method)){this.ready();if(method==='mcp.test')this.idle();return this.backend.request(method,args,timeout);}
+    if(method==='chat.stop'){if(this.actives.size>0)return this.backend.request(method,args,timeout);return true;}
+    if(method==='run.permission'){if(!this.actives.has(args.runId))return true;return this.backend.request(method,args,timeout);}
+    if(['model.test','mcp.test','skill.read'].includes(method)){
+      this.ready();
+      if(method==='mcp.test'){this.idle();this.startPending++;try{return await this.backend.request(method,args,timeout);}finally{this.startPending--;}}
+      return this.backend.request(method,args,timeout);
+    }
     if(method==='skill.import'){
-      this.ready();this.idle();this.startPending=true;
+      this.ready();this.idle();this.startPending++;
       try{
         const skill=await this.backend.request('skill.inspect',args);
         const existing=this.repository.publicSettings().skills.find(item=>
@@ -227,7 +281,7 @@ export class DesktopApplication {
           if(index<0)settings.skills.push(record);else settings.skills[index]=record;
         });
         this.changed();await this.sync();return imported.id;
-      }finally{this.startPending=false;}
+      }finally{this.startPending--;}
     }
     if(method==='tools.limit'){
       const name=typeof args.name==='string'?args.name.trim():'';
@@ -249,9 +303,9 @@ export class DesktopApplication {
     const crud=new Set(['model.save','model.remove','chat.new','chat.remove','chat.removeMany','skill.toggle','skill.remove','mcp.save','mcp.toggle','mcp.remove']);
     if(!crud.has(method))return this.backend.request(method,args,timeout);
     if(method.startsWith('mcp.')||method.startsWith('skill.')||method==='model.remove')this.idle();
-    if(method==='chat.remove'&&(this.startPending||args.id===this.active?.chatId))throw new Error('请先停止任务');
-    if(method==='chat.removeMany'&&(this.startPending||(this.active&&(args.all===true||(Array.isArray(args.ids)&&args.ids.includes(this.active.chatId))))))throw new Error('请先停止任务');
-    if(method==='chat.new'){const id=randomUUID();await this.repository.call('newChat',{id,title:'新对话',modelId:this.repository.publicSettings().selectedModel,messages:[],traces:[],updated:now()});this.changed();return id;}
+    if(method==='chat.remove'&&(this.startPending>0||[...this.actives.values()].some(a=>a.chatId===args.id)))throw new Error('请先停止任务');
+    if(method==='chat.removeMany'&&(this.startPending>0||(this.actives.size>0&&(args.all===true||(Array.isArray(args.ids)&&[...this.actives.values()].some(a=>args.ids.includes(a.chatId)))))))throw new Error('请先停止任务');
+    if(method==='chat.new'){const id=randomUUID();await this.repository.call('newChat',{id,title:'新对话',modelId:this.repository.publicSettings().selectedModel,messages:[],traces:[],updated:now(),...(args.sourceUrl?{sourceUrl:args.sourceUrl,sourceTitle:args.sourceTitle??'',sourceOrigin:args.sourceOrigin??''}:{})});this.changed();return id;}
     if(method==='chat.remove'){await this.repository.call('removeChat',args);await this.images?.removeChat(args.id);await this.toolResults?.removeChat(args.id);this.changed();return true;}
     if(method==='chat.removeMany'){const deleted:string[]=await this.repository.call('removeChats',args);for(const id of deleted){await this.images?.removeChat(id);await this.toolResults?.removeChat(id);}this.changed();return deleted.length;}
     let removedSkill:{id:string;directory?:string}|undefined;

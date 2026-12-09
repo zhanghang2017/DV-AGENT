@@ -1,4 +1,4 @@
-import {app,BrowserWindow,Menu,WebContentsView,ipcMain,session,dialog,safeStorage,shell} from 'electron';
+import {app,BrowserWindow,Menu,WebContentsView,ipcMain,session,dialog,safeStorage,shell,clipboard} from 'electron';
 import {ChatImages} from './chat-images.js';
 import {ToolResults} from './tool-results.js';
 import {decodeChatImage} from './image-codec.js';
@@ -6,7 +6,8 @@ import path from 'node:path';
 import {mkdirSync,existsSync,readFileSync} from 'node:fs';
 import {Repository} from './repository.js';
 import {DesktopApplication} from './application.js';
-import {Tabs,isInternalUrl} from './tabs.js';
+import {Tabs,isInternalUrl,address} from './tabs.js';
+import {searchURL} from './search-url.js';
 import {TabStore} from './tab-store.js';
 import {BackendBridge} from './backend.js';
 import {DesktopHost} from './host.js';
@@ -67,9 +68,12 @@ app.whenReady().then(async()=>{
   const findView=createOverlay();
   const bookmarkView=createOverlay();
   const browserMenuView=createOverlay();
+  const contextMenuView=createOverlay();
   const imagePreviewView=createOverlay();
   let downloadsOpen=false,downloadsAnchorRight=0,downloadsHeight=140,imagePreviewOpen=false,omniboxOpen=false;
   let findOverlayOpen=false,bookmarkOpen=false,bookmarkAnchorRight=0,browserMenuOpen=false,browserMenuAnchorRight=0;
+  let contextMenuOpen=false;
+  let contextMenuState:{tabId:string;x:number;y:number;linkHref:string;srcURL:string;selected:string}|null=null;
   let omniboxBounds={x:120,y:84,width:520,height:320};
   let aiFloatWin:BrowserWindow|undefined,aiFloatPinned=true;
   const bookmarkedUrls=new Set<string>();
@@ -115,6 +119,72 @@ app.whenReady().then(async()=>{
     if(browserMenuOpen){win.contentView.addChildView(browserMenuView);positionBrowserMenu();browserMenuView.setVisible(true);browserMenuView.webContents.focus();}
     else browserMenuView.setVisible(false);
   };
+  const setContextMenuOpen=(open:boolean)=>{
+    contextMenuOpen=!!open;
+    if(!contextMenuOpen){contextMenuState=null;contextMenuView.setVisible(false);}
+  };
+  const openContextMenu=(tabId:string,params:Electron.ContextMenuParams)=>{
+    if(win.isDestroyed()||contextMenuView.webContents.isDestroyed())return;
+    const tab=tabs.items.find(t=>t.id===tabId);
+    if(!tab||tab.view.webContents.isDestroyed())return;
+    const wc=tab.view.webContents;
+    let linkHref='';
+    try{if(params.linkURL)linkHref=address(params.linkURL);}catch{}
+    const selected=(params.selectionText??'').trim();
+    const items:Array<{type?:string;id?:string;label?:string;icon?:string;shortcut?:string;enabled?:boolean;accent?:boolean}>=[];
+    if(linkHref){
+      items.push({id:'open-link-tab',label:'在新标签页中打开链接',icon:'external'});
+      items.push({id:'copy-link',label:'复制链接地址',icon:'link'});
+      items.push({type:'separator'});
+    }
+    if(params.mediaType==='image'&&params.srcURL){
+      items.push({id:'copy-image',label:'复制图片',icon:'image'});
+      items.push({id:'copy-image-url',label:'复制图片地址',icon:'link'});
+      items.push({type:'separator'});
+    }
+    if(selected){
+      items.push({id:'copy',label:'复制',icon:'copy',shortcut:'Ctrl+C'});
+      items.push({id:'search-selection',label:`搜索“${selected.slice(0,14)}${selected.length>14?'…':''}”`,icon:'search'});
+      items.push({id:'ask-ai',label:'问问 AI 助手',icon:'sparkle',accent:true});
+      items.push({type:'separator'});
+    }
+    if(params.isEditable){
+      items.push({id:'cut',label:'剪切',icon:'cut',shortcut:'Ctrl+X',enabled:params.editFlags.canCut});
+      items.push({id:'copy',label:'复制',icon:'copy',shortcut:'Ctrl+C',enabled:params.editFlags.canCopy});
+      items.push({id:'paste',label:'粘贴',icon:'paste',shortcut:'Ctrl+V',enabled:params.editFlags.canPaste});
+      items.push({type:'separator'});
+    }
+    items.push({id:'back',label:'后退',icon:'back',shortcut:'Alt+←',enabled:wc.navigationHistory.canGoBack()});
+    items.push({id:'forward',label:'前进',icon:'forward',shortcut:'Alt+→',enabled:wc.navigationHistory.canGoForward()});
+    items.push({id:'reload',label:'重新加载',icon:'reload',shortcut:'Ctrl+R',enabled:!!tab.url});
+    items.push({type:'separator'});
+    if(!selected){
+      items.push({id:'ask-ai',label:'问问 AI 助手',icon:'sparkle',accent:true});
+      items.push({type:'separator'});
+    }
+    items.push({id:'inspect',label:'检查元素',icon:'code',shortcut:'F12'});
+    const itemCount=items.filter(i=>i.type!=='separator').length;
+    const sepCount=items.length-itemCount;
+    const width=264;
+    const height=itemCount*33+sepCount*9+22;
+    const [w,h]=win.getContentSize();
+    const sideW=tabs.side?400:0;
+    const maxW=Math.max(width+8,w-sideW);
+    let x=Math.round(params.x);
+    let y=Math.round(params.y+88);
+    if(x+width>maxW-4)x=Math.max(4,x-width);
+    if(y+height>h-4)y=Math.max(4,y-height);
+    x=Math.max(4,Math.min(maxW-width-4,x));
+    y=Math.max(4,Math.min(h-height-4,y));
+    contextMenuState={tabId,x:params.x,y:params.y,linkHref,srcURL:params.srcURL||'',selected};
+    setDownloadsOpen(false);setOmniboxOpen(false);setBookmarkOpen(false);setBrowserMenuOpen(false);
+    contextMenuView.webContents.send('app:event',{type:'context-menu-data',items});
+    win.contentView.addChildView(contextMenuView);
+    contextMenuView.setBounds({x,y,width,height});
+    contextMenuOpen=true;
+    contextMenuView.setVisible(true);
+    contextMenuView.webContents.focus();
+  };
   const positionOmnibox=()=>{
     if(win.isDestroyed())return;
     const [w]=win.getContentSize();
@@ -141,8 +211,7 @@ app.whenReady().then(async()=>{
   const positionDownloads=()=>{
     if(win.isDestroyed())return;
     const [w]=win.getContentSize(),width=348,height=Math.min(410,Math.max(96,downloadsHeight+24));
-    const fallbackAnchor=tabs?.side?w-150:w-150;
-    const anchor=downloadsAnchorRight||fallbackAnchor;
+    const anchor=downloadsAnchorRight||(w-150);
     const x=Math.max(8,Math.min(w-width-8,Math.round(anchor-width+14)));
     downloadsView.setBounds({x,y:84,width,height});
   };
@@ -163,19 +232,21 @@ app.whenReady().then(async()=>{
   win.on('maximize',emitWindow);win.on('unmaximize',emitWindow);win.on('restore',emitWindow);
   tabs=new Tabs(win,tabStore,()=>{tabs.layout();if(findOverlayOpen)positionFind();emit();},id=>{
     host?.forget(id);
-    if(host?.active?.target.tabId===id){host.cancel(host.active.runId);void backend.request('chat.stop').catch(()=>{});}
+    const run=host?.activeRuns.find(a=>a.target.tabId===id);
+    if(run){host.cancel(run.runId);void backend.request('chat.stop',{runId:run.runId}).catch(()=>{});}
   },error=>dialog.showErrorBox('Tab save failed',error.message),()=>{
     if(downloadsOpen)win.contentView.addChildView(downloadsView);
     if(omniboxOpen)win.contentView.addChildView(omniboxView);
     if(findOverlayOpen)win.contentView.addChildView(findView);
     if(bookmarkOpen)win.contentView.addChildView(bookmarkView);
     if(browserMenuOpen)win.contentView.addChildView(browserMenuView);
+    if(contextMenuOpen)win.contentView.addChildView(contextMenuView);
     if(imagePreviewOpen)win.contentView.addChildView(imagePreviewView);
-  },()=>{if(downloadsOpen)setDownloadsOpen(false);if(omniboxOpen)setOmniboxOpen(false);if(bookmarkOpen)setBookmarkOpen(false);if(browserMenuOpen)setBrowserMenuOpen(false);},(url,title)=>{void repository.call('historyRecord',{url,title}).catch(()=>{});},event=>{
+  },()=>{if(downloadsOpen)setDownloadsOpen(false);if(omniboxOpen)setOmniboxOpen(false);if(bookmarkOpen)setBookmarkOpen(false);if(browserMenuOpen)setBrowserMenuOpen(false);if(contextMenuOpen)setContextMenuOpen(false);},(url,title)=>{void repository.call('historyRecord',{url,title}).catch(()=>{});},event=>{
     if(event.type==='find-open'){setFindOverlayOpen(true);}
     else if(event.type==='find-result'&&!findView.webContents.isDestroyed()){findView.webContents.send('app:event',event);}
-  });
-  tabs.selectionChanged=()=>{void host?.clearImages();if(findOverlayOpen)setFindOverlayOpen(false);};
+  },openContextMenu);
+  tabs.selectionChanged=()=>{void host?.clearImages();if(findOverlayOpen)setFindOverlayOpen(false);if(contextMenuOpen)setContextMenuOpen(false);emit();};
   host=new DesktopHost(tabs,()=>emit(),(runId,waiting)=>{if(backend?.status==='ready')void backend.request('run.permission',{runId,waiting}).catch(()=>{});},
     id=>!!repository.publicSettings().mcp.some((config:any)=>config.id===id&&config.enabled),{
       directory:()=>app.getPath('downloads'),save:(url,filename,signal)=>downloads.savePng(url,filename,signal)
@@ -190,7 +261,7 @@ app.whenReady().then(async()=>{
       if(method==='run.end')await service.host(method,args);
       return result;
     }});
-  service=new DesktopApplication(repository,backend,()=>emit(),()=>host.reset(),id=>host.revokeMcp(id),skillResources,images,toolResults);
+  service=new DesktopApplication(repository,backend,()=>emit(),()=>host.reset(),id=>host.revokeMcp(id),skillResources,images,toolResults,runId=>host.finish(runId));
   const builtinTools=[
     ...browserTools.map(t=>({name:t.function.name,description:t.function.description,sourceType:'builtin',sourceLabel:t.function.name==='readImage'?'内置 · 图片':'内置 · 浏览器'})),
     {name:'skill_read',description:'按需读取已启用技能的 SKILL.md 或目录内文本资源',sourceType:'builtin',sourceLabel:'内置 · 技能'},
@@ -199,15 +270,21 @@ app.whenReady().then(async()=>{
     {name:'task_state_update',description:'完整替换本轮模型任务笔记，结论仍需工具验证',sourceType:'builtin',sourceLabel:'内置 · 任务'}
   ];
   const snapshot=async()=>{
-    const state=await service.snapshot();
-    let running=state.running;
-    if(host.active)running={...running,runId:host.active.runId,chatId:host.active.chatId,tabId:host.active.target.tabId};
+    const [state,activeRuns]=await Promise.all([service.snapshot(),service.activeRunsSnapshot()]);
+    const hostMap=new Map(host.activeRuns.map(a=>[a.runId,a]));
+    const runs=activeRuns.map((r:any)=>{
+      const h=hostMap.get(r.runId);
+      return h?{...r,chatId:h.chatId,tabId:h.target.tabId}:r;
+    });
     const activeTab=tabs.items.find(t=>t.id===tabs.active);
+    const running=runs.find((r:any)=>r.tabId===tabs.active)??null;
+    const perm=host.permissionFor(tabs.active);
     const settingsOpen=!!activeTab&&isInternalUrl(activeTab.url);
-    return {...state,...(development?{development:true}:{}),window:{maximized:win.isMaximized()},tabs:tabs.state(),active:tabs.active,side:tabs.side,settingsOpen,findOpen:tabs.findOpen,bookmarked:!!activeTab?.url&&!settingsOpen&&bookmarkedUrls.has(activeTab.url),running,builtinTools,
+    return {...state,...(development?{development:true}:{}),window:{maximized:win.isMaximized()},tabs:tabs.state(),active:tabs.active,activeTabChatId:activeTab?.chatId??'',side:tabs.side,settingsOpen,findOpen:tabs.findOpen,bookmarked:!!activeTab?.url&&!settingsOpen&&bookmarkedUrls.has(activeTab.url),running,runs,builtinTools,
       aiFloating:!!aiFloatWin&&!aiFloatWin.isDestroyed(),aiFloatPinned,
       downloads:downloads.list(),downloadsOpen,
-      permission:host.permission?{id:host.permission.id,scope:host.permission.scope,detail:host.permission.detail}:null,
+      permission:perm?{id:perm.id,runId:perm.runId,tabId:perm.tabId,chatId:perm.chatId,scope:perm.scope,detail:perm.detail}:null,
+      pendingPermissions:host.pendingPermissions(),
       backend:{status:backend.status,message:service.message}};
   };
   let knownDownloadIds=new Set<string>();
@@ -226,6 +303,7 @@ app.whenReady().then(async()=>{
   const findMethods=new Set(['find.query','find.open']);
   const bookmarkMethods=new Set(['bookmark.save','bookmark.toggle','bookmark.remove','bookmark.folder.create','bookmark.popover']);
   const menuMethods=new Set(['browser.menu','tab.new','tab.zoom','devtools.toggle','find.open','downloads.toggle','settings']);
+  const contextMethods=new Set(['context.action','context.close']);
   ipcMain.handle('app:invoke',async(event,method:string,args:any={})=>{
     if(quitting)return;
     const isMain=event.sender===win.webContents&&event.senderFrame===win.webContents.mainFrame;
@@ -235,8 +313,9 @@ app.whenReady().then(async()=>{
     const isFind=event.sender===findView.webContents&&event.senderFrame===findView.webContents.mainFrame;
     const isBookmark=event.sender===bookmarkView.webContents&&event.senderFrame===bookmarkView.webContents.mainFrame;
     const isBrowserMenu=event.sender===browserMenuView.webContents&&event.senderFrame===browserMenuView.webContents.mainFrame;
+    const isContextMenu=event.sender===contextMenuView.webContents&&event.senderFrame===contextMenuView.webContents.mainFrame;
     const isImagePreview=event.sender===imagePreviewView.webContents&&event.senderFrame===imagePreviewView.webContents.mainFrame;
-    if(!isMain&&!isAiFloat&&!(isDownloads&&downloadMethods.has(method))&&!(isOmnibox&&omniboxMethods.has(method))&&!(isFind&&findMethods.has(method))&&!(isBookmark&&bookmarkMethods.has(method))&&!(isBrowserMenu&&menuMethods.has(method))&&!(isImagePreview&&method==='image.preview.close'))throw new Error('Untrusted caller');
+    if(!isMain&&!isAiFloat&&!(isDownloads&&downloadMethods.has(method))&&!(isOmnibox&&omniboxMethods.has(method))&&!(isFind&&findMethods.has(method))&&!(isBookmark&&bookmarkMethods.has(method))&&!(isBrowserMenu&&menuMethods.has(method))&&!(isContextMenu&&contextMethods.has(method))&&!(isImagePreview&&method==='image.preview.close'))throw new Error('Untrusted caller');
     if(!args||typeof args!=='object'||Array.isArray(args))throw new Error('无效参数');
     if(method==='model.key.get'||method==='mcp.secrets.get')return service.request(method,args);
     if(method==='dev.restore'&&development)return dev?.restore()??null;
@@ -296,6 +375,45 @@ app.whenReady().then(async()=>{
         if(!bookmarkView.webContents.isDestroyed())bookmarkView.webContents.send('app:event',{type:'bookmark-data',url:active.url,title:saved?.title??active.title,folderId:saved?.folderId??'bar',folders:list?.folders??[],isNew:!already});
         setBookmarkOpen(true,args.anchorRight);
         return true;
+      }
+      case 'context.close':setContextMenuOpen(false);return true;
+      case 'context.action':{
+        const ctx=contextMenuState;
+        const actionId=typeof args.id==='string'?args.id:'';
+        setContextMenuOpen(false);
+        if(!ctx||!actionId)return false;
+        const tab=tabs.items.find(t=>t.id===ctx.tabId);
+        if(!tab||tab.view.webContents.isDestroyed())return false;
+        const wc=tab.view.webContents;
+        switch(actionId){
+          case 'open-link-tab':if(ctx.linkHref)tabs.create(ctx.linkHref,{afterId:ctx.tabId});return true;
+          case 'copy-link':if(ctx.linkHref)clipboard.writeText(ctx.linkHref);return true;
+          case 'copy-image':wc.copyImageAt(ctx.x,ctx.y);return true;
+          case 'copy-image-url':if(ctx.srcURL)clipboard.writeText(ctx.srcURL);return true;
+          case 'copy':wc.copy();return true;
+          case 'cut':wc.cut();return true;
+          case 'paste':wc.paste();return true;
+          case 'search-selection':if(ctx.selected)tabs.create(searchURL(ctx.selected),{afterId:ctx.tabId});return true;
+          case 'back':if(wc.navigationHistory.canGoBack())wc.navigationHistory.goBack();return true;
+          case 'forward':if(wc.navigationHistory.canGoForward())wc.navigationHistory.goForward();return true;
+          case 'reload':if(tab.url)void tabs.reload(ctx.tabId);return true;
+          case 'inspect':wc.inspectElement(ctx.x,ctx.y);return true;
+          case 'ask-ai':{
+            if(tabs.active!==ctx.tabId)tabs.select(ctx.tabId);
+            if(!aiFloatWin||aiFloatWin.isDestroyed()){
+              if(!tabs.side)tabs.side=true;
+              tabs.layout();
+              emit();
+              if(!win.isDestroyed())win.webContents.focus();
+            }else{
+              aiFloatWin.show();aiFloatWin.focus();
+            }
+            const promptText=ctx.selected?`关于以下内容：\n> ${ctx.selected}\n\n请帮我`:'';
+            emit({type:'ask-ai',tabId:ctx.tabId,text:promptText});
+            return true;
+          }
+          default:return false;
+        }
       }
       case 'browser.menu':{
         if(!args.open){setBrowserMenuOpen(false);return false;}
@@ -389,7 +507,12 @@ app.whenReady().then(async()=>{
         if(mode==='full_access')host.grantPending();
         emit();return mode;
       }
-      case 'chat.stop':if(host.active)host.cancel(host.active.runId);return service.request('chat.stop');
+      case 'chat.stop':{
+        const targetTabId=typeof args.tabId==='string'?args.tabId:tabs.active;
+        const targetRun=typeof args.runId==='string'?host.activeRuns.find(a=>a.runId===args.runId):host.activeRuns.find(a=>a.target.tabId===targetTabId);
+        if(targetRun)host.cancel(targetRun.runId);
+        return service.request('chat.stop',targetRun?{runId:targetRun.runId}:{tabId:targetTabId});
+      }
       case 'download.cancel':return downloads.cancel(getId(args.id));
       case 'download.open':return downloads.open(getId(args.id));
       case 'download.reveal':return downloads.reveal(getId(args.id));
@@ -398,8 +521,18 @@ app.whenReady().then(async()=>{
       case 'downloads.resize':if(Number.isFinite(args.height)){downloadsHeight=Math.max(72,Math.min(390,Number(args.height)));if(downloadsOpen)positionDownloads();}return;
     }
     if(method==='chat.send'||method==='run.start'){
-      const tab=tabs.get();
-      return service.request(method,{...args,tabId:tab.id,tabUrl:tab.url});
+      const tab=tabs.get(typeof args.tabId==='string'&&args.tabId?args.tabId:undefined);
+      const isHttp=/^https?:/.test(tab.url);
+      let sourceOrigin='';
+      if(isHttp){try{sourceOrigin=new URL(tab.url).origin;}catch{}}
+      const sourceMeta=isHttp?{sourceUrl:tab.url,sourceTitle:tab.title,sourceOrigin}:{};
+      let chatId=typeof args.chatId==='string'&&args.chatId?args.chatId:(tab.chatId||'');
+      if(!chatId){
+        chatId=await service.request('chat.new',sourceMeta);
+      }
+      if(tab.chatId!==chatId){tab.chatId=chatId;tabs.persist();}
+      const outcome=await service.request(method,{...args,chatId,tabId:tab.id,tabUrl:tab.url,...sourceMeta});
+      return outcome&&typeof outcome==='object'?{...outcome,chatId}:outcome;
     }
     if(method==='filesystem.choose'){
       if(service.busy)throw new Error('请先停止任务');
@@ -434,19 +567,45 @@ app.whenReady().then(async()=>{
     }
     if(method==='image.preview.close'){setImagePreviewOpen(false);return true;}
     if(method==='image.stage'||method==='image.preview')return service.request(method,args);
+    if(method==='chat.new'){
+      const id=await service.request(method,args,30000);
+      const tab=tabs.items.find(t=>t.id===(typeof args.tabId==='string'?args.tabId:tabs.active));
+      if(tab){tab.chatId=id;tabs.persist();emit();}
+      return id;
+    }
+    if(method==='chat.select'){
+      const res=await service.request(method,args,30000);
+      const tab=tabs.items.find(t=>t.id===(typeof args.tabId==='string'?args.tabId:tabs.active));
+      if(tab&&typeof args.id==='string'){tab.chatId=args.id;tabs.persist();emit();}
+      return res;
+    }
+    if(method==='chat.remove'||method==='chat.removeMany'){
+      const result=await service.request(method,args,30000);
+      const removedAll=method==='chat.removeMany'&&args?.all===true;
+      const removedIds=new Set(method==='chat.remove'?[args?.id]:(Array.isArray(args?.ids)?args.ids:[]));
+      let touched=false;
+      for(const tab of tabs.items){
+        if(tab.chatId&&(removedAll||removedIds.has(tab.chatId))){tab.chatId='';touched=true;}
+      }
+      if(touched){tabs.persist();emit();}
+      return result;
+    }
     if(aiMethods.has(method))return service.request(method,args,method==='mcp.test'?45000:30000);
     throw new Error('未知应用操作');
   });
   const browserSession=session.fromPartition('persist:browser');
   browserSession.setPermissionRequestHandler((_wc,_permission,callback)=>callback(false));downloads.attach(browserSession);
   win.webContents.setWindowOpenHandler(()=>({action:'deny'}));win.webContents.on('will-navigate',event=>event.preventDefault());
-  win.webContents.on('before-input-event',(event,input)=>{if(tabs.shortcut(input))event.preventDefault();});win.on('resize',()=>{tabs.layout();if(downloadsOpen)positionDownloads();if(findOverlayOpen)positionFind();if(bookmarkOpen)positionBookmark();if(browserMenuOpen)positionBrowserMenu();if(imagePreviewOpen)positionImagePreview();});
-  win.on('blur',()=>{if(downloadsOpen)setDownloadsOpen(false);if(omniboxOpen)setOmniboxOpen(false);});
-  win.on('closed',()=>{host.reset();tabs.destroy();if(aiFloatWin&&!aiFloatWin.isDestroyed())aiFloatWin.close();for(const v of [downloadsView,omniboxView,findView,bookmarkView,browserMenuView,imagePreviewView])if(!v.webContents.isDestroyed())v.webContents.close();});
-  const restored={urls:[...tabStore.tabs.urls],active:tabStore.tabs.active};
-  for(const url of restored.urls.length?restored.urls:[''])tabs.create(/^https?:/.test(url)||isInternalUrl(url)?url:'');
+  win.webContents.on('before-input-event',(event,input)=>{if(tabs.shortcut(input))event.preventDefault();});win.on('resize',()=>{tabs.layout();if(downloadsOpen)positionDownloads();if(findOverlayOpen)positionFind();if(bookmarkOpen)positionBookmark();if(browserMenuOpen)positionBrowserMenu();if(contextMenuOpen)setContextMenuOpen(false);if(imagePreviewOpen)positionImagePreview();});
+  win.on('blur',()=>{if(downloadsOpen)setDownloadsOpen(false);if(omniboxOpen)setOmniboxOpen(false);if(contextMenuOpen)setContextMenuOpen(false);});
+  win.on('closed',()=>{host.reset();tabs.destroy();if(aiFloatWin&&!aiFloatWin.isDestroyed())aiFloatWin.close();for(const v of [downloadsView,omniboxView,findView,bookmarkView,browserMenuView,contextMenuView,imagePreviewView])if(!v.webContents.isDestroyed())v.webContents.close();});
+  const restored={items:tabStore.tabs.items?.length?tabStore.tabs.items:tabStore.tabs.urls.map(url=>({url,chatId:'',sideOpen:false})),active:tabStore.tabs.active};
+  for(const item of restored.items.length?restored.items:[{url:'',chatId:'',sideOpen:false}]){
+    const href=/^https?:/.test(item.url)||isInternalUrl(item.url)?item.url:'';
+    tabs.create(href,{chatId:item.chatId||'',sideOpen:!!item.sideOpen});
+  }
   if(tabs.items[restored.active])tabs.select(tabs.items[restored.active].id);
-  if(development)dev=await attachDevelopment({win,tabs,overlays:[downloadsView,omniboxView,findView,bookmarkView,browserMenuView,imagePreviewView],busy:()=>service.busy||!!host.active||!!backend.state.running,
+  if(development)dev=await attachDevelopment({win,tabs,overlays:[downloadsView,omniboxView,findView,bookmarkView,browserMenuView,contextMenuView,imagePreviewView],busy:()=>service.busy||!!host.active||!!backend.state.running,
     restartBackend:async()=>{await service.stop();await service.start();emit();}});
   await win.loadFile(path.join(__dirname,'../ui/index.html'));
   await downloadsView.webContents.loadFile(path.join(__dirname,'../ui/downloads.html'));
@@ -454,11 +613,12 @@ app.whenReady().then(async()=>{
   await findView.webContents.loadFile(path.join(__dirname,'../ui/find.html'));
   await bookmarkView.webContents.loadFile(path.join(__dirname,'../ui/bookmark.html'));
   await browserMenuView.webContents.loadFile(path.join(__dirname,'../ui/browser-menu.html'));
+  await contextMenuView.webContents.loadFile(path.join(__dirname,'../ui/context-menu.html'));
   await imagePreviewView.webContents.loadFile(path.join(__dirname,'../ui/image-preview.html'));
-  for(const wc of [win.webContents,downloadsView.webContents,omniboxView.webContents,findView.webContents,bookmarkView.webContents,browserMenuView.webContents,imagePreviewView.webContents]){
+  for(const wc of [win.webContents,downloadsView.webContents,omniboxView.webContents,findView.webContents,bookmarkView.webContents,browserMenuView.webContents,contextMenuView.webContents,imagePreviewView.webContents]){
     void wc.setVisualZoomLevelLimits(1,1).catch(()=>{});
   }
   void service.start().catch(()=>{}).finally(()=>dev?.ready());
 }).catch(error=>{dialog.showErrorBox('DV-AGENT 启动失败',String(error.message));app.exit(1);});
-app.on('before-quit',event=>{if(!quitting&&backend){event.preventDefault();quitting=true;host.reset();void (async()=>{await service.stop();await tabStore.save();await repository.close();})().catch(error=>dialog.showErrorBox('Data save failed',error.message)).finally(()=>app.quit());}});
+app.on('before-quit',event=>{if(!quitting&&(backend||repository)){event.preventDefault();quitting=true;host?.reset();void (async()=>{if(service)await service.stop();if(tabStore)await tabStore.save();if(repository)await repository.close();})().catch(error=>dialog.showErrorBox('Data save failed',error.message)).finally(()=>app.quit());}});
 app.on('window-all-closed',()=>app.quit());

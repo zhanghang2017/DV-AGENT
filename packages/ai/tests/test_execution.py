@@ -442,3 +442,64 @@ class ExecutionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(by_id['m2'], {'id': 'm2', 'ok': True, 'output': 'plan:mod-2'})
         self.assertEqual(by_id['m3'], {'id': 'm3', 'ok': False, 'error': 'worker boom'})
         self.assertEqual(by_id['m4'], {'id': 'm4', 'ok': True, 'output': 'plan:mod-4'})
+
+    async def test_circuit_breaker_blocks_fourth_identical_failure_and_disables_tool_after_six_failures(self):
+        registry = ToolRegistry()
+        calls = []
+
+        async def flaky_tool(args):
+            calls.append(args)
+            raise AppError("selector missing")
+
+        registry.register({'type': 'function', 'function': {'name': 'click'}}, flaky_tool)
+        rounds = 0
+        tool_lists = []
+
+        async def complete(config, key, messages, tools, delta):
+            nonlocal rounds
+            tool_lists.append([t['function']['name'] for t in tools])
+            rounds += 1
+            if rounds <= 4:
+                return {'role': 'assistant', 'content': '', 'tool_calls': [{'id': f'same_{rounds}', 'function': {'name': 'click', 'arguments': '{"x":1}'}}]}
+            if rounds <= 7:
+                return {'role': 'assistant', 'content': '', 'tool_calls': [{'id': f'diff_{rounds}', 'function': {'name': 'click', 'arguments': json.dumps({"x": rounds})}}]}
+            return {'role': 'assistant', 'content': 'recovered'}
+
+        async def noop(*_, **__):
+            pass
+
+        rt = SimpleNamespace(config=SimpleNamespace(settings={'skills': []}), model=SimpleNamespace(complete=complete), checkpoint=noop, event=noop)
+        run = {'runId': 'r', 'tabId': 't'}
+        chat = {'id': 'c', 'messages': [{'role': 'user', 'content': 'go'}], 'traces': []}
+        await AgentExecutor().execute(RunContext(run, chat, {}, '', registry, rt))
+        # First 3 identical calls run; 4th identical call is circuit-broken without invoking flaky_tool.
+        # Then rounds 5..7 run 3 more unique-arg failures (total 6 real failures -> tool disabled on round 8).
+        self.assertEqual(len(calls), 6)
+        self.assertTrue(any(t.get('circuitBroken') for t in chat['traces']))
+        self.assertNotIn('click', tool_lists[-1])
+
+    async def test_soft_landing_gives_model_final_summary_before_budget_exhausted(self):
+        registry = ToolRegistry()
+
+        async def ok_tool(_):
+            return {'ok': True}
+
+        registry.register({'type': 'function', 'function': {'name': 'ping'}}, ok_tool)
+        seen_tools = []
+
+        async def complete(config, key, messages, tools, delta):
+            seen_tools.append([t['function']['name'] for t in tools])
+            if len(seen_tools) < 3:
+                return {'role': 'assistant', 'content': '', 'tool_calls': [{'id': f'c{len(seen_tools)}', 'function': {'name': 'ping', 'arguments': '{}'}}]}
+            return {'role': 'assistant', 'content': '阶段性总结完成'}
+
+        async def noop(*_, **__):
+            pass
+
+        rt = SimpleNamespace(config=SimpleNamespace(settings={'skills': [], 'executionLimits': {'maxModelRequests': 3, 'maxActiveMs': 60000}}), model=SimpleNamespace(complete=complete), checkpoint=noop, event=noop)
+        run = {'runId': 'r', 'tabId': 't'}
+        chat = {'id': 'c', 'messages': [{'role': 'user', 'content': 'go'}], 'traces': []}
+        await AgentExecutor().execute(RunContext(run, chat, {}, '', registry, rt))
+        self.assertEqual(len(seen_tools), 3)
+        self.assertEqual(seen_tools[-1], [])
+        self.assertEqual(chat['messages'][-1]['content'], '阶段性总结完成')

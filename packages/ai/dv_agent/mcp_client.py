@@ -4,12 +4,37 @@ from datetime import timedelta
 import hashlib
 import json
 import os
+from urllib.parse import urlparse
 
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 from mcp.client.streamable_http import streamablehttp_client
 
 from .errors import AppError
+
+_SAFE_ENV_KEYS = (
+    "PATH", "SYSTEMROOT", "WINDIR", "COMSPEC", "PATHEXT", "TEMP", "TMP",
+    "APPDATA", "LOCALAPPDATA", "USERPROFILE", "HOME", "HOMEDRIVE", "HOMEPATH",
+    "LANG", "LC_ALL", "LC_CTYPE", "SSL_CERT_FILE", "SSL_CERT_DIR",
+)
+
+
+def _stdio_env(runtime_env, secrets):
+    env = {k: os.environ[k] for k in _SAFE_ENV_KEYS if k in os.environ}
+    if secrets:
+        env.update(secrets)
+    if runtime_env:
+        env.update(runtime_env)
+        env.pop("NODE_OPTIONS", None)
+        env.pop("NODE_PATH", None)
+    return env
+
+
+def _validate_mcp_url(raw_url):
+    parsed = urlparse(str(raw_url or "").strip())
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        raise AppError("MCP 服务地址无效，仅支持 HTTP(S) URL", "MCP_CONNECTION")
+    return str(raw_url).strip()
 
 
 def tool_limit_key(server_id, name):
@@ -71,15 +96,12 @@ class MCPManager:
                     directory = config.get("requiredDirectory")
                     if directory is not None and not os.path.isdir(directory):
                         raise AppError("工作目录不存在，请重新选择目录")
-                    env = {**os.environ, **secrets}
-                    if runtime_env:
-                        env.update(runtime_env)
-                        env.pop("NODE_OPTIONS", None)
-                        env.pop("NODE_PATH", None)
-                    transport = stdio_client(StdioServerParameters(command=config["command"], args=config.get("args", []), env=env if runtime_env or secrets else None))
+                    env = _stdio_env(runtime_env, secrets) if (runtime_env or secrets) else None
+                    transport = stdio_client(StdioServerParameters(command=config["command"], args=config.get("args", []), env=env))
                     read, write = await stack.enter_async_context(transport)
                 else:
-                    read, write, _ = await stack.enter_async_context(streamablehttp_client(config["url"], headers=secrets, timeout=timedelta(seconds=30)))
+                    mcp_url = _validate_mcp_url(config.get("url"))
+                    read, write, _ = await stack.enter_async_context(streamablehttp_client(mcp_url, headers=secrets, timeout=timedelta(seconds=30)))
                 session = await stack.enter_async_context(ClientSession(read, write, read_timeout_seconds=timedelta(seconds=30)))
                 async with asyncio.timeout(15):
                     await session.initialize()
@@ -105,9 +127,12 @@ class MCPManager:
             if not record["ready"].done():
                 record["ready"].set_exception(AppError("MCP 连接已停止", "CANCELLED"))
             record["session"] = None
-            if self.connections.get(server_id) is record and record["ready"].done() and not record["ready"].cancelled() and record["ready"].exception() is not None:
+            if self.connections.get(server_id) is record and not record["stop"].is_set():
                 self.connections.pop(server_id, None)
-            await self.changed()
+            try:
+                await self.changed()
+            except Exception:
+                pass
 
     async def disconnect(self, server_id):
         record = self.connections.pop(server_id, None)

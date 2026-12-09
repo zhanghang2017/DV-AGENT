@@ -9,8 +9,7 @@ import {createToolsView} from './tools-view.js';
 import {bindDropdown} from './dropdown.js';
 import {builtinSkillStatus,createSkillPicker} from './skill-picker.js';
 import {createCredentialEditor} from './credential-editor.js';
-import {createResponseTimer,responseTimingLabel} from './response-timing.js';
-import {createExecutionView,createExecutionLimits} from './execution-view.js';
+import {createResponseTimer} from './response-timing.js';
 import {createMessageProcess,mergeLinkedTraces} from './message-process.js';
 import {createTurnView} from './turn-view.js';
 import {createChatImages} from './chat-images.js';
@@ -18,24 +17,19 @@ mountIcons();
 const api=window.agentBrowser,$=id=>document.getElementById(id);
 const isAiFloat=new URLSearchParams(location.search).get('mode')==='ai-float';
 if(isAiFloat){document.body.classList.add('ai-float');document.title='AI 助手';}
-const renderExecutionLimits=createExecutionLimits($('section-tools'),async value=>{await call('execution.limits',{value});toast('执行预算已保存，将用于下一轮任务');await refresh();});
-const toolsView=createToolsView($('section-tools'),async(key,limit,name)=>{
-  try{
-    const saved=await call('tools.limit',{name:key,limit});
-    toast(`${name} 单轮上限已保存为 ${saved} 次`);
-    void refresh();
-  }catch{}
-});
+const toolsView=createToolsView($('section-tools'));
 let currentChat=null,chatItems=[],historyCursor=null,historyExpanded=false;
 let historyQuery='',historyRevision=0,historyRequest=0,historyTimer,historyMenu='',historyLoading=false,historyLoadingMode='',lastHistoryHTML='';
 let historyBatchMode=false,historySelected=new Set();
 const pinIcon=icon('pin');
-function historyGroup(chat){
-  if(chat.pinned)return '置顶';
-  const date=new Date(chat.updated??0),today=new Date();today.setHours(0,0,0,0);
+function formatDayLabel(ts){
+  const date=new Date(ts||0),today=new Date();today.setHours(0,0,0,0);
   const yesterday=new Date(today);yesterday.setDate(yesterday.getDate()-1);
   if(date>=today)return '今天';if(date>=yesterday)return '昨天';
   return `${date.getFullYear()}年${date.getMonth()+1}月${date.getDate()}日`;
+}
+function historyGroup(chat){
+  return chat.pinned?'置顶':formatDayLabel(chat.updated);
 }
 function renderHistory(){
   const sorted=[...chatItems].sort((a,b)=>Number(b.pinned)-Number(a.pinned)||(b.updated??0)-(a.updated??0)||(a.id<b.id?1:a.id>b.id?-1:0));
@@ -192,10 +186,7 @@ function toast(text){$('toast').textContent=String(text);$('toast').hidden=false
 async function call(method,args={}){try{return await api.invoke(method,args);}catch(e){toast(e.message.replace(/^Error invoking remote method '[^']+': Error: /,''));throw e;}}
 const act=(method,args={})=>call(method,args).catch(()=>{});
 async function syncComposerState(){
-  state=await api.invoke('state');
-  controlRevision++;
-  renderComposer();
-  void refresh();
+  await refresh();
 }
 let selectedSkill=null;
 const skillPicker=createSkillPicker({
@@ -216,16 +207,16 @@ const composer=createComposer({
   submit:async text=>{
     if(text.trim()==='/compact'){if(chatImages.ids().length){const msg='压缩命令不能附带图片，请移除图片后重试';toast(msg);throw new Error(msg);}await compactContext();return;}
     const skill=selectedSkill,draft=$('prompt').value;
-    const modelId=modelChoice,target=chatId||await call('chat.new');
-    if(!chatId)showChat(target);
-    const attachmentIds=chatImages.ids();
-    if(chatId===target)scrollMessagesToBottom();
-    await call('chat.send',{chatId:target,text,modelId,attachmentIds,...(skill?{skillId:skill.id}:{})});
-    chatImages.consume(target,attachmentIds);
+    const modelId=modelChoice,attachmentIds=chatImages.ids();
+    if(chatId)scrollMessagesToBottom();
+    const sent=await call('chat.send',{...(chatId?{chatId}:{}),text,modelId,attachmentIds,...(skill?{skillId:skill.id}:{})});
+    const target=sent?.chatId||chatId;
+    if(target&&chatId!==target)showChat(target);
+    if(target)chatImages.consume(target,attachmentIds);
     if(selectedSkill===skill&&$('prompt').value===draft)selectedSkill=null;
     await syncComposerState();
   },
-  stop:async()=>{await call('chat.stop');await syncComposerState();}
+  stop:async()=>{await call('chat.stop',{tabId:state?.active,runId:state?.running?.runId});await syncComposerState();}
 });
 const chatImages=createChatImages({input:$('prompt'),call,getChat:()=>chatId,
   ensureChat:async()=>{if(chatId)return chatId;const id=await call('chat.new');showChat(id);await refresh();return id;},
@@ -251,6 +242,8 @@ function renderComposer(){
   scheduleMessages();
 }
 function markdown(text){return DOMPurify.sanitize(marked.parse(text??'',{breaks:true}),{FORBID_TAGS:['img','iframe','style','form','input','button'],FORBID_ATTR:['style']});}
+let currentTabId='';
+const tabDrafts=new Map();
 async function refresh(){
   if(refreshPromise){refreshAgain=true;return refreshPromise;}
   refreshPromise=(async()=>{
@@ -262,12 +255,21 @@ async function refresh(){
         else nextState.window={maximized:windowMaximized};
         // History rendering also runs when its request finishes.
         state??=nextState;
+        if(nextState.active&&nextState.active!==currentTabId){
+          if(currentTabId)tabDrafts.set(currentTabId,$('prompt').value);
+          currentTabId=nextState.active;
+          $('prompt').value=tabDrafts.get(currentTabId)??'';
+          const liveIds=new Set((nextState.tabs??[]).map(t=>t.id));
+          for(const id of tabDrafts.keys())if(!liveIds.has(id))tabDrafts.delete(id);
+          showChat(nextState.activeTabChatId||'');
+        }else if(!chatId&&nextState.activeTabChatId){
+          showChat(nextState.activeTabChatId);
+        }
         await loadHistory();
-        if(!chatId)showChat(nextState.activeChat||chatItems[0]?.id||'');
         let requestedChat=chatId,selection=selectionRevision,detail=requestedChat?await api.invoke('chat.get',{id:requestedChat}):null;
         if(selection!==selectionRevision){refreshAgain=true;continue;}
-        if(!detail&&requestedChat&&requestedChat!==nextState.activeChat){
-          showChat(nextState.activeChat||'');
+        if(!detail&&requestedChat&&requestedChat!==nextState.activeTabChatId){
+          showChat(nextState.activeTabChatId||'');
           requestedChat=chatId;selection=selectionRevision;
           detail=requestedChat?await api.invoke('chat.get',{id:requestedChat}):null;
           if(selection!==selectionRevision){refreshAgain=true;continue;}
@@ -299,7 +301,10 @@ function render(){
   $('tabs').innerHTML=state.tabs.map(t=>{
     const sys=internalIcon(t.url);
     const glyph=t.loading?icon('loading','icon-spin'):sys?icon(sys):t.favicon?`<img class="tab-favicon" src="${esc(t.favicon)}" alt="">`:icon('globe');
-    return `<div class="tab ${t.id===state.active?'active':''}" role="tab" tabindex="0" aria-selected="${t.id===state.active}" data-tab="${esc(t.id)}"><span class="tab-glyph">${glyph}</span><span class="tab-title">${esc(t.title)}</span><button class="tab-close" data-close-tab="${esc(t.id)}" aria-label="关闭标签页">${icon('close')}</button></div>`;
+    const tabRun=(state.runs??(state.running?[state.running]:[])).find(r=>r.tabId===t.id);
+    const tabWaiting=(state.pendingPermissions??[]).some(p=>p.tabId===t.id);
+    const aiDot=tabRun?`<span class="tab-ai-dot${tabWaiting?' waiting':''}" title="${tabWaiting?'AI 等待确认授权':'AI 任务执行中'}"></span>`:'';
+    return `<div class="tab ${t.id===state.active?'active':''}" role="tab" tabindex="0" aria-selected="${t.id===state.active}" data-tab="${esc(t.id)}"><span class="tab-glyph">${glyph}</span><span class="tab-title">${esc(t.title)}</span>${aiDot}<button class="tab-close" data-close-tab="${esc(t.id)}" aria-label="关闭标签页">${icon('close')}</button></div>`;
   }).join('');
   if(document.activeElement!==$('url'))$('url').value=active?.url??'';
   const isInternal=!!active?.url?.startsWith('dv://');
@@ -322,8 +327,8 @@ function render(){
   $('ai-popout').innerHTML=icon(isAiFloat?'dockSide':'external');
   $('ai-popout').title=isAiFloat?'停靠回侧边栏':'悬浮弹出';
   $('ai-popout').setAttribute('aria-label',$('ai-popout').title);
-  $('ai-close').innerHTML=icon(isAiFloat?'close':'chevronRight');
-  $('ai-close').title=isAiFloat?'关闭悬浮窗':'收起';
+  $('ai-close').innerHTML=icon('close');
+  $('ai-close').title=isAiFloat?'关闭悬浮窗':'关闭';
   $('ai-close').setAttribute('aria-label',$('ai-close').title);
   $('new-page').hidden=!!active?.url||isInternal;$('page-error').hidden=!active?.error||isInternal;$('page-error-text').textContent=active?.error??'';
   const enteredBookmarks=pageKind==='bookmarks'&&$('bookmarks-page').hidden;
@@ -345,23 +350,17 @@ function render(){
   const busy=!!state.running;renderComposer();
   renderDownloads();
   $('task-status').textContent=busy?`执行中 · ${state.tabs.find(t=>t.id===state.running.tabId)?.title??'目标标签'}`:'以当前标签页为任务起点';
-  const permission=state.permission;$('permission').hidden=!permission;$('permission-detail').textContent=permission?.detail??'';
+  const permission=state.permission;$('permission').hidden=!permission;
+  const permTabTitle=permission?.tabId&&permission.tabId!==state.active?state.tabs.find(t=>t.id===permission.tabId)?.title:'';
+  $('permission-detail').textContent=permission?(permTabTitle?`[来自后台标签页: ${permTabTitle}]\n${permission.detail??''}`:(permission.detail??'')):'';
 }
 messageBox.innerHTML=`<div class="welcome"><div class="welcome-icon">${icon('sparkle')}</div><h2>你好，今天想探索什么？</h2><p>我可以和你聊聊，也可以阅读网页、<br>查找信息，或帮你完成页面上的操作。</p><button class="suggestion" data-prompt="总结当前网页的主要内容">总结当前网页<span>${icon('external')}</span></button><button class="suggestion" data-prompt="告诉我你能帮我做什么">看看你能做什么<span>${icon('external')}</span></button><button class="suggestion" data-configure>连接模型，开始对话<span>${icon('plus')}</span></button></div>
   <button data-messages-more hidden>加载更早消息</button><button data-traces-more hidden>加载更早执行记录</button>
-  <div class="message-list"></div>
-  <div class="message-phase" role="status" hidden><span class="busy-dot" aria-hidden="true"></span><span class="phase-label"></span></div>
-  <details class="trace-group" hidden><summary></summary><div class="trace-list"></div></details>`;
+  <div class="message-list"></div>`;
 const welcome=messageBox.querySelector('.welcome'),messageList=messageBox.querySelector('.message-list');
-const messagePhase=messageBox.querySelector('.message-phase'),phaseLabel=messagePhase.lastElementChild;
-const phaseTiming=document.createElement('span');phaseTiming.className='response-timing phase-timing';phaseTiming.hidden=true;messagePhase.append(phaseTiming);
-const traceGroup=messageBox.querySelector('.trace-group'),traceList=traceGroup.lastElementChild;
-const executionGroup=document.createElement('details');executionGroup.className='execution-progress';executionGroup.hidden=true;traceGroup.before(executionGroup);
-const renderExecution=createExecutionView(executionGroup);
-const moreMessages=messageBox.querySelector('[data-messages-more]'),moreTraces=messageBox.querySelector('[data-traces-more]');
+const moreMessages=messageBox.querySelector('[data-messages-more]');
 let renderedChatId;
-const messageNodes=new Map(),traceNodes=new Map();
-let activeTimingPosition=null;
+const messageNodes=new Map();
 const turnView=createTurnView(messageList);
 const responseTimer=createResponseTimer({onTick:renderResponseTimings});
 window.addEventListener('pagehide',()=>responseTimer.dispose());
@@ -387,26 +386,19 @@ function visibleMessages(chat){
   return merged;
 }
 function renderMessages(){
-  renderExecution(currentChat?.execution);
   const chat=currentChat?.id===chatId?currentChat:null,run=runningChat();
   const messages=visibleMessages(chat),traces=chat?.traces.items??[],last=messages.at(-1);
   const traceById=new Map(mergeLinkedTraces(traces,chat?.linkedTraces).map(trace=>[trace.id,trace]));
-  const associatedIds=new Set(messages.flatMap(message=>(message.tool_calls??[]).map(call=>call.id)));
   const toolResults=new Map(messages.filter(message=>message.role==='tool').map(message=>[message.tool_call_id,message.content]));
   responseTimer.observe(state?.running,chatId);
-  activeTimingPosition=run?messages.filter(message=>message.role==='assistant'&&message.content&&message._position>=run.messageStartIndex).at(-1)?._position??null:null;
   if(renderedChatId!==chatId){
     renderedChatId=chatId;
     turnView.reset();
     messageList.replaceChildren();
     messageNodes.clear();
-    traceList.replaceChildren();
-    traceNodes.clear();
-    traceGroup.open=false;
   }
   welcome.hidden=!!(messages.length||run);
   moreMessages.hidden=chat?.messages.nextCursor==null;
-  moreTraces.hidden=chat?.traces.nextCursor==null;
   const visiblePositions=new Set();
   for(const message of messages){
     if(message.role!=='user'&&(message.role!=='assistant'||(!message.content&&!message.reasoning&&!message.tool_calls?.length)))continue;
@@ -474,14 +466,8 @@ function renderMessages(){
     else if(streamPhase==='tool_calls')phase='正在准备工具调用';
     else phase='等待模型回复';
   }
-  messagePhase.hidden=true;
   turnView.phase(phase);
-  if(phaseLabel.textContent!==phase)phaseLabel.textContent=phase;
   renderResponseTimings();
-
-  traceGroup.hidden=true;
-  moreTraces.hidden=true;
-  executionGroup.hidden=true;
 }
 function renderConfigs(){
   renderConfigCards('model-list','data-model-card',state.settings.models,m=>`<article class="config-card" data-model-card="${esc(m.id)}"><div class="config-top"><h3>${esc(m.name)}</h3><span class="badge">OpenAI 兼容</span></div><p>${esc(m.model)}</p><div class="meta">${esc(m.baseURL)}<br>上下文 · ${esc(formatTokens(m.contextWindow||DEFAULT_CONTEXT_WINDOW))}${m.reasoningEffort?` · 推理 · ${esc(m.reasoningEffort)}`:''} · API Key · ${m.hasKey?'••••••••':'未设置'}</div><div class="config-actions"><button data-model-edit="${esc(m.id)}">编辑</button><button data-model-test="${esc(m.id)}">测试连接</button><button data-model-remove="${esc(m.id)}">移除</button></div></article>`,'还没有模型连接<br>添加 Base URL、API Key 和模型 ID，即可开始。');
@@ -530,8 +516,7 @@ function renderTools(){
     }
   }
   const allTools=[...(state.builtinTools??[]),...mcpTools];
-  renderExecutionLimits(state.settings.executionLimits);
-  toolsView.render(allTools,pendingMcp,state.settings.toolLimits??{});
+  toolsView.render(allTools,pendingMcp);
 }
 function openSettings(part='models'){section=part;act('settings',{open:true});}
 const settingsConfirm=$('settings-confirm');
@@ -702,29 +687,26 @@ async function promptFolderName(title,initialValue=''){
   }
 }
 let bookmarkMoveAbort;
-function buildFolderPickerData(selectedId){
+function walkFolderTree(folders,visit){
   const byParent=new Map();
-  for(const f of bookmarkFoldersCache){const p=f.parentId||'';if(!byParent.has(p))byParent.set(p,[]);byParent.get(p).push(f);}
-  const opts=[];
-  let selectedLabel='书签栏';
+  for(const f of folders){const p=f.parentId||'';if(!byParent.has(p))byParent.set(p,[]);byParent.get(p).push(f);}
   const walk=(parentId,depth)=>{
-    for(const f of byParent.get(parentId)||[]){
-      const prefix=depth>0?'\u3000'.repeat(depth)+'└ ':'';
-      const active=f.id===selectedId;
-      if(active)selectedLabel=f.name;
-      opts.push(`<button type="button" role="menuitemradio" aria-checked="${active}" tabindex="-1" data-value="${esc(f.id)}"><span class="source-label">${prefix}${esc(f.name)}</span><span class="source-check">${active?icon('check'):''}</span></button>`);
-      walk(f.id,depth+1);
-    }
+    for(const f of byParent.get(parentId)||[]){visit(f,depth);walk(f.id,depth+1);}
   };
   walk('',0);
+}
+function buildFolderPickerData(selectedId){
+  const opts=[];
+  let selectedLabel='书签栏';
+  walkFolderTree(bookmarkFoldersCache,(f,depth)=>{
+    const prefix=depth>0?'\u3000'.repeat(depth)+'└ ':'';
+    const active=f.id===selectedId;
+    if(active)selectedLabel=f.name;
+    opts.push(`<button type="button" role="menuitemradio" aria-checked="${active}" tabindex="-1" data-value="${esc(f.id)}"><span class="source-label">${prefix}${esc(f.name)}</span><span class="source-check">${active?icon('check'):''}</span></button>`);
+  });
   return {label:selectedLabel,html:opts.join('')};
 }
-function formatHistoryDay(ts){
-  const d=new Date(ts||0),today=new Date();today.setHours(0,0,0,0);
-  const yesterday=new Date(today);yesterday.setDate(yesterday.getDate()-1);
-  if(d>=today)return '今天';if(d>=yesterday)return '昨天';
-  return `${d.getFullYear()}年${d.getMonth()+1}月${d.getDate()}日`;
-}
+const formatHistoryDay=formatDayLabel;
 function formatTimeHM(ts){const d=new Date(ts||0);return `${String(d.getHours()).padStart(2,'0')}:${String(d.getMinutes()).padStart(2,'0')}`;}
 async function loadBookmarks(){
   try{
@@ -732,17 +714,11 @@ async function loadBookmarks(){
     const bRes=await call('bookmark.list',{folderId:bmQuery?'':activeBookmarkFolder,query:bmQuery});
     bookmarkFoldersCache=bRes.folders??[];
     if(!bookmarkFoldersCache.some(f=>f.id===activeBookmarkFolder))activeBookmarkFolder='bar';
-    const byParent=new Map();
-    for(const f of bookmarkFoldersCache){const p=f.parentId||'';if(!byParent.has(p))byParent.set(p,[]);byParent.get(p).push(f);}
     const treeRows=[];
-    const walkFolders=(parentId,depth)=>{
-      for(const f of byParent.get(parentId)||[]){
-        const custom=f.id!=='bar'&&f.id!=='other';
-        treeRows.push(`<div class="bookmark-folder-row ${!bmQuery&&f.id===activeBookmarkFolder?'active':''}" style="padding-left:${depth*14}px"><button type="button" class="bookmark-folder-btn" data-bm-folder="${esc(f.id)}">${icon('folder')}<span>${esc(f.name)}</span></button>${custom?`<div class="bookmark-folder-actions"><button type="button" data-rename-folder="${esc(f.id)}" title="重命名">改名</button><button type="button" data-del-folder="${esc(f.id)}" title="删除">删</button></div>`:''}</div>`);
-        walkFolders(f.id,depth+1);
-      }
-    };
-    walkFolders('',0);
+    walkFolderTree(bookmarkFoldersCache,(f,depth)=>{
+      const custom=f.id!=='bar'&&f.id!=='other';
+      treeRows.push(`<div class="bookmark-folder-row ${!bmQuery&&f.id===activeBookmarkFolder?'active':''}" style="padding-left:${depth*14}px"><button type="button" class="bookmark-folder-btn" data-bm-folder="${esc(f.id)}">${icon('folder')}<span>${esc(f.name)}</span></button>${custom?`<div class="bookmark-folder-actions"><button type="button" data-rename-folder="${esc(f.id)}" title="重命名">改名</button><button type="button" data-del-folder="${esc(f.id)}" title="删除">删</button></div>`:''}</div>`);
+    });
     $('bookmark-folders').innerHTML=treeRows.join('');
     const curFolder=bookmarkFoldersCache.find(f=>f.id===activeBookmarkFolder);
     $('bookmark-folder-title').textContent=bmQuery?`搜索：${bmQuery}`:(curFolder?.name??'书签栏');
@@ -877,7 +853,7 @@ function renderDownloads(){
 }
 $('downloads-toggle').onclick=()=>{const rect=$('downloads-toggle').getBoundingClientRect();void act('downloads.toggle',{open:!state?.downloadsOpen,anchorRight:Math.round(rect.right)});};
 document.addEventListener('pointerdown',e=>{if(state?.downloadsOpen&&!e.target.closest('.downloads-picker'))void act('downloads.toggle',{open:false});});
-document.addEventListener('keydown',e=>{if(e.key==='Escape'&&!settingsConfirm.open&&state?.downloadsOpen){void act('downloads.toggle',{open:false});$('downloads-toggle').focus();}});
+document.addEventListener('keydown',e=>{if(e.key==='Escape'&&!settingsConfirm.open&&!folderDialog.open&&state?.downloadsOpen){void act('downloads.toggle',{open:false});$('downloads-toggle').focus();}});
 document.addEventListener('click',async e=>{const b=e.target.closest('button');if(!b)return;const d=b.dataset;
   if(b.hasAttribute('data-filesystem-choose')||b.hasAttribute('data-filesystem-open')){
     b.disabled=true;try{await call(b.hasAttribute('data-filesystem-choose')?'filesystem.choose':'filesystem.open');await refresh();}catch{}finally{b.disabled=false;}return;
@@ -897,13 +873,13 @@ document.addEventListener('click',async e=>{const b=e.target.closest('button');i
   }
   for(const [key,method] of [['skillToggle','skill.toggle'],['mcpToggle','mcp.toggle']])if(d[key])await act(method,{id:d[key],enabled:d.enabled==='true'});
   if(d.modelTest||d.mcpTest){b.disabled=true;toast('正在测试连接…');try{const result=await call(d.modelTest?'model.test':'mcp.test',{id:d.modelTest||d.mcpTest});toast('连接成功'+(typeof result==='string'?'：'+result:''));}catch{}finally{b.disabled=false;}}
-  if(d.chat){await selectChat(d.chat);modelChoice=currentChat?.modelId??'';showHistory(false);render();scrollMessagesToBottom();}
+  if(d.chat){await selectChat(d.chat);showHistory(false);render();scrollMessagesToBottom();}
   if(d.toggleChat){if(historySelected.has(d.toggleChat))historySelected.delete(d.toggleChat);else historySelected.add(d.toggleChat);renderHistory();}
   if(d.historyMenu){historyMenu=historyMenu===d.historyMenu?'':d.historyMenu;renderHistory();const row=[...document.querySelectorAll('[data-history-menu]')].find(b=>b.dataset.historyMenu===d.historyMenu);(row?.closest('.history-item').querySelector('[role="menuitem"]')??row)?.focus();}
   if(d.pinChat){try{await call('chat.pin',{id:d.pinChat,pinned:d.pinned==='true'});await resetHistory();}catch{}}
   if(d.deleteChat){const id=d.deleteChat;historyMenu='';renderHistory();confirmHistoryDelete('删除对话？','这将删除该对话及其执行记录，无法恢复。',async()=>{await call('chat.remove',{id});if(chatId===id)showChat('');await resetHistory();await refresh();});}
   if('historyMore' in d&&historyLoadingMode!=='more'&&historyCursor){try{await loadHistory('more');}catch{}}
-  for(const [flag,key,arg] of [['messagesMore','messages','messageBefore'],['tracesMore','traces','traceBefore']])if(flag in d&&currentChat){const id=chatId,selection=selectionRevision,page=await call('chat.get',{id,[arg]:currentChat[key].nextCursor});if(selection===selectionRevision&&currentChat?.id===id&&page){currentChat[key]={items:[...page[key].items,...currentChat[key].items].filter((v,i,a)=>a.findIndex(n=>n._position===v._position)===i),nextCursor:page[key].nextCursor};currentChat.turnRuns=[...(page.turnRuns??[]),...(currentChat.turnRuns??[])].filter((r,i,a)=>a.findIndex(x=>x.runId===r.runId)===i);currentChat.linkedTraces=mergeLinkedTraces(currentChat.linkedTraces,page.linkedTraces);scheduleMessages();}}
+  if('messagesMore' in d&&currentChat){const id=chatId,selection=selectionRevision,page=await call('chat.get',{id,messageBefore:currentChat.messages.nextCursor});if(selection===selectionRevision&&currentChat?.id===id&&page){currentChat.messages={items:[...page.messages.items,...currentChat.messages.items].filter((v,i,a)=>a.findIndex(n=>n._position===v._position)===i),nextCursor:page.messages.nextCursor};currentChat.turnRuns=[...(page.turnRuns??[]),...(currentChat.turnRuns??[])].filter((r,i,a)=>a.findIndex(x=>x.runId===r.runId)===i);currentChat.linkedTraces=mergeLinkedTraces(currentChat.linkedTraces,page.linkedTraces);scheduleMessages();}}
   if(d.prompt){$('prompt').value=d.prompt;$('prompt').focus();renderComposer();}if('configure'in d)openSettings();
   if(d.permit&&state.permission)await act('permission',{id:state.permission.id,choice:d.permit});
 });
@@ -913,8 +889,10 @@ $('chat-new').onclick=async()=>{try{showChat(await call('chat.new'));modelChoice
 $('chat-history').onclick=()=>{showHistory(true);void resetHistory().catch(()=>{});};
 $('history-back').onclick=()=>showHistory(false);
 function confirmHistoryDelete(title,text,onConfirm){
+  const dialog=$('history-delete');
+  if(dialog.open)return;
   $('history-delete-title').textContent=title;$('history-delete-text').textContent=text;
-  const dialog=$('history-delete');dialog.returnValue='';dialog.showModal();
+  dialog.returnValue='';dialog.showModal();
   dialog.addEventListener('close',async()=>{if(dialog.returnValue!=='delete')return;try{await onConfirm();}catch{}},{once:true});
 }
 $('history-batch').onclick=()=>{historyBatchMode=true;historyMenu='';historySelected.clear();renderHistory();};
@@ -950,7 +928,7 @@ $('history-delete-all').onclick=()=>{
 $('history-search').oninput=()=>{clearTimeout(historyTimer);historyQuery=$('history-search').value.trim();historyRevision++;historyExpanded=false;historyCursor=null;chatItems=[];historyMenu='';historyLoading=true;renderHistory();historyTimer=setTimeout(()=>void resetHistory().catch(()=>{}),200);};
 document.addEventListener('click',e=>{if(historyMenu&&!e.target.closest('.history-item')){historyMenu='';renderHistory();}});
 document.addEventListener('keydown',e=>{const menu=e.target.closest('.history-menu');if(menu&&['ArrowDown','ArrowUp','Home','End'].includes(e.key)){e.preventDefault();const items=[...menu.querySelectorAll('button:not(:disabled)')],index=items.indexOf(document.activeElement);items[e.key==='Home'?0:e.key==='End'?items.length-1:(index+(e.key==='ArrowDown'?1:-1)+items.length)%items.length]?.focus();}});
-document.addEventListener('keydown',e=>{if(e.key==='Escape'&&!$('history').hidden&&!$('history-delete').open){if(historyMenu){const id=historyMenu;historyMenu='';renderHistory();[...document.querySelectorAll('[data-history-menu]')].find(b=>b.dataset.historyMenu===id)?.focus();}else showHistory(false);}});
+document.addEventListener('keydown',e=>{if(e.key==='Escape'&&!$('history').hidden&&!$('history-delete').open&&!folderDialog.open){if(historyMenu){const id=historyMenu;historyMenu='';renderHistory();[...document.querySelectorAll('[data-history-menu]')].find(b=>b.dataset.historyMenu===id)?.focus();}else showHistory(false);}});
 $('prompt').oninput=()=>{
   const command=$('prompt').value.trimStart().match(/^\/\S+(?=\s)/)?.[0].toLowerCase();
   if(command&&state?.builtinSkills?.some(skill=>skill.id!==selectedSkill?.id&&skill.command.toLowerCase()===command))selectedSkill=null;
@@ -974,6 +952,23 @@ api.onEvent(event=>{
   else if(event.type==='bookmark-toggle'){void openBookmarkPopover();}
   else if(event.type==='open-downloads'){const rect=$('downloads-toggle').getBoundingClientRect();void act('downloads.toggle',{open:true,anchorRight:Math.round(rect.right)});}
   else if(event.type==='zoom'){toast(`页面缩放 ${Math.round((event.factor||1)*100)}%`);}
+  else if(event.type==='ask-ai'){
+    void (async()=>{
+      await refresh();
+      if(event.tabId&&state?.active&&event.tabId!==state.active)return;
+      if(!$('history').hidden)showHistory(false);
+      const prompt=$('prompt');
+      if(typeof event.text==='string'&&event.text){
+        prompt.value=event.text;
+        renderComposer();
+      }
+      requestAnimationFrame(()=>{
+        prompt.focus();
+        const len=prompt.value.length;
+        prompt.setSelectionRange(len,len);
+      });
+    })();
+  }
   else if(event.type==='delta'){
     if(event.chatId!==chatId||(!event.content&&!event.reasoning&&!event.phase))return;
     if(streamRun?.runId!==event.runId)streamRun={chatId,runId:event.runId,messages:new Map(),phase:'',phaseIndex:-1};

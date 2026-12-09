@@ -1,4 +1,4 @@
-import { BrowserWindow, Menu, WebContentsView, clipboard } from 'electron';
+import { BrowserWindow, WebContentsView } from 'electron';
 import { randomUUID } from 'node:crypto';
 import type { TabStore } from './tab-store.js';
 import { searchURL } from './search-url.js';
@@ -74,22 +74,26 @@ export async function fetchFaviconDataUrl(
   }catch{return '';}
 }
 
-export interface Tab {id:string;view:WebContentsView;title:string;url:string;favicon:string;revision:number;error:string}
+export interface Tab {id:string;view:WebContentsView;title:string;url:string;favicon:string;revision:number;error:string;chatId?:string;sideOpen?:boolean}
 export class Tabs {
-  items:Tab[]=[];active='';side=false;settings=false;findOpen=false;
+  items:Tab[]=[];active='';settings=false;findOpen=false;
   private faviconCache=new Map<string,string>();
-  constructor(private win:BrowserWindow,private store:TabStore,private emit:()=>void,private closed:(id:string)=>void,private saveError:(error:Error)=>void=()=>{},private onViewCreated:()=>void=()=>{},private onViewFocus:()=>void=()=>{},private onVisit:(url:string,title:string)=>void=()=>{},private onFindEvent:(event:any)=>void=()=>{}){}
-  state(){return this.items.map(t=>({id:t.id,title:t.title,url:t.url,favicon:t.favicon,error:t.error,loading:t.view.webContents.isLoading(),back:t.view.webContents.navigationHistory.canGoBack(),forward:t.view.webContents.navigationHistory.canGoForward()}));}
+  constructor(private win:BrowserWindow,private store:TabStore,private emit:()=>void,private closed:(id:string)=>void,private saveError:(error:Error)=>void=()=>{},private onViewCreated:()=>void=()=>{},private onViewFocus:()=>void=()=>{},private onVisit:(url:string,title:string)=>void=()=>{},private onFindEvent:(event:any)=>void=()=>{},private onContextMenu?:(tabId:string,params:Electron.ContextMenuParams)=>void){}
+  get side(){return this.items.find(t=>t.id===this.active)?.sideOpen??false;}
+  set side(value:boolean){const tab=this.items.find(t=>t.id===this.active);if(tab){tab.sideOpen=!!value;this.persist();}}
+  state(){return this.items.map(t=>({id:t.id,title:t.title,url:t.url,favicon:t.favicon,error:t.error,chatId:t.chatId??'',sideOpen:!!t.sideOpen,loading:t.view.webContents.isLoading(),back:t.view.webContents.navigationHistory.canGoBack(),forward:t.view.webContents.navigationHistory.canGoForward()}));}
   get(id=this.active){const t=this.items.find(t=>t.id===id);if(!t)throw new Error('目标标签已关闭');return t;}
-  create(url='',options?:{afterId?:string}) {
+  create(url='',options?:{afterId?:string;chatId?:string;sideOpen?:boolean}) {
     const view=new WebContentsView({webPreferences:{partition:'persist:browser',contextIsolation:true,nodeIntegration:false,sandbox:true}});
-    const t:Tab={id:randomUUID(),view,title:'新标签页',url:'',favicon:'',revision:0,error:''};
+    const t:Tab={id:randomUUID(),view,title:'新标签页',url:'',favicon:'',revision:0,error:'',chatId:options?.chatId??'',sideOpen:!!options?.sideOpen};
     const afterIndex=options?.afterId?this.items.findIndex(item=>item.id===options.afterId):-1;
     if(afterIndex>=0)this.items.splice(afterIndex+1,0,t);else this.items.push(t);
     this.win.contentView.addChildView(view);view.setBackgroundColor('#ffffff');this.onViewCreated();
     const wc=view.webContents;
+    let recordedRevision=-1;
+    const recordVisit=()=>{if(t.url&&/^https?:/.test(t.url)&&recordedRevision!==t.revision){recordedRevision=t.revision;this.onVisit(t.url,t.title||t.url);}};
     wc.on('focus',()=>this.onViewFocus());
-    wc.on('page-title-updated',(_e,title)=>{t.title=title;if(t.url&&/^https?:/.test(t.url))this.onVisit(t.url,title);this.emit();});
+    wc.on('page-title-updated',(_e,title)=>{t.title=title;recordVisit();this.emit();});
     wc.on('did-start-navigation',(_e,navUrl,_inPlace,main)=>{
       if(!main)return;
       t.revision++;t.error='';
@@ -109,48 +113,19 @@ export class Tabs {
         }
       })();
     });
-    const update=()=>{t.url=wc.getURL();t.title=wc.getTitle()||t.url||'新标签页';if(t.url&&/^https?:/.test(t.url))this.onVisit(t.url,t.title);this.persist();this.emit();};
+    const update=()=>{t.url=wc.getURL();t.title=wc.getTitle()||t.url||'新标签页';recordVisit();this.persist();this.emit();};
     wc.on('did-navigate',update);wc.on('did-navigate-in-page',update);wc.on('did-stop-loading',update);
     wc.on('found-in-page',(_e,result)=>{if(t.id===this.active)this.onFindEvent({type:'find-result',activeMatchOrdinal:result.activeMatchOrdinal,matches:result.matches});});
     wc.on('context-menu',(_e,params)=>{
-      const template:Electron.MenuItemConstructorOptions[]=[];
-      let linkHref='';
-      try{if(params.linkURL)linkHref=address(params.linkURL);}catch{}
-      if(linkHref){
-        template.push({label:'在新标签页中打开链接',click:()=>this.create(linkHref,{afterId:t.id})});
-        template.push({label:'复制链接地址',click:()=>clipboard.writeText(linkHref)});
-        template.push({type:'separator'});
-      }
-      if(params.mediaType==='image'&&params.srcURL){
-        template.push({label:'复制图片',click:()=>wc.copyImageAt(params.x,params.y)});
-        template.push({label:'复制图片地址',click:()=>clipboard.writeText(params.srcURL)});
-        template.push({type:'separator'});
-      }
-      const selected=params.selectionText.trim();
-      if(selected){
-        template.push({label:'复制',click:()=>wc.copy()});
-        template.push({label:`搜索“${selected.slice(0,18)}${selected.length>18?'…':''}”`,click:()=>this.create(searchURL(selected),{afterId:t.id})});
-        template.push({type:'separator'});
-      }
-      if(params.isEditable){
-        template.push({label:'剪切',enabled:params.editFlags.canCut,click:()=>wc.cut()});
-        template.push({label:'复制',enabled:params.editFlags.canCopy,click:()=>wc.copy()});
-        template.push({label:'粘贴',enabled:params.editFlags.canPaste,click:()=>wc.paste()});
-        template.push({type:'separator'});
-      }
-      template.push({label:'后退',enabled:wc.navigationHistory.canGoBack(),click:()=>wc.navigationHistory.goBack()});
-      template.push({label:'前进',enabled:wc.navigationHistory.canGoForward(),click:()=>wc.navigationHistory.goForward()});
-      template.push({label:'重新加载',enabled:!!t.url,click:()=>this.reload(t.id)});
-      template.push({type:'separator'});
-      template.push({label:'检查元素',click:()=>wc.inspectElement(params.x,params.y)});
-      Menu.buildFromTemplate(template).popup({window:this.win});
+      if(this.onContextMenu)this.onContextMenu(t.id,params);
     });
     wc.on('did-start-loading',()=>this.emit());
     wc.on('did-fail-load',(_e,code,description,_url,main)=>{if(main&&code!==-3){t.error=`页面加载失败 (${code}) ${description}`;this.emit();}});
     wc.on('render-process-gone',()=>{t.error='页面进程已退出，请刷新';t.revision++;this.emit();});
-    wc.on('will-navigate',(event,href)=>{try{address(href);}catch{event.preventDefault();}});
-    wc.on('will-redirect',(event,href)=>{try{address(href);}catch{event.preventDefault();}});
-    wc.setWindowOpenHandler(({url})=>{try{const href=address(url);setImmediate(()=>this.create(href));}catch{}return {action:'deny'};});
+    const httpOnly=(raw:string)=>{const href=address(raw);const u=new URL(href);if(u.protocol!=='http:'&&u.protocol!=='https:')throw new Error('仅支持 HTTP(S) 链接');return href;};
+    wc.on('will-navigate',(event,href)=>{try{httpOnly(href);}catch{event.preventDefault();}});
+    wc.on('will-redirect',(event,href)=>{try{httpOnly(href);}catch{event.preventDefault();}});
+    wc.setWindowOpenHandler(({url})=>{try{const href=httpOnly(url);setImmediate(()=>this.create(href));}catch{}return {action:'deny'};});
     wc.on('before-input-event',(event,input)=>{if(this.shortcut(input)){event.preventDefault();}});
     this.select(t.id);if(url)void this.navigate(t.id,url).catch(()=>{});return t.id;
   }
@@ -186,13 +161,13 @@ export class Tabs {
     if(!wc.isDestroyed())wc.reloadIgnoringCache();
   }
   action(action:string){const wc=this.get().view.webContents;if(action==='back'&&wc.navigationHistory.canGoBack())wc.navigationHistory.goBack();if(action==='forward'&&wc.navigationHistory.canGoForward())wc.navigationHistory.goForward();if(action==='reload')this.reload();if(action==='reload-clear-cache')void this.reloadClearCache();if(action==='stop')wc.stop();}
-  close(id:string){const t=this.get(id);this.closed(id);this.items.splice(this.items.indexOf(t),1);this.win.contentView.removeChildView(t.view);t.view.webContents.close();if(this.active===id)this.active=this.items[Math.max(0,this.items.length-1)]?.id??'';if(!this.items.length)this.create();else{this.layout();this.persist();this.emit();}}
+  close(id:string){const t=this.get(id);const wasActive=this.active===id;this.closed(id);this.items.splice(this.items.indexOf(t),1);this.win.contentView.removeChildView(t.view);t.view.webContents.close();if(wasActive){this.selectionChanged?.();this.active=this.items[Math.max(0,this.items.length-1)]?.id??'';}if(!this.items.length)this.create();else{this.layout();this.persist();this.emit();}}
   private closeMany(targets:Tab[],keepId:string){
     if(!targets.length)return;
     const closing=new Set(targets.map(t=>t.id));
     for(const t of targets){this.closed(t.id);this.win.contentView.removeChildView(t.view);t.view.webContents.close();}
     this.items=this.items.filter(t=>!closing.has(t.id));
-    if(closing.has(this.active))this.active=keepId;
+    if(closing.has(this.active)){this.selectionChanged?.();this.active=keepId;}
     this.layout();this.persist();this.emit();
   }
   /** Closes all tabs except the specified tab. */
@@ -222,7 +197,7 @@ export class Tabs {
     this.win.webContents.send('app:event',{type:'zoom',factor:next});
     return next;
   }
-  persist(){this.store.tabs={urls:this.items.map(t=>t.url),active:this.items.findIndex(t=>t.id===this.active)};void this.store.save().catch(error=>this.saveError(error));}
+  persist(){this.store.tabs={urls:this.items.map(t=>t.url),items:this.items.map(t=>({url:t.url,chatId:t.chatId??'',sideOpen:!!t.sideOpen})),active:this.items.findIndex(t=>t.id===this.active)};void this.store.save().catch(error=>this.saveError(error));}
   /** Toggles DevTools for the visible webpage tab, falling back to the browser shell UI. */
   toggleDevTools(){
     const tab=this.items.find(t=>t.id===this.active);

@@ -36,5 +36,5 @@ new ResizeObserver(()=>{
   const height=Math.ceil($('downloads-menu').getBoundingClientRect().height);
   if(height>0)void api.invoke('downloads.resize',{height}).catch(()=>{});
 }).observe($('downloads-menu'));
-api.onEvent(()=>void refresh().catch(()=>{}));
+api.onEvent(event=>{if(!event?.type||event.type==='state')void refresh().catch(()=>{});});
 void refresh().catch(()=>{});

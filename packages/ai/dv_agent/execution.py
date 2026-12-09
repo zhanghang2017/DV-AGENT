@@ -59,16 +59,28 @@ class ExecutionLedger:
         if type(min_tokens) is not int or not 1000 <= min_tokens <= 500000:
             min_tokens = DEFAULT_TOOL_CLEAR["toolClearMinTokens"]
         self.tool_clear = {"trigger": trigger, "keep": keep, "clear_at_least": min_tokens}
+        self.tool_clear_overrides = {
+            "trigger": trigger,
+            "keep": keep,
+            "clear_at_least": min_tokens,
+            "explicit_trigger": "toolClearTriggerTokens" in limits and limits["toolClearTriggerTokens"] != DEFAULT_TOOL_CLEAR["toolClearTriggerTokens"],
+            "explicit_keep": "toolClearKeepRecent" in limits and limits["toolClearKeepRecent"] != DEFAULT_TOOL_CLEAR["toolClearKeepRecent"],
+            "explicit_min": "toolClearMinTokens" in limits and limits["toolClearMinTokens"] != DEFAULT_TOOL_CLEAR["toolClearMinTokens"],
+        }
         run["executionLimits"] = self.limits.copy()
         run["metrics"] = {"modelMs": 0, "toolMs": 0, "authorizationMs": 0, "modelRequests": 0, "toolCalls": 0, "systemPreloads": 0}
         run["modelRequests"] = []
         self.starts, self.failures = {}, {}
+        self.tool_consecutive_failures = {}
+        self.disabled_tools = set()
         self.waiting_since = None
         self.authorization_ms = 0
         self.origin = time.monotonic()
         self.last_tool_identity = None
         self.tool_streak = 0
         self.watermark_notified = False
+        self.last_prompt_tokens = 0
+        self.last_message_count = 0
 
     def waiting_ms(self):
         return self.authorization_ms + (max(0, time.monotonic() - self.waiting_since) * 1000 if self.waiting_since is not None else 0)
@@ -137,11 +149,33 @@ class ExecutionLedger:
                     delta_val = val - (prev if type(prev) is int else 0)
                     self.run["metrics"][key] = self.run["metrics"].get(key, 0) + delta_val
 
-    def repeat_notice(self, identity, args, failed):
+    def _call_key(self, identity, args):
         raw = json.dumps([identity, args], sort_keys=True, ensure_ascii=False, separators=(",", ":"))
-        key = hashlib.sha256(raw.encode("utf-8")).hexdigest()
+        return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+    def check_call_circuit(self, identity, args):
+        if identity in self.disabled_tools:
+            return "熔断拦截：该工具连续失败次数过多，本轮已停用。请改用其他方式或向用户汇报当前进度。"
+        key = self._call_key(identity, args)
+        if self.failures.get(key, 0) >= 4:
+            return "熔断拦截：相同工具与参数已连续失败 4 次，已阻止重复执行。请更换方案/参数，或向用户说明阻塞原因。"
+        return None
+
+    def record_call_outcome(self, identity, args, failed):
+        key = self._call_key(identity, args)
         self.failures[key] = self.failures.get(key, 0) + 1 if failed else 0
-        return self.failures[key] == 3
+        if failed:
+            self.tool_consecutive_failures[identity] = self.tool_consecutive_failures.get(identity, 0) + 1
+            newly_disabled = self.tool_consecutive_failures[identity] == 6
+            if self.tool_consecutive_failures[identity] >= 6:
+                self.disabled_tools.add(identity)
+        else:
+            self.tool_consecutive_failures[identity] = 0
+            newly_disabled = False
+        return {"repeat_warning": self.failures[key] == 3, "tool_disabled": newly_disabled}
+
+    def repeat_notice(self, identity, args, failed):
+        return self.record_call_outcome(identity, args, failed)["repeat_warning"]
 
     def record_tool_streak(self, identity):
         if identity == self.last_tool_identity:
@@ -150,6 +184,31 @@ class ExecutionLedger:
             self.last_tool_identity = identity
             self.tool_streak = 1
         return self.tool_streak in (6, 12)
+
+    def should_soft_land(self):
+        max_reqs = self.limits["maxModelRequests"]
+        max_ms = self.limits["maxActiveMs"]
+        if max_reqs > 1 and self.run["metrics"]["modelRequests"] >= max_reqs - 1:
+            return "模型请求配额即将用尽，请基于已有结果向用户完整总结当前进度与后续建议。"
+        if max_ms and self.active_ms() >= int(max_ms * 0.95):
+            return "有效执行时间即将到达上限，请基于已有结果向用户完整总结当前进度与后续建议。"
+        if self.tool_streak >= 14:
+            return "同一工具连续调用轮次过多且可能处于停滞状态，请立即汇总已验证信息并结束本轮。"
+        return None
+
+    def update_token_anchor(self, prompt_tokens: int, message_count: int):
+        if type(prompt_tokens) is int and prompt_tokens > 0 and message_count > 0:
+            self.last_prompt_tokens = prompt_tokens
+            self.last_message_count = message_count
+
+    def reset_token_anchor(self):
+        self.last_prompt_tokens = 0
+        self.last_message_count = 0
+
+    def estimate_with_anchor(self, messages: list[dict]) -> int:
+        if self.last_prompt_tokens > 0 and 0 < self.last_message_count <= len(messages):
+            return self.last_prompt_tokens + estimate_messages_tokens(messages[self.last_message_count:])
+        return estimate_messages_tokens(messages)
 
     def check_budget_watermark(self):
         if self.watermark_notified:

@@ -1,3 +1,4 @@
+const api=window.agentBrowser;
 const backdrop=document.getElementById('preview-backdrop');
 const image=document.getElementById('preview-image');
 const close=()=>{

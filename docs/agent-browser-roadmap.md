@@ -88,3 +88,9 @@ flowchart TB
    - 支持将浏览器操作流程一键录制/总结为 `SKILL.md`。
 4. **Human Takeover（人机接管）与断点续跑**
    - 遇到验证码、扫码登录、2FA 时暂停计时并高亮提示用户手动完成，完成后一键继续原任务；支持从安全检查点恢复中断任务。
+
+---
+
+## 4. 关联架构文档
+
+- **Harness 运行时架构（四层熔断、自适应上下文与并发隔离）**：详见 [harness-architecture.md](file:///d:/project15/DV-AGENT/docs/harness-architecture.md)

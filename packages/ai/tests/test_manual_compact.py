@@ -87,3 +87,27 @@ class ManualCompactTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn('compact', original)
         with self.assertRaises(AppError):
             await compact_history({'messages': [{'role': 'user', 'content': 'only'}]}, {}, Model(), {}, '', manual=True)
+
+    def test_resolve_context_budget_scales_with_model_window(self):
+        from dv_agent.compact import resolve_context_budget
+        b32 = resolve_context_budget({'contextWindow': 32768})
+        b200 = resolve_context_budget({'contextWindow': 200000})
+        self.assertLess(b32['trigger'], b32['auto_compact_trigger'])
+        self.assertLess(b32['auto_compact_trigger'], b32['usable_limit'])
+        self.assertLess(b32['trigger'], 32768)
+        self.assertGreater(b200['trigger'], 100000)
+
+    async def test_auto_compact_triggers_at_85_percent_without_manual_flag(self):
+        class Model:
+            async def complete(self, model_config, api_key, messages, tools, delta):
+                return {'content': '## 当前目标\n自动压缩摘要'}
+
+        chat = {'messages': [
+            {'role': 'user', 'content': 'u1 ' + ('x' * 600)},
+            {'role': 'assistant', 'content': 'a1 ' + ('y' * 600)},
+            {'role': 'user', 'content': 'u2'},
+        ]}
+        history, changed = await compact_history(chat, {'role': 'system', 'content': 'sys'}, Model(), {'contextWindow': 16384}, '', manual=False, auto_trigger=100, current_tokens=200)
+        self.assertTrue(changed)
+        self.assertTrue(chat['context']['compacted'])
+        self.assertIn('[历史对话摘要]', history[0]['content'])

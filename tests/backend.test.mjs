@@ -385,7 +385,8 @@ test('Python agent can search and read the results tab after Bing permission',as
   const base=await http(t,async(req,res)=>{
     let raw='';for await(const chunk of req)raw+=chunk;
     const data=JSON.parse(raw);
-    const results=data.messages.filter(message=>message.role==='tool').map(message=>JSON.parse(message.content));
+    const unwrapTool=text=>text.replace(/^<untrusted_page_content[^>]*>\n([\s\S]*)\n<\/untrusted_page_content>$/,'$1');
+    const results=data.messages.filter(message=>message.role==='tool').map(message=>JSON.parse(unwrapTool(message.content)));
     const call=(name,args)=>sse(res,{tool_calls:[{index:0,id:name,function:{name,arguments:JSON.stringify(args)}}]});
     if(!results.length){
       const definition=data.tools.find(tool=>tool.function.name==='browser_search');

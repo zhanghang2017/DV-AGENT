@@ -39,7 +39,8 @@ class Application:
             await self.peer.event(event, **payload)
 
     def snapshot(self):
-        return copy.deepcopy({"mcp": self.mcp.state(), "running": self.runtime.running,
+        runs = [s.running for s in self.runtime.runs.values()]
+        return copy.deepcopy({"mcp": self.mcp.state(), "running": self.runtime.running, "runs": runs,
                               "builtinSkills": [skill.summary() for skill in self.runtime.builtin_skills.values()]})
 
     def idle(self):
@@ -50,7 +51,7 @@ class Application:
         previous = {c["id"]: c for c in self.config.settings.get("mcp", [])}
         current = {c["id"]: c for c in config["mcp"]}
         # Model edits during a task affect the next task only.
-        if self.runtime.running and (config["mcp"] != self.config.settings["mcp"] or config["skills"] != self.config.settings["skills"]):
+        if config["mcp"] != self.config.settings["mcp"] or config["skills"] != self.config.settings["skills"]:
             self.idle()
         for identifier, old in previous.items():
             if old != current.get(identifier) or not current[identifier].get("enabled") or identifier in reconnect:
@@ -107,11 +108,10 @@ class Application:
                     raise AppError("压缩超时，原上下文已保留，请重试", "COMPACT_TIMEOUT") from None
                 return {"compact": chat["compact"], "context": chat["context"]}
         if method == "chat.stop":
-            await self.runtime.stop()
+            await self.runtime.stop(run_id=args.get("runId"), tab_id=args.get("tabId"))
             return True
         if method == "run.permission":
-            if self.runtime.running and self.runtime.running["runId"] == args.get("runId"):
-                await self.runtime.permission(bool(args.get("waiting")))
+            await self.runtime.permission(bool(args.get("waiting")), run_id=args.get("runId"))
             return True
         if method == "model.test":
             model = next((m for m in self.config.settings["models"] if m["id"] == args.get("id")), None)
