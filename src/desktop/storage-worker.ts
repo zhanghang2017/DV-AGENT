@@ -2,7 +2,7 @@ import {parentPort,workerData} from 'node:worker_threads';
 import {DatabaseSync} from 'node:sqlite';
 import {randomUUID,createHash} from 'node:crypto';
 import {repair} from './repository.js';
-import {emptyData,type Data} from './data-validation.js';
+import {DEFAULT_EXECUTION_LIMITS,emptyData,type Data} from './data-validation.js';
 
 const db=new DatabaseSync(workerData.file);
 const parse=(row:any)=>row?JSON.parse(row.body):null;
@@ -12,7 +12,17 @@ const run=(sql:string,...args:any[])=>db.prepare(sql).run(...args);
 function transaction<T>(fn:()=>T):T{db.exec('BEGIN IMMEDIATE');try{const result=fn();db.exec('COMMIT');return result;}catch(error){try{db.exec('ROLLBACK');}catch{}throw error;}}
 function meta(key:string,fallback:any=null){return parse(get('SELECT body FROM metadata WHERE key=?',key))??fallback;}
 function setMeta(key:string,value:any){run('INSERT INTO metadata VALUES (?,?) ON CONFLICT(key) DO UPDATE SET body=excluded.body',key,JSON.stringify(value));}
-function config(){const data=emptyData();for(const [key,table] of [['models','models'],['skills','skills'],['mcp','mcp_servers']] as const)data.settings[key]=all(`SELECT body FROM ${table} ORDER BY position`).map(parse);data.settings.selectedModel=meta('selectedModel','');data.settings.approvalMode=meta('approvalMode','approval');data.settings.toolLimits=meta('toolLimits',{});data.settings.executionLimits=meta('executionLimits',{maxActiveMs:900000,maxModelRequests:100});data.secrets=Object.fromEntries(all('SELECT key,body FROM credentials').map(r=>[r.key,JSON.parse(r.body)]));return data;}
+function loadExecutionLimits(){
+  const loaded=meta('executionLimits',null);
+  if(!loaded||typeof loaded!=='object')return {...DEFAULT_EXECUTION_LIMITS};
+  if(loaded.maxActiveMs===900000&&loaded.maxModelRequests===100){
+    const migrated={...loaded,maxActiveMs:0,maxModelRequests:0};
+    setMeta('executionLimits',migrated);
+    return migrated;
+  }
+  return loaded;
+}
+function config(){const data=emptyData();for(const [key,table] of [['models','models'],['skills','skills'],['mcp','mcp_servers']] as const)data.settings[key]=all(`SELECT body FROM ${table} ORDER BY position`).map(parse);data.settings.selectedModel=meta('selectedModel','');data.settings.approvalMode=meta('approvalMode','approval');data.settings.toolLimits=meta('toolLimits',{});data.settings.executionLimits=loadExecutionLimits();data.secrets=Object.fromEntries(all('SELECT key,body FROM credentials').map(r=>[r.key,JSON.parse(r.body)]));return data;}
 function saveConfig(data:Data){
   for(const [key,table] of [['models','models'],['skills','skills'],['mcp','mcp_servers']] as const){const entries=data.settings[key];for(const row of all(`SELECT id FROM ${table}`))if(!entries.some(v=>v.id===row.id))run(`DELETE FROM ${table} WHERE id=?`,row.id);entries.forEach((v,i)=>run(`INSERT INTO ${table} VALUES (?,?,?) ON CONFLICT(id) DO UPDATE SET position=excluded.position,body=excluded.body WHERE position<>excluded.position OR body<>excluded.body`,v.id,i,JSON.stringify(v)));}
   for(const row of all('SELECT key FROM credentials'))if(!(row.key in data.secrets))run('DELETE FROM credentials WHERE key=?',row.key);

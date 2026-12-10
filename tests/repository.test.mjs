@@ -120,8 +120,8 @@ test('readImage limit migration persists, prefers the new key and preserves old 
 test('generic execution limits, notes and timing survive restart and are exposed without rewriting history',async t=>{
   const f=await fixture(t,seed()),r=await f.open();
   const service=new DesktopApplication(r,{status:'offline',state:{}},()=>{},()=>{});
-  assert.deepEqual(r.publicSettings().executionLimits,{maxActiveMs:900000,maxModelRequests:100});
-  for(const value of [{maxActiveMs:-1,maxModelRequests:100},{maxActiveMs:0,maxModelRequests:0},{maxActiveMs:0,maxModelRequests:2,businessRule:true}])await assert.rejects(service.request('execution.limits',{value}),/执行预算/);
+  assert.deepEqual(r.publicSettings().executionLimits,{maxActiveMs:0,maxModelRequests:0});
+  for(const value of [{maxActiveMs:-1,maxModelRequests:100},{maxActiveMs:0,maxModelRequests:-1},{maxActiveMs:0,maxModelRequests:2,businessRule:true}])await assert.rejects(service.request('execution.limits',{value}),/执行预算/);
   await service.request('execution.limits',{value:{maxActiveMs:0,maxModelRequests:7}});
   assert.equal(r.runtimeConfig().executionLimits.maxModelRequests,7);
   const state={goal:'opaque goal',currentStep:'step',completed:['model claim'],pending:[],blockers:[],references:[]};

@@ -11,7 +11,7 @@ from .context import now
 from .errors import AppError, BudgetExceeded
 from .compact import estimate_messages_tokens, estimate_text_tokens
 
-DEFAULT_LIMITS = {"maxActiveMs": 900000, "maxModelRequests": 100}
+DEFAULT_LIMITS = {"maxActiveMs": 0, "maxModelRequests": 0}
 DEFAULT_TOOL_CLEAR = {"toolClearTriggerTokens": 72000, "toolClearKeepRecent": 4, "toolClearMinTokens": 16000}
 NOTE_FIELDS = {"goal", "currentStep", "completed", "pending", "blockers", "references"}
 
@@ -91,7 +91,7 @@ class ExecutionLedger:
         self.limits = {key: limits.get(key, default) for key, default in DEFAULT_LIMITS.items()}
         for key, default in DEFAULT_LIMITS.items():
             value = self.limits[key]
-            if type(value) is not int or value < (1 if key == "maxModelRequests" else 0):
+            if type(value) is not int or value < 0:
                 self.limits[key] = default
         trigger = limits.get("toolClearTriggerTokens", DEFAULT_TOOL_CLEAR["toolClearTriggerTokens"])
         if type(trigger) is not int or (trigger != 0 and not 4000 <= trigger <= 1000000):
@@ -147,7 +147,7 @@ class ExecutionLedger:
     def check(self, *, model=False):
         if self.limits["maxActiveMs"] and self.active_ms() >= self.limits["maxActiveMs"]:
             raise BudgetExceeded("有效执行时限已用尽")
-        if model and self.run["metrics"]["modelRequests"] >= self.limits["maxModelRequests"]:
+        if model and self.limits["maxModelRequests"] and self.run["metrics"]["modelRequests"] >= self.limits["maxModelRequests"]:
             raise BudgetExceeded("模型请求次数已用尽")
 
     def begin(self, record, kind):

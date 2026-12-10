@@ -40,6 +40,10 @@
   - 在 `_finalize_node` 提示词明确禁止调用工具及输出 `DSML/XML` 标签。
   - 在 [runtime.py](file:///D:/DV-AGENT/packages/ai/dv_agent/runtime.py) 新增 `_strip_dsml_tool_blocks()`，对流式 `delta` 与最终落盘 `response["content"]` 同步拦截剥离 `<｜DSML｜...>` / `<｜｜DSML｜｜...>` 块；若整条消息清洗后为空，自动移除空占位消息以保留前一条有效 `answerMessageIndex`。
 
+### 3. 去除默认执行预算限制（保留自动压缩）
+- [data-validation.ts](file:///D:/DV-AGENT/src/desktop/data-validation.ts) & [storage-worker.ts](file:///D:/DV-AGENT/src/desktop/storage-worker.ts)：将 `DEFAULT_EXECUTION_LIMITS` 调整为 `{ maxActiveMs: 0, maxModelRequests: 0 }`（默认不限时、不限请求次数），允许 `maxModelRequests = 0`，并在读取旧版 `{900000, 100}` 配置时自动迁移归零。
+- [execution.py](file:///D:/DV-AGENT/packages/ai/dv_agent/execution.py)：将 `DEFAULT_LIMITS` 调整为 `{"maxActiveMs": 0, "maxModelRequests": 0}`，仅当显式传入正整数预算时才启用超限拦截；保留 72K 工具清理与 85% 自动压缩机制。
+
 ---
 
 ## 三、验证结果

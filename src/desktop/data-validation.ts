@@ -9,11 +9,11 @@ export function migrateImageToolLimit(limits:Record<string,number>|undefined){
   delete limits.readimage;
   return true;
 }
-export const DEFAULT_EXECUTION_LIMITS={maxActiveMs:900000,maxModelRequests:100};
+export const DEFAULT_EXECUTION_LIMITS={maxActiveMs:0,maxModelRequests:0};
 export const DEFAULT_TOOL_CLEAR_LIMITS={toolClearTriggerTokens:72000,toolClearKeepRecent:4,toolClearMinTokens:16000};
 const EXECUTION_LIMIT_KEYS=new Set(['maxActiveMs','maxModelRequests','toolClearTriggerTokens','toolClearKeepRecent','toolClearMinTokens']);
 export function normalizeExecutionLimits(value:any=DEFAULT_EXECUTION_LIMITS){
-  if(!value||typeof value!=='object'||Array.isArray(value)||Object.keys(value).some(k=>!EXECUTION_LIMIT_KEYS.has(k))||!Number.isSafeInteger(value.maxActiveMs)||value.maxActiveMs<0||value.maxActiveMs>604800000||!Number.isInteger(value.maxModelRequests)||value.maxModelRequests<1||value.maxModelRequests>10000)throw new Error('执行预算无效：时限须为 0–7 天，模型请求次数须为 1–10000');
+  if(!value||typeof value!=='object'||Array.isArray(value)||Object.keys(value).some(k=>!EXECUTION_LIMIT_KEYS.has(k))||!Number.isSafeInteger(value.maxActiveMs)||value.maxActiveMs<0||value.maxActiveMs>604800000||!Number.isInteger(value.maxModelRequests)||value.maxModelRequests<0||value.maxModelRequests>10000)throw new Error('执行预算无效：时限须为 0–7 天，模型请求次数须为 0–10000（0 表示不限制）');
   const trigger=value.toolClearTriggerTokens??DEFAULT_TOOL_CLEAR_LIMITS.toolClearTriggerTokens;
   const keep=value.toolClearKeepRecent??DEFAULT_TOOL_CLEAR_LIMITS.toolClearKeepRecent;
   const minTokens=value.toolClearMinTokens??DEFAULT_TOOL_CLEAR_LIMITS.toolClearMinTokens;
