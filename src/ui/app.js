@@ -14,6 +14,7 @@ import {createResponseTimer} from './response-timing.js';
 import {createMessageProcess,mergeLinkedTraces} from './message-process.js';
 import {createTurnView} from './turn-view.js';
 import {createChatImages} from './chat-images.js';
+import {renderTodoPanelHTML,renderWorkerPanelHTML} from './task-panels.js';
 mountIcons();
 const api=window.agentBrowser,$=id=>document.getElementById(id);
 const isAiFloat=new URLSearchParams(location.search).get('mode')==='ai-float';
@@ -413,26 +414,45 @@ function visibleMessages(chat){
   if(live&&(live.content||live.reasoning))merged.push({_position:position,role:'assistant',...live});
   return merged;
 }
+const todoCollapsedRuns=new Set(),workerExpandedRuns=new Set();
+function currentPanelRun(){
+  const active=runningChat();
+  const latestTurn=currentChat?.id===chatId?currentChat?.turnRuns?.at(-1):null;
+  return {active,run:active??latestTurn};
+}
 function renderTodoPanel(){
   const panel=$('todo-panel');
   if(!panel)return;
-  const active=runningChat();
-  const latestTurn=currentChat?.id===chatId?currentChat?.turnRuns?.at(-1):null;
-  const run=active??latestTurn;
-  const todos=Array.isArray(run?.todos)?run.todos:[];
-  const plan=run?.plan;
-  const nodeLabels={qa_node:'只读问答',planner_node:'规划中',await_confirm:'等待确认',executor_node:'分步执行',replanner_node:'重规划',verify_node:'质量验收',visual_verify_node:'视觉验收',finalize_node:'总结收尾'};
-  const nodeLabel=active&&run?.graphNode&&nodeLabels[run.graphNode]?nodeLabels[run.graphNode]:'';
-  if(!todos.length&&plan?.status!=='pending'&&!nodeLabel){panel.hidden=true;panel.innerHTML='';return;}
-  const statusLabels={pending:'待处理',in_progress:'进行中',done:'已完成',failed:'失败'};
-  const doneCount=todos.filter(t=>t.status==='done').length;
-  const header=plan?.status==='pending'?'待确认执行计划':todos.length?`任务步骤 (${doneCount}/${todos.length})`:'当前状态';
-  const nodeBadgeHTML=nodeLabel?`<span class="todo-node-badge">${esc(nodeLabel)}</span>`:'';
-  const summaryHTML=plan?.summary?`<p class="todo-summary">${esc(plan.summary)}</p>`:'';
-  const listHTML=todos.length?`<ul class="todo-list">${todos.map(t=>`<li class="todo-item" data-status="${esc(t.status||'pending')}"><span class="todo-badge">${esc(statusLabels[t.status]??'待处理')}</span><span>${esc(t.title||'')}</span></li>`).join('')}</ul>`:'';
-  const actionsHTML=plan?.status==='pending'&&active?`<div class="plan-actions"><button type="button" data-plan-reject="${esc(active.runId)}">取消</button><button type="button" class="primary" data-plan-approve="${esc(active.runId)}">开始执行</button></div>`:'';
-  panel.innerHTML=`<div class="todo-header"><span>${esc(header)}</span>${nodeBadgeHTML}</div>${summaryHTML}${listHTML}${actionsHTML}`;
-  panel.hidden=false;
+  const {active,run}=currentPanelRun();
+  const runId=run?.runId??'';
+  const result=renderTodoPanelHTML({run,active,collapsed:!!(runId&&todoCollapsedRuns.has(runId))});
+  const collapsedStr=String(result.collapsed);
+  const statusOnlyStr=String(!!result.statusOnly);
+  if(panel._lastHtml!==result.html||panel.hidden===result.visible||panel.dataset.collapsed!==collapsedStr||panel.dataset.statusOnly!==statusOnlyStr){
+    panel.hidden=!result.visible;
+    panel.dataset.collapsed=collapsedStr;
+    panel.dataset.statusOnly=statusOnlyStr;
+    if(panel._lastHtml!==result.html){
+      panel._lastHtml=result.html;
+      panel.innerHTML=result.html;
+    }
+  }
+  renderWorkerPanel(run);
+}
+function renderWorkerPanel(run){
+  const panel=$('worker-panel');
+  if(!panel)return;
+  const runId=run?.runId??'';
+  const result=renderWorkerPanelHTML({run,expanded:!!(runId&&workerExpandedRuns.has(runId))});
+  const expandedStr=String(result.expanded);
+  if(panel._lastHtml!==result.html||panel.hidden===result.visible||panel.dataset.expanded!==expandedStr){
+    panel.hidden=!result.visible;
+    panel.dataset.expanded=expandedStr;
+    if(panel._lastHtml!==result.html){
+      panel._lastHtml=result.html;
+      panel.innerHTML=result.html;
+    }
+  }
 }
 function renderMessages(){
   renderTodoPanel();
@@ -508,9 +528,11 @@ function renderMessages(){
   }
   let phase='';
   if(run){
+    const runningTraces=traces.filter(trace=>trace.runId===run.runId&&(trace.status==='执行中'||trace.invocationStatus==='running'));
     if(composer.phase()==='stopping')phase='正在停止';
     else if(state.permission||run.status==='waiting_permission')phase='等待授权';
-    else if(traces.some(trace=>trace.runId===run.runId&&trace.status==='执行中'))phase='正在执行工具';
+    else if(runningTraces.length===1)phase=`正在执行 ${runningTraces[0].name}`;
+    else if(runningTraces.length>1)phase=`正在执行 ${runningTraces[0].name} 等 ${runningTraces.length} 个工具`;
     else if(streamPhase==='thinking')phase='模型思考中';
     else if((generating&&last?.content)||streamPhase==='generating')phase='正在生成';
     else if(streamPhase==='tool_calls')phase='正在准备工具调用';
@@ -935,6 +957,8 @@ document.addEventListener('click',async e=>{const b=e.target.closest('button');i
   if('messagesMore' in d&&currentChat){const id=chatId,selection=selectionRevision,page=await call('chat.get',{id,messageBefore:currentChat.messages.nextCursor});if(selection===selectionRevision&&currentChat?.id===id&&page){currentChat.messages={items:[...page.messages.items,...currentChat.messages.items].filter((v,i,a)=>a.findIndex(n=>n._position===v._position)===i),nextCursor:page.messages.nextCursor};currentChat.turnRuns=[...(page.turnRuns??[]),...(currentChat.turnRuns??[])].filter((r,i,a)=>a.findIndex(x=>x.runId===r.runId)===i);currentChat.linkedTraces=mergeLinkedTraces(currentChat.linkedTraces,page.linkedTraces);scheduleMessages();}}
   if(d.prompt){$('prompt').value=d.prompt;$('prompt').focus();renderComposer();}if('configure'in d)openSettings();
   if(d.permit&&state.permission)await act('permission',{id:state.permission.id,choice:d.permit});
+  if(d.todoToggle){const {run}=currentPanelRun();const id=run?.runId;if(id){if(todoCollapsedRuns.has(id))todoCollapsedRuns.delete(id);else todoCollapsedRuns.add(id);renderTodoPanel();}}
+  if(d.workerToggle){const {run}=currentPanelRun();const id=run?.runId;if(id){if(workerExpandedRuns.has(id))workerExpandedRuns.delete(id);else workerExpandedRuns.add(id);renderWorkerPanel(run);}}
   if(d.planApprove){b.disabled=true;try{await call('run.plan.confirm',{runId:d.planApprove,approved:true});await refresh();}catch{}finally{b.disabled=false;}}
   if(d.planReject){b.disabled=true;try{await call('run.plan.confirm',{runId:d.planReject,approved:false,feedback:'用户取消了该执行计划'});await refresh();}catch{}finally{b.disabled=false;}}
 });

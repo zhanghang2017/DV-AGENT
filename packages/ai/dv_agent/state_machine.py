@@ -47,11 +47,11 @@ MODE_POLICIES: dict[str, ModePolicy] = {
     ),
     "craft": ModePolicy(
         mode="craft",
-        entry="planner_node",
+        entry="craft_node",
         allow_mutating=True,
         require_plan_confirm=False,
         replan_policy="active",
-        visual_verify=True,
+        visual_verify=False,
         max_step_retries=3,
         artifact_landing=True,
     ),
@@ -84,6 +84,9 @@ class PlanExecuteStateMachine:
     def _is_readonly_tool(self, name: str, original_name: str) -> bool:
         return self.context.tools.classifications.get(name) in {"readonly", "control"}
 
+    def _is_non_mutating_tool(self, name: str, original_name: str) -> bool:
+        return self.context.tools.classifications.get(name) in {"readonly", "navigation", "control"}
+
     async def run(self):
         run = self.context.run
         run.setdefault("replanCount", 0)
@@ -97,16 +100,38 @@ class PlanExecuteStateMachine:
             await self._set_node("end")
             return
 
-        plan_result = await self._planner_node()
-        plan = run.get("plan") or {}
-        if plan.get("status") != "approved":
-            if not plan and not plan_result.get("failed") and self._has_answer():
-                run["executionOutcome"] = "completed"
-                run.pop("outcomeReason", None)
-            else:
-                run["outcomeReason"] = "执行计划未获批准或未有效提交"
-            await self._set_node("end")
-            return
+        if self.policy.entry == "craft_node":
+            craft_result = await self._craft_node()
+            plan = run.get("plan") or {}
+            if plan.get("status") != "approved":
+                mutated_page = bool(craft_result.get("mutated_page"))
+                if mutated_page and self.policy.visual_verify and not craft_result.get("failed"):
+                    passed, feedback = await self._verify_node(mutated_page=True)
+                    if passed:
+                        run["executionOutcome"] = "completed"
+                        run.pop("outcomeReason", None)
+                    else:
+                        run["outcomeReason"] = feedback or "未获得明确验收结果"
+                    await self._finalize_node()
+                elif not craft_result.get("failed") and self._has_answer():
+                    run["executionOutcome"] = "completed"
+                    run.pop("outcomeReason", None)
+                else:
+                    run["outcomeReason"] = craft_result.get("error") or "任务尚未完成"
+                await self._set_node("end")
+                return
+            plan_result = craft_result
+        else:
+            plan_result = await self._planner_node()
+            plan = run.get("plan") or {}
+            if plan.get("status") != "approved":
+                if not plan and not plan_result.get("failed") and self._has_answer():
+                    run["executionOutcome"] = "completed"
+                    run.pop("outcomeReason", None)
+                else:
+                    run["outcomeReason"] = "执行计划未获批准或未有效提交"
+                await self._set_node("end")
+                return
 
         mutated_page = bool(plan_result.get("mutated_page"))
         verify_round = 0
@@ -155,18 +180,33 @@ class PlanExecuteStateMachine:
         await self._set_node("qa_node")
         return await self.run_react_loop(
             self.context,
-            node_prompt="\n[当前节点：Ask 只读问答] 仅可使用只读工具获取信息并直接回答用户问题，禁止修改网页或本地文件。",
-            tool_filter=lambda name, orig: self._is_readonly_tool(name, orig) and name not in ("plan_submit", "todo_update", "verification_submit"),
+            node_prompt="\n[当前节点：Ask 只读问答] 仅可使用只读与浏览检索工具获取信息并直接回答用户问题，禁止修改网页或本地文件。",
+            tool_filter=lambda name, orig: self._is_non_mutating_tool(name, orig) and name not in ("plan_submit", "todo_update", "verification_submit"),
+        )
+
+    async def _craft_node(self) -> dict:
+        await self._set_node("craft_node")
+        prompt = (
+            "\n[当前节点：Craft 自主执行] 你可以直接使用只读、浏览导航、并发子任务（parallel_tasks）及执行工具完成任务。"
+            "简单问答或单步操作可直接完成；对于多步骤复杂任务（预计需要 3 步及以上操作，如多页面抓取分析、跨模块修改或生成长报告），"
+            "请先调用 todo_update 建立实时任务清单（或调用 plan_submit 提交结构化计划），并在推进过程中同步更新步骤状态；"
+            "若对网页或工作区进行了实际修改，请在当前回合自行调用只读/截图工具核实结果后再回答。"
+        )
+        return await self.run_react_loop(
+            self.context,
+            node_prompt=prompt,
+            tool_filter=lambda name, orig: name != "verification_submit",
+            stop_on_tools={"plan_submit"},
         )
 
     async def _planner_node(self) -> dict:
         await self._set_node("planner_node")
         if self.policy.require_plan_confirm:
-            prompt = "\n[当前节点：Plan 规划阶段] 请先使用只读工具了解现状，然后调用 plan_submit 提交清晰的执行计划（summary 与 steps）等待用户确认。"
-            tool_filter = lambda name, orig: self._is_readonly_tool(name, orig) and name not in ("todo_update", "verification_submit")
+            prompt = "\n[当前节点：Plan 规划阶段] 请先使用只读与浏览检索工具了解现状，然后调用 plan_submit 提交清晰的执行计划（summary 与 steps）等待用户确认。"
+            tool_filter = lambda name, orig: self._is_non_mutating_tool(name, orig) and name not in ("todo_update", "verification_submit")
         else:
-            prompt = "\n[当前节点：Craft 规划/直通阶段] 请先使用只读工具了解现状；对于需要多步骤执行的任务，必须先调用 plan_submit 提交结构化步骤以自动批准并进入分步执行与验收；仅在简单单轮问答时可直接回答结束。"
-            tool_filter = lambda name, orig: self._is_readonly_tool(name, orig) and name not in ("todo_update", "verification_submit")
+            prompt = "\n[当前节点：Craft 规划/直通阶段] 请先使用只读与浏览检索工具了解现状；对于需要多步骤执行的任务，必须先调用 plan_submit 提交结构化步骤以自动批准并进入分步执行与验收；仅在简单单轮问答时可直接回答结束。"
+            tool_filter = lambda name, orig: self._is_non_mutating_tool(name, orig) and name not in ("todo_update", "verification_submit")
 
         return await self.run_react_loop(
             self.context,
@@ -198,7 +238,7 @@ class PlanExecuteStateMachine:
                 step_prompt = (
                     f"\n[当前节点：Executor 执行步骤 {idx + 1}/{len(todos)}] "
                     f"当前目标：{step.get('title', '')}。"
-                    f"请专注完成此步骤，完成后调用 todo_update 将该步骤标记为 done，提供 result 与 references 工具证据；"
+                    f"请专注完成此步骤，若修改了页面或工作区请自行核实结果后再调用 todo_update 将该步骤标记为 done，提供 result 与 references 工具证据；"
                     f"若遇到阻塞无法继续，请明确说明失败原因。"
                 )
                 if attempts > 1:
@@ -251,7 +291,7 @@ class PlanExecuteStateMachine:
         await self.run_react_loop(
             self.context,
             node_prompt=prompt,
-            tool_filter=lambda name, orig: self._is_readonly_tool(name, orig) and name not in ("todo_update", "verification_submit"),
+            tool_filter=lambda name, orig: self._is_non_mutating_tool(name, orig) and name not in ("todo_update", "verification_submit"),
             stop_on_tools={"plan_submit"},
         )
         return (run.get("plan") or {}).get("status") == "approved"
@@ -283,7 +323,7 @@ class PlanExecuteStateMachine:
             node_prompt="\n[当前节点：Finalize 总结收尾] 请向用户说明实际完成情况。状态："
             + str(self.context.run.get("executionOutcome")) + "；原因："
             + str(self.context.run.get("outcomeReason") or "已满足完成条件")
-            + "。未完成时必须明确说明，不能宣称成功。",
+            + "。未完成时必须明确说明，不能宣称成功。禁止调用任何工具，也不要输出任何工具调用标签（如 DSML/XML），直接用自然语言说明结果。",
             tool_filter=lambda _name, _orig: False,
             max_rounds=1,
         )

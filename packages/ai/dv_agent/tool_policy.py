@@ -2,7 +2,8 @@
 import hashlib
 import json
 
-READONLY_BROWSER = {"browser_tabs", "browser_read", "browser_wait", "browser_screenshot", "readImage"}
+READONLY_BROWSER = {"browser_tabs", "browser_read", "browser_search", "browser_wait", "browser_screenshot", "readImage"}
+NAVIGATION_BROWSER = {"browser_open", "browser_navigate"}
 READONLY_INTERNAL = {"skill_read", "tool_result_read", "task_state_read", "parallel_tasks"}
 CONTROL_TOOLS = {"task_state_update", "todo_update", "plan_submit", "verification_submit"}
 FILESYSTEM_READONLY = {
@@ -16,6 +17,8 @@ FILESYSTEM_WRITES = {"write_file", "edit_file", "create_directory", "move_file"}
 def builtin_classification(name):
     if name in READONLY_BROWSER | READONLY_INTERNAL:
         return "readonly"
+    if name in NAVIGATION_BROWSER:
+        return "navigation"
     if name in CONTROL_TOOLS:
         return "control"
     if name.startswith("browser_"):

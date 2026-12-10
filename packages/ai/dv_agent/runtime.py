@@ -4,6 +4,7 @@ import asyncio
 import copy
 import inspect
 import json
+import re
 from dataclasses import dataclass
 from types import SimpleNamespace
 from typing import Protocol
@@ -33,7 +34,26 @@ def _wrap_untrusted_content(text: str) -> str:
 def _pop_empty_assistant(chat: dict) -> None:
     messages = chat.get("messages")
     if messages and messages[-1].get("role") == "assistant" and not messages[-1].get("content") and not messages[-1].get("tool_calls"):
-        messages.pop()
+        if not messages[-1].get("reasoning"):
+            messages.pop()
+
+
+_DSML_CLOSED_RE = re.compile(
+    r"<[｜|]+\s*DSML\s*[｜|]+\s*(?:function_calls|calls)>[\s\S]*?</[｜|]+\s*DSML\s*[｜|]+\s*(?:function_calls|calls)>",
+    re.IGNORECASE,
+)
+_DSML_UNCLOSED_RE = re.compile(r"<[｜|]+\s*DSML\s*[｜|]+[\s\S]*$", re.IGNORECASE)
+_DSML_STREAM_PARTIAL_RE = re.compile(r"<[｜|]+(?:\s*D(?:S(?:M(?:L)?)?)?)?$", re.IGNORECASE)
+
+
+def _strip_dsml_tool_blocks(text: str, *, streaming: bool = False) -> str:
+    if not isinstance(text, str) or not text:
+        return text
+    cleaned = _DSML_CLOSED_RE.sub("", text)
+    cleaned = _DSML_UNCLOSED_RE.sub("", cleaned)
+    if streaming:
+        cleaned = _DSML_STREAM_PARTIAL_RE.sub("", cleaned)
+    return cleaned.strip()
 
 
 def tool_limit(settings, name, legacy_name=None):
@@ -114,10 +134,13 @@ def _extract_mcp_images(result):
 _PAGE_MUTATING_TOOLS = {
     "browser_eval", "browser_click", "browser_hover", "browser_mouse", "browser_drag",
     "browser_input", "browser_upload_file", "browser_select_option", "browser_press",
-    "browser_scroll", "browser_navigate", "browser_open", "browser_select", "browser_search",
+    "browser_select",
 }
 _VALID_MODES = {"ask", "plan", "craft"}
-_WORKER_EXCLUDED_TOOLS = _PAGE_MUTATING_TOOLS | {"parallel_tasks", "task_state_update", "task_state_read", "plan_submit", "todo_update"}
+_WORKER_EXCLUDED_TOOLS = _PAGE_MUTATING_TOOLS | {
+    "browser_navigate", "browser_open", "browser_scroll", "browser_search",
+    "parallel_tasks", "task_state_update", "task_state_read", "plan_submit", "todo_update",
+}
 
 
 def _build_worker_registry(source_registry: ToolRegistry) -> ToolRegistry:
@@ -158,20 +181,47 @@ async def _run_parallel_tasks(parent_context: RunContext, args: dict) -> dict:
     limits["maxActiveMs"] = min(int(limits.get("maxActiveMs") or 180000), 180000)
     parent_settings["executionLimits"] = limits
 
-    async def noop(*_, **__):
-        return None
+    parent_checkpoint = getattr(parent_rt, "checkpoint", None)
+    last_sync_at = 0.0
 
-    worker_rt = SimpleNamespace(
-        config=SimpleNamespace(settings=parent_settings),
-        model=parent_rt.model,
-        checkpoint=noop,
-        event=noop,
-        host=getattr(parent_rt, "host", None),
-    )
+    async def sync_parent(force: bool = False):
+        nonlocal last_sync_at
+        if not callable(parent_checkpoint):
+            return
+        now_mono = time.monotonic()
+        if not force and (now_mono - last_sync_at) < 0.4:
+            return
+        last_sync_at = now_mono
+        await parent_checkpoint()
+
+    worker_entries = [
+        {
+            "id": item["id"],
+            "prompt": item["prompt"],
+            "status": "queued",
+            "activity": "等待调度",
+            "startedAt": None,
+            "finishedAt": None,
+            "durationMs": None,
+            "error": "",
+            "outputPreview": "",
+        }
+        for item in tasks
+    ]
+    entry_by_id = {entry["id"]: entry for entry in worker_entries}
+    parent_context.run["workers"] = worker_entries
+    await sync_parent(force=True)
     semaphore = asyncio.Semaphore(max_concurrency)
 
     async def run_one(item: dict) -> dict:
+        entry = entry_by_id[item["id"]]
         async with semaphore:
+            started_mono = time.monotonic()
+            entry["status"] = "running"
+            entry["activity"] = "执行中"
+            entry["startedAt"] = now()
+            await sync_parent(force=True)
+
             content = f"{system_hint.strip()}\n\n{item['prompt']}" if isinstance(system_hint, str) and system_hint.strip() else item["prompt"]
             worker_chat = {
                 "id": f"{parent_context.chat.get('id', 'chat')}:worker:{item['id']}",
@@ -187,6 +237,34 @@ async def _run_parallel_tasks(parent_context: RunContext, args: dict) -> dict:
                 "status": "running",
                 "taskState": empty_notes(),
             }
+
+            async def worker_checkpoint():
+                traces = worker_chat.get("traces") or []
+                active_trace = next((t for t in reversed(traces) if t.get("status") == "执行中"), None)
+                next_activity = f"调用工具: {active_trace['name']}" if active_trace and active_trace.get("name") else entry["activity"]
+                changed = next_activity != entry["activity"]
+                entry["activity"] = next_activity
+                entry["durationMs"] = int((time.monotonic() - started_mono) * 1000)
+                await sync_parent(force=changed)
+
+            async def worker_event(event_name, **payload):
+                if event_name != "delta":
+                    return
+                phase = payload.get("phase")
+                phase_labels = {"thinking": "思考中", "generating": "生成回复"}
+                if phase in phase_labels:
+                    changed = entry["activity"] != phase_labels[phase]
+                    entry["activity"] = phase_labels[phase]
+                    entry["durationMs"] = int((time.monotonic() - started_mono) * 1000)
+                    await sync_parent(force=changed)
+
+            worker_rt = SimpleNamespace(
+                config=SimpleNamespace(settings=parent_settings),
+                model=parent_rt.model,
+                checkpoint=worker_checkpoint,
+                event=worker_event,
+                host=getattr(parent_rt, "host", None),
+            )
             worker_ctx = RunContext(
                 worker_run,
                 worker_chat,
@@ -202,13 +280,37 @@ async def _run_parallel_tasks(parent_context: RunContext, args: dict) -> dict:
             try:
                 await within_budget(AgentExecutor().execute(worker_ctx), worker_ctx.runtime.execution)
                 last = next((m for m in reversed(worker_chat["messages"]) if m.get("role") == "assistant" and m.get("content")), None)
+                entry["finishedAt"] = now()
+                entry["durationMs"] = int((time.monotonic() - started_mono) * 1000)
                 if worker_run.get("executionOutcome") != "completed" or not last or not str(last["content"]).strip():
-                    return {"id": item["id"], "ok": False, "error": worker_run.get("outcomeReason") or "子任务未产生有效结果"}
+                    err = worker_run.get("outcomeReason") or "子任务未产生有效结果"
+                    entry["status"] = "failed"
+                    entry["activity"] = "失败"
+                    entry["error"] = err
+                    await sync_parent(force=True)
+                    return {"id": item["id"], "ok": False, "error": err}
+                preview = " ".join(str(last["content"]).split())[:160]
+                entry["status"] = "succeeded"
+                entry["activity"] = "已完成"
+                entry["outputPreview"] = preview
+                await sync_parent(force=True)
                 return {"id": item["id"], "ok": True, "output": last["content"]}
             except asyncio.CancelledError:
+                entry["finishedAt"] = now()
+                entry["durationMs"] = int((time.monotonic() - started_mono) * 1000)
+                entry["status"] = "failed"
+                entry["activity"] = "已取消"
+                entry["error"] = "任务已取消"
                 raise
             except Exception as err:
-                return {"id": item["id"], "ok": False, "error": str(err) if isinstance(err, AppError) else "子任务执行失败"}
+                msg = str(err) if isinstance(err, AppError) else "子任务执行失败"
+                entry["finishedAt"] = now()
+                entry["durationMs"] = int((time.monotonic() - started_mono) * 1000)
+                entry["status"] = "failed"
+                entry["activity"] = "失败"
+                entry["error"] = msg
+                await sync_parent(force=True)
+                return {"id": item["id"], "ok": False, "error": msg}
 
     results = await asyncio.gather(*(run_one(item) for item in tasks))
     return {"results": results}
@@ -353,6 +455,7 @@ class AgentExecutor:
                 if chat["context"]["tokens"] > chat["context"]["limit"]:
                     raise AppError("上下文已超过配置上限，请先手动压缩上下文或新建对话", "CONTEXT_LIMIT")
                 assistant = {"role": "assistant", "content": "", "runId": run.get("runId", "")}
+                raw_content = ""
                 reasoning_anchor = None
 
                 def finish_reasoning():
@@ -370,11 +473,16 @@ class AgentExecutor:
                                    reasoningElapsedMs=elapsed, reasoningStatus=assistant.get("reasoningStatus"), messageIndex=message_index, phase=phase)
 
                 async def delta(text):
+                    nonlocal raw_content
                     finish_reasoning()
-                    assistant["content"] += text
+                    raw_content += text
+                    sanitized = _strip_dsml_tool_blocks(raw_content, streaming=True)
+                    changed = sanitized != assistant["content"]
+                    assistant["content"] = sanitized
                     if assistant.get("reasoning"):
                         assistant["reasoningStatus"] = "completed"
-                    await emit_delta("generating")
+                    if changed:
+                        await emit_delta("generating")
 
                 async def on_reasoning(text):
                     nonlocal reasoning_anchor
@@ -479,10 +587,14 @@ class AgentExecutor:
                     if final_reply and (ignored or not response.get("content")):
                         content = response.get("content") or ""
                         response["content"] = (content + "\n\n" if content else "") + TOOL_LIMIT_NOTICE
+                if isinstance(response.get("content"), str):
+                    response["content"] = _strip_dsml_tool_blocks(response["content"])
                 finish_reasoning()
                 assistant.update(response)
                 if assistant.get("reasoning"):
                     assistant["reasoningStatus"] = "completed"
+                if not response.get("tool_calls"):
+                    _pop_empty_assistant(chat)
                 await rt.checkpoint()
                 if not response.get("tool_calls"):
                     return {"mutated_page": mutated_page, "failed": last_failed, "circuit_broken": circuit_broken, "error": last_error}
@@ -1066,7 +1178,8 @@ class TaskRuntime:
             if len({t["id"] for t in normalized}) != len(normalized):
                 raise AppError("todo id 不得重复", "INVALID_ARGUMENT")
             existing = run.get("todos") or []
-            if existing and {t["id"] for t in existing} != {t["id"] for t in normalized}:
+            has_approved_plan = (run.get("plan") or {}).get("status") == "approved"
+            if has_approved_plan and existing and {t["id"] for t in existing} != {t["id"] for t in normalized}:
                 raise AppError("todo_update 不得增删计划步骤；请通过 plan_submit 重新规划", "INVALID_ARGUMENT")
             run["todos"] = normalized
             await session.checkpoint()
@@ -1080,9 +1193,13 @@ class TaskRuntime:
             refs = args.get("references")
             traces = session.context.chat.get("traces", [])
             last_change = max((i for i, t in enumerate(traces) if t.get("runId") == run["runId"] and registry.classifications.get(t.get("name")) in {"side_effect", "unknown"}), default=-1)
-            valid = {t["id"] for i, t in enumerate(traces) if i > last_change and t.get("runId") == run["runId"] and t.get("invocationStatus") == "succeeded" and registry.classifications.get(t.get("name")) == "readonly" and t.get("name") != "parallel_tasks"}
+            valid_list = [t["id"] for i, t in enumerate(traces) if i > last_change and t.get("runId") == run["runId"] and t.get("invocationStatus") == "succeeded" and registry.classifications.get(t.get("name")) == "readonly" and t.get("name") != "parallel_tasks"]
+            valid = set(valid_list)
+            if args["passed"] and not valid:
+                raise AppError("当前在最后一次页面/副作用操作之后尚无成功的只读核实调用，请先调用只读工具（如 browser_read / browser_screenshot）核实结果，再使用该次工具调用的 id（如 call_...）作为 references 提交", "INVALID_ARGUMENT")
             if not isinstance(refs, list) or not all(isinstance(ref, str) and ref in valid for ref in refs):
-                raise AppError("references 必须引用本轮成功的工具调用", "INVALID_ARGUMENT")
+                sample_ids = ", ".join(valid_list[-5:]) if valid_list else "请先调用只读核实工具获取 call_id"
+                raise AppError(f"references 必须引用本轮最后一次副作用操作之后成功的只读工具调用 id（例如：{sample_ids}）", "INVALID_ARGUMENT")
             if args["passed"] and not refs:
                 raise AppError("验收通过必须提供工具证据引用", "INVALID_ARGUMENT")
             run["verification"] = {"passed": args["passed"], "summary": args["summary"].strip(), "references": refs}
@@ -1181,8 +1298,8 @@ class TaskRuntime:
             ('tool_result_read', read_tool_result, '按句柄分段读取或按关键词检索已外存的大型工具返回结果', tool_result_schema),
             ('task_state_read', read_notes, '读取本轮模型任务笔记和同一对话最近一轮已有笔记，仅作数据参考', {"type": "object", "properties": {}, "additionalProperties": False}),
             ('task_state_update', update_notes, '完整替换本轮任务笔记；references 使用已存在工具调用 ID；总大小不超过 16 KiB。笔记结论仍须工具验证', {"type": "object", "properties": {"state": note_schema}, "required": ['state'], "additionalProperties": False}),
-            ('verification_submit', submit_verification, '提交结构化验收结论；通过必须引用本轮成功的工具证据', {"type": "object", "properties": {"passed": {"type": "boolean"}, "summary": {"type": "string"}, "references": {"type": "array", "items": {"type": "string"}}}, "required": ["passed", "summary", "references"], "additionalProperties": False}),
-            ('todo_update', update_todos, '更新当前任务的实时 Todo 步骤进度，前端将同步展示给用户', todo_schema),
+            ('verification_submit', submit_verification, '提交结构化验收结论；passed=true 时 references 必须填写本轮最后一次副作用操作之后成功的只读工具调用 id（如 call_...）', {"type": "object", "properties": {"passed": {"type": "boolean"}, "summary": {"type": "string"}, "references": {"type": "array", "items": {"type": "string", "description": "成功的只读工具调用 id（如 call_00_...）"}}}, "required": ["passed", "summary", "references"], "additionalProperties": False}),
+            ('todo_update', update_todos, '创建或更新当前任务的实时 Todo 步骤清单与进度，前端将同步展示给用户；多步骤任务请优先建立并同步更新', todo_schema),
             ('plan_submit', submit_plan, '在 Plan 或 Craft 模式下使用：提交结构化执行计划（Plan 模式等待用户确认，Craft 模式自动批准并进入分步执行与重规划验收）', plan_schema),
         ):
             registry.register({"type": "function", "function": {"name": name, "description": description, "parameters": parameters}}, handler)

@@ -53,7 +53,11 @@ class ModeTests(unittest.IsolatedAsyncioTestCase):
         mcp = SimpleNamespace(tools=lambda: [])
         browser_tools = [
             {"type": "function", "function": {"name": "browser_read", "description": "read", "parameters": {"type": "object", "properties": {}}}},
+            {"type": "function", "function": {"name": "browser_search", "description": "search", "parameters": {"type": "object", "properties": {"query": {"type": "string"}}}}},
+            {"type": "function", "function": {"name": "browser_open", "description": "open", "parameters": {"type": "object", "properties": {"url": {"type": "string"}}}}},
+            {"type": "function", "function": {"name": "browser_navigate", "description": "navigate", "parameters": {"type": "object", "properties": {"url": {"type": "string"}}}}},
             {"type": "function", "function": {"name": "browser_click", "description": "click", "parameters": {"type": "object", "properties": {"ref": {"type": "string"}}}}},
+            {"type": "function", "function": {"name": "browser_eval", "description": "eval", "parameters": {"type": "object", "properties": {"script": {"type": "string"}}}}},
             {"type": "function", "function": {"name": "browser_screenshot", "description": "shot", "parameters": {"type": "object", "properties": {}}}},
         ]
         return TaskRuntime(config, model, mcp, host, event, changed, browser_tools)
@@ -74,6 +78,9 @@ class ModeTests(unittest.IsolatedAsyncioTestCase):
         await session.task
         tools = model.seen_tools[0]
         self.assertIn("browser_read", tools)
+        self.assertIn("browser_search", tools)
+        self.assertIn("browser_open", tools)
+        self.assertIn("browser_navigate", tools)
         self.assertNotIn("browser_click", tools)
         self.assertNotIn("plan_submit", tools)
         self.assertNotIn("todo_update", tools)
@@ -136,7 +143,7 @@ class ModeTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(any("Visual Verify" in p for p in model.seen_prompts))
         self.assertEqual(session.running["graphNode"], "end")
 
-    async def test_craft_mode_auto_approves_replans_on_error_and_runs_visual_verify(self):
+    async def test_craft_mode_auto_approves_replans_on_error_without_forced_verify(self):
         fail_first_click = True
 
         async def host_override(method, args):
@@ -176,10 +183,6 @@ class ModeTests(unittest.IsolatedAsyncioTestCase):
                 }
             if turn == 3:
                 return tool_call("c4", "todo_update", {"todos": [todo("1", "点击按钮", "done")]})
-            if turn == 4:
-                return tool_call("c5", "browser_read", {})
-            if turn == 5:
-                return tool_call("c6", "verification_submit", {"passed": True, "summary": "页面已显示结果", "references": ["c5"]})
             return {"content": "总结完成", "tool_calls": []}
 
         model = FakeModel(handler)
@@ -194,14 +197,75 @@ class ModeTests(unittest.IsolatedAsyncioTestCase):
         await session.task
 
         self.assertIn("plan_submit", model.seen_tools[0])
-        self.assertNotIn("browser_click", model.seen_tools[0])
+        self.assertIn("browser_click", model.seen_tools[0])
         self.assertEqual(session.running["plan"]["status"], "approved")
         self.assertEqual(session.running["todos"][0]["status"], "done")
-        self.assertTrue(any("Visual Verify" in p for p in model.seen_prompts))
+        self.assertFalse(any("Visual Verify" in p for p in model.seen_prompts))
+        self.assertTrue(any("禁止调用任何工具" in p for p in model.seen_prompts))
         self.assertEqual(session.running["status"], "succeeded")
         self.assertEqual(session.running["graphNode"], "end")
 
-    async def test_craft_verify_node_loops_back_to_replan_on_failure(self):
+    async def test_craft_navigation_and_eval_do_not_force_verify(self):
+        async def handler(turn, _messages, _tools):
+            if turn == 0:
+                return tool_call("c1", "browser_navigate", {"url": "https://example.com"})
+            if turn == 1:
+                return tool_call("c2", "browser_eval", {"script": "document.title"})
+            return {"content": "已完成网页总结", "tool_calls": []}
+
+        model = FakeModel(handler)
+        rt = self._make_runtime(model)
+        res = await rt.start({
+            "run": {"runId": "r-craft-nav", "kind": "agent", "mode": "craft", "tabId": "t1", "chatId": "c1", "modelId": "m1"},
+            "chat": {"id": "c1", "messages": [{"role": "user", "content": "总结当前网页"}], "traces": [], "context": {"tokens": 0, "limit": 128000}},
+            "model": {"id": "m1", "model": "gpt-4o", "baseURL": "https://example.com/v1"},
+            "config": {"skills": [], "mcp": []},
+        })
+        session = rt.runs[res["runId"]]
+        await session.task
+
+        self.assertFalse(any("Visual Verify" in p for p in model.seen_prompts))
+        self.assertEqual(session.running["status"], "succeeded")
+        self.assertEqual(session.running["graphNode"], "end")
+
+    async def test_craft_direct_todo_update_creates_and_adjusts_steps_without_plan_submit(self):
+        async def handler(turn, _messages, _tools):
+            if turn == 0:
+                return tool_call("t1", "todo_update", {"todos": [todo("1", "抓取首页", "in_progress"), todo("2", "生成报告", "pending")]})
+            if turn == 1:
+                return tool_call("t2", "todo_update", {"todos": [
+                    todo("1", "抓取首页", "done"),
+                    todo("2", "补充GDP数据", "in_progress"),
+                    todo("3", "生成报告", "pending"),
+                ]})
+            if turn == 2:
+                return tool_call("t3", "todo_update", {"todos": [
+                    todo("1", "抓取首页", "done"),
+                    todo("2", "补充GDP数据", "done"),
+                    todo("3", "生成报告", "done"),
+                ]})
+            return {"content": "分析报告已完成", "tool_calls": []}
+
+        model = FakeModel(handler)
+        rt = self._make_runtime(model)
+        res = await rt.start({
+            "run": {"runId": "r-craft-todo", "kind": "agent", "mode": "craft", "tabId": "t1", "chatId": "c1", "modelId": "m1"},
+            "chat": {"id": "c1", "messages": [{"role": "user", "content": "抓取数据生成分析报告"}], "traces": [], "context": {"tokens": 0, "limit": 128000}},
+            "model": {"id": "m1", "model": "gpt-4o", "baseURL": "https://example.com/v1"},
+            "config": {"skills": [], "mcp": []},
+        })
+        session = rt.runs[res["runId"]]
+        await session.task
+
+        self.assertEqual(session.running["status"], "succeeded")
+        self.assertEqual(len(session.running["todos"]), 3)
+        self.assertTrue(all(t["status"] == "done" for t in session.running["todos"]))
+        self.assertIsNone(session.running.get("plan"))
+
+    async def test_verify_node_loops_back_to_replan_on_failure_when_enabled(self):
+        from dataclasses import replace
+        from unittest.mock import patch
+        from dv_agent.state_machine import MODE_POLICIES
         async def handler(turn, _messages, _tools):
             if turn == 0:
                 return {"content": "", "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "plan_submit", "arguments": json.dumps({"summary": "调研", "steps": ["抓数据"]})}}]}
@@ -219,16 +283,17 @@ class ModeTests(unittest.IsolatedAsyncioTestCase):
                 return tool_call("verify2", "verification_submit", {"passed": True, "summary": "数据完整", "references": ["proof"]})
             return {"content": "最终报告完成", "tool_calls": []}
 
-        model = FakeModel(handler)
-        rt = self._make_runtime(model)
-        res = await rt.start({
-            "run": {"runId": "r-verify-loop", "kind": "agent", "mode": "craft", "tabId": "t1", "chatId": "c1", "modelId": "m1"},
-            "chat": {"id": "c1", "messages": [{"role": "user", "content": "抓数据写报告"}], "traces": [], "context": {"tokens": 0, "limit": 128000}},
-            "model": {"id": "m1", "model": "gpt-4o", "baseURL": "https://example.com/v1"},
-            "config": {"skills": [], "mcp": []},
-        })
-        session = rt.runs[res["runId"]]
-        await session.task
+        with patch.dict(MODE_POLICIES, {"craft": replace(MODE_POLICIES["craft"], visual_verify=True)}):
+            model = FakeModel(handler)
+            rt = self._make_runtime(model)
+            res = await rt.start({
+                "run": {"runId": "r-verify-loop", "kind": "agent", "mode": "craft", "tabId": "t1", "chatId": "c1", "modelId": "m1"},
+                "chat": {"id": "c1", "messages": [{"role": "user", "content": "抓数据写报告"}], "traces": [], "context": {"tokens": 0, "limit": 128000}},
+                "model": {"id": "m1", "model": "gpt-4o", "baseURL": "https://example.com/v1"},
+                "config": {"skills": [], "mcp": []},
+            })
+            session = rt.runs[res["runId"]]
+            await session.task
 
         self.assertEqual(session.running["replanCount"], 1)
         self.assertEqual(session.running["status"], "succeeded")
@@ -257,3 +322,29 @@ class ModeTests(unittest.IsolatedAsyncioTestCase):
 
         traces = session.context.chat["traces"]
         self.assertTrue(any(t.get("circuitBroken") for t in traces))
+
+    async def test_craft_mode_exposes_search_navigate_and_mutating_tools_on_first_turn(self):
+        async def handler(_turn, _messages, _tools):
+            return {"content": "直接回答", "tool_calls": []}
+
+        model = FakeModel(handler)
+        rt = self._make_runtime(model)
+        res = await rt.start({
+            "run": {"runId": "r-craft-direct", "kind": "agent", "mode": "craft", "tabId": "t1", "chatId": "c1", "modelId": "m1"},
+            "chat": {"id": "c1", "messages": [{"role": "user", "content": "帮我搜一下"}], "traces": [], "context": {"tokens": 0, "limit": 128000}},
+            "model": {"id": "m1", "model": "gpt-4o", "baseURL": "https://example.com/v1"},
+            "config": {"skills": [], "mcp": []},
+        })
+        session = rt.runs[res["runId"]]
+        await session.task
+
+        first_tools = model.seen_tools[0]
+        self.assertIn("browser_search", first_tools)
+        self.assertIn("browser_open", first_tools)
+        self.assertIn("browser_navigate", first_tools)
+        self.assertIn("browser_click", first_tools)
+        self.assertIn("plan_submit", first_tools)
+        self.assertNotIn("verification_submit", first_tools)
+        self.assertIn("Craft 自主执行", model.seen_prompts[0])
+        self.assertEqual(session.running["status"], "succeeded")
+        self.assertEqual(session.running["graphNode"], "end")

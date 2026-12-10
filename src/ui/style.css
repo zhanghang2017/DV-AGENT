@@ -198,18 +198,58 @@ button .svg-icon{vertical-align:middle}
 .composer-mode{flex:0 1 auto;min-width:0;display:flex;align-items:center}
 .composer-approval{flex:0 1 auto;min-width:0;display:flex;align-items:center}
 .composer-mode .approval-trigger,.composer-approval .approval-trigger{padding:0 8px}
-.todo-panel{margin:0 14px 8px;padding:10px 12px;border:1px solid #e1e6e2;border-radius:12px;background:#f8faf8;font-size:12px;color:#2e3832}
-.todo-header{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:6px;font-weight:600;font-size:12px}
+.todo-panel{margin:0 14px 6px;padding:8px 10px;border:1px solid #e2e6e3;border-radius:12px;background:#fbfcfb;box-shadow:0 1px 2px #1a2d2208;font-size:12px;color:#2e3832}
+.todo-panel[data-status-only=true]{margin:0 14px 4px;padding:2px 2px;border:0;border-radius:0;background:transparent;box-shadow:none}
+.todo-status-line{display:flex;align-items:center;gap:6px;font-size:12px;color:#5a665f;line-height:1.4}
+.todo-status-line .todo-status-icon{margin-top:0}
+.todo-status-text{font-weight:500;color:#4a564f}
+.todo-header{display:flex;align-items:center;justify-content:space-between;gap:8px;width:100%;padding:0;border:0;background:transparent;font-weight:600;font-size:12px;color:#26312b;text-align:left}
+.todo-toggle{cursor:pointer;border-radius:8px;padding:2px 4px;margin:-2px -4px}
+.todo-toggle:hover{background:#f1f4f2}
+.todo-header-main{display:flex;align-items:center;gap:6px;min-width:0;flex:1}
+.todo-header-main>.svg-icon{width:14px;height:14px;flex:0 0 14px;color:#5a665f}
+.todo-header-title{flex:0 0 auto}
+.todo-count{font-size:11px;font-weight:500;color:#6c7770;font-variant-numeric:tabular-nums}
+.todo-collapsed-preview{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:400;font-size:11.5px;color:#6c7770}
+.todo-header-right{display:inline-flex;align-items:center;gap:6px;flex:0 0 auto}
+.todo-chevron{display:inline-flex;align-items:center;color:#737f78;transition:transform .16s ease}
+.todo-chevron .svg-icon{width:13px;height:13px}
+.todo-panel[data-collapsed=false] .todo-chevron{transform:rotate(180deg)}
 .todo-node-badge{font-size:10.5px;font-weight:500;padding:1px 7px;border-radius:10px;background:#e5efe8;color:#1f5e39}
-.todo-summary{margin:0 0 6px;color:#556159;font-size:11.5px;line-height:1.4}
-.todo-list{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:4px;max-height:150px;overflow-y:auto}
-.todo-item{display:flex;align-items:flex-start;gap:6px;line-height:1.35}
-.todo-badge{flex:0 0 auto;font-size:11px;padding:1px 6px;border-radius:10px;background:#e8ece9;color:#556159}
-.todo-item[data-status=in_progress] .todo-badge{background:#e3f0ff;color:#1d5fa8}
-.todo-item[data-status=done] .todo-badge{background:#e2f3e8;color:#1e6f3d}
-.todo-item[data-status=failed] .todo-badge{background:#fde8e8;color:#a62828}
+.todo-summary{margin:6px 0 6px;color:#556159;font-size:11.5px;line-height:1.45}
+.todo-list{list-style:none;margin:6px 0 0;padding:0;display:flex;flex-direction:column;gap:5px;max-height:168px;overflow-y:auto}
+.todo-item{display:flex;align-items:flex-start;gap:7px;line-height:1.4;padding:2px 2px;border-radius:6px;font-size:12px}
+.todo-status-icon,.worker-status-icon{width:14px;height:14px;flex:0 0 14px;margin-top:2px}
+.todo-status-icon.is-spinning,.worker-status-icon.is-spinning{animation:icon-spin .9s linear infinite}
+.todo-text{min-width:0;word-break:break-word;color:#2d3631}
+.todo-item[data-status=in_progress] .todo-text{font-weight:500;color:#1b241f}
+.todo-item[data-status=done] .todo-text{color:#748078}
+.todo-item[data-status=failed] .todo-text{color:#a62828}
 .plan-actions{display:flex;justify-content:flex-end;gap:8px;margin-top:8px}
 .plan-actions button{height:28px;padding:0 12px;border-radius:8px;font-size:12px}
+.worker-panel{margin:0 14px 6px;border:1px solid #e1e6e2;border-radius:10px;background:#f6f8f6;font-size:12px;color:#2e3832;overflow:hidden}
+.worker-toggle{display:flex;align-items:center;justify-content:space-between;gap:8px;width:100%;padding:7px 10px;border:0;background:transparent;color:inherit;font-size:12px;text-align:left;cursor:pointer}
+.worker-toggle:hover{background:#eef2ef}
+.worker-toggle-main{display:flex;align-items:center;gap:6px;min-width:0;flex:1}
+.worker-toggle-main .worker-status-icon{margin-top:0}
+.worker-toggle-title{font-weight:600;color:#27322c;flex:0 0 auto}
+.worker-toggle-stats{font-size:11px;color:#5c6861;font-variant-numeric:tabular-nums;flex:0 0 auto}
+.worker-collapsed-preview{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:11.5px;color:#6c7770}
+.worker-toggle-right{display:inline-flex;align-items:center;gap:6px;flex:0 0 auto}
+.worker-total-duration{font-size:11px;color:#6c7770;font-variant-numeric:tabular-nums}
+.worker-chevron{display:inline-flex;align-items:center;color:#737f78;transition:transform .16s ease}
+.worker-chevron .svg-icon{width:13px;height:13px}
+.worker-panel[data-expanded=true] .worker-chevron{transform:rotate(180deg)}
+.worker-list{list-style:none;margin:0;padding:6px 10px 8px;border-top:1px solid #e5eae6;background:#fff;display:flex;flex-direction:column;gap:6px;max-height:180px;overflow-y:auto}
+.worker-item{display:flex;flex-direction:column;gap:3px;padding:5px 7px;border-radius:8px;background:#fafbfa;border:1px solid #edf0ed}
+.worker-item-row{display:flex;align-items:center;gap:6px;min-width:0}
+.worker-item-row .worker-status-icon{margin-top:0}
+.worker-id{flex:0 0 auto;font-size:11px;font-weight:600;padding:1px 6px;border-radius:6px;background:#e8eeea;color:#2f4438;font-family:ui-monospace,SFMono-Regular,Consolas,monospace}
+.worker-prompt{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:11.5px;color:#3c4741}
+.worker-meta{flex:0 0 auto;font-size:11px;color:#66726b;font-variant-numeric:tabular-nums}
+.worker-item[data-status=failed] .worker-meta{color:#a62828}
+.worker-detail{padding-left:20px;font-size:11px;line-height:1.35;color:#68746d;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
+.worker-detail.is-error{color:#a62828}
 .approval-trigger{display:inline-flex;align-items:center;gap:5px;min-width:0;max-width:100%;height:30px;padding:0 10px;border:0;border-radius:18px;background:#f0f1f0;color:#4d5752;font-size:11px}
 .approval-trigger:hover:enabled,.approval-trigger[aria-expanded=true]{background:#e5e9e6}
 .approval-trigger[data-mode=full_access]{background:#fbf3e4;color:#8a5a14}
@@ -321,7 +361,7 @@ html.downloads-overlay .downloads-menu{position:static;margin:6px 14px 18px;widt
 #remove-selected-skill .svg-icon{position:relative;width:8px;height:8px}
 #remove-selected-skill:hover::before{background:#dce9e2}
 .config-list .editor{margin:4px 0 8px}
-@media(prefers-reduced-motion:reduce){.icon-spin{animation:none}.composer #send,.composer #stop,#new-tab{transition:none}.composer #send:active:enabled,.composer #stop:active:enabled,#new-tab:active{transform:none}.composer #stop[data-phase=running] .svg-icon{animation:none}}
+@media(prefers-reduced-motion:reduce){.icon-spin,.todo-status-icon.is-spinning,.worker-status-icon.is-spinning{animation:none}.composer #send,.composer #stop,#new-tab{transition:none}.composer #send:active:enabled,.composer #stop:active:enabled,#new-tab:active{transform:none}.composer #stop[data-phase=running] .svg-icon{animation:none}}
 .execution-content{padding:6px 0;overflow-wrap:anywhere}.execution-content p{margin:6px 0;white-space:pre-wrap}
 .image-attachments,.message-images{display:flex;gap:8px;flex-wrap:wrap;padding:8px 0}
 .image-attachments[hidden]{display:none}
@@ -374,6 +414,7 @@ html.image-preview-overlay,html.image-preview-overlay body{background:transparen
 /* One quiet disclosure per task, with the answer outside. */
 .assistant-turn{margin:12px 0 22px;min-width:0}
 .work-step{color:var(--muted);font-size:12px;line-height:1.6}
+.work-step[data-live=true]>summary{color:#4d5c55}
 .work-step>summary{display:flex;align-items:center;gap:8px;width:fit-content;max-width:100%;cursor:pointer;list-style:none;padding:4px 0}
 .work-step>summary::-webkit-details-marker{display:none}
 .work-step>summary::after{content:'›';font-size:16px;transition:transform .14s}
