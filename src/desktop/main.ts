@@ -6,7 +6,7 @@ import path from 'node:path';
 import {mkdirSync,existsSync,readFileSync} from 'node:fs';
 import {Repository} from './repository.js';
 import {DesktopApplication} from './application.js';
-import {Tabs,isInternalUrl,address} from './tabs.js';
+import {Tabs,isInternalUrl,address,clampSideWidth,SASH_WIDTH,MIN_SIDE_WIDTH,MAX_SIDE_WIDTH,MIN_WORKSPACE_WIDTH} from './tabs.js';
 import {searchURL} from './search-url.js';
 import {TabStore} from './tab-store.js';
 import {BackendBridge} from './backend.js';
@@ -70,12 +70,13 @@ app.whenReady().then(async()=>{
   const browserMenuView=createOverlay();
   const contextMenuView=createOverlay();
   const imagePreviewView=createOverlay();
-  let downloadsOpen=false,downloadsAnchorRight=0,downloadsHeight=140,imagePreviewOpen=false,omniboxOpen=false;
+  const dragShieldView=createOverlay();
+  let downloadsOpen=false,downloadsAnchorRight=0,downloadsHeight=140,imagePreviewOpen=false,omniboxOpen=false,sideDragActive=false;
   let findOverlayOpen=false,bookmarkOpen=false,bookmarkAnchorRight=0,browserMenuOpen=false,browserMenuAnchorRight=0;
   let contextMenuOpen=false;
   let contextMenuState:{tabId:string;x:number;y:number;linkHref:string;srcURL:string;selected:string}|null=null;
   let omniboxBounds={x:120,y:84,width:520,height:320};
-  let aiFloatWin:BrowserWindow|undefined,aiFloatPinned=true;
+  let aiFloatWin:BrowserWindow|undefined,aiFloatPinned=true,aiFloatBounds={width:480,height:720};
   const bookmarkedUrls=new Set<string>();
   const syncBookmarkedUrls=async()=>{
     const res=await repository.call('bookmarkList',{}).catch(()=>({items:[]}));
@@ -85,7 +86,7 @@ app.whenReady().then(async()=>{
   await syncBookmarkedUrls();
   const positionFind=()=>{
     if(win.isDestroyed())return;
-    const [w]=win.getContentSize(),sideW=tabs?.side?400:0,width=360;
+    const [w]=win.getContentSize(),sideW=tabs?.side?tabs.effectiveSideWidth(w)+SASH_WIDTH:0,width=360;
     const x=Math.max(8,w-sideW-width-16);
     findView.setBounds({x,y:94,width,height:58});
   };
@@ -168,7 +169,7 @@ app.whenReady().then(async()=>{
     const width=264;
     const height=itemCount*33+sepCount*9+22;
     const [w,h]=win.getContentSize();
-    const sideW=tabs.side?400:0;
+    const sideW=tabs.side?tabs.effectiveSideWidth(w)+SASH_WIDTH:0;
     const maxW=Math.max(width+8,w-sideW);
     let x=Math.round(params.x);
     let y=Math.round(params.y+88);
@@ -202,6 +203,24 @@ app.whenReady().then(async()=>{
     if(win.isDestroyed())return;
     const [w,h]=win.getContentSize();
     imagePreviewView.setBounds({x:0,y:0,width:w,height:h});
+  };
+  const positionDragShield=()=>{
+    if(win.isDestroyed())return;
+    const [w,h]=win.getContentSize();
+    dragShieldView.setBounds({x:0,y:88,width:w,height:Math.max(0,h-88)});
+  };
+  const stopSideDrag=(commitWidth?:number,save=true)=>{
+    if(!sideDragActive)return;
+    sideDragActive=false;
+    dragShieldView.setVisible(false);
+    if(!dragShieldView.webContents.isDestroyed())dragShieldView.webContents.send('app:event',{type:'side-drag-stop'});
+    if(typeof commitWidth==='number'&&Number.isFinite(commitWidth)&&!win.isDestroyed()){
+      const [w]=win.getContentSize();
+      tabs.sideWidth=clampSideWidth(commitWidth,w);
+      tabs.layout();
+      if(findOverlayOpen)positionFind();
+    }
+    if(!win.webContents.isDestroyed())win.webContents.send('app:event',{type:'side-resize-end',width:tabs.effectiveSideWidth()||tabs.sideWidth,save});
   };
   const setImagePreviewOpen=(open:boolean)=>{
     imagePreviewOpen=!!open;
@@ -281,7 +300,7 @@ app.whenReady().then(async()=>{
     const running=runs.find((r:any)=>(activeChatId&&r.chatId===activeChatId)||r.tabId===tabs.active)??null;
     const perm=host.permissionFor(tabs.active,activeChatId);
     const settingsOpen=!!activeTab&&isInternalUrl(activeTab.url);
-    return {...state,...(development?{development:true}:{}),window:{maximized:win.isMaximized()},tabs:tabs.state(),active:tabs.active,activeTabChatId:activeTab?.chatId??'',side:tabs.side,settingsOpen,findOpen:tabs.findOpen,bookmarked:!!activeTab?.url&&!settingsOpen&&bookmarkedUrls.has(activeTab.url),running,runs,builtinTools,
+    return {...state,...(development?{development:true}:{}),window:{maximized:win.isMaximized()},tabs:tabs.state().map(tab=>({...tab,ownerRunId:host.ownerOf(tab.id)?.runId})),active:tabs.active,activeTabChatId:activeTab?.chatId??'',side:tabs.side,sideWidth:tabs.sideWidth,settingsOpen,findOpen:tabs.findOpen,bookmarked:!!activeTab?.url&&!settingsOpen&&bookmarkedUrls.has(activeTab.url),running,runs,builtinTools,
       aiFloating:!!aiFloatWin&&!aiFloatWin.isDestroyed(),aiFloatPinned,
       downloads:downloads.list(),downloadsOpen,
       permission:perm?{id:perm.id,runId:perm.runId,tabId:perm.tabId,chatId:perm.chatId,scope:perm.scope,detail:perm.detail}:null,
@@ -298,13 +317,14 @@ app.whenReady().then(async()=>{
     emit();
   },file=>shell.openPath(file),file=>shell.showItemInFolder(file),message=>emit({type:'error',message}));
   const getId=(value:any)=>{if(typeof value!=='string'||value.length>100)throw new Error('无效 ID');return value;};
-  const aiMethods=new Set(['model.save','model.remove','model.test','skill.toggle','skill.read','skill.remove','mcp.save','mcp.test','mcp.toggle','mcp.remove','tools.limit','execution.limits','chat.new','chat.remove','chat.removeMany','chat.compact','chat.pin','chat.list','chat.get','chat.select','run.list','run.get','run.plan.confirm']);
+  const aiMethods=new Set(['model.save','model.remove','model.test','skill.toggle','skill.read','skill.remove','mcp.save','mcp.tools.classify','mcp.test','mcp.toggle','mcp.remove','tools.limit','execution.limits','chat.new','chat.remove','chat.removeMany','chat.compact','chat.pin','chat.list','chat.get','chat.select','run.list','run.get','run.plan.confirm']);
   const downloadMethods=new Set(['state','download.cancel','download.open','download.reveal','download.clear','downloads.toggle','downloads.resize']);
   const omniboxMethods=new Set(['omnibox.pick','omnibox.preview','omnibox.close']);
   const findMethods=new Set(['find.query','find.open']);
   const bookmarkMethods=new Set(['bookmark.save','bookmark.toggle','bookmark.remove','bookmark.folder.create','bookmark.popover']);
   const menuMethods=new Set(['browser.menu','tab.new','tab.zoom','devtools.toggle','find.open','downloads.toggle','settings']);
   const contextMethods=new Set(['context.action','context.close']);
+  const sideResizeMethods=new Set(['side.resize','side.resize.end']);
   ipcMain.handle('app:invoke',async(event,method:string,args:any={})=>{
     if(quitting)return;
     const isMain=event.sender===win.webContents&&event.senderFrame===win.webContents.mainFrame;
@@ -316,7 +336,8 @@ app.whenReady().then(async()=>{
     const isBrowserMenu=event.sender===browserMenuView.webContents&&event.senderFrame===browserMenuView.webContents.mainFrame;
     const isContextMenu=event.sender===contextMenuView.webContents&&event.senderFrame===contextMenuView.webContents.mainFrame;
     const isImagePreview=event.sender===imagePreviewView.webContents&&event.senderFrame===imagePreviewView.webContents.mainFrame;
-    if(!isMain&&!isAiFloat&&!(isDownloads&&downloadMethods.has(method))&&!(isOmnibox&&omniboxMethods.has(method))&&!(isFind&&findMethods.has(method))&&!(isBookmark&&bookmarkMethods.has(method))&&!(isBrowserMenu&&menuMethods.has(method))&&!(isContextMenu&&contextMethods.has(method))&&!(isImagePreview&&method==='image.preview.close'))throw new Error('Untrusted caller');
+    const isDragShield=event.sender===dragShieldView.webContents&&event.senderFrame===dragShieldView.webContents.mainFrame;
+    if(!isMain&&!isAiFloat&&!(isDownloads&&downloadMethods.has(method))&&!(isOmnibox&&omniboxMethods.has(method))&&!(isFind&&findMethods.has(method))&&!(isBookmark&&bookmarkMethods.has(method))&&!(isBrowserMenu&&menuMethods.has(method))&&!(isContextMenu&&contextMethods.has(method))&&!(isImagePreview&&method==='image.preview.close')&&!(isDragShield&&sideResizeMethods.has(method)))throw new Error('Untrusted caller');
     if(!args||typeof args!=='object'||Array.isArray(args))throw new Error('无效参数');
     if(method==='model.key.get'||method==='mcp.secrets.get')return service.request(method,args);
     if(method==='dev.restore'&&development)return dev?.restore()??null;
@@ -459,14 +480,42 @@ app.whenReady().then(async()=>{
         ]).popup({window:win});
         return;
       }
-      case 'side':tabs.side=!!args.open;tabs.layout();emit();return;
+      case 'side':tabs.side=!!args.open;tabs.layout();if(findOverlayOpen)positionFind();emit();return;
+      case 'side.resize.start':{
+        if(!tabs.side||win.isDestroyed())return tabs.sideWidth;
+        const [w]=win.getContentSize();
+        const startWidth=tabs.effectiveSideWidth(w)||tabs.sideWidth;
+        const maxWidth=Math.min(MAX_SIDE_WIDTH,Math.max(MIN_SIDE_WIDTH,w-MIN_WORKSPACE_WIDTH-SASH_WIDTH));
+        sideDragActive=true;
+        win.contentView.addChildView(dragShieldView);
+        positionDragShield();
+        dragShieldView.setVisible(true);
+        if(!dragShieldView.webContents.isDestroyed())dragShieldView.webContents.send('app:event',{type:'side-drag-start',startScreenX:Number(args.startScreenX)||0,startWidth,contentWidth:w,minWidth:MIN_SIDE_WIDTH,maxWidth,sashWidth:SASH_WIDTH});
+        return startWidth;
+      }
+      case 'side.resize':{
+        if(!Number.isFinite(args.width))return tabs.sideWidth;
+        const [w]=win.getContentSize();
+        tabs.sideWidth=clampSideWidth(Number(args.width),w);
+        tabs.layout();
+        if(findOverlayOpen)positionFind();
+        const effective=tabs.effectiveSideWidth(w)||tabs.sideWidth;
+        if(!win.webContents.isDestroyed())win.webContents.send('app:event',{type:'side-width',width:effective});
+        if(args.commit)emit();
+        return effective;
+      }
+      case 'side.resize.end':{
+        stopSideDrag(Number(args.width),!args.cancel);
+        return tabs.sideWidth;
+      }
       case 'ai.float':{
         if(args.open){
           tabs.side=false;tabs.layout();
           if(!aiFloatWin||aiFloatWin.isDestroyed()){
-            aiFloatWin=new BrowserWindow({width:420,height:680,minWidth:340,minHeight:460,frame:false,alwaysOnTop:aiFloatPinned,backgroundColor:'#fcfdfd',webPreferences:{preload:path.join(__dirname,'panel-preload.js'),contextIsolation:true,nodeIntegration:false,sandbox:true}});
+            aiFloatWin=new BrowserWindow({width:aiFloatBounds.width,height:aiFloatBounds.height,minWidth:340,minHeight:460,frame:false,alwaysOnTop:aiFloatPinned,backgroundColor:'#fcfdfd',webPreferences:{preload:path.join(__dirname,'panel-preload.js'),contextIsolation:true,nodeIntegration:false,sandbox:true}});
             aiFloatWin.webContents.setWindowOpenHandler(()=>({action:'deny'}));
             aiFloatWin.webContents.on('will-navigate',e=>e.preventDefault());
+            aiFloatWin.on('resize',()=>{if(aiFloatWin&&!aiFloatWin.isDestroyed()){const [fw,fh]=aiFloatWin.getSize();aiFloatBounds={width:fw,height:fh};}});
             aiFloatWin.on('closed',()=>{aiFloatWin=undefined;emit();});
             await aiFloatWin.loadFile(path.join(__dirname,'../ui/index.html'),{query:{mode:'ai-float'}});
             void aiFloatWin.webContents.setVisualZoomLevelLimits(1,1).catch(()=>{});
@@ -597,9 +646,9 @@ app.whenReady().then(async()=>{
   const browserSession=session.fromPartition('persist:browser');
   browserSession.setPermissionRequestHandler((_wc,_permission,callback)=>callback(false));downloads.attach(browserSession);
   win.webContents.setWindowOpenHandler(()=>({action:'deny'}));win.webContents.on('will-navigate',event=>event.preventDefault());
-  win.webContents.on('before-input-event',(event,input)=>{if(tabs.shortcut(input))event.preventDefault();});win.on('resize',()=>{tabs.layout();if(downloadsOpen)positionDownloads();if(findOverlayOpen)positionFind();if(bookmarkOpen)positionBookmark();if(browserMenuOpen)positionBrowserMenu();if(contextMenuOpen)setContextMenuOpen(false);if(imagePreviewOpen)positionImagePreview();});
-  win.on('blur',()=>{if(downloadsOpen)setDownloadsOpen(false);if(omniboxOpen)setOmniboxOpen(false);if(contextMenuOpen)setContextMenuOpen(false);});
-  win.on('closed',()=>{host.reset();tabs.destroy();if(aiFloatWin&&!aiFloatWin.isDestroyed())aiFloatWin.close();for(const v of [downloadsView,omniboxView,findView,bookmarkView,browserMenuView,contextMenuView,imagePreviewView])if(!v.webContents.isDestroyed())v.webContents.close();});
+  win.webContents.on('before-input-event',(event,input)=>{if(tabs.shortcut(input))event.preventDefault();});win.on('resize',()=>{tabs.layout();if(downloadsOpen)positionDownloads();if(findOverlayOpen)positionFind();if(bookmarkOpen)positionBookmark();if(browserMenuOpen)positionBrowserMenu();if(contextMenuOpen)setContextMenuOpen(false);if(imagePreviewOpen)positionImagePreview();if(sideDragActive)positionDragShield();});
+  win.on('blur',()=>{if(downloadsOpen)setDownloadsOpen(false);if(omniboxOpen)setOmniboxOpen(false);if(contextMenuOpen)setContextMenuOpen(false);if(sideDragActive)stopSideDrag(undefined,true);});
+  win.on('closed',()=>{host.reset();tabs.destroy();if(aiFloatWin&&!aiFloatWin.isDestroyed())aiFloatWin.close();for(const v of [downloadsView,omniboxView,findView,bookmarkView,browserMenuView,contextMenuView,imagePreviewView,dragShieldView])if(!v.webContents.isDestroyed())v.webContents.close();});
   const restored={items:tabStore.tabs.items?.length?tabStore.tabs.items:tabStore.tabs.urls.map(url=>({url,chatId:'',sideOpen:false})),active:tabStore.tabs.active};
   for(const item of restored.items.length?restored.items:[{url:'',chatId:'',sideOpen:false}]){
     const href=/^https?:/.test(item.url)||isInternalUrl(item.url)?item.url:'';
@@ -616,7 +665,8 @@ app.whenReady().then(async()=>{
   await browserMenuView.webContents.loadFile(path.join(__dirname,'../ui/browser-menu.html'));
   await contextMenuView.webContents.loadFile(path.join(__dirname,'../ui/context-menu.html'));
   await imagePreviewView.webContents.loadFile(path.join(__dirname,'../ui/image-preview.html'));
-  for(const wc of [win.webContents,downloadsView.webContents,omniboxView.webContents,findView.webContents,bookmarkView.webContents,browserMenuView.webContents,contextMenuView.webContents,imagePreviewView.webContents]){
+  await dragShieldView.webContents.loadFile(path.join(__dirname,'../ui/resize-shield.html'));
+  for(const wc of [win.webContents,downloadsView.webContents,omniboxView.webContents,findView.webContents,bookmarkView.webContents,browserMenuView.webContents,contextMenuView.webContents,imagePreviewView.webContents,dragShieldView.webContents]){
     void wc.setVisualZoomLevelLimits(1,1).catch(()=>{});
   }
   void service.start().catch(()=>{}).finally(()=>dev?.ready());

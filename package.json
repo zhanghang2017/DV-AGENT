@@ -11,6 +11,7 @@
     "test": "npm run build && npm run backend:test && node --test tests/*.test.mjs",
     "test:filesystem": "npm run build && node scripts/run-filesystem-smoke.mjs",
     "test:desktop": "npm run build && node scripts/run-smoke.mjs",
+    "test:kernel": "npm run build && node scripts/run-smoke.mjs --kernel",
     "test:screenshot": "npm run build && node scripts/run-smoke.mjs --screenshot",
     "test:timing": "npm run build && node scripts/run-smoke.mjs --timing",
     "test:images": "npm run build && node scripts/run-smoke.mjs --images",

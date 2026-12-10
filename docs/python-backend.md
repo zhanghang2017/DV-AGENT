@@ -4,7 +4,9 @@
 
 Electron 是业务数据的唯一持久化入口。主进程管理窗口、浏览器、权限、配置和 safeStorage；专用 Node Worker 使用内置 node:sqlite 管理数据库，避免同步数据库操作阻塞界面。Repository 提供异步业务方法，主进程仅缓存配置，不缓存全量聊天和任务；TabStore 只是数据库适配器。
 
-Python 只接收执行配置及目标会话完整上下文。TaskRuntime 持有单个 RunContext，完成后释放；Executor 和 ToolRegistry 负责模型、网页、技能与 MCP。Python 没有应用数据目录或数据库连接。技能目录仍可读取文本，MCP 服务按自身行为运行。
+Python 只接收执行配置及目标会话完整上下文。TaskRuntime 管理最多 5 个并发 RunSession，每个 Session 持有独立 RunContext、检查点锁及预算，完成后释放；Executor 和 ToolRegistry 负责模型、网页、技能与 MCP。Python 没有应用数据目录或数据库连接。技能目录仍可读取文本，MCP 服务按自身行为运行。
+
+执行模式、工具分类、任务完成判定、页面归属及只读子任务的当前约定见 [执行内核](execution-kernel.md)。Electron 仍是配置和业务状态的唯一持久化入口；新增字段保存在已有 JSON payload 中，不新增数据库表。
 
 双向协议保持 v2：标准输入输出传输 UTF-8 NDJSON，请求按 id 关联，单帧上限 16 MiB；stdout 仅协议，stderr 与凭据隔离。Electron 启动 Python 子进程，不监听本地 HTTP 端口。旧连接由 BackendBridge 的连接代次过滤。
 

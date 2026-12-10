@@ -112,7 +112,7 @@ test('browser_read aggregates mainFrame + iframe elements, drains dialogs, and r
   assert.ok(calls.child.at(-1).includes(JSON.stringify(childRef)));
 
   const selected = await tools.run('browser_select_option', { ref: childRef, value: 'pro' }, { tabId: 'tab-1' }, async () => {});
-  assert.deepEqual(selected, { done: true, selected: { value: 'pro', text: 'Pro Plan' } });
+  assert.deepEqual(selected, { done: true, selected: { value: 'pro', text: 'Pro Plan' }, url:'https://example.test/app',title:'',navigated:false });
 
   const containerScroll = await tools.run('browser_scroll', { ref: childRef, direction: 'down', pixels: 120 }, { tabId: 'tab-1' }, async () => {});
   assert.deepEqual(containerScroll, { scrolled: { dx: 0, dy: 120 }, ref: childRef });

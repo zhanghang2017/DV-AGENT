@@ -3,10 +3,12 @@ import copy
 import hashlib
 import json
 import time
+import asyncio
+import inspect
 from uuid import uuid4
 
 from .context import now
-from .errors import AppError
+from .errors import AppError, BudgetExceeded
 from .compact import estimate_messages_tokens, estimate_text_tokens
 
 DEFAULT_LIMITS = {"maxActiveMs": 900000, "maxModelRequests": 100}
@@ -14,8 +16,48 @@ DEFAULT_TOOL_CLEAR = {"toolClearTriggerTokens": 72000, "toolClearKeepRecent": 4,
 NOTE_FIELDS = {"goal", "currentStep", "completed", "pending", "blockers", "references"}
 
 
-class BudgetExceeded(Exception):
-    pass
+async def within_budget(operation, ledger):
+    """Check active time while IO is pending; authorization time stays excluded."""
+    task = asyncio.ensure_future(operation)
+    try:
+        while True:
+            ledger.check()
+            done, _ = await asyncio.wait({task}, timeout=0.25)
+            if done:
+                ledger.check()
+                return await task
+    finally:
+        if not task.done():
+            task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
+class SummaryModel:
+    """Charge automatic summary requests to the same run ledger."""
+    def __init__(self, model, ledger):
+        self.model, self.ledger = model, ledger
+
+    async def complete(self, config, key, messages, tools, delta):
+        ledger = self.ledger
+        ledger.check(model=True)
+        record = ledger.model_record(messages, tools)
+        record['purpose'] = 'compaction'
+        ledger.begin(record, 'model')
+        kwargs = {}
+        params = inspect.signature(self.model.complete).parameters
+        if 'on_usage' in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+            kwargs['on_usage'] = lambda usage: ledger.record_usage(record, usage)
+        try:
+            result = await self.model.complete(config, key, messages, tools, delta, **kwargs)
+        except asyncio.CancelledError:
+            ledger.finish(record, 'cancelled')
+            raise
+        except Exception as error:
+            ledger.finish(record, exception_status(error), error)
+            raise
+        else:
+            ledger.finish(record, 'succeeded')
+            return result
 
 
 def empty_notes():
@@ -41,8 +83,10 @@ def validate_notes(value, chat):
 
 
 class ExecutionLedger:
-    def __init__(self, run, settings, clock=None):
+    def __init__(self, run, settings, clock=None, waiting_source=None):
         self.run, self.clock = run, clock
+        self.waiting_source = waiting_source
+        self.waiting_origin = waiting_source() if waiting_source else 0
         limits = settings.get("executionLimits") or {}
         self.limits = {key: limits.get(key, default) for key, default in DEFAULT_LIMITS.items()}
         for key, default in DEFAULT_LIMITS.items():
@@ -83,7 +127,8 @@ class ExecutionLedger:
         self.last_message_count = 0
 
     def waiting_ms(self):
-        return self.authorization_ms + (max(0, time.monotonic() - self.waiting_since) * 1000 if self.waiting_since is not None else 0)
+        inherited = max(0, self.waiting_source() - self.waiting_origin) if self.waiting_source else 0
+        return inherited + self.authorization_ms + (max(0, time.monotonic() - self.waiting_since) * 1000 if self.waiting_since is not None else 0)
 
     def permission(self, waiting):
         if waiting and self.waiting_since is None:

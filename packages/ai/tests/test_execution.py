@@ -87,7 +87,7 @@ class ExecutionTests(unittest.IsolatedAsyncioTestCase):
         async def handler(_):
             return results.pop(0)
         for name, protocol in [('script', None), ('remote', 'mcp')]:
-            registry.register({'type': 'function', 'function': {'name': name}}, handler, protocol=protocol)
+            registry.register({'type': 'function', 'function': {'name': name}}, handler, protocol=protocol, classification="readonly")
         rounds, requests = 0, []
         async def complete(config, key, messages, tools, delta):
             nonlocal rounds
@@ -127,7 +127,7 @@ class ExecutionTests(unittest.IsolatedAsyncioTestCase):
                 requests.append(copy.deepcopy(messages))
             return responses.pop(0)
         rt = TaskRuntime(ExecutionConfig({'skills': [], 'mcp': []}, host), SimpleNamespace(complete=complete), SimpleNamespace(tools=lambda: []), host, noop, noop,
-                         [{'type': 'function', 'function': {'name': 'arbitrary'}}])
+                         [{'type': 'function', 'function': {'name': 'browser_read'}}])
         await rt.start({'run': {'runId': 'r', 'kind': 'agent', 'chatId': 'c', 'status': 'pending', 'tabId': 't'},
                         'chat': {'id': 'c', 'messages': [{'role': 'user', 'content': 'go'}], 'traces': []}, 'model': {'id': 'm'},
                         'previousTaskState': previous, 'config': {'skills': [], 'mcp': [], 'executionLimits': limits or {'maxActiveMs': 0, 'maxModelRequests': 100}}})
@@ -136,7 +136,7 @@ class ExecutionTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_independent_generic_calls_use_one_round_in_order_without_notebook(self):
         requests = []
-        batch = [{'id': str(i), 'function': {'name': 'arbitrary', 'arguments': json.dumps({'query': i})}} for i in range(2)]
+        batch = [{'id': str(i), 'function': {'name': 'browser_read', 'arguments': json.dumps({'query': i})}} for i in range(2)]
         final, calls = await self.runtime([
             {'role': 'assistant', 'content': '', 'tool_calls': batch},
             {'role': 'assistant', 'content': 'done'},
@@ -145,7 +145,7 @@ class ExecutionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([call['args']['query'] for call in calls], [0, 1])
         self.assertEqual(final['run']['metrics']['toolCalls'], 2)
         records = final['run']['modelRequests']
-        self.assertEqual(records[0]['outputToolNames'], ['arbitrary', 'arbitrary'])
+        self.assertEqual(records[0]['outputToolNames'], ['browser_read', 'browser_read'])
         self.assertEqual(records[0]['outputToolCount'], 2)
         self.assertEqual(records[1]['outputToolCount'], 0)
         self.assertIn('没有可接续的历史任务笔记', requests[0][0]['content'])
@@ -154,7 +154,7 @@ class ExecutionTests(unittest.IsolatedAsyncioTestCase):
     async def test_cancellation_stops_remaining_batch_and_preserves_tool_pairs(self):
         async def cancel():
             raise asyncio.CancelledError()
-        batch = [{'id': str(i), 'function': {'name': 'arbitrary', 'arguments': '{}'}} for i in range(2)]
+        batch = [{'id': str(i), 'function': {'name': 'browser_read', 'arguments': '{}'}} for i in range(2)]
         final, calls = await self.runtime([{'role': 'assistant', 'content': '', 'tool_calls': batch}], on_call=cancel)
         self.assertEqual(final['run']['status'], 'cancelled')
         self.assertEqual(len(calls), 1)
@@ -165,7 +165,7 @@ class ExecutionTests(unittest.IsolatedAsyncioTestCase):
     async def test_denied_batch_calls_are_not_retried_automatically(self):
         async def deny():
             raise AppError('授权被拒绝', 'AUTHORIZATION_DENIED')
-        batch = [{'id': str(i), 'function': {'name': 'arbitrary', 'arguments': '{}'}} for i in range(2)]
+        batch = [{'id': str(i), 'function': {'name': 'browser_read', 'arguments': '{}'}} for i in range(2)]
         final, calls = await self.runtime([
             {'role': 'assistant', 'content': '', 'tool_calls': batch},
             {'role': 'assistant', 'content': 'stopped'},
@@ -182,7 +182,7 @@ class ExecutionTests(unittest.IsolatedAsyncioTestCase):
         def call(id, name, args):
             import json
             return {'id': id, 'function': {'name': name, 'arguments': json.dumps(args)}}
-        responses = [{'role': 'assistant', 'content': '', 'tool_calls': [call('note', 'task_state_update', {'state': notes}), call('first', 'arbitrary', {}), call('skipped', 'arbitrary', {})]}]
+        responses = [{'role': 'assistant', 'content': '', 'tool_calls': [call('note', 'task_state_update', {'state': notes}), call('first', 'browser_read', {}), call('skipped', 'browser_read', {})]}]
         fake_time = SimpleNamespace(monotonic=lambda: seconds)
         with patch('dv_agent.execution.time', fake_time), patch('dv_agent.timing.time', fake_time):
             final, calls = await self.runtime(responses, {'maxActiveMs': 1000, 'maxModelRequests': 100}, slow)
@@ -246,8 +246,8 @@ class ExecutionTests(unittest.IsolatedAsyncioTestCase):
             return {'content': [{'type': 'image', 'data': 'AAAA', 'mimeType': 'image/png'}], 'meta': {'id': 'img-1'}}
         async def noop_tool(_):
             return {'ok': True}
-        registry.register({'type': 'function', 'function': {'name': 'mcp_img'}}, img_tool, protocol='mcp')
-        registry.register({'type': 'function', 'function': {'name': 'other'}}, noop_tool)
+        registry.register({'type': 'function', 'function': {'name': 'mcp_img'}}, img_tool, protocol='mcp', classification="readonly")
+        registry.register({'type': 'function', 'function': {'name': 'other'}}, noop_tool, classification="readonly")
         rounds, requests = 0, []
         async def complete(config, key, messages, tools, delta):
             nonlocal rounds
@@ -273,8 +273,8 @@ class ExecutionTests(unittest.IsolatedAsyncioTestCase):
             return {'data': 'm' * 15000}
         async def big_tool(_):
             return {'data': 'b' * 25000}
-        registry.register({'type': 'function', 'function': {'name': 'mid'}}, mid_tool)
-        registry.register({'type': 'function', 'function': {'name': 'big'}}, big_tool)
+        registry.register({'type': 'function', 'function': {'name': 'mid'}}, mid_tool, classification="readonly")
+        registry.register({'type': 'function', 'function': {'name': 'big'}}, big_tool, classification="readonly")
         saved_calls, rounds = [], 0
         async def complete(config, key, messages, tools, delta):
             nonlocal rounds
@@ -363,7 +363,7 @@ class ExecutionTests(unittest.IsolatedAsyncioTestCase):
         registry = ToolRegistry()
         async def noop_tool(_):
             return {'ok': True}
-        registry.register({'type': 'function', 'function': {'name': 'ping'}}, noop_tool)
+        registry.register({'type': 'function', 'function': {'name': 'ping'}}, noop_tool, classification="readonly")
         requests, rounds = [], 0
         async def complete(config, key, messages, tools, delta):
             nonlocal rounds
@@ -403,7 +403,7 @@ class ExecutionTests(unittest.IsolatedAsyncioTestCase):
         async def mutating_tool(_):
             return {'mutated': True}
 
-        registry.register({'type': 'function', 'function': {'name': 'mcp_read', 'parameters': {'type': 'object', 'properties': {'v': {'type': 'string'}}}}}, read_tool)
+        registry.register({'type': 'function', 'function': {'name': 'mcp_read', 'parameters': {'type': 'object', 'properties': {'v': {'type': 'string'}}}}}, read_tool, classification="readonly")
         registry.register({'type': 'function', 'function': {'name': 'browser_eval', 'parameters': {'type': 'object', 'properties': {}}}}, mutating_tool)
         registry.register({'type': 'function', 'function': {'name': 'parallel_tasks', 'parameters': {'type': 'object', 'properties': {}}}}, mutating_tool)
 
@@ -451,7 +451,7 @@ class ExecutionTests(unittest.IsolatedAsyncioTestCase):
             calls.append(args)
             raise AppError("selector missing")
 
-        registry.register({'type': 'function', 'function': {'name': 'click'}}, flaky_tool)
+        registry.register({'type': 'function', 'function': {'name': 'click'}}, flaky_tool, classification="readonly")
         rounds = 0
         tool_lists = []
 
@@ -484,7 +484,7 @@ class ExecutionTests(unittest.IsolatedAsyncioTestCase):
         async def ok_tool(_):
             return {'ok': True}
 
-        registry.register({'type': 'function', 'function': {'name': 'ping'}}, ok_tool)
+        registry.register({'type': 'function', 'function': {'name': 'ping'}}, ok_tool, classification="readonly")
         seen_tools = []
 
         async def complete(config, key, messages, tools, delta):

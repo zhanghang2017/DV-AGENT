@@ -74,13 +74,33 @@ export async function fetchFaviconDataUrl(
   }catch{return '';}
 }
 
+export const DEFAULT_SIDE_WIDTH = 480;
+export const MIN_SIDE_WIDTH = 340;
+export const MAX_SIDE_WIDTH = 840;
+export const MIN_WORKSPACE_WIDTH = 320;
+export const SASH_WIDTH = 3;
+
+export function clampSideWidth(width: number, contentWidth?: number): number {
+  const raw = Number.isFinite(width) ? Math.round(width) : DEFAULT_SIDE_WIDTH;
+  const maxByWindow = typeof contentWidth === 'number' && contentWidth > 0
+    ? Math.max(MIN_SIDE_WIDTH, contentWidth - MIN_WORKSPACE_WIDTH - SASH_WIDTH)
+    : MAX_SIDE_WIDTH;
+  const maxWidth = Math.min(MAX_SIDE_WIDTH, maxByWindow);
+  return Math.max(MIN_SIDE_WIDTH, Math.min(maxWidth, raw));
+}
+
 export interface Tab {id:string;view:WebContentsView;title:string;url:string;favicon:string;revision:number;error:string;chatId?:string;sideOpen?:boolean}
 export class Tabs {
-  items:Tab[]=[];active='';settings=false;findOpen=false;
+  items:Tab[]=[];active='';settings=false;findOpen=false;sideWidth=DEFAULT_SIDE_WIDTH;
   private faviconCache=new Map<string,string>();
   constructor(private win:BrowserWindow,private store:TabStore,private emit:()=>void,private closed:(id:string)=>void,private saveError:(error:Error)=>void=()=>{},private onViewCreated:()=>void=()=>{},private onViewFocus:()=>void=()=>{},private onVisit:(url:string,title:string)=>void=()=>{},private onFindEvent:(event:any)=>void=()=>{},private onContextMenu?:(tabId:string,params:Electron.ContextMenuParams)=>void){}
   get side(){return this.items.find(t=>t.id===this.active)?.sideOpen??false;}
   set side(value:boolean){const tab=this.items.find(t=>t.id===this.active);if(tab){tab.sideOpen=!!value;this.persist();}}
+  effectiveSideWidth(contentWidth?:number){
+    if(!this.side)return 0;
+    const w=typeof contentWidth==='number'?contentWidth:(this.win.isDestroyed?.()?0:this.win.getContentSize()[0]);
+    return clampSideWidth(this.sideWidth,w);
+  }
   state(){return this.items.map(t=>({id:t.id,title:t.title,url:t.url,favicon:t.favicon,error:t.error,chatId:t.chatId??'',sideOpen:!!t.sideOpen,loading:t.view.webContents.isLoading(),back:t.view.webContents.navigationHistory.canGoBack(),forward:t.view.webContents.navigationHistory.canGoForward()}));}
   get(id=this.active){const t=this.items.find(t=>t.id===id);if(!t)throw new Error('目标标签已关闭');return t;}
   create(url='',options?:{afterId?:string;chatId?:string;sideOpen?:boolean;activate?:boolean}) {
@@ -176,7 +196,7 @@ export class Tabs {
   closeOthers(id:string){const keep=this.get(id);this.closeMany(this.items.filter(t=>t.id!==keep.id),keep.id);}
   /** Closes all tabs to the right of the specified tab. */
   closeRight(id:string){const keep=this.get(id);const index=this.items.indexOf(keep);this.closeMany(this.items.slice(index+1),keep.id);}
-  layout(){if(this.win.isDestroyed?.())return;const [w,h]=this.win.getContentSize();for(const t of this.items){t.view.setBounds({x:0,y:88,width:Math.max(0,w-(this.side?400:0)),height:Math.max(0,h-88)});t.view.setVisible(t.id===this.active&&!!t.url&&!isInternalUrl(t.url)&&!t.error);}}
+  layout(){if(this.win.isDestroyed?.())return;const [w,h]=this.win.getContentSize();const sideW=this.effectiveSideWidth(w);const gap=this.side?SASH_WIDTH:0;for(const t of this.items){t.view.setBounds({x:0,y:88,width:Math.max(0,w-sideW-gap),height:Math.max(0,h-88)});t.view.setVisible(t.id===this.active&&!!t.url&&!isInternalUrl(t.url)&&!t.error);}}
   setFindOpen(open:boolean){
     this.findOpen=!!open;
     if(!this.findOpen){const tab=this.items.find(t=>t.id===this.active);if(tab&&!tab.view.webContents.isDestroyed())tab.view.webContents.stopFindInPage('clearSelection');}

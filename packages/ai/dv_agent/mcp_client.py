@@ -10,6 +10,7 @@ from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 from mcp.client.streamable_http import streamablehttp_client
 
+from .tool_policy import fingerprint, mcp_classification
 from .errors import AppError
 
 _SAFE_ENV_KEYS = (
@@ -156,7 +157,7 @@ class MCPManager:
                 continue
             for i, tool in enumerate(record["tools"]):
                 alias = "mcp_" + hashlib.sha256(config["id"].encode()).hexdigest()[:12] + "_" + str(i)
-                entries.append({"server": config["id"], "original": tool["name"], "limitKey": tool_limit_key(config["id"], tool["name"]), "definition": {"type": "function", "function": {
+                entries.append({"server": config["id"], "original": tool["name"], "limitKey": tool_limit_key(config["id"], tool["name"]), "classification": mcp_classification(config, tool), "definition": {"type": "function", "function": {
                     "name": alias, "description": (config["name"] + ": " + tool.get("description", tool["name"]))[:2000], "parameters": tool["inputSchema"]}}})
         return entries
 
@@ -183,7 +184,7 @@ class MCPManager:
 
     def state(self):
         return [{"id": config["id"], "status": self.statuses.get(config["id"], "未连接"), "tools": [
-            {"name": tool["name"], "description": tool.get("description", ""), "limitKey": tool_limit_key(config["id"], tool["name"])}
+            {"name": tool["name"], "description": tool.get("description", ""), "limitKey": tool_limit_key(config["id"], tool["name"]), "fingerprint": fingerprint(tool), "classification": mcp_classification(config, tool), "readOnlyHint": (tool.get("annotations") or {}).get("readOnlyHint")}
             for tool in self.connections.get(config["id"], {}).get("tools", [])
         ]} for config in self.execution_config.settings["mcp"]]
 

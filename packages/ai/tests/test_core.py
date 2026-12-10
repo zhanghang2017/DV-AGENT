@@ -455,8 +455,8 @@ class ToolLimitTests(unittest.IsolatedAsyncioTestCase):
         async def pong(_args):
             counts['pong'] += 1
             return {'ok': True}
-        registry.register({'type': 'function', 'function': {'name': 'ping', 'parameters': {'type': 'object', 'properties': {}}}}, ping)
-        registry.register({'type': 'function', 'function': {'name': 'pong', 'parameters': {'type': 'object', 'properties': {}}}}, pong)
+        registry.register({'type': 'function', 'function': {'name': 'ping', 'parameters': {'type': 'object', 'properties': {}}}}, ping, classification="readonly")
+        registry.register({'type': 'function', 'function': {'name': 'pong', 'parameters': {'type': 'object', 'properties': {}}}}, pong, classification="readonly")
 
         chat = {'id': 'c1', 'messages': [{'role': 'user', 'content': 'go'}], 'traces': []}
         run = {'runId': 'r1', 'tabId': 't1'}
@@ -475,7 +475,7 @@ class ToolLimitTests(unittest.IsolatedAsyncioTestCase):
             with self.subTest(limit=limit, rounds=rounds):
                 handler = AsyncMock(return_value={'ok': True})
                 tools = ToolRegistry()
-                tools.register({'type': 'function', 'function': {'name': 'ping'}}, handler)
+                tools.register({'type': 'function', 'function': {'name': 'ping'}}, handler, classification="readonly")
                 visible_tools = []
 
                 async def complete(config, key, messages, definitions, delta):

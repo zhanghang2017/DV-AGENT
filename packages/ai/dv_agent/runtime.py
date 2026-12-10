@@ -9,11 +9,12 @@ from types import SimpleNamespace
 from typing import Protocol
 from uuid import uuid4
 
+from .tool_policy import CONTROL_TOOLS, builtin_classification
 from .errors import AppError
 from .skills import read_skill
 from .context import ExecutionConfig, now
 from .timing import ResponseClock
-from .execution import ExecutionLedger, BudgetExceeded, empty_notes, validate_notes, exception_status
+from .execution import ExecutionLedger, BudgetExceeded, SummaryModel, within_budget, empty_notes, validate_notes, exception_status
 from .state_machine import PlanExecuteStateMachine, resolve_mode_policy
 from .compact import DEFAULT_CONTEXT_WINDOW, clear_tool_results, compact_history, estimate_text_tokens, estimate_messages_tokens, resolve_context_budget
 from .skill_workflow import SkillDefinition, load_skill, matches_skill, resolved_workflow_call, skill_excludes_request, workflow_call, workflow_targets
@@ -47,13 +48,15 @@ class ToolRegistry:
     def __init__(self):
         self.entries = {}
         self.protocols = {}
+        self.classifications = {}
 
-    def register(self, definition, handler, limit_key=None, legacy_name=None, protocol=None):
+    def register(self, definition, handler, limit_key=None, legacy_name=None, protocol=None, classification=None):
         name = definition["function"]["name"]
         if name in self.entries:
             raise AppError("工具名称重复")
         self.entries[name] = (definition, handler, limit_key or name, legacy_name)
         self.protocols[name] = protocol
+        self.classifications[name] = classification or ("unknown" if protocol == "mcp" else builtin_classification(name))
 
     @property
     def definitions(self):
@@ -111,10 +114,7 @@ def _extract_mcp_images(result):
 _PAGE_MUTATING_TOOLS = {
     "browser_eval", "browser_click", "browser_hover", "browser_mouse", "browser_drag",
     "browser_input", "browser_upload_file", "browser_select_option", "browser_press",
-    "browser_scroll", "browser_navigate", "browser_open", "browser_select",
-}
-_MUTATING_MCP_TOOLS = {
-    "write_file", "edit_file", "create_directory", "move_file", "figma_download_image",
+    "browser_scroll", "browser_navigate", "browser_open", "browser_select", "browser_search",
 }
 _VALID_MODES = {"ask", "plan", "craft"}
 _WORKER_EXCLUDED_TOOLS = _PAGE_MUTATING_TOOLS | {"parallel_tasks", "task_state_update", "task_state_read", "plan_submit", "todo_update"}
@@ -124,10 +124,10 @@ def _build_worker_registry(source_registry: ToolRegistry) -> ToolRegistry:
     """Create a read-only/isolated ToolRegistry for parallel worker tasks."""
     worker_registry = ToolRegistry()
     for name, (definition, handler, limit_key, legacy_name) in source_registry.entries.items():
-        if name in _WORKER_EXCLUDED_TOOLS:
+        if name in _WORKER_EXCLUDED_TOOLS or source_registry.classifications.get(name) != "readonly":
             continue
         protocol = source_registry.protocols.get(name, "builtin")
-        worker_registry.register(definition, handler, limit_key, legacy_name, protocol=protocol)
+        worker_registry.register(definition, handler, limit_key, legacy_name, protocol=protocol, classification="readonly")
     return worker_registry
 
 
@@ -140,6 +140,8 @@ async def _run_parallel_tasks(parent_context: RunContext, args: dict) -> dict:
         if not isinstance(item, dict) or not isinstance(item.get("id"), str) or not item["id"].strip() or not isinstance(item.get("prompt"), str) or not item["prompt"].strip():
             raise AppError("每个子任务必须包含非空的 id 和 prompt 字符串", "INVALID_ARGUMENT")
         tasks.append({"id": item["id"].strip(), "prompt": item["prompt"].strip()})
+    if len({item["id"] for item in tasks}) != len(tasks):
+        raise AppError("子任务 id 不得重复", "INVALID_ARGUMENT")
     raw_concurrency = args.get("maxConcurrency", 5)
     if type(raw_concurrency) is not int or raw_concurrency < 1:
         raise AppError("maxConcurrency 必须为正整数", "INVALID_ARGUMENT")
@@ -181,6 +183,7 @@ async def _run_parallel_tasks(parent_context: RunContext, args: dict) -> dict:
                 "runId": f"{parent_context.run.get('runId', 'run')}:worker:{item['id']}",
                 "tabId": parent_context.run.get("tabId", ""),
                 "kind": "chat",
+                "mode": "ask",
                 "status": "running",
                 "taskState": empty_notes(),
             }
@@ -191,12 +194,17 @@ async def _run_parallel_tasks(parent_context: RunContext, args: dict) -> dict:
                 parent_context.key,
                 worker_registry,
                 worker_rt,
-                skill=parent_context.skill,
+                skill=None,
+                user_text=content,
             )
+            parent_ledger = getattr(parent_rt, 'execution', None)
+            worker_ctx.runtime = SimpleNamespace(**vars(worker_rt), execution=ExecutionLedger(worker_run, parent_settings, waiting_source=parent_ledger.waiting_ms if parent_ledger else None))
             try:
-                await AgentExecutor().execute(worker_ctx)
+                await within_budget(AgentExecutor().execute(worker_ctx), worker_ctx.runtime.execution)
                 last = next((m for m in reversed(worker_chat["messages"]) if m.get("role") == "assistant" and m.get("content")), None)
-                return {"id": item["id"], "ok": True, "output": last["content"] if last else ""}
+                if worker_run.get("executionOutcome") != "completed" or not last or not str(last["content"]).strip():
+                    return {"id": item["id"], "ok": False, "error": worker_run.get("outcomeReason") or "子任务未产生有效结果"}
+                return {"id": item["id"], "ok": True, "output": last["content"]}
             except asyncio.CancelledError:
                 raise
             except Exception as err:
@@ -274,6 +282,7 @@ class AgentExecutor:
             system['content'] += '任务笔记按需使用：仅在长任务需要保存进度、存在后续待办或阻塞、需要后续接续时使用 task_state_update。任务完成且没有待办时直接回答，无需为结束任务单独更新笔记。需要接续历史任务且确有历史笔记时可用 task_state_read。笔记是模型记录，不能代替工具验证。已知且互不依赖的工具调用可在同一响应中发出，运行时按顺序执行；依赖前一步返回值的调用留到取得结果后。调用结束不代表业务成功，依据技能和返回证据判断。相同请求反复失败时检查已有证据及技能，不猜测业务规则；超时或取消后先核实结果，不能盲目重复写入。'
             if not run.get('previousTaskState'):
                 system['content'] += '本轮没有可接续的历史任务笔记，无需调用 task_state_read 查询空状态。'
+        summary_model = SummaryModel(rt.model, ledger)
         tool_counts: dict[str, int] = {}
         total_tool_rounds = 0
         transient_images: dict[str, dict] = {}
@@ -312,7 +321,7 @@ class AgentExecutor:
                     prompt = {**system, "content": base_content + "\n" + notice}
                 else:
                     prompt = {**system, "content": base_content}
-                history, compacted = await compact_history(chat, prompt, rt.model, context.model, context.key)
+                history, compacted = await compact_history(chat, prompt, summary_model, context.model, context.key)
                 current_tokens = ledger.estimate_with_anchor([prompt, *history])
                 history, cleared = clear_tool_results(
                     chat,
@@ -330,7 +339,7 @@ class AgentExecutor:
                     history, auto_compacted = await compact_history(
                         chat,
                         prompt,
-                        rt.model,
+                        summary_model,
                         context.model,
                         context.key,
                         auto_trigger=budget["auto_compact_trigger"],
@@ -430,6 +439,7 @@ class AgentExecutor:
                 chat['context']['tokens'] = estimate_messages_tokens(model_messages)
                 if chat['context']['tokens'] > chat['context']['limit']:
                     raise AppError('上下文已超过配置上限，请先手动压缩上下文或新建对话', 'CONTEXT_LIMIT')
+                ledger.check(model=True)
                 request = ledger.model_record(model_messages, tools)
                 ledger.begin(request, 'model')
                 try:
@@ -478,7 +488,7 @@ class AgentExecutor:
                     return {"mutated_page": mutated_page, "failed": last_failed, "circuit_broken": circuit_broken, "error": last_error}
                 total_tool_rounds += 1
                 node_rounds += 1
-                called_names = set()
+                successful_names = set()
                 only_exhausted = all(exhausted(call["function"]["name"]) for call in response["tool_calls"])
                 for call in response["tool_calls"]:
                     ledger.check()
@@ -486,7 +496,6 @@ class AgentExecutor:
                     chat["traces"].append(trace)
                     ledger.begin(trace, 'tool')
                     tool_name, args, failed = call['function']['name'], call['function'].get('arguments') or '{}', False
-                    called_names.add(tool_name)
                     try:
                         await rt.checkpoint()
                         tool_name = call["function"]["name"]
@@ -516,6 +525,8 @@ class AgentExecutor:
                             })
                             await rt.checkpoint()
                             continue
+                        if tool_name not in {definition["function"]["name"] for definition in tools}:
+                            raise AppError("当前模式或执行阶段不允许调用此工具", "TOOL_NOT_ALLOWED")
                         limit = context.tools.limit(rt.config.settings, tool_name)
                         if tool_counts.get(tool_name, 0) >= limit:
                             raise AppError(f"工具 {tool_name} 已达到本轮 {limit} 次调用上限")
@@ -565,6 +576,8 @@ class AgentExecutor:
                         trace.update(status="失败", detail=detail[:2000])
                         result = {"error": trace["detail"]}
                     last_failed = failed
+                    if not failed:
+                        successful_names.add(tool_name)
                     identity = context.tools.entries.get(tool_name, (None, None, tool_name))[2]
                     outcome_flags = ledger.record_call_outcome(identity, args, failed)
                     if outcome_flags["repeat_warning"]:
@@ -600,7 +613,7 @@ class AgentExecutor:
                         message_content = _wrap_untrusted_content(message_content)
                     chat["messages"].append({"role": "tool", "tool_call_id": call["id"], "content": message_content})
                     await rt.checkpoint()
-                if stop_on_tools and (called_names & set(stop_on_tools)):
+                if stop_on_tools and (successful_names & set(stop_on_tools)):
                     return {"mutated_page": mutated_page, "failed": last_failed, "circuit_broken": circuit_broken, "error": last_error}
                 if stop_when_step_done is not None:
                     matched_step = next((s for s in (run.get("todos") or []) if s.get("id") == stop_when_step_done), None)
@@ -610,13 +623,15 @@ class AgentExecutor:
                 final_reply = only_exhausted or total_tool_rounds >= MAX_TOOL_ROUNDS or (max_rounds is not None and node_rounds >= max_rounds) or bool(soft_land_reason)
 
         if workflow:
-            await run_react_loop(context)
+            result = await run_react_loop(context)
+            answer = chat['messages'][-1] if chat.get('messages') else {}
+            run['executionOutcome'] = 'completed' if not result.get('failed') and str(answer.get('content') or '').strip() else 'incomplete'
+            if run['executionOutcome'] != 'completed':
+                run['outcomeReason'] = '工作流未产生有效回答'
             return
         await PlanExecuteStateMachine(
             context,
             run_react_loop,
-            page_mutating_tools=_PAGE_MUTATING_TOOLS,
-            mutating_mcp_tools=_MUTATING_MCP_TOOLS,
         ).run()
 
 
@@ -633,6 +648,7 @@ class RunSession:
         self.context = None
         self.sequence = 0
         self.checkpoint_lock = asyncio.Lock()
+        self.authorization_lock = asyncio.Lock()
         settings = copy.deepcopy(runtime.config.settings)
         if run_config:
             settings.update(copy.deepcopy(run_config))
@@ -888,13 +904,15 @@ class TaskRuntime:
         entry = next((item for item in self.mcp.tools() if item["server"] == server and item["original"] == name), None)
         if not entry:
             raise AppError(f"MCP 服务未提供工作流所需的工具 {name}")
+        if entry.get("classification") != "readonly":
+            raise AppError("技能工作流仅可调用已确认的只读工具", "TOOL_NOT_ALLOWED")
         limit = tool_limit(self.config.settings, entry["limitKey"], entry["original"])
         if call.max_pages is not None:
             limit = min(limit, call.max_pages)
         cursors = set()
         pages = []
         for index in range(limit):
-            payload, length = await self.run_workflow_tool(context, server, name, args, authorize=index == 0, session=session)
+            payload, length = await self.run_workflow_tool(context, server, name, args, authorize=True, session=session)
             budget -= length
             if call.lookup:
                 pages.append(payload)
@@ -965,11 +983,12 @@ class TaskRuntime:
     async def authorize_mcp(self, run, server_id, name, args, session=None):
         session = session or self.runs.get(run["runId"]) or self
         config = self.mcp.config(server_id)
-        await session.permission(True)
-        try:
-            await self.host("authorization.request", {"runId": run["runId"], "scope": "mcp:" + server_id, "detail": config["name"] + " / " + name + "\n" + json.dumps(args, ensure_ascii=False)[:2000]}, timeout=0)
-        finally:
-            await session.permission(False)
+        async with getattr(session, 'authorization_lock', asyncio.Lock()):
+            await session.permission(True)
+            try:
+                await self.host("authorization.request", {"runId": run["runId"], "scope": "mcp-tool:" + json.dumps([server_id, name], ensure_ascii=True, separators=(",", ":")), "server": server_id, "tool": name, "detail": config["name"] + " / " + name + "\n" + json.dumps(args, ensure_ascii=False)[:2000]}, timeout=0)
+            finally:
+                await session.permission(False)
 
     async def invoke_mcp(self, run, server, name, args, *, authorize=True, session=None):
         session = session or self.runs.get(run["runId"]) or self
@@ -1036,10 +1055,39 @@ class TaskRuntime:
                     raise AppError("每个 todo 必须包含非空 title", "INVALID_ARGUMENT")
                 status = item.get("status") if item.get("status") in ("pending", "in_progress", "done", "failed") else "pending"
                 tid = str(item.get("id") or (idx + 1))
-                normalized.append({"id": tid, "title": item["title"].strip(), "status": status})
+                result = item.get("result", "")
+                refs = item.get("references", [])
+                valid_refs = {t["id"] for t in session.context.chat.get("traces", []) if t.get("invocationStatus") == "succeeded"}
+                if not isinstance(result, str) or not isinstance(refs, list) or not all(isinstance(ref, str) and ref in valid_refs for ref in refs):
+                    raise AppError("步骤结果或证据引用无效", "INVALID_ARGUMENT")
+                if status == "done" and not result.strip():
+                    raise AppError("完成步骤时必须提供非空 result；有工具证据时请附 references", "INVALID_ARGUMENT")
+                normalized.append({"id": tid, "title": item["title"].strip(), "status": status, "result": result.strip(), "references": refs})
+            if len({t["id"] for t in normalized}) != len(normalized):
+                raise AppError("todo id 不得重复", "INVALID_ARGUMENT")
+            existing = run.get("todos") or []
+            if existing and {t["id"] for t in existing} != {t["id"] for t in normalized}:
+                raise AppError("todo_update 不得增删计划步骤；请通过 plan_submit 重新规划", "INVALID_ARGUMENT")
             run["todos"] = normalized
             await session.checkpoint()
             return {"ok": True, "count": len(normalized)}
+
+        async def submit_verification(args):
+            if run.get("graphNode") != "verify_node":
+                raise AppError("仅可在验收阶段提交验收结果", "TOOL_NOT_ALLOWED")
+            if type(args.get("passed")) is not bool or not isinstance(args.get("summary"), str) or not args["summary"].strip():
+                raise AppError("验收结果须包含 passed 和非空 summary", "INVALID_ARGUMENT")
+            refs = args.get("references")
+            traces = session.context.chat.get("traces", [])
+            last_change = max((i for i, t in enumerate(traces) if t.get("runId") == run["runId"] and registry.classifications.get(t.get("name")) in {"side_effect", "unknown"}), default=-1)
+            valid = {t["id"] for i, t in enumerate(traces) if i > last_change and t.get("runId") == run["runId"] and t.get("invocationStatus") == "succeeded" and registry.classifications.get(t.get("name")) == "readonly" and t.get("name") != "parallel_tasks"}
+            if not isinstance(refs, list) or not all(isinstance(ref, str) and ref in valid for ref in refs):
+                raise AppError("references 必须引用本轮成功的工具调用", "INVALID_ARGUMENT")
+            if args["passed"] and not refs:
+                raise AppError("验收通过必须提供工具证据引用", "INVALID_ARGUMENT")
+            run["verification"] = {"passed": args["passed"], "summary": args["summary"].strip(), "references": refs}
+            await session.checkpoint()
+            return {"ok": True}
 
         async def submit_plan(args):
             if not isinstance(args, dict) or not isinstance(args.get("summary"), str) or not args["summary"].strip():
@@ -1063,7 +1111,7 @@ class TaskRuntime:
                 run["todos"] = [*done_todos, *new_todos]
             else:
                 run["todos"] = [{"id": s["id"], "title": s["title"], "status": "pending"} for s in steps]
-            if not policy.require_plan_confirm or is_replanning:
+            if not policy.require_plan_confirm:
                 run["plan"] = {"status": "approved", "summary": args["summary"].strip(), "steps": steps}
                 await session.checkpoint()
                 return {"approved": True, "message": "计划已自动确认，进入分步执行阶段。"}
@@ -1103,6 +1151,8 @@ class TaskRuntime:
                             "id": {"type": "string"},
                             "title": {"type": "string"},
                             "status": {"type": "string", "enum": ["pending", "in_progress", "done", "failed"]},
+                            "result": {"type": "string", "description": "done 时必填，说明具体完成结果"},
+                            "references": {"type": "array", "items": {"type": "string"}, "description": "已有成功工具调用 ID；纯分析步骤可为空"},
                         },
                         "required": ["title", "status"],
                         "additionalProperties": False,
@@ -1131,6 +1181,7 @@ class TaskRuntime:
             ('tool_result_read', read_tool_result, '按句柄分段读取或按关键词检索已外存的大型工具返回结果', tool_result_schema),
             ('task_state_read', read_notes, '读取本轮模型任务笔记和同一对话最近一轮已有笔记，仅作数据参考', {"type": "object", "properties": {}, "additionalProperties": False}),
             ('task_state_update', update_notes, '完整替换本轮任务笔记；references 使用已存在工具调用 ID；总大小不超过 16 KiB。笔记结论仍须工具验证', {"type": "object", "properties": {"state": note_schema}, "required": ['state'], "additionalProperties": False}),
+            ('verification_submit', submit_verification, '提交结构化验收结论；通过必须引用本轮成功的工具证据', {"type": "object", "properties": {"passed": {"type": "boolean"}, "summary": {"type": "string"}, "references": {"type": "array", "items": {"type": "string"}}}, "required": ["passed", "summary", "references"], "additionalProperties": False}),
             ('todo_update', update_todos, '更新当前任务的实时 Todo 步骤进度，前端将同步展示给用户', todo_schema),
             ('plan_submit', submit_plan, '在 Plan 或 Craft 模式下使用：提交结构化执行计划（Plan 模式等待用户确认，Craft 模式自动批准并进入分步执行与重规划验收）', plan_schema),
         ):
@@ -1187,7 +1238,7 @@ class TaskRuntime:
             async def external(args, entry=entry):
                 return await self.invoke_mcp(run, entry["server"], entry["original"], args, session=session)
 
-            registry.register(entry["definition"], external, entry["limitKey"], entry["original"], protocol='mcp')
+            registry.register(entry["definition"], external, entry["limitKey"], entry["original"], protocol='mcp', classification=entry.get('classification', 'unknown'))
         return registry
 
     async def permission(self, waiting, run_id=None):
@@ -1207,8 +1258,12 @@ class TaskRuntime:
             if context.skill:
                 context.skill.require_valid()
                 self.record_skill(context)
-            await self.executors[run["kind"]].execute(context)
-            run["status"] = "succeeded"
+            await within_budget(self.executors[run["kind"]].execute(context), session.execution)
+            outcome = run.get("executionOutcome", "completed")
+            run["status"] = "succeeded" if outcome == "completed" else "failed"
+            if outcome != "completed":
+                run["stopReason"] = "incomplete"
+                run["error"] = run.get("outcomeReason") or "任务尚未满足完成条件"
         except BudgetExceeded as error:
             run.update(status='cancelled', stopReason='budget_exhausted', budgetDetail=str(error))
             _pop_empty_assistant(chat)

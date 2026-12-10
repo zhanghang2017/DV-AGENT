@@ -7,6 +7,14 @@ from dv_agent.context import ExecutionConfig
 from dv_agent.runtime import TaskRuntime
 
 
+def tool_call(identifier, name, args):
+    return {"content": "", "tool_calls": [{"id": identifier, "type": "function", "function": {"name": name, "arguments": json.dumps(args)}}]}
+
+
+def todo(identifier, title, status):
+    return {"id": identifier, "title": title, "status": status, "result": "已完成分析" if status == "done" else "", "references": []}
+
+
 class FakeModel:
     def __init__(self, handler):
         self.handler = handler
@@ -93,9 +101,9 @@ class ModeTests(unittest.IsolatedAsyncioTestCase):
                     }],
                 }
             if turn == 2:
-                return {"content": "步骤1完成", "tool_calls": []}
+                return tool_call("tc3", "todo_update", {"todos": [todo("1", "步骤1", "done"), todo("2", "步骤2", "pending")]})
             if turn == 3:
-                return {"content": "步骤2完成", "tool_calls": []}
+                return tool_call("tc4", "todo_update", {"todos": [todo("1", "步骤1", "done"), todo("2", "步骤2", "done")]})
             return {"content": "全部执行完毕", "tool_calls": []}
 
         model = FakeModel(handler)
@@ -124,6 +132,7 @@ class ModeTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("todo_update", model.seen_tools[1])
         self.assertEqual(session.running["plan"]["status"], "approved")
         self.assertTrue(all(t["status"] == "done" for t in session.running["todos"]))
+        self.assertEqual(session.running["status"], "succeeded")
         self.assertFalse(any("Visual Verify" in p for p in model.seen_prompts))
         self.assertEqual(session.running["graphNode"], "end")
 
@@ -166,9 +175,11 @@ class ModeTests(unittest.IsolatedAsyncioTestCase):
                     }],
                 }
             if turn == 3:
-                return {"content": "点击完成", "tool_calls": []}
+                return tool_call("c4", "todo_update", {"todos": [todo("1", "点击按钮", "done")]})
             if turn == 4:
-                return {"content": "视觉验收通过", "tool_calls": []}
+                return tool_call("c5", "browser_read", {})
+            if turn == 5:
+                return tool_call("c6", "verification_submit", {"passed": True, "summary": "页面已显示结果", "references": ["c5"]})
             return {"content": "总结完成", "tool_calls": []}
 
         model = FakeModel(handler)
@@ -187,6 +198,7 @@ class ModeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(session.running["plan"]["status"], "approved")
         self.assertEqual(session.running["todos"][0]["status"], "done")
         self.assertTrue(any("Visual Verify" in p for p in model.seen_prompts))
+        self.assertEqual(session.running["status"], "succeeded")
         self.assertEqual(session.running["graphNode"], "end")
 
     async def test_craft_verify_node_loops_back_to_replan_on_failure(self):
@@ -194,15 +206,17 @@ class ModeTests(unittest.IsolatedAsyncioTestCase):
             if turn == 0:
                 return {"content": "", "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "plan_submit", "arguments": json.dumps({"summary": "调研", "steps": ["抓数据"]})}}]}
             if turn == 1:
-                return {"content": "抓完第一页", "tool_calls": []}
+                return tool_call("done1", "todo_update", {"todos": [todo("1", "抓数据", "done")]})
             if turn == 2:
-                return {"content": "验收未通过：缺少趋势对比数据", "tool_calls": []}
+                return tool_call("verify1", "verification_submit", {"passed": False, "summary": "缺少趋势对比数据", "references": []})
             if turn == 3:
                 return {"content": "", "tool_calls": [{"id": "c2", "type": "function", "function": {"name": "plan_submit", "arguments": json.dumps({"summary": "补充调研", "steps": ["补抓趋势"]})}}]}
             if turn == 4:
-                return {"content": "已补抓趋势数据", "tool_calls": []}
+                return tool_call("done2", "todo_update", {"todos": [todo("1", "抓数据", "done"), todo("r1-1", "补抓趋势", "done")]})
             if turn == 5:
-                return {"content": "验收通过：数据完整", "tool_calls": []}
+                return tool_call("proof", "browser_read", {})
+            if turn == 6:
+                return tool_call("verify2", "verification_submit", {"passed": True, "summary": "数据完整", "references": ["proof"]})
             return {"content": "最终报告完成", "tool_calls": []}
 
         model = FakeModel(handler)
@@ -217,6 +231,7 @@ class ModeTests(unittest.IsolatedAsyncioTestCase):
         await session.task
 
         self.assertEqual(session.running["replanCount"], 1)
+        self.assertEqual(session.running["status"], "succeeded")
         self.assertEqual(session.running["graphNode"], "end")
 
     async def test_stagnation_circuit_breaker_stops_repeated_identical_action(self):

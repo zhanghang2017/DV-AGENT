@@ -1,6 +1,6 @@
 # DV-AGENT 多子智能体（Multi-Subagent）与任务分发规划
 
-> 状态：**已规划，排期在 Phase 3 之后实施**（依赖 Phase 3 的 Ask/Plan/Craft 调度骨架、可视化 Todo 面板与 `workspace_exec` / 文档交付能力）。
+> 状态（2026-12-10）：基础 `parallel_tasks` 已实现并完成只读路径修复；独立浏览器 worker、模型路由和实时子任务看板仍为规划。当前优先稳定通用浏览器执行内核，暂不依赖 `workspace_exec` 或专用大屏编排。见 [执行内核](execution-kernel.md)。
 
 ---
 
@@ -12,6 +12,8 @@
   1. **无独立标签页隔离**：所有子任务共享父级 `tabId`，且 `_WORKER_EXCLUDED_TOOLS` 屏蔽了 `browser_navigate` / `browser_open` / `browser_click` 等所有页面变更工具，无法并发打开不同网页调研或操作。
   2. **无角色与模型路由**：所有子任务强制复用主对话模型与同一套只读工具集，不能按角色分配专属工具或轻量模型。
   3. **无实时 UI 观测**：`worker_rt.event` 与 `worker_rt.checkpoint` 均为 `noop`，前端在子任务执行期间看不到各子 Agent 的实时状态与耗时。
+
+worker 当前显式使用 `mode=ask`，不继承父级技能工作流，只获取父工具集里已确认的只读工具；未确认 MCP 工具、搜索开页和控制类工具均不开放。三个父模式都可调用它，但不能借子任务扩大父阶段权限。空输出、未完成及异常返回 `ok=false`，不再把正常返回等同于子任务成功。worker 不是独立 OS 进程，不隔离账户、文件系统或 MCP 会话。
 
 ---
 

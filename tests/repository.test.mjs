@@ -16,6 +16,24 @@ const chat={id:'c',title:'History',modelId:'m',messages:[{role:'user',content:'h
 async function fixture(t,seed={}){const directory=await mkdtemp(path.join(tmpdir(),'dv-sqlite-')),repositories=[];t.after(async()=>{for(const r of repositories)await r.close().catch(()=>{});await rm(directory,{recursive:true,force:true,maxRetries:10});});for(const [name,value] of Object.entries(seed))await writeFile(path.join(directory,name),typeof value==='string'?value:JSON.stringify(value));const open=async(auth=credentials)=>{const repository=new Repository(directory,auth);repositories.push(repository);await repository.load();return repository;};return {directory,open};}
 const seed=()=>({'models.json':[{...model,default:true}],'browser-v2.json':{settings:{},conversations:[structuredClone(chat)]}});
 
+test('third party tool classifications persist, reject stale definitions and survive metadata edits',async t=>{
+  const f=await fixture(t,seed()),r=await f.open();
+  const fingerprint='a'.repeat(64),backend={status:'ready',state:{mcp:[{id:'s',tools:[{name:'custom_write',fingerprint}]}]},request:async()=>true};
+  const revoked=[];
+  const app=new DesktopApplication(r,backend,()=>{},()=>{},id=>revoked.push(id));
+  await app.request('mcp.save',{value:{id:'s',name:'Service',type:'http',url:'https://example.test/mcp',enabled:true}});
+  await app.request('mcp.tools.classify',{id:'s',name:'custom_write',fingerprint,classification:'side_effect'});
+  assert.deepEqual(r.publicSettings().mcp[0].toolPolicies.custom_write,{classification:'side_effect',fingerprint});
+  await assert.rejects(app.request('mcp.tools.classify',{id:'s',name:'custom_write',fingerprint:'b'.repeat(64),classification:'readonly'}),/定义已变化/);
+  await app.request('mcp.save',{value:{id:'s',name:'Renamed',type:'http',url:'https://example.test/mcp',enabled:true}});
+  assert.equal(r.publicSettings().mcp[0].toolPolicies.custom_write.classification,'side_effect');
+  const reopened=await f.open();
+  assert.equal(reopened.publicSettings().mcp[0].toolPolicies.custom_write.fingerprint,fingerprint);
+  await app.request('mcp.save',{value:{id:'s',name:'Renamed',type:'http',url:'https://other.test/mcp',enabled:true}});
+  assert.equal(r.publicSettings().mcp[0].toolPolicies,undefined);
+  assert.ok(revoked.includes('s'));
+});
+
 test('message pagination keeps whole task groups and their linked tools and timing',async t=>{
   const files=seed(),value=files['browser-v2.json'].conversations[0];
   value.messages=Array.from({length:230},(_,i)=>({role:'assistant',content:`step ${i}`,runId:i<20?'a':i<180?'b':'c'}));

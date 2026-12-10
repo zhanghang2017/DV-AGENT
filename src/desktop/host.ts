@@ -11,6 +11,10 @@ interface PngDownloads {
 }
 interface EffectTicket {id:string;server:string;tool:string}
 const effectScopePrefix=(server:string)=>'mcp-effect:'+encodeURIComponent(server)+':';
+const toolScopeServer=(scope:string)=>{
+  if(!scope.startsWith('mcp-tool:'))return undefined;
+  try{return JSON.parse(scope.slice(9))[0];}catch{return undefined;}
+};
 
 interface ActiveRun {
   runId:string;
@@ -34,12 +38,14 @@ export class DesktopHost {
   private actives=new Map<string,ActiveRun>();
   private permissions:PendingPermission[]=[];
   private grants=new Map<string,Set<string>>();
+  private owners=new Map<string,string>();
   private tabLocks=new Map<string,Promise<void>>();
   private tools:BrowserTools;
   constructor(private tabs:Tabs,private changed:()=>void,private waiting:(runId:string,waiting:boolean)=>void,private mcpEnabled:(id:string)=>boolean,
     private downloads?:PngDownloads,private packages:readonly BuiltinSkillPackage[]=builtinPackages,private isFullAccess:()=>boolean=()=>false,private screenshotDirectory?:string,private images?:ChatImages,private toolResults?:ToolResults){this.tools=new BrowserTools(tabs,screenshotDirectory);}
   get active():ActiveRun|undefined{return this.actives.values().next().value;}
   get activeRuns():ActiveRun[]{return [...this.actives.values()];}
+  ownerOf(tabId:string):ActiveRun|undefined{const owner=this.owners.get(tabId);return owner?this.actives.get(owner):undefined;}
   get permission():PendingPermission|undefined{return this.permissions[0];}
   permissionFor(tabId?:string,chatId?:string):PendingPermission|undefined{return this.permissions.find(p=>(chatId&&p.chatId===chatId)||(tabId&&p.tabId===tabId));}
   pendingPermissions(){return this.permissions.map(({id,runId,tabId,chatId,scope,detail})=>({id,runId,tabId,chatId,scope,detail}));}
@@ -51,7 +57,15 @@ export class DesktopHost {
       if(args.chatId&&existing.chatId===args.chatId)throw new Error('当前对话已有任务正在执行');
     }
     this.tabs.get(args.tabId);
+    this.claimTab(args.runId,args.tabId);
     this.actives.set(args.runId,{runId:args.runId,chatId:args.chatId,target:{tabId:args.tabId},controller:new AbortController()});return true;
+  }
+  private claimTab(runId:string,tabId:string){
+    if(typeof tabId!=='string'||!tabId)throw new Error('无效标签页');
+    this.tabs.get(tabId);
+    const owner=this.owners.get(tabId);
+    if(owner&&owner!==runId)throw new Error('标签页已由其他任务占用');
+    this.owners.set(tabId,runId);
   }
   private get(runId:string){const found=this.actives.get(runId);if(!found)throw new Error('任务已失效');return found;}
   private async withTabLock<T>(tabId:string,fn:()=>Promise<T>):Promise<T>{
@@ -74,6 +88,7 @@ export class DesktopHost {
     if(this.actives.has(runId)){
       this.cancel(runId);
       this.actives.delete(runId);
+      for(const [tabId,owner] of this.owners)if(owner===runId)this.owners.delete(tabId);
       this.permissions=this.permissions.filter(p=>p.runId!==runId);
       this.changed();
     }
@@ -89,13 +104,13 @@ export class DesktopHost {
   revokeMcp(id:string){
     for(const grants of this.grants.values()){
       grants.delete('mcp:'+id);
-      for(const scope of grants)if(scope.startsWith(effectScopePrefix(id)))grants.delete(scope);
+      for(const scope of grants)if(scope.startsWith(effectScopePrefix(id))||toolScopeServer(scope)===id)grants.delete(scope);
     }
     for(const active of this.actives.values()){
       if(active.effectTicket?.server===id)delete active.effectTicket;
     }
     for(const p of [...this.permissions]){
-      if(p.scope==='mcp:'+id||p.scope.startsWith(effectScopePrefix(id)))p.resolve('deny');
+      if(p.scope==='mcp:'+id||p.scope.startsWith(effectScopePrefix(id))||toolScopeServer(p.scope)===id)p.resolve('deny');
     }
   }
   answer(id:string,choice:string){
@@ -163,14 +178,22 @@ export class DesktopHost {
         else throw new Error('图片来源必须是附件 ID 或本地绝对路径');
         active.controller.signal.throwIfAborted();return {result,tabId:active.target.tabId};
       }
-      const result=await this.withTabLock(active.target.tabId,()=>this.tools.run(args.name,args.args,active.target,(scope,detail)=>this.authorize(args.runId,scope,detail).then(()=>{}),active.controller.signal,{resolveAttachment:async id=>{
+      const result=await this.withTabLock('run:'+active.runId,async()=>{
+        active.controller.signal.throwIfAborted();
+        const destination=args.name==='browser_select'?args.args.tabId:active.target.tabId;
+        this.claimTab(active.runId,destination);
+        return this.withTabLock(destination,()=>this.tools.run(args.name,args.args,active.target,(scope,detail)=>this.authorize(args.runId,scope,detail).then(()=>{}),active.controller.signal,{claimTab:id=>this.claimTab(active.runId,id),resolveAttachment:async id=>{
         if(!this.images)throw Object.assign(new Error('当前聊天附件不可用'),{code:'ATTACHMENT_NOT_FOUND',path:'source.id'});
         return this.images.original(active.chatId,id);
-      }}));
+      }}));});
       this.changed();return {result,tabId:active.target.tabId};
     }
     if(method==='authorization.request'){
-      if(typeof args.scope!=='string'||!args.scope.startsWith('mcp:')||!this.mcpEnabled(args.scope.slice(4)))throw new Error('MCP 服务未启用');
+      if(typeof args.scope!=='string')throw new Error('无效授权范围');
+      if(args.scope.startsWith('mcp-tool:')){
+        let identity:any;try{identity=JSON.parse(args.scope.slice(9));}catch{throw new Error('无效工具授权');}
+        if(!Array.isArray(identity)||identity.length!==2||identity.some(v=>typeof v!=='string'||!v)||identity[0]!==args.server||identity[1]!==args.tool||!this.mcpEnabled(identity[0]))throw new Error('MCP 服务未启用或工具授权无效');
+      }else if(!args.scope.startsWith('mcp:')||!this.mcpEnabled(args.scope.slice(4)))throw new Error('MCP 服务未启用');
       return this.authorize(args.runId,args.scope,String(args.detail??'').slice(0,4000));
     }
     if(method==='mcp.effect.prepare'||method==='mcp.effect.complete'){

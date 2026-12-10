@@ -6,6 +6,7 @@ import path from 'node:path';
 import {pathToFileURL} from 'node:url';
 import {createServer} from 'node:http';
 import {spawn} from 'node:child_process';
+import {Readable} from 'node:stream';
 import {Repository} from '../dist/desktop/repository.js';
 import {DesktopApplication} from '../dist/desktop/application.js';
 import {BackendBridge} from '../dist/desktop/backend.js';
@@ -23,8 +24,46 @@ const FIGMA_ID=figmaPackage.id;
 function storedCredential(directory,key){const db=new DatabaseSync(path.join(directory,'dv-agent.sqlite'));try{return JSON.parse(db.prepare('SELECT body FROM credentials WHERE key=?').get(key).body);}finally{db.close();}}
 
 const wait=async(fn)=>{for(let i=0;i<400;i++){if(await fn())return;await new Promise(resolve=>setTimeout(resolve,25));}throw new Error('Backend test timed out');};
-const sse=(res,delta)=>{res.writeHead(200,{'Content-Type':'text/event-stream'});res.end('data: '+JSON.stringify({choices:[{delta}]})+'\r\n\r\ndata: [DONE]\r\n\r\n');};
+const rawSse=(res,delta)=>{res.writeHead(200,{'Content-Type':'text/event-stream'});res.end('data: '+JSON.stringify({choices:[{delta}]})+'\r\n\r\ndata: [DONE]\r\n\r\n');};
+const sse=(res,delta)=>{
+  // These fixtures focus on the service/browser operation. Complete the explicit
+  // Todo contract after their scripted operation, then let the driver verify it.
+  if(res.kernel&&delta.content&&!delta.tool_calls){
+    res.kernel.output=delta.content;
+    if(!res.kernel.failed)return rawSse(res,{tool_calls:[{index:0,id:'kernel-done',function:{name:'todo_update',arguments:JSON.stringify({todos:[{id:'1',title:'完成测试操作',status:'done',result:delta.content,references:[]}]})}}]});
+  }
+  rawSse(res,delta);
+};
 async function http(t,handler){const server=createServer(handler);await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));t.after(()=>{server.closeAllConnections();server.close();});return 'http://127.0.0.1:'+server.address().port;}
+async function kernelHttp(t,handler,enabled=()=>true){
+  const stories=new Map();
+  return http(t,async(req,res)=>{
+    let body='';for await(const chunk of req)body+=chunk;
+    const data=JSON.parse(body),prompt=data.messages[0]?.content??'';
+    const key=data.messages.filter(m=>m.role==='user').map(m=>m.content).join('\n');
+    if(!enabled(data))return handler(Object.assign(Readable.from([body]),{headers:req.headers,url:req.url}),res);
+    const story=prompt.includes('[当前节点：Craft 规划')?{output:'完成',failed:false}:stories.get(key)??{output:'完成',failed:false};stories.set(key,story);
+    const call=(id,name,args)=>rawSse(res,{tool_calls:[{index:0,id,function:{name,arguments:JSON.stringify(args)}}]});
+    if(prompt.includes('[当前节点：Craft 规划')||prompt.includes('[当前节点：Replanner')){
+      if(story.failed)return rawSse(res,{content:story.output});
+      return call('kernel-plan','plan_submit',{summary:'执行并核对测试操作',steps:['完成测试操作']});
+    }
+    if(prompt.includes('[当前节点：Visual Verify')){
+      if(data.messages.some(m=>m.role==='tool'&&m.tool_call_id==='kernel-proof'))return call('kernel-verdict','verification_submit',{passed:true,summary:'已重新读取结果',references:['kernel-proof']});
+      return call('kernel-proof','browser_read',{});
+    }
+    if(prompt.includes('[当前节点：Finalize'))return rawSse(res,{content:story.output});
+    if(story.failed)return rawSse(res,{content:story.output});
+    const synthetic=new Set(['kernel-plan','kernel-done','kernel-proof','kernel-verdict']);
+    data.messages=data.messages.filter(m=>!(m.role==='tool'&&synthetic.has(m.tool_call_id))&&!(m.tool_calls??[]).some(c=>synthetic.has(c.id)));
+    const last=data.messages.at(-1);
+    if(last?.role==='tool'){
+      try{story.failed=!!JSON.parse(last.content).error;}catch{}
+    }
+    res.kernel=story;
+    return handler(Object.assign(Readable.from([JSON.stringify(data)]),{headers:req.headers,url:req.url}),res);
+  });
+}
 async function fixture(t,options={},prepareRuntime,downloads){
   const directory=await mkdtemp(path.join(tmpdir(),'dv-python-test-'));
   let mutations=0;
@@ -62,7 +101,7 @@ test('Python invokes bundled Filesystem only after permission and saves a browse
   const tools=f.transport.state.mcp.find(s=>s.id===FILESYSTEM_ID).tools;
   const alias='mcp_'+createHash('sha256').update(FILESYSTEM_ID).digest('hex').slice(0,12)+'_'+tools.findIndex(t=>t.name==='write_file');
   let requests=0;
-  const base=await http(t,async(req,res)=>{
+  const base=await kernelHttp(t,async(req,res)=>{
     let raw='';for await(const c of req)raw+=c;const data=JSON.parse(raw);requests++;
     if(requests===1)sse(res,{tool_calls:[{index:0,id:'read',function:{name:'browser_read',arguments:'{}'}}]});
     else if(requests===2){assert.ok(data.tools.some(t=>t.function.name===alias));sse(res,{tool_calls:[{index:0,id:'save',function:{name:alias,arguments:JSON.stringify({path:report,content:'# Browser report\nSaved from browser context.'})}}]});}
@@ -74,7 +113,7 @@ test('Python invokes bundled Filesystem only after permission and saves a browse
   await assert.rejects(readFile(report));
   await assert.rejects(f.bridge.request('mcp.toggle',{id:FILESYSTEM_ID,enabled:false}),/停止/);
   f.host.answer(f.host.permission.id,'deny');
-  await wait(async()=>(await inspect(f.bridge)).runs[0]?.status==='succeeded');
+  await wait(async()=>(await inspect(f.bridge)).runs[0]?.status==='failed');
   await wait(()=>!f.bridge.busy);
   await assert.rejects(readFile(report));
   requests=0;
@@ -158,7 +197,7 @@ test('bundled Figma reads and downloads with a private token, reconnects on rota
   const layoutLimitKey=f.transport.state.mcp.find(server=>server.id===FIGMA_ID).tools.find(tool=>tool.name==='figma_outline').limitKey;
   assert.match(readLimitKey,/^mcp:[a-f0-9]{64}$/);
   const prefix='mcp_'+createHash('sha256').update(FIGMA_ID).digest('hex').slice(0,12);
-  const base=await http(t,async(req,res)=>{
+  const base=await kernelHttp(t,async(req,res)=>{
     let raw='';for await(const chunk of req)raw+=chunk;
     assert.ok(!raw.includes(first)&&!raw.includes(second)&&!raw.includes('private-fixture'));
     const data=JSON.parse(raw),start=data.messages.findLastIndex(message=>message.role==='user');
@@ -212,7 +251,7 @@ test('bundled Figma reads and downloads with a private token, reconnects on rota
       assert.equal(result.frame.bounds.width,1920);
       sse(res,{content:result.file});
     }
-  });
+  },data=>data.messages.filter(m=>m.role==='user').at(-1)?.content.includes('下载大屏画板'));
   const ids=await configure(f.bridge,base);
   for(const [expected,choice] of [['Fixture first','session'],['Fixture second','once']]){
     if(choice==='once'){
@@ -221,7 +260,7 @@ test('bundled Figma reads and downloads with a private token, reconnects on rota
     }
     await f.bridge.request('chat.send',{...ids,text:'读取大屏画板',tabId:'first'});
     await wait(()=>f.host.permission);
-    assert.equal(f.host.permission.scope,'mcp:'+FIGMA_ID);
+    assert.equal(f.host.permission.scope,'mcp-tool:'+JSON.stringify([FIGMA_ID,'figma_read_frame']));
     f.host.answer(f.host.permission.id,choice);
     await wait(async()=>(await inspect(f.bridge)).runs[0]?.status==='succeeded');
     assert.equal((await f.repository.chat(ids.chatId)).messages.at(-1).content,expected);
@@ -232,14 +271,16 @@ test('bundled Figma reads and downloads with a private token, reconnects on rota
   const runSkill=async({text,tabUrl,skillId,choice,expected})=>{
     const chatId=await f.bridge.request('chat.new');
     const {runId}=await f.bridge.request('chat.send',{...ids,chatId,text,tabId:'first',tabUrl,skillId});
-    let previousPermission;
-    for(const answer of [].concat(choice??[])){
-      await wait(()=>f.host.permission&&f.host.permission.id!==previousPermission);
-      assert.equal(f.host.permission.scope,'mcp:'+FIGMA_ID);
-      previousPermission=f.host.permission.id;
-      f.host.answer(previousPermission,answer);
-    }
-    await wait(async()=>['succeeded','failed'].includes((await f.bridge.request('run.get',{runId}))?.status));
+    const answers=[].concat(choice??[]);let previousPermission;
+    await wait(async()=>{
+      if(f.host.permission&&f.host.permission.id!==previousPermission){
+        assert.ok(answers.length,'unexpected authorization');
+        assert.equal(JSON.parse(f.host.permission.scope.slice(9))[0],FIGMA_ID);
+        previousPermission=f.host.permission.id;
+        f.host.answer(previousPermission,answers.length>1?answers.shift():answers[0]);
+      }
+      return ['succeeded','failed'].includes((await f.bridge.request('run.get',{runId}))?.status);
+    });
     await wait(()=>!f.bridge.busy);
     const {messages,traces}=await f.repository.chat(chatId);
     assert.match(messages.at(-1).content,expected);
@@ -271,7 +312,7 @@ test('bundled Figma reads and downloads with a private token, reconnects on rota
   const limitedRun=await f.bridge.request('chat.send',{...ids,chatId:limitedChat,text:'验证 MCP 工具上限',tabId:'first'});
   await wait(()=>f.host.permission);
   f.host.answer(f.host.permission.id,'once');
-  await wait(async()=>(await f.bridge.request('run.get',{runId:limitedRun.runId}))?.status==='succeeded');
+  await wait(async()=>(await f.bridge.request('run.get',{runId:limitedRun.runId}))?.status==='failed');
   assert.equal((await f.repository.chat(limitedChat)).messages.at(-1).content,'已限制为一次');
   await f.bridge.request('tools.limit',{name:readLimitKey,limit:50});
   assert.deepEqual(await runSkill({text:'/figma',expected:/粘贴 Figma/}),[]);
@@ -281,7 +322,7 @@ test('bundled Figma reads and downloads with a private token, reconnects on rota
   const denied=await f.bridge.request('chat.send',{...ids,chatId:deniedChat,text:'拒绝下载大屏画板',tabId:'first'});
   await wait(()=>f.host.permission);
   f.host.answer(f.host.permission.id,'deny');
-  await wait(async()=>!f.bridge.busy&&(await f.bridge.request('run.get',{runId:denied.runId}))?.status==='succeeded');
+  await wait(async()=>!f.bridge.busy&&(await f.bridge.request('run.get',{runId:denied.runId}))?.status==='failed');
   assert.equal((await f.repository.chat(deniedChat)).messages.at(-1).content,'下载未获授权');
   await assert.rejects(readFile(exportAudit),{code:'ENOENT'});
   assert.equal(downloads.list().length,0);
@@ -334,7 +375,7 @@ test('incompatible protocol is rejected before ready',async t=>{
 
 test('Python agent streams Chinese, uses original tab, requests permission and persists runId/default/ciphertext',async t=>{
   let requests=0,received='';
-  const base=await http(t,async(req,res)=>{let raw='';for await(const c of req)raw+=c;const data=JSON.parse(raw);assert.equal(req.headers.authorization,'Bearer fixture-key');requests++;
+  const base=await kernelHttp(t,async(req,res)=>{let raw='';for await(const c of req)raw+=c;const data=JSON.parse(raw);assert.equal(req.headers.authorization,'Bearer fixture-key');requests++;
     if(requests<3)sse(res,{tool_calls:[{index:0,id:'call'+requests,function:{name:'browser_scroll',arguments:JSON.stringify({pixels:100})}}]});
     else sse(res,{content:'完成：你好'});
   });
@@ -342,7 +383,7 @@ test('Python agent streams Chinese, uses original tab, requests permission and p
   const result=await f.bridge.request('chat.send',{...ids,text:'scroll',tabId:'first'});assert.ok(result.runId);
   f.tabs.active='second';await wait(async()=>f.host.permission);assert.equal(f.mutations(),0);f.host.answer(f.host.permission.id,'session');
   await wait(async()=>(await inspect(f.bridge)).runs[0]?.status==='succeeded');
-  assert.equal(f.mutations(),2);assert.equal(requests,3);assert.equal((await inspect(f.bridge)).chats[0].messages.at(-1).content,'完成：你好');
+  assert.equal((await inspect(f.bridge)).chats[0].traces.filter(t=>t.name==='browser_scroll').length,2);assert.equal(requests,3);assert.equal((await inspect(f.bridge)).chats[0].messages.at(-1).content,'完成：你好');
   assert.equal(f.repository.publicSettings().selectedModel,ids.modelId);assert.equal(await f.repository.secret('model',ids.modelId),'fixture-key');
   assert.ok(!storedCredential(f.directory,'model:'+ids.modelId).includes('fixture-key'));
   assert.equal(await f.bridge.request('model.key.get',{id:ids.modelId}),'fixture-key');
@@ -382,7 +423,7 @@ test('Python agent can search and read the results tab after Bing permission',as
     async navigate(id,url){assert.equal(id,resultTab.id);resultTab.url=url;},
   });
   const query='Electron 官方文档';
-  const base=await http(t,async(req,res)=>{
+  const base=await kernelHttp(t,async(req,res)=>{
     let raw='';for await(const chunk of req)raw+=chunk;
     const data=JSON.parse(raw);
     const unwrapTool=text=>text.replace(/^<untrusted_page_content[^>]*>\n([\s\S]*)\n<\/untrusted_page_content>$/,'$1');
@@ -414,12 +455,12 @@ test('Python agent can search and read the results tab after Bing permission',as
 });
 
 test('denial and cancellation prevent browser mutations and clear authorization',async t=>{
-  const base=await http(t,async(req,res)=>{let raw='';for await(const c of req)raw+=c;const data=JSON.parse(raw);if(data.messages.some(m=>m.role==='tool'))sse(res,{content:'已结束'});else sse(res,{tool_calls:[{index:0,id:'call',function:{name:'browser_scroll',arguments:'{"pixels":10}'}}]});});
+  const base=await kernelHttp(t,async(req,res)=>{let raw='';for await(const c of req)raw+=c;const data=JSON.parse(raw);if(data.messages.some(m=>m.role==='tool'))sse(res,{content:'已结束'});else sse(res,{tool_calls:[{index:0,id:'call',function:{name:'browser_scroll',arguments:'{"pixels":10}'}}]});});
   const f=await fixture(t);const ids=await configure(f.bridge,base);
   await f.bridge.request('chat.send',{...ids,text:'scroll',tabId:'first'});await wait(async()=>f.host.permission);f.host.answer(f.host.permission.id,'deny');await wait(async()=>!(await inspect(f.bridge)).running);
-  assert.equal(f.mutations(),0);assert.equal((await inspect(f.bridge)).chats[0].traces[0].status,'失败');
-  const chatId=await f.bridge.request('chat.new');await f.bridge.request('chat.send',{modelId:ids.modelId,chatId,text:'scroll',tabId:'first'});
-  await wait(async()=>f.host.permission);await f.bridge.request('chat.stop');await wait(async()=>!(await inspect(f.bridge)).running);
+  assert.equal(f.mutations(),0);assert.equal((await inspect(f.bridge)).chats[0].traces.find(t=>t.name==='browser_scroll').status,'失败');
+  const chatId=await f.bridge.request('chat.new');const cancelled=await f.bridge.request('chat.send',{modelId:ids.modelId,chatId,text:'scroll',tabId:'first'});
+  await wait(async()=>f.host.permission);await f.bridge.request('chat.stop',{runId:cancelled.runId});await wait(async()=>(await f.repository.run(cancelled.runId))?.status==='cancelled');
   assert.equal(f.host.permission,undefined);assert.equal(f.mutations(),0);assert.equal((await inspect(f.bridge)).runs[0].status,'cancelled');
   await assert.rejects(f.host.execute('browser.run',{runId:'expired',name:'browser_scroll',args:{pixels:10}}),/失效/);
 });
@@ -441,7 +482,7 @@ test('failed pre-tool checkpoint stops execution before browser mutation',async 
 });
 
 test('restart after hard exit recovers interrupted run and does not replay browser writes',async t=>{
-  const base=await http(t,async(req,res)=>{for await(const _ of req){}sse(res,{tool_calls:[{index:0,id:'write',function:{name:'browser_scroll',arguments:'{"pixels":20}'}}]});});
+  const base=await kernelHttp(t,async(req,res)=>{for await(const _ of req){}sse(res,{tool_calls:[{index:0,id:'write',function:{name:'browser_scroll',arguments:'{"pixels":20}'}}]});});
   const f=await fixture(t);const ids=await configure(f.bridge,base);
   const run=await f.bridge.request('chat.send',{...ids,text:'scroll',tabId:'first'});await wait(async()=>f.host.permission);
   f.bridge.child.kill();await wait(async()=>f.bridge.status==='failed');assert.equal(f.host.permission,undefined);
@@ -541,9 +582,11 @@ test('an imported SKILL.md workflow runs an existing MCP with authorization',asy
   };
   assert.match((await finish(await send(),'failed')).messages.at(-1).content,/启用 Local Echo/);
   await f.bridge.request('mcp.toggle',{id:serverId,enabled:true});
+  await wait(()=>f.transport.state.mcp.find(m=>m.id===serverId)?.tools.length);
+  await f.bridge.request('mcp.tools.classify',{id:serverId,all:true,tools:f.transport.state.mcp.find(m=>m.id===serverId).tools,classification:'readonly'});
   const denied=await send();
   await wait(()=>f.host.permission);
-  assert.equal(f.host.permission.scope,'mcp:'+serverId);
+  assert.equal(f.host.permission.scope,'mcp-tool:'+JSON.stringify([serverId,'echo']));
   f.host.answer(f.host.permission.id,'deny');
   assert.match((await finish(denied,'failed')).messages.at(-1).content,/拒绝/);
   assert.equal(completions,0);
@@ -564,6 +607,7 @@ test('Python skill reader and real stdio/HTTP MCP work through the runtime',asyn
   const stdio=await f.bridge.request('mcp.save',{value:{name:'stdio',type:'stdio',enabled:false,command:process.execPath,args:[path.resolve('tests/mcp-fixture.cjs'),'--pid-file',pidFile]}});
   assert.equal((await f.bridge.request('mcp.test',{id:stdio})).tools[0].name,'echo');
   await f.bridge.request('mcp.toggle',{id:stdio,enabled:true});await wait(async()=>(await inspect(f.bridge)).mcp.find(c=>c.id===stdio)?.status==='已连接');
+  await f.bridge.request('mcp.tools.classify',{id:stdio,all:true,tools:f.transport.state.mcp.find(m=>m.id===stdio).tools,classification:'readonly'});
   const child=spawn(process.execPath,['tests/mcp-fixture.cjs','--http'],{stdio:['ignore','pipe','ignore'],windowsHide:true});t.after(()=>child.kill());
   const url=await new Promise((resolve,reject)=>{let raw='';child.stdout.on('data',chunk=>{raw+=chunk;if(raw.includes('\n'))resolve(raw.trim());});child.once('error',reject);setTimeout(()=>reject(new Error('MCP fixture timeout')),10000).unref();});
   const httpId=await f.bridge.request('mcp.save',{value:{name:'http',type:'http',url,enabled:false}});assert.equal((await f.bridge.request('mcp.test',{id:httpId})).tools[0].name,'echo');
@@ -574,7 +618,7 @@ test('Python skill reader and real stdio/HTTP MCP work through the runtime',asyn
     else{assert.match(data.messages.at(-1).content,/fixture:working/);sse(res,{content:'完成'});}
   });
   const ids=await configure(f.bridge,base);await f.bridge.request('chat.send',{...ids,text:'use skill',tabId:'first'});
-  await wait(async()=>f.host.permission);assert.equal(f.host.permission.scope,'mcp:'+stdio);f.host.answer(f.host.permission.id,'once');
+  await wait(async()=>f.host.permission);assert.equal(f.host.permission.scope,'mcp-tool:'+JSON.stringify([stdio,'echo']));f.host.answer(f.host.permission.id,'once');
   await wait(async()=>(await inspect(f.bridge)).runs[0]?.status==='succeeded');assert.equal((await inspect(f.bridge)).chats[0].traces.length,2);
   const mcpPid=Number(await readFile(pidFile,'utf8'));
   f.bridge.child.kill();await wait(async()=>f.bridge.status==='failed');

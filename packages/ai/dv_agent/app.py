@@ -54,7 +54,10 @@ class Application:
         if config["mcp"] != self.config.settings["mcp"] or config["skills"] != self.config.settings["skills"]:
             self.idle()
         for identifier, old in previous.items():
-            if old != current.get(identifier) or not current[identifier].get("enabled") or identifier in reconnect:
+            # Classification changes affect dispatch, not the running transport.
+            old_transport = {k: v for k, v in old.items() if k != 'toolPolicies'}
+            new_transport = {k: v for k, v in current.get(identifier, {}).items() if k != 'toolPolicies'}
+            if old_transport != new_transport or not current[identifier].get("enabled") or identifier in reconnect:
                 await self.mcp.disconnect(identifier)
         self.config.settings = copy.deepcopy(config)
         for server in config["mcp"] if self.restore_mcp else []:

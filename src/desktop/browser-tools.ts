@@ -185,10 +185,10 @@ export class BrowserTools {
     return out;
   }
 
-  async run(name:string,args:any,target:{tabId:string},authorize:(scope:string,detail:string)=>Promise<void>,signal:AbortSignal=new AbortController().signal,context:{resolveAttachment?:(id:string)=>Promise<OriginalImage>}={}) {
+  async run(name:string,args:any,target:{tabId:string},authorize:(scope:string,detail:string)=>Promise<void>,signal:AbortSignal=new AbortController().signal,context:{claimTab?:(id:string)=>void;resolveAttachment?:(id:string)=>Promise<OriginalImage>}={}) {
     signal.throwIfAborted();
     if(name==='browser_tabs')return this.tabs.state().map(({favicon:_favicon,...tab})=>tab);
-    if(name==='browser_select'){this.tabs.get(args.tabId);if(args.tabId!==target.tabId&&this.transfers.size)await this.clearImages();target.tabId=args.tabId;this.tabs.select(args.tabId);return {tabId:args.tabId};}
+    if(name==='browser_select'){this.tabs.get(args.tabId);context.claimTab?.(args.tabId);if(args.tabId!==target.tabId&&this.transfers.size)await this.clearImages();target.tabId=args.tabId;this.tabs.select(args.tabId);return {tabId:args.tabId};}
     if(name==='browser_open'||name==='browser_search'){
       if(this.transfers.size)await this.clearImages();
       let href:string;
@@ -204,7 +204,7 @@ export class BrowserTools {
         detail=href;
       }
       const origin=new URL(href).origin;await authorize('web:'+origin,detail);
-      signal.throwIfAborted();const id=this.tabs.create('',{activate:false});await bounded(this.tabs.navigate(id,href),signal);
+      signal.throwIfAborted();const id=this.tabs.create('',{activate:false});context.claimTab?.(id);await bounded(this.tabs.navigate(id,href),signal);
       const finalURL=this.tabs.get(id).view.webContents.getURL();
       if(/^https?:/.test(finalURL)&&new URL(finalURL).origin!==origin)await authorize('web:'+new URL(finalURL).origin,finalURL);
       signal.throwIfAborted();

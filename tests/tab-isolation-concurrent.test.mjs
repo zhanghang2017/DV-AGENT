@@ -15,6 +15,33 @@ function createMockTabs() {
   return { get: (id) => { const t = map.get(id); if (!t) throw new Error('missing'); return t; } };
 }
 
+test('switching cannot steal another run tab and retains earlier leases until finish',async()=>{
+  const tabs={...createMockTabs(),select:()=>{}};
+  const host=new DesktopHost(tabs,()=>{},()=>{},()=>false);
+  host.register({runId:'a',chatId:'ca',tabId:'tab-1'});
+  host.register({runId:'b',chatId:'cb',tabId:'tab-2'});
+  await assert.rejects(host.execute('browser.run',{runId:'a',name:'browser_select',args:{tabId:'tab-2'}}),/其他任务占用/);
+  assert.equal(host.activeRuns.find(r=>r.runId==='a').target.tabId,'tab-1');
+  host.finish('b');
+  await host.execute('browser.run',{runId:'a',name:'browser_select',args:{tabId:'tab-2'}});
+  assert.throws(()=>host.register({runId:'c',chatId:'cc',tabId:'tab-1'}),/其他任务占用/);
+  host.finish('a');
+  assert.equal(host.register({runId:'c',chatId:'cc',tabId:'tab-1'}),true);
+  host.finish('c');
+});
+
+test('concurrent claims for an unowned tab allow exactly one owner',async()=>{
+  const tabs=createMockTabs(),get=tabs.get;
+  tabs.get=id=>id==='tab-3'?{id}:get(id);tabs.select=()=>{};
+  const host=new DesktopHost(tabs,()=>{},()=>{},()=>false);
+  host.register({runId:'a',chatId:'ca',tabId:'tab-1'});
+  host.register({runId:'b',chatId:'cb',tabId:'tab-2'});
+  const outcomes=await Promise.allSettled(['a','b'].map(runId=>host.execute('browser.run',{runId,name:'browser_select',args:{tabId:'tab-3'}})));
+  assert.equal(outcomes.filter(r=>r.status==='fulfilled').length,1);
+  assert.equal(outcomes.filter(r=>r.status==='rejected').length,1);
+  host.reset();
+});
+
 test('DesktopHost supports concurrent runs across different tabs with isolated permissions and per-tab locks', async () => {
   const tabs = createMockTabs();
   const host = new DesktopHost(tabs, () => {}, () => {}, () => false);

@@ -41,6 +41,19 @@ test('session permission is revoked on backend reset and abort clears pending au
   const pending=host.execute('authorization.request',{runId:'r2',scope:'mcp:s'});
   assert.ok(host.permission);host.cancel('r2');await assert.rejects(pending);assert.equal(host.permission,undefined);
 });
+
+test('MCP grants are scoped to a tool and once grants are never persisted',async()=>{
+  const host=new DesktopHost(tabs(),()=>{},()=>{},()=>true);
+  host.register({runId:'r',chatId:'c',tabId:'t'});
+  const invoke=tool=>host.execute('authorization.request',{runId:'r',server:'s',tool,scope:'mcp-tool:'+JSON.stringify(['s',tool])});
+  const read=invoke('read');host.answer(host.permission.id,'session');await read;
+  await invoke('read');assert.equal(host.permission,undefined);
+  const write=invoke('write');assert.ok(host.permission);host.answer(host.permission.id,'once');await write;
+  const again=invoke('write');assert.ok(host.permission);host.answer(host.permission.id,'deny');await assert.rejects(again,/拒绝/);
+  host.revokeMcp('s');
+  const revoked=invoke('read');assert.ok(host.permission);host.answer(host.permission.id,'once');await revoked;
+  host.finish('r');
+});
 test('tool timeout reports unknown result without retrying',async()=>{
   let calls=0;const operation=()=>{calls++;return new Promise(()=>{});};
   await assert.rejects(bounded(operation(),new AbortController().signal,10),/结果未知/);assert.equal(calls,1);

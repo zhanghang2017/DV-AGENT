@@ -1,5 +1,7 @@
 # DV-AGENT 演进规划：个人 AI 浏览器 × WorkBuddy 级桌面智能体
 
+> 2026-12-10 更新：当前主线为通用浏览器智能体，先稳定执行内核。Ask/Plan/Craft、Todo 面板、iframe/Shadow DOM、等待与真实输入等已有实现，本轮补齐权限检查、MCP 分类 UI、明确成功条件、页面归属和只读子任务。人工接管、独立页面 worker、本地执行与文档交付尚未实现。详见 [架构审查与执行内核](execution-kernel.md)。下方 Phase 列表保留目标分组，不代表每项仍未开始。
+
 ## 1. 目标定位
 
 围绕 **“日常好用的个人 AI 浏览器”** 与 **“类似 WorkBuddy 的全场景桌面智能体”** 双重定位，基于 DV-AGENT 0.4.0 现有架构（Electron 45 + `node:sqlite` + `safeStorage` + Python 3.14 NDJSON 后端 + Filesystem/Figma MCP），分阶段补齐浏览器感知交互引擎、日常浏览器壳体验与全场景智能体交付能力。
@@ -24,11 +26,11 @@ flowchart TB
 
 | 能力域 | DV-AGENT 0.4.0 现状 | 差距（需要新增） |
 |---|---|---|
-| **网页感知与交互** | `browser_read` 仅主文档前 200 个基础元素；`click`/`input` 仅 DOM API；无等待原语 | `browser_wait`、`iframe`/Shadow DOM 穿透、弹窗拦截、CDP 真实鼠标/键盘/拖拽/文件上传、SoM 标注截图 |
-| **日常浏览器壳** | 多标签页、Bing 搜索、下载管理、安全沙盒 | 浏览历史、书签收藏、Omnibox 地址栏联想、`Ctrl+F` 页内查找、右键菜单 + DevTools、缩放、多搜索引擎、多 Profile |
+| **网页感知与交互** | 已有 iframe/Shadow DOM、等待、弹窗记录、真实输入/拖拽/上传与标注截图 | 持续验证复杂页面兼容性；人工接管与恢复 |
+| **日常浏览器壳** | 多标签页、Bing 搜索、下载、沙盒、历史、书签、地址栏联想、页内查找与右键菜单 | 多搜索引擎、多 Profile 与日常体验完善 |
 | **本地执行与交付** | 内置 Filesystem MCP（仅文件读写） | **受控本地 Shell/脚本执行**、**PDF/Word/Excel/PPT 解析与生成**、对话内 **Artifact 成果交付卡片** |
-| **任务规划与模式** | 单一对话模式 + 隐式 `task_state_update` | **Ask / Plan / Craft 模式切换**、UI 实时可视化 Todo 面板、中断恢复与 **Human Takeover（人工接管）** |
-| **扩展与上下文效率** | 全量工具直传模型；`parallel_tasks` 仅只读 | **ToolSearch（工具延迟加载）**、并行网页 **Deep Research**、**长期记忆系统**、操作录制转 `SKILL.md` |
+| **任务规划与模式** | Ask/Plan/Craft、实时 Todo、MCP 分类、运行时权限检查、结构化 Craft 验收与任务页面归属 | 中断接续和 **Human Takeover（人工接管）** |
+| **扩展与上下文效率** | 全量工具直传模型；`parallel_tasks` 固定只读；自动摘要计入配额 | **ToolSearch（工具延迟加载）**、独立页面的 **Deep Research**、**长期记忆系统**、操作录制转 `SKILL.md` |
 
 ---
 
@@ -66,7 +68,7 @@ flowchart TB
 ### Phase 3：WorkBuddy 级智能体内核与工作台（P1 - 从“问答”到“交付”）
 
 1. **Ask / Plan / Craft 三模式 + 统一 Plan-and-Execute 状态机 + 可视化 Todo 面板**（`packages/ai/dv_agent/state_machine.py`、`runtime.py`、`src/ui/`）
-   - **Ask 模式**：入口直通 `qa_node`，仅允许只读读取/搜索工具，快速解答与页面总结。
+   - **Ask 模式**：入口直通 `qa_node`，仅允许已确认的只读工具，快速解答与页面总结；当前 `browser_search` 会创建并切换任务目标，不在只读工具集中。
    - **Plan 模式**：经过 `planner_node` → `await_confirm`（等待用户点击“开始执行”）→ `executor_node`，`replanner_node` 仅在异常时被动唤醒，关闭多轮视觉微调。
    - **Craft 模式**：开启 `planner_node`（自动推进，简单问答可直通）→ `executor_node` + 主动 `replanner_node`（支持 3 次重试退化熔断）+ `visual_verify_node`（网页变更后视觉核对）+ `finalize_node`（预留 `artifact_landing` 扩展口子，待 Phase 3B 接入 `.md` 报告落盘或固化为 `SKILL.md`）。
 2. **受控本地 Shell 与脚本执行工具（`workspace_exec`）**

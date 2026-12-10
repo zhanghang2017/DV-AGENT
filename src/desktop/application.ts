@@ -266,7 +266,7 @@ export class DesktopApplication {
     if(method==='run.plan.confirm'){if(!this.actives.has(args.runId))return true;return this.backend.request(method,args,timeout);}
     if(['model.test','mcp.test','skill.read'].includes(method)){
       this.ready();
-      if(method==='mcp.test'){this.idle();this.startPending++;try{return await this.backend.request(method,args,timeout);}finally{this.startPending--;}}
+      if(method==='mcp.test'){this.idle();this.mcpChanged(args.id);this.startPending++;try{return await this.backend.request(method,args,timeout);}finally{this.startPending--;}}
       return this.backend.request(method,args,timeout);
     }
     if(method==='skill.import'){
@@ -285,6 +285,26 @@ export class DesktopApplication {
         });
         this.changed();await this.sync();return imported.id;
       }finally{this.startPending--;}
+    }
+    if(method==='mcp.tools.classify'){
+      this.idle();
+      const server=this.repository.publicSettings().mcp.find(c=>c.id===args.id);
+      if(!server||server.type==='builtin')throw new Error('仅可设置第三方工具分类');
+      if(!['readonly','side_effect','unknown'].includes(args.classification))throw new Error('无效工具分类');
+      const discovered=this.backend.state.mcp?.find((m:any)=>m.id===args.id)?.tools??[];
+      const requested=args.all===true?args.tools:[{name:args.name,fingerprint:args.fingerprint}];
+      if(!Array.isArray(requested)||!requested.length||requested.some((t:any)=>!t||typeof t.name!=='string'||typeof t.fingerprint!=='string'))throw new Error('请选择需要分类的工具');
+      const selected=requested.map((t:any)=>discovered.find((current:any)=>current.name===t.name&&current.fingerprint===t.fingerprint));
+      if(selected.some((t:any)=>!t))throw new Error('工具定义已变化，请刷新后重新设置');
+      if(!selected.length)throw new Error('工具定义已变化，请刷新后重新设置');
+      await this.repository.editConfig(data=>{
+        const current=data.settings.mcp.find(c=>c.id===args.id);
+        current.toolPolicies=Object.fromEntries([
+          ...Object.entries(current.toolPolicies??{}),
+          ...selected.map((tool:any)=>[tool.name,{classification:args.classification,fingerprint:tool.fingerprint}]),
+        ]);
+      });
+      this.mcpChanged(args.id);await this.sync();this.changed();return true;
     }
     if(method==='tools.limit'){
       const name=typeof args.name==='string'?args.name.trim():'';
@@ -358,6 +378,8 @@ export class DesktopApplication {
           }
           await putSecret('mcp:'+config.id,Object.keys(secrets).length?JSON.stringify(secrets):'');
         }
+        const previous=settings.mcp.find(c=>c.id===config.id);
+        if(previous&&previous.type===config.type&&previous.command===config.command&&previous.url===config.url&&JSON.stringify(previous.args)===JSON.stringify(config.args))config.toolPolicies=previous.toolPolicies;
         settings.mcp=settings.mcp.filter(c=>c.id!==config.id).concat(config);return config.id;
       }
       const server=settings.mcp.find(c=>c.id===args.id);if(!server)throw new Error('MCP 配置不存在');

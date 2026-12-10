@@ -111,6 +111,26 @@ function renderContextMeter(){
   $('context-meter').title=`上下文约 ${formatTokens(used)} / ${formatTokens(limit)} tokens (${pct}%)${currentChat?.context?.compacted||currentChat?.compact?.summary?' · 已压缩':''} · 发送 /compact 可压缩`;
 }
 let state,chatId='',section='models',modelChoice='',execMode=localStorage.getItem('dv.execMode')||'craft',toastTimer,refreshPromise=null,refreshAgain=false;
+const DEFAULT_SIDE_WIDTH=480,MIN_SIDE_WIDTH=340,MAX_SIDE_WIDTH=840,MIN_WORKSPACE_WIDTH=320,SASH_WIDTH=3,SIDE_WIDTH_KEY='dv.sideWidth.v2';
+const clampSideWidth=width=>{
+  const raw=Number.isFinite(width)?Math.round(width):DEFAULT_SIDE_WIDTH;
+  const maxWidth=Math.min(MAX_SIDE_WIDTH,Math.max(MIN_SIDE_WIDTH,window.innerWidth-MIN_WORKSPACE_WIDTH-SASH_WIDTH));
+  return Math.max(MIN_SIDE_WIDTH,Math.min(maxWidth,raw));
+};
+const readSavedSideWidth=()=>{
+  const raw=Number(localStorage.getItem(SIDE_WIDTH_KEY));
+  return Number.isFinite(raw)&&raw>=MIN_SIDE_WIDTH?raw:DEFAULT_SIDE_WIDTH;
+};
+let sideWidth=readSavedSideWidth(),sideDragging=false;
+function applySideWidth(width,{sync=false,commit=false,save=false}={}){
+  if(isAiFloat)return;
+  const clamped=clampSideWidth(width);
+  document.documentElement.style.setProperty('--ai-panel-width',`${clamped}px`);
+  if(save){sideWidth=clamped;localStorage.setItem(SIDE_WIDTH_KEY,String(clamped));}
+  if(sync)void act('side.resize',{width:clamped,commit});
+  return clamped;
+}
+if(!isAiFloat)applySideWidth(sideWidth);
 let compacting=false;
 async function compactContext(){
   if(compacting||state?.running){const msg='请等待当前任务结束后再压缩';toast(msg);throw new Error(msg);}
@@ -305,7 +325,7 @@ function render(){
   $('tabs').innerHTML=state.tabs.map(t=>{
     const sys=internalIcon(t.url);
     const glyph=t.loading?icon('loading','icon-spin'):sys?icon(sys):t.favicon?`<img class="tab-favicon" src="${esc(t.favicon)}" alt="">`:icon('globe');
-    const tabRun=(state.runs??(state.running?[state.running]:[])).find(r=>r.tabId===t.id);
+    const tabRun=(state.runs??(state.running?[state.running]:[])).find(r=>r.tabId===t.id||r.runId===t.ownerRunId);
     const tabWaiting=(state.pendingPermissions??[]).some(p=>p.tabId===t.id);
     const aiDot=tabRun?`<span class="tab-ai-dot${tabWaiting?' waiting':''}" title="${tabWaiting?'AI 等待确认授权':'AI 任务执行中'}"></span>`:'';
     return `<div class="tab ${t.id===state.active?'active':''}" role="tab" tabindex="0" aria-selected="${t.id===state.active}" data-tab="${esc(t.id)}"><span class="tab-glyph">${glyph}</span><span class="tab-title">${esc(t.title)}</span>${aiDot}<button class="tab-close" data-close-tab="${esc(t.id)}" aria-label="关闭标签页">${icon('close')}</button></div>`;
@@ -513,6 +533,8 @@ function renderConfigs(){
   renderConfigCards('mcp-list','data-mcp-card',state.settings.mcp,m=>{
     const status=state.mcp.find(x=>x.id===m.id),builtin=m.type==='builtin',busy=!!state.running;
     const tools=status?.tools??[];
+    const classifications=[['unknown','未确认'],['readonly','只读'],['side_effect','有副作用']];
+    const classificationControls=builtin?'':`<p class="field-hint">只读分类由你确认；服务声明仅供参考。工具定义变化后需重新确认。</p><div class="config-actions">${classifications.map(([value,label])=>`<button data-mcp-classify="${esc(m.id)}" data-classification="${value}" data-all="true" data-tool-snapshot="${esc(JSON.stringify(tools.map(t=>({name:t.name,fingerprint:t.fingerprint}))))}" ${busy?'disabled':''}>全部设为${label}</button>`).join('')}</div>${tools.map(t=>`<div class="meta"><strong>${esc(t.name)}</strong> · ${esc(classifications.find(([v])=>v===t.classification)?.[1]||'未确认')}${t.readOnlyHint===true?' · 服务声明只读':''}<p>${esc(t.description||'')}</p><div class="config-actions">${classifications.map(([value,label])=>`<button data-mcp-classify="${esc(m.id)}" data-tool-name="${esc(t.name)}" data-fingerprint="${esc(t.fingerprint)}" data-classification="${value}" aria-pressed="${t.classification===value}" ${busy?'disabled':''}>${label}</button>`).join('')}</div></div>`).join('')}`;
     if(m.package){
       const disabled=busy?'disabled':'';
       const label=m.package.credentialLabel;
@@ -521,7 +543,7 @@ function renderConfigs(){
         <p>${m.enabled?esc(status?.status||'未连接'):'已停用'} · ${tools.length} 个工具</p>
         ${label?`<div class="meta">${esc(label)} · ${m.hasSecrets?'已保存':'未设置'}</div>`:''}
         ${m.package.description?`<p class="field-hint">${esc(m.package.description)}</p>`:''}
-        ${tools.length?`<details><summary>查看工具</summary><p>${tools.map(t=>esc(t.name)).join(' · ')}</p></details>`:''}
+        ${tools.length?`<details><summary>查看工具</summary>${classificationControls||`<p>${tools.map(t=>esc(t.name)).join(' / ')}</p>`}</details>`:''}
         <div class="config-actions">
           ${label?`<button data-builtin-credential-edit="${esc(m.id)}" ${disabled}>配置令牌</button>`:''}
           <button data-mcp-test="${esc(m.id)}" ${disabled}>测试连接</button>
@@ -529,7 +551,7 @@ function renderConfigs(){
         </div>
       </article>`;
     }
-    return `<article class="config-card" data-mcp-card="${esc(m.id)}"><div class="config-top"><h3>${esc(m.name)}</h3><span class="badge">${builtin?'内置 · Filesystem':m.type==='stdio'?'本地 stdio':'Streamable HTTP'}</span></div><p>${m.enabled?esc(status?.status||'未连接'):'已停用'} · ${tools.length} 个工具</p><div class="meta">${esc(builtin?m.directory:m.command||m.url)}${builtin?'':`<br>敏感配置 · ${m.hasSecrets?'••••••••':'未设置'}`}</div>${builtin?'<p class="field-hint">AI 仅可在此工作目录内读取和写入文件，无需 API Key。</p>':''}${tools.length?`<details><summary>查看 ${tools.length} 个工具</summary><p>${tools.map(t=>esc(t.name)).join(' · ')}</p></details>`:''}<div class="config-actions">${builtin?`<button data-filesystem-choose ${busy?'disabled':''}>选择目录</button><button data-filesystem-open>打开目录</button>`:`<button data-mcp-edit="${esc(m.id)}" ${busy?'disabled':''}>编辑</button>`}<button data-mcp-test="${esc(m.id)}" ${busy?'disabled':''}>测试连接</button><button data-mcp-toggle="${esc(m.id)}" data-enabled="${!m.enabled}" ${busy?'disabled':''}>${m.enabled?'停用':'启用'}</button>${builtin?'':`<button data-mcp-remove="${esc(m.id)}" ${busy?'disabled':''}>移除</button>`}</div></article>`;
+    return `<article class="config-card" data-mcp-card="${esc(m.id)}"><div class="config-top"><h3>${esc(m.name)}</h3><span class="badge">${builtin?'内置 · Filesystem':m.type==='stdio'?'本地 stdio':'Streamable HTTP'}</span></div><p>${m.enabled?esc(status?.status||'未连接'):'已停用'} · ${tools.length} 个工具</p><div class="meta">${esc(builtin?m.directory:m.command||m.url)}${builtin?'':`<br>敏感配置 · ${m.hasSecrets?'••••••••':'未设置'}`}</div>${builtin?'<p class="field-hint">AI 仅可在此工作目录内读取和写入文件，无需 API Key。</p>':''}${tools.length?`<details><summary>查看 ${tools.length} 个工具</summary>${classificationControls||`<p>${tools.map(t=>esc(t.name)).join(' / ')}</p>`}</details>`:''}<div class="config-actions">${builtin?`<button data-filesystem-choose ${busy?'disabled':''}>选择目录</button><button data-filesystem-open>打开目录</button>`:`<button data-mcp-edit="${esc(m.id)}" ${busy?'disabled':''}>编辑</button>`}<button data-mcp-test="${esc(m.id)}" ${busy?'disabled':''}>测试连接</button><button data-mcp-toggle="${esc(m.id)}" data-enabled="${!m.enabled}" ${busy?'disabled':''}>${m.enabled?'停用':'启用'}</button>${builtin?'':`<button data-mcp-remove="${esc(m.id)}" ${busy?'disabled':''}>移除</button>`}</div></article>`;
   },'连接你的工具与服务<br>支持本地 stdio 和远程 Streamable HTTP。');
   renderTools();
 }
@@ -888,6 +910,7 @@ document.addEventListener('click',async e=>{const b=e.target.closest('button');i
   if(b.hasAttribute('data-filesystem-choose')||b.hasAttribute('data-filesystem-open')){
     b.disabled=true;try{await call(b.hasAttribute('data-filesystem-choose')?'filesystem.choose':'filesystem.open');await refresh();}catch{}finally{b.disabled=false;}return;
   }
+  if(d.mcpClassify){await act('mcp.tools.classify',{id:d.mcpClassify,name:d.toolName,fingerprint:d.fingerprint,classification:d.classification,all:d.all==='true',tools:d.toolSnapshot?JSON.parse(d.toolSnapshot):undefined});return;}
   if(d.modelEdit)editModel(d.modelEdit);if(d.mcpEdit)editMCP(d.mcpEdit);if(d.builtinCredentialEdit)editBuiltinCredential(d.builtinCredentialEdit);
   if(d.skillService){
     const server=state.settings.mcp.find(item=>item.id===d.skillService);
@@ -984,6 +1007,12 @@ api.onEvent(event=>{
   else if(event.type==='bookmark-toggle'){void openBookmarkPopover();}
   else if(event.type==='open-downloads'){const rect=$('downloads-toggle').getBoundingClientRect();void act('downloads.toggle',{open:true,anchorRight:Math.round(rect.right)});}
   else if(event.type==='zoom'){toast(`页面缩放 ${Math.round((event.factor||1)*100)}%`);}
+  else if(event.type==='side-width'){if(!isAiFloat&&Number.isFinite(event.width))applySideWidth(event.width);}
+  else if(event.type==='side-resize-end'){
+    sideDragging=false;
+    document.body.classList.remove('ai-resizing');
+    if(!isAiFloat&&Number.isFinite(event.width))applySideWidth(event.width,{save:!!event.save});
+  }
   else if(event.type==='ask-ai'){
     void (async()=>{
       await refresh();
@@ -1016,7 +1045,64 @@ api.onEvent(event=>{
     scheduleMessages();
   }else void refresh();
 });
+const sideResizer=$('ai-panel-resizer');
+if(sideResizer&&!isAiFloat){
+  let sideDrag=null,resizing=false,queuedWidth=null;
+  const flushResize=()=>{
+    if(resizing||queuedWidth===null||!sideDrag)return;
+    const width=queuedWidth;
+    queuedWidth=null;
+    resizing=true;
+    void api.invoke('side.resize',{width}).then(effective=>{
+      if(sideDrag&&Number.isFinite(effective))applySideWidth(effective);
+    }).catch(()=>{}).finally(()=>{
+      resizing=false;
+      if(queuedWidth!==null&&sideDrag)flushResize();
+    });
+  };
+  const endDrag=(cancel=false)=>{
+    if(!sideDrag)return;
+    const {pointerId,startWidth,currentWidth}=sideDrag;
+    sideDrag=null;
+    sideDragging=false;
+    queuedWidth=null;
+    document.body.classList.remove('ai-resizing');
+    try{sideResizer.releasePointerCapture(pointerId);}catch{}
+    const finalWidth=cancel?startWidth:currentWidth;
+    applySideWidth(finalWidth,{save:!cancel});
+    void act('side.resize.end',{width:finalWidth,cancel});
+  };
+  sideResizer.addEventListener('pointerdown',event=>{
+    if(event.button!==0||$('ai-panel').hidden)return;
+    event.preventDefault();
+    const currentWidth=Math.round($('ai-panel').getBoundingClientRect().width)||clampSideWidth(sideWidth);
+    sideDragging=true;
+    sideDrag={pointerId:event.pointerId,startX:event.clientX,startWidth:currentWidth,currentWidth};
+    document.body.classList.add('ai-resizing');
+    try{sideResizer.setPointerCapture(event.pointerId);}catch{}
+    void act('side.resize.start',{startScreenX:event.screenX,startWidth:currentWidth});
+  });
+  sideResizer.addEventListener('pointermove',event=>{
+    if(!sideDrag||event.pointerId!==sideDrag.pointerId)return;
+    const next=clampSideWidth(sideDrag.startWidth+(sideDrag.startX-event.clientX));
+    sideDrag.currentWidth=next;
+    queuedWidth=next;
+    flushResize();
+  });
+  sideResizer.addEventListener('pointerup',event=>{if(sideDrag&&event.pointerId===sideDrag.pointerId)endDrag(false);});
+  sideResizer.addEventListener('pointercancel',event=>{if(sideDrag&&event.pointerId===sideDrag.pointerId)endDrag(true);});
+  sideResizer.addEventListener('dblclick',()=>{applySideWidth(DEFAULT_SIDE_WIDTH,{sync:true,commit:true,save:true});});
+  sideResizer.addEventListener('keydown',event=>{
+    if(event.key==='Escape'&&sideDrag){event.preventDefault();endDrag(true);return;}
+    if(event.key!=='ArrowLeft'&&event.key!=='ArrowRight')return;
+    event.preventDefault();
+    const delta=event.key==='ArrowLeft'?20:-20;
+    applySideWidth((sideWidth||DEFAULT_SIDE_WIDTH)+delta,{sync:true,commit:true,save:true});
+  });
+  window.addEventListener('resize',()=>{if(!sideDragging)applySideWidth(sideWidth);});
+}
 await refresh();
+if(!isAiFloat&&sideWidth!==DEFAULT_SIDE_WIDTH)void act('side.resize',{width:clampSideWidth(sideWidth)});
 if(state.development){
   const restored=await call('dev.restore');
   if(restored){

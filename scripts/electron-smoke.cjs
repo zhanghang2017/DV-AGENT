@@ -61,15 +61,22 @@ server=createServer(async(req,res)=>{
     if([streamPrompt,truncatePrompt,cancelPrompt].includes(data.messages.at(-1)?.content)){
       res.writeHead(200,{'Content-Type':'text/event-stream'});res.flushHeaders();streamResponse=res;return;
     }
-    const results=data.messages.filter(m=>m.role==='tool').map(m=>JSON.parse(m.content));
+    const names=new Map(data.messages.flatMap(m=>m.tool_calls??[]).map(c=>[c.id,c.function.name]));
+    const results=data.messages.filter(m=>m.role==='tool').map(m=>({id:m.tool_call_id,name:names.get(m.tool_call_id),value:JSON.parse(m.content.replace(/^<untrusted_page_content[^>]*>\n/,'').replace(/\n<\/untrusted_page_content>$/,''))}));
     const send=delta=>{res.writeHead(200,{'Content-Type':'text/event-stream'});res.end('data: '+JSON.stringify({choices:[{delta}]})+'\n\ndata: [DONE]\n\n');};
     const call=(name,args)=>send({tool_calls:[{index:0,id:'call-'+modelRequests,function:{name,arguments:JSON.stringify(args)}}]});
-    if(!results.length)call('browser_read',{});
-    else if(results.length===1)call('browser_input',{ref:results[0].elements.find(e=>e.tag==='input').ref,text:'Agent Browser'});
-    else if(results.length===2)call('browser_click',{ref:results[0].elements.find(e=>e.tag==='button').ref});
-    else if(results.length===3)call('browser_read',{});
+    const has=name=>results.some(r=>r.name===name);
+    const reads=results.filter(r=>r.name==='browser_read');
+    if(!(data.tools??[]).length&&!results.length){send({content:'fixture model ready'});return;}
+    if(!reads.length)call('browser_read',{});
+    else if(!has('plan_submit'))call('plan_submit',{summary:'输入名字、点击问候并核对结果',steps:['填写并提交问候']});
+    else if(!has('browser_input'))call('browser_input',{ref:reads[0].value.elements.find(e=>e.tag==='input').ref,text:'Agent Browser'});
+    else if(!has('browser_click'))call('browser_click',{ref:reads[0].value.elements.find(e=>e.tag==='button').ref});
+    else if(reads.length===1)call('browser_read',{});
+    else if(!has('todo_update'))call('todo_update',{todos:[{id:'1',title:'填写并提交问候',status:'done',result:'页面显示 Hello Agent Browser',references:[reads.at(-1).id]}]});
+    else if(!has('verification_submit'))call('verification_submit',{passed:true,summary:'页面显示正确问候',references:[reads.at(-1).id]});
     else {
-      assert.match(results[3].text,/Hello Agent Browser/);
+      assert.match(reads.at(-1).value.text,/Hello Agent Browser/);
       if(holdModelReply){
         const hold=holdModelReply;
         holdModelReply=null;
@@ -121,8 +128,8 @@ server.listen(0,'127.0.0.1',async()=>{
 });
 app.whenReady().then(async()=>{
   await waitFor(()=>BrowserWindow.getAllWindows().length>0);const win=BrowserWindow.getAllWindows()[0];
-  const evaluate=code=>win.webContents.executeJavaScript(code);
-  if(process.argv.includes('--timeline'))win.webContents.on('console-message',event=>{if(event.level==='error')console.error('Renderer:',event.message);});
+  const evaluate=code=>win.webContents.executeJavaScript(code).catch(error=>{console.error('Renderer evaluation failed:',code);throw error;});
+  win.webContents.on('console-message',event=>{if(event.level==='error')console.error('Renderer:',event.message);});
   await waitFor(()=>evaluate('!!window.agentBrowser && !!document.getElementById("ai-toggle")').catch(()=>false));
   win.webContents.setBackgroundThrottling(false);
   const screenshot=async file=>{try{await win.webContents.capturePage(undefined,{stayHidden:true,stayAwake:true});await new Promise(r=>setTimeout(r,350));await fs.writeFile(file,(await win.webContents.capturePage(undefined,{stayHidden:true,stayAwake:true})).toPNG());}catch(error){throw new Error(`Screenshot failed: ${file}`,{cause:error});}};
@@ -427,7 +434,7 @@ app.whenReady().then(async()=>{
     await approveAndVerifyToolCompletion();
     await waitFor(async()=>!(await invoke('state')).running&&await evaluate('document.querySelector(".message-list").textContent.includes("Hello Agent Browser")'));
     await verifyStreaming((await invoke('state')).activeChat);
-    assert.equal(modelRequests,8);
+    assert.equal(modelRequests,11);
     console.log('Desktop streaming smoke passed: tool result disclosure, scroll, stale snapshots, task phases, truncation and cancellation.');
     clearTimeout(deadline);server.closeAllConnections();server.close();app.quit();return;
   }
@@ -544,8 +551,8 @@ app.whenReady().then(async()=>{
   await waitFor(()=>evaluate("document.getElementById('builtin-token').value==='visible-figma-token'&&!document.getElementById('builtin-token').disabled"));
   assert.equal(await evaluate("document.getElementById('builtin-token').type"),'text');
   await screenshot('artifacts/credential-figma-editor.png');
-  await evaluate("document.getElementById('settings-close').click()");
-  assert.equal(await evaluate("document.getElementById('builtin-token').value"),'');
+  await invoke('settings',{open:false});
+  await waitFor(()=>evaluate("document.getElementById('builtin-token').value===''") );
   const downloadsView=win.contentView.children.find(view=>view.webContents?.getURL().endsWith('downloads.html'));
   await assert.rejects(downloadsView.webContents.executeJavaScript("window.agentBrowser.invoke('mcp.secrets.get',{id:'builtin-figma'})"),/Untrusted caller/);
   await invoke('mcp.save',{value:{id:'builtin-figma',type:'builtin',provider:'figma',token:''}});
@@ -561,7 +568,7 @@ app.whenReady().then(async()=>{
   await waitFor(()=>evaluate(`Array.from(document.querySelectorAll('[data-model-edit]')).some(b=>b.dataset.modelEdit===${JSON.stringify(quotedId)})`));
   assert.equal(await evaluate('document.querySelector("[data-injected]")===null'),true);
   await invoke('settings',{open:false});
-  await waitFor(()=>evaluate('document.querySelectorAll("[data-model-option]").length===2 && !document.getElementById("chat-model").disabled'));
+  await waitFor(()=>evaluate('document.getElementById("settings-page").hidden && document.querySelectorAll("[data-model-option]").length===2 && !document.getElementById("chat-model").disabled'));
   await evaluate('document.getElementById("chat-model").click()');
   assert.equal(await evaluate('document.getElementById("chat-model").getAttribute("aria-expanded")'),'true');
   const menuLayout=await evaluate(`(()=>{const menu=document.getElementById('model-menu').getBoundingClientRect(),trigger=document.getElementById('chat-model').getBoundingClientRect(),panel=document.getElementById('ai-panel').getBoundingClientRect();return {width:menu.width,above:menu.bottom<trigger.top,inside:menu.left>=panel.left&&menu.right<=panel.right};})()`);
@@ -848,7 +855,7 @@ app.whenReady().then(async()=>{
   await approveAndVerifyToolCompletion();
   await waitFor(async()=>{const s=await invoke('state');const list=await invoke('chat.list');const c=list.items[0]?await invoke('chat.get',{id:list.items[0].id}):null;return !s.running&&c?.messages.items.at(-1)?.content?.includes('Hello Agent Browser');});
   assert.equal(await guest.executeJavaScript('document.querySelector("output").textContent'),'Hello Agent Browser');
-  assert.equal(modelRequests,5);
+  assert.equal(modelRequests,8);
   await waitFor(()=>evaluate('document.getElementById("send").dataset.phase==="ready" && !document.getElementById("send").disabled'));
   await waitFor(()=>evaluate('document.getElementById("messages").textContent.includes("Hello Agent Browser")'));
   await screenshot('artifacts/browser-agent.png');
@@ -874,7 +881,7 @@ app.whenReady().then(async()=>{
   const restored=await invoke('state');assert.equal(restored.backend.status,'ready');assert.equal(restored.settings.models[0].id,model.id);assert.equal(restored.settings.models[0].hasKey,true);
   assert.match((await invoke('chat.get',{id:(await invoke('chat.list')).items[0].id})).messages.items.at(-1).content,/Hello Agent Browser/);
   assert.equal(inspectSQL('SELECT url FROM browser_tabs WHERE position=0').url,base+'/');
-  await invoke('model.test',{id:model.id});assert.equal(modelRequests,6);
+  await invoke('model.test',{id:model.id});assert.equal(modelRequests,9);
   await invoke('settings',{open:false});
   await waitFor(()=>evaluate('document.getElementById("settings-page").hidden'));
   const skillChatId=(await invoke('chat.list')).items[0].id;
@@ -903,9 +910,9 @@ app.whenReady().then(async()=>{
   const question='这个画板用了哪些颜色？';
   await typeDraft(question);
   await assertFigmaSend(question);
-  assert.equal(modelRequests,6);
-  await verifyStreaming(skillChatId);
   assert.equal(modelRequests,9);
+  await verifyStreaming(skillChatId);
+  assert.equal(modelRequests,12);
   await fs.writeFile('artifacts/desktop-smoke.json',JSON.stringify({passed:true,checks:['multi-tab navigation','AI sidebar','model form','encrypted key','real SSE model loop','page read/input/click','session authorization','stale element rejection','isolated guest','streaming scroll and phases'],modelRequests},null,2));
   console.log('Desktop smoke passed: browser, model UI, encryption, real AI loop, page tools and authorization.');
   clearTimeout(deadline);server.closeAllConnections();server.close();app.quit();

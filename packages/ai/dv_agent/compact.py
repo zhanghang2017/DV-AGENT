@@ -2,7 +2,7 @@
 import copy
 import json
 import math
-from .errors import AppError
+from .errors import AppError, BudgetExceeded
 
 DEFAULT_CONTEXT_WINDOW = 131072
 
@@ -299,6 +299,8 @@ async def compact_history(chat, system, model_client, model_config, api_key, *, 
                 try:
                     part_summary = await _summarize_slice(model_client, model_config, api_key, next_summary,
                                                           [{"role": "user", "content": chunk}])
+                except BudgetExceeded:
+                    raise
                 except Exception:
                     if manual:
                         raise
