@@ -32,6 +32,27 @@ export class DesktopApplication {
   private starting?:Promise<void>;
   private incompleteBuiltinSkills=new Set<string>();
   private skillMigrationIssues:Record<string,string>={};
+  profileId='';
+  incognito=false;
+  private incognitoChats=new Map<string,any>();
+  private incognitoRuns=new Map<string,any>();
+  private incognitoActiveChat='';
+  setProfileContext(profileId:string,incognito=false){
+    this.profileId=profileId;
+    this.incognito=!!incognito;
+    this.changed();
+  }
+  async clearIncognito(){
+    const ids=[...this.incognitoChats.keys()];
+    this.incognitoChats.clear();
+    this.incognitoRuns.clear();
+    this.incognitoActiveChat='';
+    for(const id of ids){
+      await this.images?.removeChat(id).catch(()=>{});
+      await this.toolResults?.removeChat(id).catch(()=>{});
+      await this.artifacts?.removeChat(id).catch(()=>{});
+    }
+  }
   constructor(readonly repository:Repository,readonly backend:BackendBridge,private changed:()=>void,private reset:()=>void,
     private mcpChanged:(id:string)=>void=()=>{},private builtinSkillRoot=path.join(__dirname,'../defaults/skills'),private images?:ChatImages,private toolResults?:ToolResults,private finishHostRun:(runId:string)=>void=()=>{},private artifacts?:ArtifactsStore,private openArtifact?:(file:string)=>Promise<string>,private revealArtifact?:(file:string)=>void){}
   async snapshot(){
@@ -42,16 +63,16 @@ export class DesktopApplication {
       const skill=loaded.find((item:any)=>item.id===id)??{id,name,command,serviceId,requiresCredentials,error:'未加载'};
       return this.incompleteBuiltinSkills.has(id)?{...skill,error:'无法完整安装技能包'}:skill;
     });
-    const runs=(await Promise.all([...this.actives.values()].map(a=>this.repository.run(a.runId)))).filter(Boolean);
+    const runs=(await Promise.all([...this.actives.values()].map(a=>this.incognito?this.incognitoRuns.get(a.runId):this.repository.run(a.runId)))).filter(Boolean);
     for(const r of runs){
       const timing=this.liveTimings.get(r.runId);
       if(timing)r.timing={elapsedMs:Math.floor(timing.elapsedMs+(['pending','running'].includes(timing.status)?Math.max(0,performance.now()-timing.anchor):0)),sampledAt:Date.now()};
     }
     return {settings,builtinSkills,skillMigrationIssues:this.skillMigrationIssues,mcp:this.backend.state.mcp??[],
-      running:runs[0]??null,activeChat:await this.repository.call('selection')};
+      running:runs[0]??null,activeChat:this.incognito?this.incognitoActiveChat:await this.repository.call('selection')};
   }
   async activeRunsSnapshot(){
-    const runs=(await Promise.all([...this.actives.values()].map(a=>this.repository.run(a.runId)))).filter(Boolean);
+    const runs=(await Promise.all([...this.actives.values()].map(a=>this.incognito?this.incognitoRuns.get(a.runId):this.repository.run(a.runId)))).filter(Boolean);
     for(const r of runs){
       const timing=this.liveTimings.get(r.runId);
       if(timing)r.timing={elapsedMs:Math.floor(timing.elapsedMs+(['pending','running'].includes(timing.status)?Math.max(0,performance.now()-timing.anchor):0)),sampledAt:Date.now()};
@@ -59,6 +80,20 @@ export class DesktopApplication {
     return runs;
   }
   async chatPage(args:any){
+    if(this.incognito){
+      const c=this.incognitoChats.get(args.id);
+      if(!c)return null;
+      const stream=this.streams.get(c.id);
+      const msgs=(c.messages??[]).map((m:any,i:number)=>({...m,_id:`inc:${c.id}:${i}`,_position:i}));
+      const traces=(c.traces??[]).map((t:any,i:number)=>({...t,_id:`inct:${c.id}:${i}`,_position:i}));
+      if(stream?.chatId===c.id&&args.messageBefore===undefined){
+        const item=msgs.find((m:any)=>m._position===stream.messageIndex);
+        const fields={runId:stream.runId,content:stream.content,...(Number.isFinite(stream.reasoningElapsedMs)?{reasoningElapsedMs:stream.reasoningElapsedMs}:{}),...(typeof stream.reasoning==='string'?{reasoning:stream.reasoning}:{}),...(stream.reasoningStatus?{reasoningStatus:stream.reasoningStatus}:{})};
+        if(item)Object.assign(item,fields);
+        else msgs.push({role:'assistant',...fields,_id:`stream:${stream.runId}:${stream.messageIndex}`,_position:stream.messageIndex});
+      }
+      return {...c,messages:{items:msgs,nextCursor:null},traces:{items:traces,nextCursor:null},linkedTraces:[],turnRuns:[...this.incognitoRuns.values()].filter(r=>r.chatId===c.id).map(r=>({runId:r.runId,chatId:r.chatId,status:r.status,timing:r.timing,answerMessageIndex:r.answerMessageIndex,artifacts:r.artifacts})),...(stream?.chatId===c.id&&args.messageBefore===undefined?{streaming:{runId:stream.runId,messageIndex:stream.messageIndex,...(stream.phase?{phase:stream.phase}:{})}}:{})};
+    }
     const value=await this.repository.call('chatPage',args),stream=value?this.streams.get(value.id):undefined;
     if(value){
       const execution=await this.repository.call('latestExecution',{chatId:value.id});
@@ -129,13 +164,21 @@ export class DesktopApplication {
       const timer=this.streamTimers.get(id);
       if(timer){clearTimeout(timer);this.streamTimers.delete(id);}
       const stream=this.pendingStreams.get(id);this.pendingStreams.delete(id);
-      if(stream&&(force||this.actives.has(id)))await this.repository.call('stream',stream);
+      if(stream&&(force||this.actives.has(id))){
+        if(this.incognito){
+          const c=this.incognitoChats.get(stream.chatId);
+          if(c){
+            const msg={role:'assistant',runId:stream.runId,content:stream.content,...(Number.isFinite(stream.reasoningElapsedMs)?{reasoningElapsedMs:stream.reasoningElapsedMs}:{}),...(typeof stream.reasoning==='string'?{reasoning:stream.reasoning}:{}),...(stream.reasoningStatus?{reasoningStatus:stream.reasoningStatus}:{})};
+            c.messages[stream.messageIndex]=msg;
+          }
+        }else await this.repository.call('stream',stream);
+      }
     }
   }
   interrupted():Promise<void>{
     if(this.interrupting)return this.interrupting;
     this.reset();const flushing=this.flushStream(undefined,true);this.streams.clear();this.actives.clear();this.liveTimings.clear();this.endingRuns.clear();this.stateEndedRuns.clear();
-    this.interrupting=(async()=>{await flushing;await this.repository.call('recover');this.changed();})().finally(()=>{this.interrupting=undefined;});
+    this.interrupting=(async()=>{await flushing;if(!this.incognito)await this.repository.call('recover');this.changed();})().finally(()=>{this.interrupting=undefined;});
     return this.interrupting;
   }
   async host(method:string,args:any){
@@ -166,7 +209,12 @@ export class DesktopApplication {
     const timer=this.streamTimers.get(a.runId);if(timer){clearTimeout(timer);this.streamTimers.delete(a.runId);}
     this.pendingStreams.delete(a.runId);
     const timingAnchor=performance.now();
-    try{await this.repository.checkpoint(args);}catch(error){this.storageFailed(error as Error);throw error;}
+    if(this.incognito){
+      this.incognitoChats.set(args.chat.id,clone(args.chat));
+      this.incognitoRuns.set(args.run.runId,clone({...args.run,checkpoint:args.sequence}));
+    }else{
+      try{await this.repository.checkpoint(args);}catch(error){this.storageFailed(error as Error);throw error;}
+    }
     if(Number.isFinite(args.run.timing?.elapsedMs))this.liveTimings.set(a.runId,{runId:a.runId,elapsedMs:args.run.timing.elapsedMs,anchor:timingAnchor,status:args.run.status});
     if(this.streams.get(a.chatId)?.runId===a.runId)this.streams.delete(a.chatId);
     a.sequence=args.sequence;
@@ -177,7 +225,8 @@ export class DesktopApplication {
     if(method==='state')return this.snapshot();
     if(method==='image.stage'||method==='image.preview'){
       if(!this.images)throw new Error('图片功能未配置');
-      if(!await this.repository.call('chatPage',{id:args.chatId}))throw new Error('对话不存在');
+      const exists=this.incognito?this.incognitoChats.has(args.chatId):await this.repository.call('chatPage',{id:args.chatId});
+      if(!exists)throw new Error('对话不存在');
       if(method==='image.stage')return this.images.stage(args.chatId,args.data,args.name);
       if(args.fullSize!==undefined&&typeof args.fullSize!=='boolean')throw new Error('无效预览参数');
       return this.images.preview(args.chatId,args.id,args.fullSize??false);
@@ -194,12 +243,12 @@ export class DesktopApplication {
         return secrets;
       }catch{throw new Error('MCP 凭据格式无效，请重新填写');}
     }
-    if(method==='run.list')return this.repository.listRuns(args);
-    if(method==='chat.list')return this.repository.listChats(args);
-    if(method==='chat.pin'){await this.repository.call('pin',args);this.changed();return true;}
+    if(method==='run.list')return this.incognito?{items:[...this.incognitoRuns.values()].reverse(),nextCursor:null}:this.repository.listRuns(args);
+    if(method==='chat.list')return this.incognito?{items:[...this.incognitoChats.values()].sort((a,b)=>(b.updated??0)-(a.updated??0)),nextCursor:null}:this.repository.listChats({...args,...(this.profileId?{profileId:this.profileId}:{})});
+    if(method==='chat.pin'){if(this.incognito)return true;await this.repository.call('pin',args);this.changed();return true;}
     if(method==='chat.get')return this.chatPage(args);
-    if(method==='chat.select'){await this.repository.call('select',args);this.changed();return true;}
-    if(method==='run.get')return this.repository.run(args.runId);
+    if(method==='chat.select'){if(this.incognito){this.incognitoActiveChat=args.id;this.changed();return true;}await this.repository.call('select',args);this.changed();return true;}
+    if(method==='run.get')return this.incognito?this.incognitoRuns.get(args.runId)??null:this.repository.run(args.runId);
     if(method==='chat.compact'){
       this.ready();this.idle();this.compacting=true;this.startPending++;
       try{
@@ -251,10 +300,22 @@ export class DesktopApplication {
           selectedSkill=await this.backend.request('skill.prepare',{id:args.skillId});
         }
         const created=now();
-        const run={runId,kind:args.kind??'agent',mode,chatId:args.chatId,modelId:args.modelId,tabId,status:'pending',created,updated:created,checkpoint:0,timing:{elapsedMs:0,sampledAt:created}};
+        const run={runId,kind:args.kind??'agent',mode,chatId:args.chatId,modelId:args.modelId,tabId,...(!this.incognito&&this.profileId?{profileId:this.profileId}:{}),status:'pending',created,updated:created,checkpoint:0,timing:{elapsedMs:0,sampledAt:created}};
         this.liveTimings.set(runId,{runId,elapsedMs:0,anchor:performance.now(),status:'pending'});
-        const chat=await this.repository.startRun({...args,attachments,run});
-        const previousTaskState=await this.repository.call('previousTaskState',{chatId:args.chatId});
+        let chat:any;
+        if(this.incognito){
+          const target=this.incognitoChats.get(args.chatId);
+          if(!target)throw new Error('对话不存在');
+          target.modelId=args.modelId;target.updated=now();
+          if(args.sourceUrl&&!target.sourceUrl){target.sourceUrl=args.sourceUrl;target.sourceTitle=args.sourceTitle??'';target.sourceOrigin=args.sourceOrigin??'';}
+          if(!target.messages.length)target.title=args.text.trim().slice(0,30)||'图片对话';
+          target.messages.push({role:'user',runId,content:args.text,...(attachments?.length?{attachments}:{})});
+          this.incognitoRuns.set(runId,clone(run));
+          chat=clone(target);
+        }else{
+          chat=await this.repository.startRun({...args,attachments,run});
+        }
+        const previousTaskState=this.incognito?null:await this.repository.call('previousTaskState',{chatId:args.chatId});
         const {skills,mcp,toolLimits,executionLimits}=this.repository.runtimeConfig();
         run.timing.elapsedMs=Math.floor(Math.max(0,performance.now()-this.liveTimings.get(runId)!.anchor));
         const input=clone({run,chat,model,tabUrl:args.tabUrl,selectedSkill,previousTaskState,config:{skills,mcp,toolLimits,executionLimits}});
@@ -329,7 +390,13 @@ export class DesktopApplication {
     if(method.startsWith('mcp.')||method.startsWith('skill.')||method==='model.remove')this.idle();
     if(method==='chat.remove'&&(this.startPending>0||[...this.actives.values()].some(a=>a.chatId===args.id)))throw new Error('请先停止任务');
     if(method==='chat.removeMany'&&(this.startPending>0||(this.actives.size>0&&(args.all===true||(Array.isArray(args.ids)&&[...this.actives.values()].some(a=>args.ids.includes(a.chatId)))))))throw new Error('请先停止任务');
-    if(method==='chat.new'){const id=randomUUID();await this.repository.call('newChat',{id,title:'新对话',modelId:this.repository.publicSettings().selectedModel,messages:[],traces:[],updated:now(),...(args.sourceUrl?{sourceUrl:args.sourceUrl,sourceTitle:args.sourceTitle??'',sourceOrigin:args.sourceOrigin??''}:{})});this.changed();return id;}
+    if(method==='chat.new'){
+      const id=randomUUID();
+      const entry={id,title:'新对话',modelId:this.repository.publicSettings().selectedModel,messages:[],traces:[],updated:now(),...(!this.incognito&&this.profileId?{profileId:this.profileId}:{}),...(args.sourceUrl?{sourceUrl:args.sourceUrl,sourceTitle:args.sourceTitle??'',sourceOrigin:args.sourceOrigin??''}:{})};
+      if(this.incognito){this.incognitoChats.set(id,entry);this.incognitoActiveChat=id;}
+      else await this.repository.call('newChat',entry);
+      this.changed();return id;
+    }
     if(method==='artifact.open'){
       if(!this.artifacts||!this.openArtifact)throw new Error('产物打开功能未配置');
       const file=await this.artifacts.resolveExisting(args.chatId,args.name);
@@ -342,8 +409,8 @@ export class DesktopApplication {
       this.revealArtifact(file);
       return true;
     }
-    if(method==='chat.remove'){await this.repository.call('removeChat',args);await this.images?.removeChat(args.id);await this.toolResults?.removeChat(args.id);await this.artifacts?.removeChat(args.id);this.changed();return true;}
-    if(method==='chat.removeMany'){const deleted:string[]=await this.repository.call('removeChats',args);for(const id of deleted){await this.images?.removeChat(id);await this.toolResults?.removeChat(id);await this.artifacts?.removeChat(id);}this.changed();return deleted.length;}
+    if(method==='chat.remove'){if(this.incognito){this.incognitoChats.delete(args.id);if(this.incognitoActiveChat===args.id)this.incognitoActiveChat=[...this.incognitoChats.keys()][0]??'';}else await this.repository.call('removeChat',args);await this.images?.removeChat(args.id);await this.toolResults?.removeChat(args.id);await this.artifacts?.removeChat(args.id);this.changed();return true;}
+    if(method==='chat.removeMany'){let deleted:string[];if(this.incognito){deleted=args.all===true?[...this.incognitoChats.keys()]:(args.ids??[]);for(const id of deleted)this.incognitoChats.delete(id);if(deleted.includes(this.incognitoActiveChat))this.incognitoActiveChat=[...this.incognitoChats.keys()][0]??'';}else deleted=await this.repository.call('removeChats',args);for(const id of deleted){await this.images?.removeChat(id);await this.toolResults?.removeChat(id);await this.artifacts?.removeChat(id);}this.changed();return deleted.length;}
     let removedSkill:{id:string;directory?:string}|undefined;
     const result=await this.repository.editConfig(async data=>{
       const settings=data.settings;

@@ -31,7 +31,13 @@ class ChatImageTests(unittest.IsolatedAsyncioTestCase):
         images = [{'id': str(i), 'name': f'{i}.png', 'width': 1, 'height': 1} for i in range(5)]
         def result(meta):
             return {'meta': meta, 'content': [{'type': 'image', 'mimeType': 'image/png', 'data': 'IMAGE_BYTES_' + meta['id']}]}
-        host = AsyncMock(return_value=[result(meta) for meta in images])
+        resolve_calls = []
+        async def host_dispatch(method, payload=None, **_kwargs):
+            if method == 'image.resolve':
+                resolve_calls.append(payload)
+                return [result(meta) for meta in images]
+            return None
+        host = AsyncMock(side_effect=host_dispatch)
         registry = ToolRegistry()
         registry.register({'type': 'function', 'function': {'name': 'readImage'}}, AsyncMock(return_value=result(images[0])))
         requests = []
@@ -43,7 +49,7 @@ class ChatImageTests(unittest.IsolatedAsyncioTestCase):
         chat = {'id': 'c', 'messages': [{'role': 'user', 'content': '', 'attachments': images}], 'traces': []}
         rt = SimpleNamespace(host=host, config=SimpleNamespace(settings={'skills': []}), model=SimpleNamespace(complete=complete), checkpoint=AsyncMock(), event=AsyncMock())
         await AgentExecutor().execute(RunContext({'runId': 'r', 'tabId': 'blank'}, chat, {}, '', registry, rt))
-        host.assert_awaited_once_with('image.resolve', {'runId': 'r', 'attachmentIds': [str(i) for i in range(5)]})
+        self.assertEqual(resolve_calls, [{'runId': 'r', 'attachmentIds': [str(i) for i in range(5)]}])
         for request in requests:
             urls = [part['image_url']['url'] for message in request if isinstance(message.get('content'), list) for part in message['content'] if part['type'] == 'image_url']
             self.assertEqual(len(urls), 5)

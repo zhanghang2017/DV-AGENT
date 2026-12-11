@@ -141,7 +141,8 @@ class RuntimeOptimizationsTest(unittest.IsolatedAsyncioTestCase):
         )
         res = await _run_parallel_tasks(parent_ctx, {"tasks": [{"id": "w1", "prompt": "inspect"}]})
         self.assertEqual(len(res["results"]), 1)
-        self.assertEqual(res["results"][0]["status"], "succeeded")
+        self.assertTrue(res["results"][0]["ok"])
+        self.assertEqual(parent_ctx.run["workers"][0]["status"], "succeeded")
         self.assertEqual(seen_efforts, ["low"])
         self.assertEqual(parent_ctx.model["reasoningEffort"], "medium")
 
@@ -173,10 +174,11 @@ class RuntimeOptimizationsTest(unittest.IsolatedAsyncioTestCase):
         async def workspace_exec(_args):
             return {"ok": False, "exitCode": 1, "timedOut": False, "cwd": "/tmp", "stdout": "", "stderr": "boom"}
 
-        registry = ToolRegistry(
-            [{"type": "function", "function": {"name": "workspace_exec", "parameters": {"type": "object", "properties": {"command": {"type": "string"}}}}}],
-            {"workspace_exec": workspace_exec},
-            {"workspace_exec": "mutating"},
+        registry = ToolRegistry()
+        registry.register(
+            {"type": "function", "function": {"name": "workspace_exec", "parameters": {"type": "object", "properties": {"command": {"type": "string"}}}}},
+            workspace_exec,
+            classification="side_effect",
         )
         calls = 0
 
@@ -199,13 +201,13 @@ class RuntimeOptimizationsTest(unittest.IsolatedAsyncioTestCase):
         chat = {"id": "c-exec", "messages": [{"role": "user", "content": "run"}], "traces": []}
         run = {"runId": "r-exec", "tabId": "t", "mode": "craft"}
         ctx = RunContext(run, chat, {"model": "m1", "reasoningEffort": "medium"}, "", registry, rt)
-        await AgentExecutor().run(ctx)
+        await AgentExecutor().execute(ctx)
         exec_trace = next(t for t in chat["traces"] if t.get("name") == "workspace_exec")
         self.assertEqual(exec_trace["status"], "调用失败")
         self.assertTrue(exec_trace.get("reportedError"))
 
     async def test_craft_direct_answer_triggers_artifact_sync_via_rt_host(self):
-        registry = ToolRegistry([], {}, {})
+        registry = ToolRegistry()
 
         async def complete(config, key, messages, tools, delta):
             return {"role": "assistant", "content": "done"}
@@ -228,7 +230,7 @@ class RuntimeOptimizationsTest(unittest.IsolatedAsyncioTestCase):
         chat = {"id": "c-art", "messages": [{"role": "user", "content": "hi"}], "traces": []}
         run = {"runId": "r-art", "tabId": "t", "mode": "craft"}
         ctx = RunContext(run, chat, {"model": "m1", "reasoningEffort": "medium"}, "", registry, rt)
-        await AgentExecutor().run(ctx)
+        await AgentExecutor().execute(ctx)
         self.assertEqual(run.get("artifacts"), [{"name": "out.txt", "path": "/tmp/out.txt"}])
 
 

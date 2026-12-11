@@ -322,7 +322,7 @@ function render(){
   $('backend-reconnect').hidden=!['failed','stopped'].includes(state.backend?.status);
   for(const id of ['prompt','skill-import'])$(id).disabled=!ready;
   const active=state.tabs.find(t=>t.id===state.active);
-  const internalIcon=u=>u==='dv://bookmarks'?'star':u==='dv://history'?'history':u?.startsWith('dv://settings')?'settings':'';
+  const internalIcon=u=>u==='dv://bookmarks'?'star':u==='dv://history'?'history':u==='dv://passwords'?'shield':u?.startsWith('dv://settings')?'settings':'';
   $('tabs').innerHTML=state.tabs.map(t=>{
     const sys=internalIcon(t.url);
     const glyph=t.loading?icon('loading','icon-spin'):sys?icon(sys):t.favicon?`<img class="tab-favicon" src="${esc(t.favicon)}" alt="">`:icon('globe');
@@ -333,10 +333,10 @@ function render(){
   }).join('');
   if(document.activeElement!==$('url'))$('url').value=active?.url??'';
   const isInternal=!!active?.url?.startsWith('dv://');
-  const pageKind=active?.url==='dv://bookmarks'?'bookmarks':active?.url==='dv://history'?'history':isInternal?'settings':'';
+  const pageKind=active?.url==='dv://bookmarks'?'bookmarks':active?.url==='dv://history'?'history':active?.url==='dv://passwords'?'passwords':isInternal?'settings':'';
   if(pageKind==='settings'){
     const mapped=active.url.startsWith('dv://settings/')?active.url.slice('dv://settings/'.length):section;
-    section=['models','skills','mcp','tools','browser'].includes(mapped)?mapped:'models';
+    section=['models','skills','mcp','tools','browser','profiles'].includes(mapped)?mapped:'models';
   }
   $('bookmark-toggle').hidden=!active?.url||isInternal;
   $('bookmark-toggle').classList.toggle('active',!!state.bookmarked);
@@ -358,14 +358,36 @@ function render(){
   $('new-page').hidden=!!active?.url||isInternal;$('page-error').hidden=!active?.error||isInternal;$('page-error-text').textContent=active?.error??'';
   const enteredBookmarks=pageKind==='bookmarks'&&$('bookmarks-page').hidden;
   const enteredHistory=pageKind==='history'&&$('history-page').hidden;
+  const enteredPasswords=pageKind==='passwords'&&$('passwords-page').hidden;
   $('settings-page').hidden=pageKind!=='settings';
   $('bookmarks-page').hidden=pageKind!=='bookmarks';
   $('history-page').hidden=pageKind!=='history';
+  $('passwords-page').hidden=pageKind!=='passwords';
   if(pageKind!=='settings')closeCredentialEditors();
   if(enteredBookmarks)void loadBookmarks();
   if(enteredHistory)void loadBrowserHistory();
-  for(const id of ['models','skills','mcp','tools','browser'])$('section-'+id).hidden=id!==section;
+  if(enteredPasswords)void loadPasswords();
+  for(const id of ['models','skills','mcp','tools','browser','profiles'])$('section-'+id).hidden=id!==section;
   document.querySelectorAll('[data-section]').forEach(e=>e.classList.toggle('selected',e.dataset.section===section));
+  const isIncognitoWin=!!state.incognito||new URLSearchParams(location.search).get('incognito')==='1';
+  document.body.classList.toggle('incognito-window',isIncognitoWin);
+  const onboarding=$('profile-onboarding');
+  if(onboarding)onboarding.hidden=!state.needsProfileOnboarding||isAiFloat||isIncognitoWin;
+  const pBtn=$('profile-toggle'),pDot=$('profile-dot'),pLabel=$('profile-label');
+  if(pBtn&&pDot&&pLabel){
+    pBtn.classList.toggle('incognito',isIncognitoWin);
+    pDot.style.background=isIncognitoWin?'#9aa0a6':(state.profile?.avatarColor||'#2f6f4e');
+    pLabel.textContent=isIncognitoWin?'无痕模式':(state.profile?.name||'本地身份');
+  }
+  const seBadge=$('search-engine-badge'),seSelect=$('search-engine-select'),seCustom=$('search-engine-custom');
+  if(seBadge&&seSelect&&seCustom&&state.browserPrefs){
+    const names={bing:'Bing',google:'Google',baidu:'百度',duckduckgo:'DuckDuckGo',custom:'自定义'};
+    seBadge.textContent=names[state.browserPrefs.searchEngine]||'Bing';
+    if(document.activeElement!==seSelect)seSelect.value=state.browserPrefs.searchEngine||'bing';
+    seCustom.hidden=seSelect.value!=='custom';
+    if(document.activeElement!==seCustom&&state.browserPrefs.customUrl)seCustom.value=state.browserPrefs.customUrl;
+  }
+  renderProfiles();
   renderConfigs();
   const chat=currentChat;
   if(!state.settings.models.some(m=>m.id===modelChoice))modelChoice=state.settings.models.some(m=>m.id===chat?.modelId)?chat.modelId:state.settings.selectedModel;
@@ -813,9 +835,29 @@ async function loadBookmarks(){
     }
   }catch{}
 }
+let historySubTab='visits';
+function renderProfiles(){
+  const list=$('profile-list');if(!list)return;
+  const items=state?.profiles??[];
+  const activeId=state?.incognito?'':(state?.profile?.id??'');
+  list.innerHTML=items.map(p=>{
+    const isCurrent=p.id===activeId;
+    return `<article class="config-card"><div class="config-top"><div class="profile-card-title"><span class="profile-dot" style="background:${esc(p.avatarColor||'#2f6f4e')}"></span><h3>${esc(p.name)}</h3>${isCurrent?'<span class="badge">当前使用</span>':''}</div><div class="config-actions">${isCurrent?'':`<button type="button" class="primary" data-profile-select="${esc(p.id)}">切换</button>`}<button type="button" data-profile-rename="${esc(p.id)}">重命名</button><button type="button" class="danger" data-profile-delete="${esc(p.id)}">删除身份</button></div></div><div class="meta">分区：${esc(p.partitionName)} · ID：${esc(p.id)}</div></article>`;
+  }).join('')||'<div class="browser-records-empty">暂无本地身份，请点击右上角“新建本地身份”</div>';
+}
 async function loadBrowserHistory(){
   try{
-    const hRes=await call('history.list',{query:$('browser-history-search').value});
+    const q=$('browser-history-search').value;
+    if(historySubTab==='searches'){
+      const sRes=await call('searchHistory.list',{query:q});
+      let lastDay='';
+      $('browser-history-list').innerHTML=(sRes.items??[]).map(s=>{
+        const day=formatHistoryDay(s.searchedAt),head=day!==lastDay?`<h3 class="history-day-group">${esc(day)}</h3>`:'';lastDay=day;
+        return `${head}<div class="browser-record"><span class="browser-record-time">${esc(formatTimeHM(s.searchedAt))}</span><button type="button" class="browser-record-open" data-record-url="${esc(s.query)}"><span class="browser-record-title">${esc(s.query)}</span><span class="browser-record-url">搜索词 · ${esc(s.engineId||'bing')} · ${s.count||1} 次</span></button><button type="button" class="browser-record-del" data-del-search="${esc(s.id)}">删除</button></div>`;
+      }).join('')||'<div class="browser-records-empty">暂无地址栏搜索记录</div>';
+      return;
+    }
+    const hRes=await call('history.list',{query:q});
     let lastDay='';
     $('browser-history-list').innerHTML=(hRes.items??[]).map(h=>{
       const day=formatHistoryDay(h.visitedAt),head=day!==lastDay?`<h3 class="history-day-group">${esc(day)}</h3>`:'';lastDay=day;
@@ -825,8 +867,13 @@ async function loadBrowserHistory(){
 }
 $('bookmark-search').oninput=()=>{clearTimeout(bookmarkSearchTimer);bookmarkSearchTimer=setTimeout(()=>void loadBookmarks(),200);};
 $('browser-history-search').oninput=()=>{clearTimeout(browserHistorySearchTimer);browserHistorySearchTimer=setTimeout(()=>void loadBrowserHistory(),200);};
-$('browser-history-clear').onclick=()=>void confirmSettingsChange('清空浏览历史？','这将永久删除所有浏览历史记录，无法恢复。','清空',async()=>{
-  await call('history.clear');await loadBrowserHistory();toast('已清空浏览历史');
+document.querySelectorAll('[data-history-tab]').forEach(btn=>btn.onclick=()=>{
+  historySubTab=btn.dataset.historyTab;
+  document.querySelectorAll('[data-history-tab]').forEach(b=>b.classList.toggle('active',b.dataset.historyTab===historySubTab));
+  void loadBrowserHistory();
+});
+$('browser-history-clear').onclick=()=>void confirmSettingsChange('清空全部历史？','这将永久删除当前身份下的浏览历史与地址栏搜索词记录，无法恢复。','清空',async()=>{
+  await call('history.clear');await call('searchHistory.clear');await loadBrowserHistory();toast('已清空全部历史');
 });
 $('bookmark-folder-add').onclick=async()=>{
   const name=await promptFolderName('新建文件夹','新建文件夹');
@@ -854,7 +901,92 @@ $('workspace').addEventListener('click',async e=>{
   const delBm=e.target.closest('[data-del-bookmark]');
   if(delBm){await act('bookmark.remove',{id:delBm.dataset.delBookmark});await loadBookmarks();return;}
   const delHist=e.target.closest('[data-del-history]');
-  if(delHist){await act('history.remove',{id:delHist.dataset.delHistory});await loadBrowserHistory();}
+  if(delHist){await act('history.remove',{id:delHist.dataset.delHistory});await loadBrowserHistory();return;}
+  const delSearch=e.target.closest('[data-del-search]');
+  if(delSearch){await act('searchHistory.remove',{id:delSearch.dataset.delSearch});await loadBrowserHistory();return;}
+  const selProf=e.target.closest('[data-profile-select]');
+  if(selProf){await act('profile.select',{id:selProf.dataset.profileSelect});await resetHistory();await refresh();toast('已切换身份');return;}
+  const renProf=e.target.closest('[data-profile-rename]');
+  if(renProf){
+    const cur=(state?.profiles??[]).find(p=>p.id===renProf.dataset.profileRename);
+    const next=await promptFolderName('重命名身份',cur?.name??'');
+    if(next){await act('profile.update',{id:renProf.dataset.profileRename,name:next});await refresh();}
+    return;
+  }
+  const delProf=e.target.closest('[data-profile-delete]');
+  if(delProf){
+    const cur=(state?.profiles??[]).find(p=>p.id===delProf.dataset.profileDelete);
+    await confirmSettingsChange(`删除身份“${cur?.name??''}”？`,'确认后将永久删除该身份下的所有浏览历史、书签、网站登录态以及全部 AI 对话记录（AI 模型配置与 MCP 保留），操作不可恢复。','确认删除',async()=>{
+      await act('profile.delete',{id:delProf.dataset.profileDelete});await resetHistory();await refresh();toast('身份及关联数据已删除');
+    });
+  }
+});
+$('profile-toggle').onclick=()=>{if(!state?.incognito)void act('navigate',{url:'dv://settings/profiles'});};
+$('onboarding-local').onclick=async()=>{const name=$('onboarding-profile-name').value.trim();await act('profile.create',{name});await resetHistory();await refresh();};
+$('onboarding-exit').onclick=()=>void act('window',{action:'close'});
+$('profile-add-btn').onclick=async()=>{const name=await promptFolderName('新建本地身份','本地身份');if(name){await act('profile.create',{name});await resetHistory();await refresh();toast('已创建并切换到新身份');}};
+$('profile-incognito-btn').onclick=()=>void act('window.newIncognito',{});
+$('search-engine-select').onchange=()=>{$('search-engine-custom').hidden=$('search-engine-select').value!=='custom';};
+$('search-engine-save').onclick=async()=>{await act('browser.prefs.setSearchEngine',{engine:$('search-engine-select').value,customUrl:$('search-engine-custom').value});await refresh();toast('搜索引擎已更新');};
+let passwordsSearchTimer;
+const revealedPasswords=new Map();
+async function loadPasswords(){
+  try{
+    const res=await call('login.list',{query:$('passwords-search')?.value??''});
+    const items=res?.items??[],neverList=res?.neverList??[];
+    $('passwords-list').innerHTML=items.map(item=>{
+      const shown=revealedPasswords.get(item.id);
+      return `<div class="browser-record"><div class="browser-record-open"><span class="browser-record-title">${esc(item.origin)}</span><span class="browser-record-url">${esc(item.username||'（无用户名）')} · ${shown!==undefined?`<code>${esc(shown)}</code>`:'••••••••'}</span></div><div class="pw-record-actions"><button type="button" data-pw-reveal="${esc(item.id)}">${shown!==undefined?'隐藏':'显示'}</button><button type="button" data-pw-copy="${esc(item.id)}">复制</button><button type="button" data-pw-edit="${esc(item.id)}" data-pw-origin="${esc(item.origin)}" data-pw-user="${esc(item.username||'')}">编辑</button><button type="button" class="danger" data-pw-del="${esc(item.id)}">删除</button></div></div>`;
+    }).join('')||'<div class="browser-records-empty">暂无已保存的网站密码</div>';
+    const neverSec=$('passwords-never-section');
+    if(neverSec){
+      neverSec.hidden=!neverList.length;
+      $('passwords-never-list').innerHTML=neverList.map(n=>`<div class="browser-record"><div class="browser-record-open"><span class="browser-record-title">${esc(n.origin)}</span><span class="browser-record-url">已设为永不保存密码</span></div><button type="button" data-pw-del="${esc(n.id)}">移除</button></div>`).join('');
+    }
+  }catch{}
+}
+if($('passwords-search'))$('passwords-search').oninput=()=>{clearTimeout(passwordsSearchTimer);passwordsSearchTimer=setTimeout(()=>void loadPasswords(),200);};
+if($('password-add-btn'))$('password-add-btn').onclick=()=>{
+  $('password-dialog-title').textContent='添加密码';
+  $('pw-edit-id').value='';$('pw-edit-origin').value='';$('pw-edit-username').value='';$('pw-edit-password').value='';
+  $('password-dialog').showModal();
+};
+if($('pw-dialog-cancel'))$('pw-dialog-cancel').onclick=()=>$('password-dialog').close();
+if($('password-dialog-form'))$('password-dialog-form').onsubmit=async e=>{
+  e.preventDefault();
+  try{
+    await act('login.save',{id:$('pw-edit-id').value||undefined,origin:$('pw-edit-origin').value,username:$('pw-edit-username').value,password:$('pw-edit-password').value});
+    $('password-dialog').close();revealedPasswords.clear();await loadPasswords();toast('密码已保存');
+  }catch{}
+};
+if($('passwords-page'))$('passwords-page').addEventListener('click',async e=>{
+  const rev=e.target.closest('[data-pw-reveal]');
+  if(rev){
+    const id=rev.dataset.pwReveal;
+    if(revealedPasswords.has(id)){revealedPasswords.delete(id);await loadPasswords();return;}
+    try{const pw=await call('login.reveal',{id});revealedPasswords.set(id,pw);await loadPasswords();}catch{}
+    return;
+  }
+  const cpy=e.target.closest('[data-pw-copy]');
+  if(cpy){
+    try{const pw=revealedPasswords.get(cpy.dataset.pwCopy)??await call('login.reveal',{id:cpy.dataset.pwCopy});await navigator.clipboard.writeText(pw);toast('密码已复制到剪贴板');}catch{}
+    return;
+  }
+  const edt=e.target.closest('[data-pw-edit]');
+  if(edt){
+    const id=edt.dataset.pwEdit;
+    const pw=revealedPasswords.get(id)??await call('login.reveal',{id}).catch(()=>'');
+    $('password-dialog-title').textContent='编辑密码';
+    $('pw-edit-id').value=id;$('pw-edit-origin').value=edt.dataset.pwOrigin||'';$('pw-edit-username').value=edt.dataset.pwUser||'';$('pw-edit-password').value=pw;
+    $('password-dialog').showModal();
+    return;
+  }
+  const del=e.target.closest('[data-pw-del]');
+  if(del){await act('login.remove',{id:del.dataset.pwDel});revealedPasswords.delete(del.dataset.pwDel);await loadPasswords();}
+});
+$('clear-data-run').onclick=()=>void confirmSettingsChange('清除所选浏览数据？','将按所选时间范围永久清理当前身份的数据。','立即清理',async()=>{
+  await act('browser.clearData',{range:$('clear-data-range').value,history:$('clear-history').checked,searchHistory:$('clear-search-history').checked,cookies:$('clear-cookies').checked,cache:$('clear-cache').checked,passwords:!!$('clear-passwords')?.checked});
+  revealedPasswords.clear();await refresh();toast('浏览数据已清理');
 });
 $('search-form').onsubmit=e=>{e.preventDefault();act('navigate',{url:$('search').value});};
 $('back').onclick=()=>act('navigation',{action:'back'});$('forward').onclick=()=>act('navigation',{action:'forward'});$('reload').onclick=()=>act('navigation',{action:state.tabs.find(t=>t.id===state.active)?.loading?'stop':'reload'});$('reload').oncontextmenu=e=>{e.preventDefault();void act('navigation.menu');};$('retry').onclick=()=>act('navigation',{action:'reload'});

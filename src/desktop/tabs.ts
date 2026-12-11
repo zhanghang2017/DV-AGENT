@@ -1,5 +1,6 @@
 import { BrowserWindow, WebContentsView } from 'electron';
 import { randomUUID } from 'node:crypto';
+import path from 'node:path';
 import type { TabStore } from './tab-store.js';
 import { searchURL } from './search-url.js';
 
@@ -10,10 +11,22 @@ const INTERNAL_PAGES:Record<string,string>={
   'dv://settings/mcp':'设置 - MCP 服务',
   'dv://settings/tools':'设置 - 工具',
   'dv://settings/browser':'设置 - 通用与隐私',
+  'dv://settings/profiles':'设置 - 身份管理',
   'dv://bookmarks':'书签',
-  'dv://history':'历史记录'
+  'dv://history':'历史记录',
+  'dv://passwords':'密码管理'
 };
 export const isInternalUrl=(url:string)=>url in INTERNAL_PAGES;
+export function isSearchInput(value:string):boolean{
+  const trimmed=value.trim();
+  if(!trimmed)return false;
+  const lower=trimmed.toLowerCase().replace(/\/+$/,'');
+  if(lower in INTERNAL_PAGES||/^artifact:\/\//i.test(trimmed)||/^https?:\/\//i.test(trimmed))return false;
+  if(/^(localhost|\d+\.\d+\.\d+\.\d+)(:\d+)?([/?#]|$)/i.test(trimmed))return false;
+  if(/^[\w.-]+\.[a-z]{2,}(:\d+)?([/?#]|$)/i.test(trimmed))return false;
+  if(/^[a-zA-Z][\w+.-]*:/.test(trimmed))return false;
+  return true;
+}
 export function address(value:string) {
   value=value.trim();if(!value)throw new Error('请输入网址或搜索词');
   const lower=value.toLowerCase().replace(/\/+$/,'');
@@ -98,7 +111,7 @@ export interface Tab {id:string;view:WebContentsView;title:string;url:string;fav
 export class Tabs {
   items:Tab[]=[];active='';settings=false;findOpen=false;sideWidth=DEFAULT_SIDE_WIDTH;
   private faviconCache=new Map<string,string>();
-  constructor(private win:BrowserWindow,private store:TabStore,private emit:()=>void,private closed:(id:string)=>void,private saveError:(error:Error)=>void=()=>{},private onViewCreated:()=>void=()=>{},private onViewFocus:()=>void=()=>{},private onVisit:(url:string,title:string)=>void=()=>{},private onFindEvent:(event:any)=>void=()=>{},private onContextMenu?:(tabId:string,params:Electron.ContextMenuParams)=>void){}
+  constructor(private win:BrowserWindow,private store:TabStore,private emit:()=>void,private closed:(id:string)=>void,private saveError:(error:Error)=>void=()=>{},private onViewCreated:()=>void=()=>{},private onViewFocus:()=>void=()=>{},private onVisit:(url:string,title:string,tabId?:string)=>void=()=>{},private onFindEvent:(event:any)=>void=()=>{},private onContextMenu?:(tabId:string,params:Electron.ContextMenuParams)=>void,private getPartition:()=>string=()=>'persist:browser',private onSearch:(query:string)=>void=()=>{},private onNewIncognito:()=>void=()=>{}){}
   get side(){return this.items.find(t=>t.id===this.active)?.sideOpen??false;}
   set side(value:boolean){const tab=this.items.find(t=>t.id===this.active);if(tab){tab.sideOpen=!!value;this.persist();}}
   effectiveSideWidth(contentWidth?:number){
@@ -109,14 +122,15 @@ export class Tabs {
   state(){return this.items.map(t=>({id:t.id,title:t.title,url:t.url,favicon:t.favicon,error:t.error,chatId:t.chatId??'',sideOpen:!!t.sideOpen,loading:t.view.webContents.isLoading(),back:t.view.webContents.navigationHistory.canGoBack(),forward:t.view.webContents.navigationHistory.canGoForward()}));}
   get(id=this.active){const t=this.items.find(t=>t.id===id);if(!t)throw new Error('目标标签已关闭');return t;}
   create(url='',options?:{afterId?:string;chatId?:string;sideOpen?:boolean;activate?:boolean}) {
-    const view=new WebContentsView({webPreferences:{partition:'persist:browser',contextIsolation:true,nodeIntegration:false,sandbox:true}});
+    const partition=this.getPartition();
+    const view=new WebContentsView({webPreferences:{partition,preload:path.join(__dirname,'page-preload.js'),contextIsolation:true,nodeIntegration:false,sandbox:true}});
     const t:Tab={id:randomUUID(),view,title:'新标签页',url:'',favicon:'',revision:0,error:'',chatId:options?.chatId??'',sideOpen:!!options?.sideOpen};
     const afterIndex=options?.afterId?this.items.findIndex(item=>item.id===options.afterId):-1;
     if(afterIndex>=0)this.items.splice(afterIndex+1,0,t);else this.items.push(t);
     this.win.contentView.addChildView(view);view.setBackgroundColor('#ffffff');this.onViewCreated();
     const wc=view.webContents;
     let recordedRevision=-1;
-    const recordVisit=()=>{if(t.url&&/^https?:/.test(t.url)&&recordedRevision!==t.revision){recordedRevision=t.revision;this.onVisit(t.url,t.title||t.url);}};
+    const recordVisit=()=>{if(t.url&&/^https?:/.test(t.url)&&recordedRevision!==t.revision){recordedRevision=t.revision;this.onVisit(t.url,t.title||t.url,t.id);}};
     wc.on('focus',()=>this.onViewFocus());
     wc.on('page-title-updated',(_e,title)=>{t.title=title;recordVisit();this.emit();});
     wc.on('did-start-navigation',(_e,navUrl,_inPlace,main)=>{
@@ -159,7 +173,9 @@ export class Tabs {
   selectionChanged?:()=>void;
   select(id:string){this.get(id);if(this.active!==id)this.selectionChanged?.();this.active=id;this.settings=false;this.layout();this.persist();this.emit();}
   async navigate(id:string,value:string){
-    const t=this.get(id);const href=address(value);t.url=href;t.error='';
+    const t=this.get(id);
+    if(isSearchInput(value))this.onSearch(value.trim());
+    const href=address(value);t.url=href;t.error='';
     if(isInternalUrl(href)){t.title=INTERNAL_PAGES[href];t.favicon='';this.layout();this.persist();this.emit();return;}
     this.layout();this.emit();
     try{await t.view.webContents.loadURL(href);}catch(error:any){if(error.code!=='ERR_ABORTED'){t.error='页面加载失败，请检查地址及网络';this.emit();throw new Error(t.error);}}
@@ -249,12 +265,31 @@ export class Tabs {
     if(k==='d'&&!input.shift&&!input.alt&&!input.meta){this.win.webContents.send('app:event',{type:'bookmark-toggle'});return true;}
     if(k==='h'&&!input.shift&&!input.alt&&!input.meta){this.openInternal('dv://history');return true;}
     if(k==='o'&&input.shift&&!input.alt&&!input.meta){this.openInternal('dv://bookmarks');return true;}
+    if(k==='n'&&input.shift&&!input.alt&&!input.meta){this.onNewIncognito();return true;}
     if(k==='j'&&!input.shift&&!input.alt&&!input.meta){this.win.webContents.send('app:event',{type:'open-downloads'});return true;}
     if((k==='='||k==='+'||input.code==='NumpadAdd')&&!input.alt&&!input.meta){this.zoom('in');return true;}
     if((k==='-'||input.code==='NumpadSubtract')&&!input.alt&&!input.meta){this.zoom('out');return true;}
     if((k==='0'||input.code==='Numpad0')&&!input.alt&&!input.meta){this.zoom('reset');return true;}
     if(k==='r'&&!input.alt&&!input.meta){if(input.shift)void this.reloadClearCache();else this.reload();return true;}
     if(k==='t'){this.create();return true;}if(k==='w'){this.close(this.active);return true;}if(k==='l'){this.win.webContents.send('app:event',{type:'focus-address'});this.win.webContents.focus();return true;}if(k==='tab'){const i=this.items.findIndex(t=>t.id===this.active);this.select(this.items[(i+(input.shift?-1:1)+this.items.length)%this.items.length].id);return true;}return false;
+  }
+  resetForProfile(){
+    const old=[...this.items];
+    this.items=[];
+    this.active='';
+    for(const t of old){
+      this.closed(t.id);
+      try{this.win.contentView.removeChildView(t.view);}catch{}
+      try{if(!t.view.webContents.isDestroyed())t.view.webContents.close();}catch{}
+    }
+    const saved=this.store.tabs.items??[];
+    if(saved.length){
+      const ids=saved.map(item=>this.create(item.url,{chatId:item.chatId,sideOpen:item.sideOpen,activate:false}));
+      const idx=Math.max(0,Math.min(ids.length-1,this.store.tabs.active??0));
+      this.select(ids[idx]);
+    }else{
+      this.create();
+    }
   }
   destroy(){for(const t of this.items)if(!t.view.webContents.isDestroyed())t.view.webContents.close();}
 }

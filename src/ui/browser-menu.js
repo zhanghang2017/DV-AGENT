@@ -11,8 +11,10 @@ document.getElementById('browser-menu').addEventListener('click',async e=>{
   if(!btn)return;
   const act=btn.dataset.action;
   if(act==='new-tab'){await api.invoke('browser.menu',{open:false});await api.invoke('tab.new');}
+  else if(act==='new-incognito-window'){await api.invoke('browser.menu',{open:false});await api.invoke('window.newIncognito');}
   else if(act==='history'){await api.invoke('settings',{open:true,section:'history'});}
   else if(act==='bookmarks'){await api.invoke('settings',{open:true,section:'bookmarks'});}
+  else if(act==='passwords'){await api.invoke('settings',{open:true,section:'passwords'});}
   else if(act==='downloads'){await api.invoke('browser.menu',{open:false});await api.invoke('downloads.toggle',{open:true});}
   else if(act==='find'){await api.invoke('browser.menu',{open:false});await api.invoke('find.open',{open:true});}
   else if(act==='devtools'){await api.invoke('devtools.toggle');}

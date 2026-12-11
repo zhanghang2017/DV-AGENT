@@ -40,13 +40,24 @@ function saveRows(table:'messages'|'traces',id:string,values:any[]){
 }
 function saveChat(value:any){const {messages,traces,...summary}=value;run('INSERT INTO conversations VALUES (?,?,?) ON CONFLICT(id) DO UPDATE SET updated=excluded.updated,body=excluded.body WHERE updated<>excluded.updated OR body<>excluded.body',value.id,value.updated??0,JSON.stringify(summary));saveRows('messages',value.id,messages);saveRows('traces',value.id,traces);}
 function saveRun(value:any){run('INSERT INTO runs VALUES (?,?,?,?) ON CONFLICT(id) DO UPDATE SET chat_id=excluded.chat_id,created=excluded.created,body=excluded.body',value.runId,value.chatId??'',value.created??0,JSON.stringify(value));}
-function tabs(){return {urls:all('SELECT url FROM browser_tabs ORDER BY position').map(row=>row.url),active:meta('activeTab',0)};}
-function tabItems(){return {items:all('SELECT url,chat_id AS chatId,side_open AS sideOpen FROM browser_tabs ORDER BY position').map((row:any)=>({url:row.url,chatId:row.chatId||'',sideOpen:!!row.sideOpen})),active:meta('activeTab',0)};}
+function profileIdOf(args:any){return typeof args?.profileId==='string'?args.profileId.trim():'';}
+function defaultFoldersFor(profileId:string){
+  const now=Date.now();
+  const barId=profileId?`${profileId}:bar`:'bar';
+  const otherId=profileId?`${profileId}:other`:'other';
+  run('INSERT OR IGNORE INTO bookmark_folders(id,profile_id,name,parent_id,created_at,updated_at) VALUES (?,?,?,?,?,?),(?,?,?,?,?,?)',barId,profileId,'书签栏','',0,now,otherId,profileId,'其他书签','',1,now);
+  return {barId,otherId};
+}
+function defaultFolderId(profileId:string){return profileId?`${profileId}:bar`:'bar';}
+function otherFolderId(profileId:string){return profileId?`${profileId}:other`:'other';}
+function tabs(profileId=''){return {urls:all('SELECT url FROM browser_tabs WHERE profile_id=? ORDER BY position',profileId).map(row=>row.url),active:meta(profileId?`activeTab:${profileId}`:'activeTab',0)};}
+function tabItems(args?:any){const pid=profileIdOf(args);return {items:all('SELECT url,chat_id AS chatId,side_open AS sideOpen FROM browser_tabs WHERE profile_id=? ORDER BY position',pid).map((row:any)=>({url:row.url,chatId:row.chatId||'',sideOpen:!!row.sideOpen})),active:meta(pid?`activeTab:${pid}`:'activeTab',0)};}
 function saveTabs(value:any){
-  db.exec('DELETE FROM browser_tabs');
+  const pid=profileIdOf(value);
+  run('DELETE FROM browser_tabs WHERE profile_id=?',pid);
   const items=Array.isArray(value.items)?value.items:(value.urls??[]).map((url:string)=>({url,chatId:'',sideOpen:false}));
-  items.forEach((item:any,i:number)=>run('INSERT INTO browser_tabs(position,url,chat_id,side_open) VALUES (?,?,?,?)',i,String(item.url??''),String(item.chatId??''),item.sideOpen?1:0));
-  setMeta('activeTab',value.active??0);
+  items.forEach((item:any,i:number)=>run('INSERT INTO browser_tabs(profile_id,position,url,chat_id,side_open) VALUES (?,?,?,?,?)',pid,i,String(item.url??''),String(item.chatId??''),item.sideOpen?1:0));
+  setMeta(pid?`activeTab:${pid}`:'activeTab',value.active??0);
 }
 function exportData(){const data=config();data.chats=all('SELECT id FROM conversations ORDER BY rowid').map(row=>chat(row.id));data.runs=all('SELECT body FROM runs ORDER BY rowid').map(parse);return data;}
 function canonical(value:any):any{return Array.isArray(value)?value.map(canonical):value&&typeof value==='object'?Object.fromEntries(Object.keys(value).sort().map(key=>[key,canonical(value[key])])):value;}
@@ -87,6 +98,10 @@ function listChats(args:any){
     params.push(q,q,q);
   }else{
     conditions.push('1=1');
+  }
+  if(typeof args.profileId==='string'&&args.profileId.trim()){
+    conditions.push("coalesce(json_extract(c.body,'$.profileId'),'')=?");
+    params.push(args.profileId.trim());
   }
   if(typeof args.origin==='string'&&args.origin.trim()){
     conditions.push("json_extract(c.body,'$.sourceOrigin')=?");
@@ -133,7 +148,6 @@ function validHttpUrl(value:unknown){
 
 const methods:Record<string,(args:any)=>any>={
   open(){const version=get('PRAGMA user_version').user_version;if(version>5)throw new Error('数据库版本高于当前程序支持版本');
-    if(version===5)transaction(()=>{db.exec('PRAGMA user_version=4;');});
     if(version===0){if(all("SELECT name FROM sqlite_master WHERE type='table'").length)throw new Error('数据库结构无法识别');transaction(()=>{db.exec(`
       CREATE TABLE metadata(key TEXT PRIMARY KEY,body TEXT NOT NULL);
       CREATE TABLE models(id TEXT PRIMARY KEY,position INTEGER NOT NULL,body TEXT NOT NULL CHECK(json_valid(body)),name TEXT GENERATED ALWAYS AS(json_extract(body,'$.name')),model TEXT GENERATED ALWAYS AS(json_extract(body,'$.model')),base_url TEXT GENERATED ALWAYS AS(json_extract(body,'$.baseURL')));
@@ -169,6 +183,123 @@ const methods:Record<string,(args:any)=>any>={
       if(!tabCols.includes('chat_id'))db.exec("ALTER TABLE browser_tabs ADD COLUMN chat_id TEXT NOT NULL DEFAULT ''");
       if(!tabCols.includes('side_open'))db.exec('ALTER TABLE browser_tabs ADD COLUMN side_open INTEGER NOT NULL DEFAULT 0');
     });
+    if(version<5)transaction(()=>{
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS profiles(
+          id TEXT PRIMARY KEY,
+          name TEXT NOT NULL,
+          type TEXT NOT NULL DEFAULT 'local',
+          avatar_color TEXT NOT NULL DEFAULT '#2f6f4e',
+          partition_name TEXT NOT NULL UNIQUE,
+          cloud_account_id TEXT NOT NULL DEFAULT '',
+          sync_enabled INTEGER NOT NULL DEFAULT 0,
+          sync_cursor TEXT NOT NULL DEFAULT '',
+          created_at INTEGER NOT NULL,
+          updated_at INTEGER NOT NULL,
+          deleted_at INTEGER
+        );
+        CREATE TABLE IF NOT EXISTS search_history(
+          id TEXT PRIMARY KEY,
+          profile_id TEXT NOT NULL DEFAULT '',
+          query TEXT NOT NULL,
+          engine_id TEXT NOT NULL DEFAULT 'bing',
+          searched_at INTEGER NOT NULL,
+          count INTEGER NOT NULL DEFAULT 1,
+          updated_at INTEGER NOT NULL DEFAULT 0,
+          deleted_at INTEGER
+        );
+        CREATE INDEX IF NOT EXISTS search_history_profile ON search_history(profile_id,searched_at DESC);
+      `);
+      const histCols=all('PRAGMA table_info(browser_history)').map((c:any)=>c.name);
+      if(!histCols.includes('profile_id')){
+        db.exec(`
+          CREATE TABLE browser_history_v5(
+            id TEXT PRIMARY KEY,
+            profile_id TEXT NOT NULL DEFAULT '',
+            url TEXT NOT NULL,
+            title TEXT NOT NULL,
+            visited_at INTEGER NOT NULL,
+            visit_count INTEGER NOT NULL DEFAULT 1,
+            typed_count INTEGER NOT NULL DEFAULT 0,
+            last_transition TEXT NOT NULL DEFAULT 'link',
+            updated_at INTEGER NOT NULL DEFAULT 0,
+            deleted_at INTEGER,
+            UNIQUE(profile_id,url)
+          );
+          INSERT INTO browser_history_v5(id,profile_id,url,title,visited_at,visit_count,typed_count,last_transition,updated_at)
+          SELECT id,'',url,title,visited_at,visit_count,0,'link',visited_at FROM browser_history;
+          DROP TABLE browser_history;
+          ALTER TABLE browser_history_v5 RENAME TO browser_history;
+          CREATE INDEX IF NOT EXISTS browser_history_visited ON browser_history(profile_id,visited_at DESC);
+        `);
+      }
+      const bmCols=all('PRAGMA table_info(bookmarks)').map((c:any)=>c.name);
+      if(!bmCols.includes('profile_id')){
+        db.exec(`
+          CREATE TABLE bookmarks_v5(
+            id TEXT PRIMARY KEY,
+            profile_id TEXT NOT NULL DEFAULT '',
+            url TEXT NOT NULL,
+            title TEXT NOT NULL,
+            folder_id TEXT NOT NULL DEFAULT 'bar',
+            created_at INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL DEFAULT 0,
+            deleted_at INTEGER,
+            UNIQUE(profile_id,url)
+          );
+          INSERT INTO bookmarks_v5(id,profile_id,url,title,folder_id,created_at,updated_at)
+          SELECT id,'',url,title,folder_id,created_at,created_at FROM bookmarks;
+          DROP TABLE bookmarks;
+          ALTER TABLE bookmarks_v5 RENAME TO bookmarks;
+          CREATE INDEX IF NOT EXISTS bookmarks_created ON bookmarks(profile_id,created_at DESC);
+        `);
+      }
+      const bfCols=all('PRAGMA table_info(bookmark_folders)').map((c:any)=>c.name);
+      if(!bfCols.includes('profile_id')){
+        db.exec(`
+          ALTER TABLE bookmark_folders ADD COLUMN profile_id TEXT NOT NULL DEFAULT '';
+          ALTER TABLE bookmark_folders ADD COLUMN updated_at INTEGER NOT NULL DEFAULT 0;
+          ALTER TABLE bookmark_folders ADD COLUMN deleted_at INTEGER;
+        `);
+      }
+      const btCols=all('PRAGMA table_info(browser_tabs)').map((c:any)=>c.name);
+      if(!btCols.includes('profile_id')){
+        db.exec(`
+          CREATE TABLE browser_tabs_v5(
+            profile_id TEXT NOT NULL DEFAULT '',
+            position INTEGER NOT NULL,
+            url TEXT NOT NULL,
+            chat_id TEXT NOT NULL DEFAULT '',
+            side_open INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY(profile_id,position)
+          );
+          INSERT INTO browser_tabs_v5(profile_id,position,url,chat_id,side_open)
+          SELECT '',position,url,chat_id,side_open FROM browser_tabs;
+          DROP TABLE browser_tabs;
+          ALTER TABLE browser_tabs_v5 RENAME TO browser_tabs;
+        `);
+      }
+      db.exec('PRAGMA user_version=5;');
+    });
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS saved_logins(
+        id TEXT PRIMARY KEY,
+        profile_id TEXT NOT NULL DEFAULT '',
+        origin TEXT NOT NULL,
+        signon_realm TEXT NOT NULL DEFAULT '',
+        username TEXT NOT NULL,
+        password_enc TEXT NOT NULL DEFAULT '',
+        never_save INTEGER NOT NULL DEFAULT 0,
+        times_used INTEGER NOT NULL DEFAULT 0,
+        last_used_at INTEGER,
+        sync_version INTEGER NOT NULL DEFAULT 0,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL,
+        deleted_at INTEGER,
+        UNIQUE(profile_id,origin,username)
+      );
+      CREATE INDEX IF NOT EXISTS saved_logins_origin ON saved_logins(profile_id,origin);
+    `);
     const credentialStorageVersion=meta('credentialStorageVersion',0);
     if(![0,1,2].includes(credentialStorageVersion))throw new Error('凭据存储版本高于当前程序支持版本');
     check();return {initialized:meta('initialized',false),credentialStorageVersion};
@@ -177,7 +308,79 @@ const methods:Record<string,(args:any)=>any>={
   migrateCredentials(args){return transaction(()=>{if(![0,1].includes(meta('credentialStorageVersion',0)))throw new Error('凭据已迁移');saveConfig(args);setMeta('credentialStorageVersion',2);});},
   cleanup:()=>meta('pendingCleanup',[]),cleanupDone:()=>transaction(()=>setMeta('pendingCleanup',[])),
   config:()=>config(),saveConfig:args=>transaction(()=>saveConfig(args)),
-  recover:(args)=>recover(args),tabs:()=>tabs(),tabItems:()=>tabItems(),saveTabs:args=>transaction(()=>saveTabs(args)),
+  recover:(args)=>recover(args),tabs:(args)=>tabs(profileIdOf(args)),tabItems:(args)=>tabItems(args),saveTabs:args=>transaction(()=>saveTabs(args)),
+  profileList:()=>all('SELECT id,name,type,avatar_color AS avatarColor,partition_name AS partitionName,cloud_account_id AS cloudAccountId,sync_enabled AS syncEnabled,created_at AS createdAt,updated_at AS updatedAt FROM profiles WHERE deleted_at IS NULL ORDER BY created_at ASC'),
+  activeProfile:()=>{
+    const id=meta('activeProfile','');
+    if(!id)return null;
+    return get('SELECT id,name,type,avatar_color AS avatarColor,partition_name AS partitionName,cloud_account_id AS cloudAccountId,sync_enabled AS syncEnabled,created_at AS createdAt,updated_at AS updatedAt FROM profiles WHERE id=? AND deleted_at IS NULL',id)??null;
+  },
+  profileCreate:args=>transaction(()=>{
+    const id=randomUUID();
+    const rawName=typeof args?.name==='string'?args.name.trim().slice(0,60):'';
+    const name=rawName||id;
+    const avatarColor=typeof args?.avatarColor==='string'&&/^#[0-9a-fA-F]{6}$/.test(args.avatarColor)?args.avatarColor:'#2f6f4e';
+    const partitionName=`persist:browser-${id}`;
+    const ts=Date.now();
+    run('INSERT INTO profiles(id,name,type,avatar_color,partition_name,created_at,updated_at) VALUES (?,?,?,?,?,?,?)',id,name,'local',avatarColor,partitionName,ts,ts);
+    defaultFoldersFor(id);
+    setMeta('activeProfile',id);
+    return {id,name,type:'local',avatarColor,partitionName,cloudAccountId:'',syncEnabled:0,createdAt:ts,updatedAt:ts};
+  }),
+  profileUpdate:args=>transaction(()=>{
+    const id=profileIdOf(args)||String(args?.id??'').trim();
+    if(!id)throw new Error('无效身份 ID');
+    const row=get('SELECT id,name,avatar_color AS avatarColor FROM profiles WHERE id=? AND deleted_at IS NULL',id);
+    if(!row)throw new Error('身份不存在');
+    const name=typeof args?.name==='string'&&args.name.trim()?args.name.trim().slice(0,60):row.name;
+    const avatarColor=typeof args?.avatarColor==='string'&&/^#[0-9a-fA-F]{6}$/.test(args.avatarColor)?args.avatarColor:row.avatarColor;
+    const ts=Date.now();
+    run('UPDATE profiles SET name=?,avatar_color=?,updated_at=? WHERE id=?',name,avatarColor,ts,id);
+    return get('SELECT id,name,type,avatar_color AS avatarColor,partition_name AS partitionName,cloud_account_id AS cloudAccountId,sync_enabled AS syncEnabled,created_at AS createdAt,updated_at AS updatedAt FROM profiles WHERE id=?',id);
+  }),
+  profileSelect:args=>transaction(()=>{
+    const id=typeof args?.id==='string'?args.id.trim():'';
+    if(!id){setMeta('activeProfile','');return null;}
+    const profile=get('SELECT id,name,type,avatar_color AS avatarColor,partition_name AS partitionName,cloud_account_id AS cloudAccountId,sync_enabled AS syncEnabled,created_at AS createdAt,updated_at AS updatedAt FROM profiles WHERE id=? AND deleted_at IS NULL',id);
+    if(!profile)throw new Error('身份不存在');
+    setMeta('activeProfile',id);
+    return profile;
+  }),
+  profileDelete:args=>transaction(()=>{
+    const id=typeof args?.id==='string'?args.id.trim():'';
+    if(!id)throw new Error('无效身份 ID');
+    const profile=get('SELECT id,partition_name AS partitionName FROM profiles WHERE id=? AND deleted_at IS NULL',id);
+    if(!profile)throw new Error('身份不存在');
+    const deletedChatIds=all("SELECT id FROM conversations WHERE coalesce(json_extract(body,'$.profileId'),'')=?",id).map((r:any)=>r.id);
+    run('DELETE FROM browser_history WHERE profile_id=?',id);
+    run('DELETE FROM search_history WHERE profile_id=?',id);
+    run('DELETE FROM bookmarks WHERE profile_id=?',id);
+    run('DELETE FROM bookmark_folders WHERE profile_id=?',id);
+    run('DELETE FROM browser_tabs WHERE profile_id=?',id);
+    run('DELETE FROM saved_logins WHERE profile_id=?',id);
+    run("DELETE FROM runs WHERE coalesce(json_extract(body,'$.profileId'),'')=?",id);
+    for(const cid of deletedChatIds){
+      run('DELETE FROM runs WHERE chat_id=?',cid);
+      run('DELETE FROM conversations WHERE id=?',cid);
+    }
+    run('DELETE FROM metadata WHERE key=?',`activeTab:${id}`);
+    run('DELETE FROM profiles WHERE id=?',id);
+    const next=get('SELECT id FROM profiles WHERE deleted_at IS NULL ORDER BY created_at ASC LIMIT 1')?.id??'';
+    if(meta('activeProfile','')===id)setMeta('activeProfile',next);
+    if(deletedChatIds.includes(meta('activeChat','')))setMeta('activeChat',next?get("SELECT id FROM conversations WHERE coalesce(json_extract(body,'$.profileId'),'')=? ORDER BY updated DESC,id DESC LIMIT 1",next)?.id??'':'');
+    return {deletedId:id,deletedChatIds,partitionName:profile.partitionName,nextActiveProfileId:meta('activeProfile','')};
+  }),
+  searchEngineGet:()=>meta('searchEngine','bing'),
+  searchEngineSet:args=>transaction(()=>{
+    const allowed=['bing','google','baidu','duckduckgo','custom'];
+    const engine=typeof args?.engine==='string'&&allowed.includes(args.engine)?args.engine:'bing';
+    const customUrl=typeof args?.customUrl==='string'?args.customUrl.trim().slice(0,500):'';
+    if(engine==='custom'&&(!customUrl||!customUrl.includes('{query}')))throw new Error('自定义搜索引擎模板必须包含 {query}');
+    setMeta('searchEngine',engine);
+    if(customUrl||engine!=='custom')setMeta('searchEngineCustomUrl',customUrl);
+    return {engine,customUrl:meta('searchEngineCustomUrl','')};
+  }),
+  browserPrefs:()=>({searchEngine:meta('searchEngine','bing'),customSearchUrl:meta('searchEngineCustomUrl','')}),
   selection:()=>meta('activeChat',''),select:args=>transaction(()=>{if(typeof args.id!=='string'||args.id.length>100)throw new Error('无效对话 ID');if(args.id&&!get('SELECT id FROM conversations WHERE id=?',args.id))throw new Error('对话不存在');setMeta('activeChat',args.id);}),
   chatList:args=>list('conversations',args),runList:args=>list('runs',args),
   pin:args=>transaction(()=>{
@@ -215,93 +418,230 @@ const methods:Record<string,(args:any)=>any>={
   stream:args=>transaction(()=>{const row=get('SELECT body FROM messages WHERE chat_id=? AND position=?',args.chatId,args.messageIndex),value=parse(row);if(value&&value.role!=='assistant')throw new Error('无效流式消息位置');if(!row){const count=get('SELECT count(*) AS n FROM messages WHERE chat_id=?',args.chatId).n;if(args.messageIndex!==count)throw new Error('无效流式消息位置');}run('INSERT INTO messages VALUES (?,?,?,?) ON CONFLICT(chat_id,position) DO UPDATE SET body=excluded.body',randomUUID(),args.chatId,args.messageIndex,JSON.stringify({...value,role:'assistant',runId:args.runId,content:args.content,...(Number.isFinite(args.reasoningElapsedMs)?{reasoningElapsedMs:args.reasoningElapsedMs}:{}),...(typeof args.reasoning==='string'?{reasoning:args.reasoning}:{}),...(args.reasoningStatus?{reasoningStatus:args.reasoningStatus}:{})}));}),
   close(){db.exec('PRAGMA wal_checkpoint(TRUNCATE)');db.close();return true;},
   historyRecord:args=>transaction(()=>{
-    const url=validHttpUrl(args.url),title=typeof args.title==='string'&&args.title.trim()?args.title.trim().slice(0,300):url,now=Date.now();
-    run(`INSERT INTO browser_history(id,url,title,visited_at,visit_count) VALUES (?,?,?,?,1)
-      ON CONFLICT(url) DO UPDATE SET title=CASE WHEN excluded.title<>excluded.url THEN excluded.title ELSE browser_history.title END,visited_at=excluded.visited_at,visit_count=browser_history.visit_count+1`,randomUUID(),url,title,now);
+    const pid=profileIdOf(args),url=validHttpUrl(args.url),title=typeof args.title==='string'&&args.title.trim()?args.title.trim().slice(0,300):url,ts=Date.now();
+    const isTyped=args.transition==='typed';
+    run(`INSERT INTO browser_history(id,profile_id,url,title,visited_at,visit_count,typed_count,last_transition,updated_at,deleted_at) VALUES (?,?,?,?,?,1,?,?,?,NULL)
+      ON CONFLICT(profile_id,url) DO UPDATE SET title=CASE WHEN excluded.title<>excluded.url THEN excluded.title ELSE browser_history.title END,visited_at=excluded.visited_at,visit_count=browser_history.visit_count+1,typed_count=browser_history.typed_count+?,last_transition=excluded.last_transition,updated_at=excluded.updated_at,deleted_at=NULL`,
+      randomUUID(),pid,url,title,ts,isTyped?1:0,isTyped?'typed':'link',ts,isTyped?1:0);
     return true;
   }),
   historyList:args=>{
-    const query=typeof args.query==='string'?args.query.trim():'';
+    const pid=profileIdOf(args),query=typeof args.query==='string'?args.query.trim():'';
     if(query.length>1000)throw new Error('无效搜索词');
     const limit=Math.min(200,Math.max(1,Number(args.limit)||100));
     const items=query
-      ?all('SELECT id,url,title,visited_at AS visitedAt,visit_count AS visitCount FROM browser_history WHERE instr(lower(title),lower(?))>0 OR instr(lower(url),lower(?))>0 ORDER BY visited_at DESC LIMIT ?',query,query,limit)
-      :all('SELECT id,url,title,visited_at AS visitedAt,visit_count AS visitCount FROM browser_history ORDER BY visited_at DESC LIMIT ?',limit);
+      ?all('SELECT id,url,title,visited_at AS visitedAt,visit_count AS visitCount,typed_count AS typedCount FROM browser_history WHERE profile_id=? AND deleted_at IS NULL AND (instr(lower(title),lower(?))>0 OR instr(lower(url),lower(?))>0) ORDER BY visited_at DESC LIMIT ?',pid,query,query,limit)
+      :all('SELECT id,url,title,visited_at AS visitedAt,visit_count AS visitCount,typed_count AS typedCount FROM browser_history WHERE profile_id=? AND deleted_at IS NULL ORDER BY visited_at DESC LIMIT ?',pid,limit);
     return {items};
   },
-  historyRemove:args=>transaction(()=>{if(typeof args.id!=='string'||!args.id||args.id.length>100)throw new Error('无效历史 ID');run('DELETE FROM browser_history WHERE id=?',args.id);return true;}),
-  historyClear:()=>transaction(()=>{run('DELETE FROM browser_history');return true;}),
-  bookmarkList:args=>{
-    const query=typeof args.query==='string'?args.query.trim():'';
+  historyRemove:args=>transaction(()=>{
+    if(typeof args.id!=='string'||!args.id||args.id.length>100)throw new Error('无效历史 ID');
+    const pid=profileIdOf(args);
+    if(pid)run('DELETE FROM browser_history WHERE id=? AND profile_id=?',args.id,pid);
+    else run('DELETE FROM browser_history WHERE id=?',args.id);
+    return true;
+  }),
+  historyClear:args=>transaction(()=>{const pid=profileIdOf(args);if(pid)run('DELETE FROM browser_history WHERE profile_id=?',pid);else run('DELETE FROM browser_history');return true;}),
+  searchHistoryRecord:args=>transaction(()=>{
+    const pid=profileIdOf(args),query=typeof args.query==='string'?args.query.trim().slice(0,500):'';
+    if(!query)return false;
+    const engineId=typeof args.engineId==='string'&&args.engineId.trim()?args.engineId.trim().slice(0,40):'bing';
+    const ts=Date.now();
+    const existing=get('SELECT id,count FROM search_history WHERE profile_id=? AND lower(query)=lower(?) AND deleted_at IS NULL',pid,query);
+    if(existing){
+      run('UPDATE search_history SET query=?,engine_id=?,searched_at=?,count=count+1,updated_at=? WHERE id=?',query,engineId,ts,ts,existing.id);
+    }else{
+      run('INSERT INTO search_history(id,profile_id,query,engine_id,searched_at,count,updated_at) VALUES (?,?,?,?,?,1,?)',randomUUID(),pid,query,engineId,ts,ts);
+    }
+    return true;
+  }),
+  searchHistoryList:args=>{
+    const pid=profileIdOf(args),query=typeof args.query==='string'?args.query.trim():'';
     if(query.length>1000)throw new Error('无效搜索词');
+    const limit=Math.min(200,Math.max(1,Number(args.limit)||100));
+    const items=query
+      ?all('SELECT id,query,engine_id AS engineId,searched_at AS searchedAt,count FROM search_history WHERE profile_id=? AND deleted_at IS NULL AND instr(lower(query),lower(?))>0 ORDER BY searched_at DESC LIMIT ?',pid,query,limit)
+      :all('SELECT id,query,engine_id AS engineId,searched_at AS searchedAt,count FROM search_history WHERE profile_id=? AND deleted_at IS NULL ORDER BY searched_at DESC LIMIT ?',pid,limit);
+    return {items};
+  },
+  searchHistoryRemove:args=>transaction(()=>{
+    if(typeof args.id!=='string'||!args.id||args.id.length>100)throw new Error('无效搜索记录 ID');
+    const pid=profileIdOf(args);
+    if(pid)run('DELETE FROM search_history WHERE id=? AND profile_id=?',args.id,pid);
+    else run('DELETE FROM search_history WHERE id=?',args.id);
+    return true;
+  }),
+  searchHistoryClear:args=>transaction(()=>{const pid=profileIdOf(args);if(pid)run('DELETE FROM search_history WHERE profile_id=?',pid);else run('DELETE FROM search_history');return true;}),
+  clearBrowserData:args=>transaction(()=>{
+    const pid=profileIdOf(args);
+    const since=Number.isFinite(args?.since)?Number(args.since):0;
+    if(args?.history)run('DELETE FROM browser_history WHERE profile_id=? AND visited_at>=?',pid,since);
+    if(args?.searchHistory)run('DELETE FROM search_history WHERE profile_id=? AND searched_at>=?',pid,since);
+    if(args?.passwords)run('DELETE FROM saved_logins WHERE profile_id=? AND created_at>=?',pid,since);
+    return true;
+  }),
+  loginList:args=>{
+    const pid=profileIdOf(args),q=typeof args?.query==='string'?args.query.trim():'';
+    if(q.length>500)throw new Error('无效搜索词');
+    const items=q
+      ?all('SELECT id,origin,signon_realm AS signonRealm,username,times_used AS timesUsed,last_used_at AS lastUsedAt,created_at AS createdAt,updated_at AS updatedAt FROM saved_logins WHERE profile_id=? AND never_save=0 AND deleted_at IS NULL AND (instr(lower(origin),lower(?))>0 OR instr(lower(username),lower(?))>0) ORDER BY updated_at DESC',pid,q,q)
+      :all('SELECT id,origin,signon_realm AS signonRealm,username,times_used AS timesUsed,last_used_at AS lastUsedAt,created_at AS createdAt,updated_at AS updatedAt FROM saved_logins WHERE profile_id=? AND never_save=0 AND deleted_at IS NULL ORDER BY updated_at DESC',pid);
+    const neverList=all('SELECT id,origin,created_at AS createdAt FROM saved_logins WHERE profile_id=? AND never_save=1 AND deleted_at IS NULL ORDER BY updated_at DESC',pid);
+    return {items,neverList};
+  },
+  loginCandidates:args=>{
+    const pid=profileIdOf(args),origin=typeof args?.origin==='string'?args.origin.trim():'';
+    if(!origin)return {items:[],neverSave:false};
+    const never=!!get('SELECT id FROM saved_logins WHERE profile_id=? AND origin=? AND never_save=1 AND deleted_at IS NULL',pid,origin);
+    if(never)return {items:[],neverSave:true};
+    const items=all('SELECT id,origin,username FROM saved_logins WHERE profile_id=? AND origin=? AND never_save=0 AND deleted_at IS NULL ORDER BY times_used DESC,updated_at DESC LIMIT 20',pid,origin);
+    return {items,neverSave:false};
+  },
+  loginGet:args=>{
+    const pid=profileIdOf(args),id=typeof args?.id==='string'?args.id.trim():'';
+    if(!id)throw new Error('无效凭据 ID');
+    return get('SELECT id,profile_id AS profileId,origin,signon_realm AS signonRealm,username,password_enc AS passwordEnc,never_save AS neverSave FROM saved_logins WHERE id=? AND profile_id=? AND deleted_at IS NULL',id,pid)??null;
+  },
+  loginSave:args=>transaction(()=>{
+    const pid=profileIdOf(args);
+    const origin=typeof args?.origin==='string'?args.origin.trim().slice(0,500):'';
+    const username=typeof args?.username==='string'?args.username.trim().slice(0,300):'';
+    const passwordEnc=typeof args?.passwordEnc==='string'?args.passwordEnc:'';
+    if(!origin||!passwordEnc)throw new Error('站点与密码不能为空');
+    const signonRealm=typeof args?.signonRealm==='string'&&args.signonRealm.trim()?args.signonRealm.trim().slice(0,500):origin;
+    const ts=Date.now();
+    if(typeof args?.id==='string'&&args.id.trim()){
+      const existingById=get('SELECT id FROM saved_logins WHERE id=? AND profile_id=? AND deleted_at IS NULL',args.id.trim(),pid);
+      if(existingById){
+        run('UPDATE saved_logins SET origin=?,signon_realm=?,username=?,password_enc=?,never_save=0,updated_at=? WHERE id=?',origin,signonRealm,username,passwordEnc,ts,existingById.id);
+        return {id:existingById.id,origin,username,updated:true};
+      }
+    }
+    const existing=get('SELECT id FROM saved_logins WHERE profile_id=? AND origin=? AND username=? AND never_save=0',pid,origin,username);
+    if(existing){
+      run('UPDATE saved_logins SET password_enc=?,signon_realm=?,updated_at=?,deleted_at=NULL WHERE id=?',passwordEnc,signonRealm,ts,existing.id);
+      return {id:existing.id,origin,username,updated:true};
+    }
+    const id=randomUUID();
+    run('INSERT INTO saved_logins(id,profile_id,origin,signon_realm,username,password_enc,never_save,created_at,updated_at) VALUES (?,?,?,?,?,?,0,?,?)',id,pid,origin,signonRealm,username,passwordEnc,ts,ts);
+    return {id,origin,username,updated:false};
+  }),
+  loginTouch:args=>transaction(()=>{
+    const pid=profileIdOf(args),id=typeof args?.id==='string'?args.id.trim():'';
+    if(!id)return false;
+    const ts=Date.now();
+    run('UPDATE saved_logins SET times_used=times_used+1,last_used_at=?,updated_at=? WHERE id=? AND profile_id=?',ts,ts,id,pid);
+    return true;
+  }),
+  loginNeverSave:args=>transaction(()=>{
+    const pid=profileIdOf(args),origin=typeof args?.origin==='string'?args.origin.trim().slice(0,500):'';
+    if(!origin)throw new Error('无效站点');
+    const ts=Date.now();
+    const existing=get('SELECT id FROM saved_logins WHERE profile_id=? AND origin=? AND never_save=1',pid,origin);
+    if(existing){run('UPDATE saved_logins SET updated_at=?,deleted_at=NULL WHERE id=?',ts,existing.id);return existing.id;}
+    const id=randomUUID();
+    run('INSERT INTO saved_logins(id,profile_id,origin,signon_realm,username,password_enc,never_save,created_at,updated_at) VALUES (?,?,?,?,?,?,1,?,?)',id,pid,origin,origin,`__never__:${id}`,'',ts,ts);
+    return id;
+  }),
+  loginNeverCheck:args=>{
+    const pid=profileIdOf(args),origin=typeof args?.origin==='string'?args.origin.trim():'';
+    if(!origin)return false;
+    return !!get('SELECT id FROM saved_logins WHERE profile_id=? AND origin=? AND never_save=1 AND deleted_at IS NULL',pid,origin);
+  },
+  loginRemove:args=>transaction(()=>{
+    const pid=profileIdOf(args),id=typeof args?.id==='string'?args.id.trim():'';
+    if(!id)throw new Error('无效凭据 ID');
+    run('DELETE FROM saved_logins WHERE id=? AND profile_id=?',id,pid);
+    return true;
+  }),
+  bookmarkList:args=>{
+    const pid=profileIdOf(args),query=typeof args.query==='string'?args.query.trim():'';
+    if(query.length>1000)throw new Error('无效搜索词');
+    defaultFoldersFor(pid);
     const folderId=typeof args.folderId==='string'?args.folderId.trim():'';
-    const folders=all('SELECT id,name,parent_id AS parentId,created_at AS createdAt FROM bookmark_folders ORDER BY created_at ASC,name ASC');
+    const folders=all('SELECT id,name,parent_id AS parentId,created_at AS createdAt FROM bookmark_folders WHERE profile_id=? AND deleted_at IS NULL ORDER BY created_at ASC,name ASC',pid);
     let items;
-    if(query)items=all('SELECT id,url,title,folder_id AS folderId,created_at AS createdAt FROM bookmarks WHERE instr(lower(title),lower(?))>0 OR instr(lower(url),lower(?))>0 ORDER BY created_at DESC',query,query);
-    else if(folderId)items=all('SELECT id,url,title,folder_id AS folderId,created_at AS createdAt FROM bookmarks WHERE folder_id=? ORDER BY created_at DESC',folderId);
-    else items=all('SELECT id,url,title,folder_id AS folderId,created_at AS createdAt FROM bookmarks ORDER BY created_at DESC');
+    if(query)items=all('SELECT id,url,title,folder_id AS folderId,created_at AS createdAt FROM bookmarks WHERE profile_id=? AND deleted_at IS NULL AND (instr(lower(title),lower(?))>0 OR instr(lower(url),lower(?))>0) ORDER BY created_at DESC',pid,query,query);
+    else if(folderId)items=all('SELECT id,url,title,folder_id AS folderId,created_at AS createdAt FROM bookmarks WHERE profile_id=? AND deleted_at IS NULL AND folder_id=? ORDER BY created_at DESC',pid,folderId);
+    else items=all('SELECT id,url,title,folder_id AS folderId,created_at AS createdAt FROM bookmarks WHERE profile_id=? AND deleted_at IS NULL ORDER BY created_at DESC',pid);
     return {folders,items};
   },
   bookmarkToggle:args=>transaction(()=>{
-    const url=validHttpUrl(args.url);
-    const existing=get('SELECT id FROM bookmarks WHERE url=?',url);
+    const pid=profileIdOf(args),url=validHttpUrl(args.url);
+    defaultFoldersFor(pid);
+    const existing=get('SELECT id FROM bookmarks WHERE profile_id=? AND url=?',pid,url);
     if(existing){run('DELETE FROM bookmarks WHERE id=?',existing.id);return {bookmarked:false};}
     const title=typeof args.title==='string'&&args.title.trim()?args.title.trim().slice(0,300):url;
-    const folderId=typeof args.folderId==='string'&&get('SELECT id FROM bookmark_folders WHERE id=?',args.folderId)?args.folderId:'bar';
-    run('INSERT INTO bookmarks(id,url,title,created_at,folder_id) VALUES (?,?,?,?,?)',randomUUID(),url,title,Date.now(),folderId);
+    const defId=defaultFolderId(pid);
+    const folderId=typeof args.folderId==='string'&&get('SELECT id FROM bookmark_folders WHERE id=? AND profile_id=?',args.folderId,pid)?args.folderId:defId;
+    const ts=Date.now();
+    run('INSERT INTO bookmarks(id,profile_id,url,title,created_at,folder_id,updated_at) VALUES (?,?,?,?,?,?,?)',randomUUID(),pid,url,title,ts,folderId,ts);
     return {bookmarked:true,title,folderId};
   }),
   bookmarkSave:args=>transaction(()=>{
-    const url=validHttpUrl(args.url);
+    const pid=profileIdOf(args),url=validHttpUrl(args.url);
+    defaultFoldersFor(pid);
     const title=typeof args.title==='string'&&args.title.trim()?args.title.trim().slice(0,300):url;
-    const folderId=typeof args.folderId==='string'&&get('SELECT id FROM bookmark_folders WHERE id=?',args.folderId)?args.folderId:undefined;
-    if(folderId)run('INSERT INTO bookmarks(id,url,title,created_at,folder_id) VALUES (?,?,?,?,?) ON CONFLICT(url) DO UPDATE SET title=excluded.title,folder_id=excluded.folder_id',randomUUID(),url,title,Date.now(),folderId);
-    else run('INSERT INTO bookmarks(id,url,title,created_at,folder_id) VALUES (?,?,?,?,?) ON CONFLICT(url) DO UPDATE SET title=excluded.title',randomUUID(),url,title,Date.now(),'bar');
-    return {bookmarked:true,title,folderId:folderId??get('SELECT folder_id AS folderId FROM bookmarks WHERE url=?',url)?.folderId??'bar'};
+    const defId=defaultFolderId(pid);
+    const folderId=typeof args.folderId==='string'&&get('SELECT id FROM bookmark_folders WHERE id=? AND profile_id=?',args.folderId,pid)?args.folderId:undefined;
+    const ts=Date.now();
+    if(folderId)run('INSERT INTO bookmarks(id,profile_id,url,title,created_at,folder_id,updated_at) VALUES (?,?,?,?,?,?,?) ON CONFLICT(profile_id,url) DO UPDATE SET title=excluded.title,folder_id=excluded.folder_id,updated_at=excluded.updated_at,deleted_at=NULL',randomUUID(),pid,url,title,ts,folderId,ts);
+    else run('INSERT INTO bookmarks(id,profile_id,url,title,created_at,folder_id,updated_at) VALUES (?,?,?,?,?,?,?) ON CONFLICT(profile_id,url) DO UPDATE SET title=excluded.title,updated_at=excluded.updated_at,deleted_at=NULL',randomUUID(),pid,url,title,ts,defId,ts);
+    return {bookmarked:true,title,folderId:folderId??get('SELECT folder_id AS folderId FROM bookmarks WHERE profile_id=? AND url=?',pid,url)?.folderId??defId};
   }),
   bookmarkGet:args=>{
-    const url=validHttpUrl(args.url);
-    return get('SELECT id,url,title,folder_id AS folderId FROM bookmarks WHERE url=?',url)??null;
+    const pid=profileIdOf(args),url=validHttpUrl(args.url);
+    return get('SELECT id,url,title,folder_id AS folderId FROM bookmarks WHERE profile_id=? AND url=? AND deleted_at IS NULL',pid,url)??null;
   },
   bookmarkMove:args=>transaction(()=>{
+    const pid=profileIdOf(args);
     if(typeof args.id!=='string'||!args.id||args.id.length>100)throw new Error('无效书签 ID');
-    if(typeof args.folderId!=='string'||!get('SELECT id FROM bookmark_folders WHERE id=?',args.folderId))throw new Error('目标文件夹不存在');
-    run('UPDATE bookmarks SET folder_id=? WHERE id=?',args.folderId,args.id);return true;
+    if(typeof args.folderId!=='string'||!get('SELECT id FROM bookmark_folders WHERE id=? AND profile_id=?',args.folderId,pid))throw new Error('目标文件夹不存在');
+    run('UPDATE bookmarks SET folder_id=?,updated_at=? WHERE id=? AND profile_id=?',args.folderId,Date.now(),args.id,pid);return true;
   }),
   bookmarkFolderCreate:args=>transaction(()=>{
-    const name=typeof args.name==='string'?args.name.trim().slice(0,120):'';
+    const pid=profileIdOf(args),name=typeof args.name==='string'?args.name.trim().slice(0,120):'';
     if(!name)throw new Error('请输入文件夹名称');
-    const parentId=typeof args.parentId==='string'&&get('SELECT id FROM bookmark_folders WHERE id=?',args.parentId)?args.parentId:'bar';
-    const id=randomUUID();
-    run('INSERT INTO bookmark_folders(id,name,parent_id,created_at) VALUES (?,?,?,?)',id,name,parentId,Date.now());
+    defaultFoldersFor(pid);
+    const defId=defaultFolderId(pid);
+    const parentId=typeof args.parentId==='string'&&get('SELECT id FROM bookmark_folders WHERE id=? AND profile_id=?',args.parentId,pid)?args.parentId:defId;
+    const id=randomUUID(),ts=Date.now();
+    run('INSERT INTO bookmark_folders(id,profile_id,name,parent_id,created_at,updated_at) VALUES (?,?,?,?,?,?)',id,pid,name,parentId,ts,ts);
     return {id,name,parentId};
   }),
   bookmarkFolderRename:args=>transaction(()=>{
-    if(typeof args.id!=='string'||!args.id||args.id==='bar'||args.id==='other')throw new Error('默认文件夹不能重命名');
+    const pid=profileIdOf(args);
+    if(typeof args.id!=='string'||!args.id||args.id==='bar'||args.id==='other'||args.id===defaultFolderId(pid)||args.id===otherFolderId(pid))throw new Error('默认文件夹不能重命名');
     const name=typeof args.name==='string'?args.name.trim().slice(0,120):'';
     if(!name)throw new Error('请输入文件夹名称');
-    run('UPDATE bookmark_folders SET name=? WHERE id=?',name,args.id);return true;
+    run('UPDATE bookmark_folders SET name=?,updated_at=? WHERE id=? AND profile_id=?',name,Date.now(),args.id,pid);return true;
   }),
   bookmarkFolderRemove:args=>transaction(()=>{
-    if(typeof args.id!=='string'||!args.id||args.id==='bar'||args.id==='other')throw new Error('默认文件夹不能删除');
+    const pid=profileIdOf(args);
+    if(typeof args.id!=='string'||!args.id||args.id==='bar'||args.id==='other'||args.id===defaultFolderId(pid)||args.id===otherFolderId(pid))throw new Error('默认文件夹不能删除');
     const queue=[args.id],visited=new Set<string>(),toDelete:string[]=[];
     while(queue.length){
       const cur=queue.shift()!;
       if(visited.has(cur))continue;
       visited.add(cur);toDelete.push(cur);
-      for(const child of all('SELECT id FROM bookmark_folders WHERE parent_id=?',cur))if(!visited.has(child.id))queue.push(child.id);
+      for(const child of all('SELECT id FROM bookmark_folders WHERE parent_id=? AND profile_id=?',cur,pid))if(!visited.has(child.id))queue.push(child.id);
     }
-    for(const fid of toDelete){run('DELETE FROM bookmarks WHERE folder_id=?',fid);run('DELETE FROM bookmark_folders WHERE id=?',fid);}
+    for(const fid of toDelete){run('DELETE FROM bookmarks WHERE folder_id=? AND profile_id=?',fid,pid);run('DELETE FROM bookmark_folders WHERE id=? AND profile_id=?',fid,pid);}
     return true;
   }),
-  bookmarkRemove:args=>transaction(()=>{if(typeof args.id!=='string'||!args.id||args.id.length>100)throw new Error('无效书签 ID');run('DELETE FROM bookmarks WHERE id=?',args.id);return true;}),
+  bookmarkRemove:args=>transaction(()=>{if(typeof args.id!=='string'||!args.id||args.id.length>100)throw new Error('无效书签 ID');const pid=profileIdOf(args);if(pid)run('DELETE FROM bookmarks WHERE id=? AND profile_id=?',args.id,pid);else run('DELETE FROM bookmarks WHERE id=?',args.id);return true;}),
   omniboxSuggest:args=>{
-    const q=typeof args.query==='string'?args.query.trim():'';
+    const pid=profileIdOf(args),q=typeof args.query==='string'?args.query.trim():'';
     if(q.length>1000)throw new Error('无效搜索词');
-    if(!q)return {bookmarks:all('SELECT url,title FROM bookmarks ORDER BY created_at DESC LIMIT 5'),history:all('SELECT url,title FROM browser_history ORDER BY visited_at DESC LIMIT 8')};
+    if(!q)return {
+      searchHistory:all('SELECT id,query,engine_id AS engineId FROM search_history WHERE profile_id=? AND deleted_at IS NULL ORDER BY searched_at DESC LIMIT 5',pid),
+      bookmarks:all('SELECT url,title FROM bookmarks WHERE profile_id=? AND deleted_at IS NULL ORDER BY created_at DESC LIMIT 5',pid),
+      history:all('SELECT url,title FROM browser_history WHERE profile_id=? AND deleted_at IS NULL ORDER BY visited_at DESC LIMIT 8',pid)
+    };
     return {
-      bookmarks:all('SELECT url,title FROM bookmarks WHERE instr(lower(title),lower(?))>0 OR instr(lower(url),lower(?))>0 ORDER BY created_at DESC LIMIT 5',q,q),
-      history:all('SELECT url,title FROM browser_history WHERE instr(lower(title),lower(?))>0 OR instr(lower(url),lower(?))>0 ORDER BY visit_count DESC,visited_at DESC LIMIT 8',q,q)
+      searchHistory:all('SELECT id,query,engine_id AS engineId FROM search_history WHERE profile_id=? AND deleted_at IS NULL AND instr(lower(query),lower(?))>0 ORDER BY count DESC,searched_at DESC LIMIT 5',pid,q),
+      bookmarks:all('SELECT url,title FROM bookmarks WHERE profile_id=? AND deleted_at IS NULL AND (instr(lower(title),lower(?))>0 OR instr(lower(url),lower(?))>0) ORDER BY created_at DESC LIMIT 5',pid,q,q),
+      history:all('SELECT url,title FROM browser_history WHERE profile_id=? AND deleted_at IS NULL AND (instr(lower(title),lower(?))>0 OR instr(lower(url),lower(?))>0) ORDER BY (typed_count*4+visit_count) DESC,visited_at DESC LIMIT 8',pid,q,q)
     };
   }
 };

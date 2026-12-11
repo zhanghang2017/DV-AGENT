@@ -353,7 +353,7 @@ test('external skill migration preserves identity and source files and retries i
 test('v1 upgrade preserves history; pins survive checkpoints and restart and cascade on delete',async t=>{
   const {directory,open}=await fixture(t,seed());let r=await open();await r.close();
   sql(directory,db=>db.exec('DROP TABLE conversation_pins; PRAGMA user_version=1'));
-  r=await open();assert.equal(sql(directory,db=>db.prepare('PRAGMA user_version').get().user_version),4);
+  r=await open();assert.equal(sql(directory,db=>db.prepare('PRAGMA user_version').get().user_version),5);
   assert.deepEqual(await r.chat('c'),chat);assert.equal((await r.listChats()).items[0].pinned,false);
   const service=new DesktopApplication(r,{status:'failed',message:'offline',state:{}},()=>{},()=>{});
   await service.request('chat.pin',{id:'c',pinned:true});assert.equal((await r.chat('c')).updated,1);

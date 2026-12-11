@@ -110,3 +110,12 @@ test('Ctrl+F does not open find overlay on internal dv:// pages',()=>{
   assert.equal(tabs.findOpen,false);
   assert.deepEqual(findEvents,[]);
 });
+
+test('Ctrl+Shift+N dispatches new incognito window callback',()=>{
+  const winWc=mockWebContents();
+  let incognitoCount=0;
+  const tabs=new Tabs({webContents:winWc,isDestroyed:()=>false,getContentSize:()=>[1200,800]},{},()=>{},()=>{},()=>{},()=>{},()=>{},()=>{},()=>{},undefined,undefined,undefined,()=>{incognitoCount++;});
+  assert.equal(tabs.shortcut(key('n',{control:true,shift:true})),true);
+  assert.equal(incognitoCount,1);
+  assert.equal(tabs.shortcut(key('n',{control:true})),false);
+});
