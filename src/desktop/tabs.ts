@@ -18,10 +18,15 @@ export function address(value:string) {
   value=value.trim();if(!value)throw new Error('请输入网址或搜索词');
   const lower=value.toLowerCase().replace(/\/+$/,'');
   if(lower in INTERNAL_PAGES)return lower;
+  if(/^artifact:\/\//i.test(value)){
+    const url=new URL(value);
+    if(url.hostname!=='chat'||url.username||url.password)throw new Error('无效产物预览地址');
+    return url.href;
+  }
   if(!/^https?:\/\//i.test(value)){
     if(/^(localhost|\d+\.\d+\.\d+\.\d+)(:\d+)?([/?#]|$)/i.test(value))value='http://'+value;
     else if(/^[\w.-]+\.[a-z]{2,}(:\d+)?([/?#]|$)/i.test(value))value='https://'+value;
-    else if(/^[a-zA-Z][\w+.-]*:/.test(value))throw new Error('仅支持 HTTP(S) 网页');
+    else if(/^[a-zA-Z][\w+.-]*:/.test(value))throw new Error('仅支持 HTTP(S) 或 artifact:// 网页');
     else value=searchURL(value);
   }
   const url=new URL(value);if(!['http:','https:'].includes(url.protocol)||url.username||url.password)throw new Error('仅支持 HTTP(S) 网页');return url.href;
@@ -142,7 +147,7 @@ export class Tabs {
     wc.on('did-start-loading',()=>this.emit());
     wc.on('did-fail-load',(_e,code,description,_url,main)=>{if(main&&code!==-3){t.error=`页面加载失败 (${code}) ${description}`;this.emit();}});
     wc.on('render-process-gone',()=>{t.error='页面进程已退出，请刷新';t.revision++;this.emit();});
-    const httpOnly=(raw:string)=>{const href=address(raw);const u=new URL(href);if(u.protocol!=='http:'&&u.protocol!=='https:')throw new Error('仅支持 HTTP(S) 链接');return href;};
+    const httpOnly=(raw:string)=>{const href=address(raw);const u=new URL(href);if(u.protocol!=='http:'&&u.protocol!=='https:'&&u.protocol!=='artifact:')throw new Error('仅支持 HTTP(S) 或 artifact:// 链接');return href;};
     wc.on('will-navigate',(event,href)=>{try{httpOnly(href);}catch{event.preventDefault();}});
     wc.on('will-redirect',(event,href)=>{try{httpOnly(href);}catch{event.preventDefault();}});
     wc.setWindowOpenHandler(({url})=>{try{const href=httpOnly(url);setImmediate(()=>this.create(href));}catch{}return {action:'deny'};});

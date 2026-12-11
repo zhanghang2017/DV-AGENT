@@ -1,6 +1,6 @@
 # DV-AGENT 架构审查与下一阶段计划：执行内核
 
-更新日期：2026-12-10。本文记录本轮已实现行为与后续边界；早期路线图中的设想不代表当前已支持。
+更新日期：2026-12-11。本文记录本轮已实现行为与后续边界；早期路线图中的设想不代表当前已支持。
 
 ## 当前架构
 
@@ -35,7 +35,7 @@
 
 运行记录增加 `executionOutcome`（`completed` / `incomplete`）、`outcomeReason` 和可选 `verification`。只有 `completed` 映射为 `status=succeeded`；未完成沿用 `status=failed, stopReason=incomplete`，无需新增终态。取消、预算耗尽与异常保留原有终态语义。最终总结接收真实执行结果，不覆盖失败状态。
 
-同时，运行时在流式 `delta` 推送与最终响应落盘阶段通过 `_strip_dsml_tool_blocks()` 拦截并剥离模型可能泄露的 `<｜DSML｜...>` / `<｜｜DSML｜｜...>` 协议标签；若整条回复清洗后为空，自动移除该空占位消息，确保 `answerMessageIndex` 仍保留前一条有效回答。`_finalize_node` 提示词亦显式禁止输出工具调用标签。
+同时，运行时在流式 `delta` 推送与最终响应落盘阶段通过 `_strip_dsml_tool_blocks()` 拦截并剥离模型可能泄露的 `<｜DSML｜...>` / `<｜｜DSML｜｜...>` 协议标签；若整条回复清洗后为空，自动移除该空占位消息，确保 `answerMessageIndex` 仍保留前一条有效回答。`_finalize_node` 提示词亦显式禁止输出工具调用标签。在此基础上，2026-12-11 进一步补齐成熟 Harness 兜底机制：在允许调工具轮次通过 `_extract_dsml_tool_calls`（Fallback Rescue Parser）优先将闭合 DSML 块直接挽救为标准 `tool_calls` 执行，残缺块则剥离并触发最多 2 次格式纠偏；每轮瞬态同步实时 `todos` 状态摘要（State-Injected Context）；为 `run_react_loop` 引入可组合 `stop_gate`（`_todo_completion_gate`），拦截未完成 `todos` 时的空 `tool_calls` 提前退出，超限及存在未完成/失败步骤时确定性判定为 `incomplete`；并对 `JSONDecodeError` 返回精确位置提示供模型自纠。
 
 ## 标签页归属与子任务
 

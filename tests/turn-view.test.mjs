@@ -116,4 +116,18 @@ test('createTurnView respects manual user toggle and hides details for plain sin
   view2.render([plain],new Map([[0,makeEntry(plain)]]),[{runId:'r3',status:'completed',timing:{elapsedMs:1000},answerMessageIndex:0}],null);
   assert.equal(root2.children[0].children[0].hidden,true);
   assert.equal(root2.children[0].children[1].hidden,false);
+  assert.equal(root2.children[0].children[2].hidden,true);
+
+  // Run with artifacts renders delivery card with preview/open/reveal buttons
+  const root3=createMockElement('div');
+  const view3=createTurnView(root3);
+  const ans={_position:0,role:'assistant',runId:'r4',content:'Done'};
+  view3.render([ans],new Map([[0,makeEntry(ans)]]),[{
+    runId:'r4',chatId:'c4',status:'succeeded',timing:{elapsedMs:1200},answerMessageIndex:0,
+    artifacts:[{id:'a1',name:'dashboard.html',path:'C:/tmp/dashboard.html',previewUrl:'artifact://chat/'+'0'.repeat(64)+'/dashboard.html',sizeBytes:2048,updatedAt:1}],
+  }],null);
+  const artifactsContainer=root3.children[0].children[2];
+  assert.equal(artifactsContainer.hidden,false);
+  assert.equal(artifactsContainer.children.length,1);
+  assert.equal(artifactsContainer.children[0].dataset.artifactName,'dashboard.html');
 });

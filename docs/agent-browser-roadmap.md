@@ -1,6 +1,6 @@
 # DV-AGENT 演进规划：个人 AI 浏览器 × WorkBuddy 级桌面智能体
 
-> 2026-12-10 更新：当前主线为通用浏览器智能体，先稳定执行内核。Ask/Plan/Craft、Todo 面板、iframe/Shadow DOM、等待与真实输入等已有实现，本轮补齐权限检查、MCP 分类 UI、明确成功条件、页面归属和只读子任务。人工接管、独立页面 worker、本地执行与文档交付尚未实现。详见 [架构审查与执行内核](execution-kernel.md)。下方 Phase 列表保留目标分组，不代表每项仍未开始。
+> 2026-12-11 更新：Phase 1 执行内核兜底（`stop_gate`、State-Injected Todo、DSML Rescue Parser）及 Phase 3 剩余能力（受控产物工作区与 `artifact://` 预览、Artifact 成果交付卡片、PDF/Word/Excel/PPT 文档读写 `doc_read`/`doc_write`、`workspace_exec` 受控执行）已实现并通过前后端单元回归。人工接管、独立页面 worker、ToolSearch 与长期记忆保持后续 Phase 4 阶段。详见 [架构审查与执行内核](execution-kernel.md)。下方 Phase 列表保留目标分组，不代表每项仍未开始。
 
 ## 1. 目标定位
 
@@ -73,9 +73,10 @@ flowchart TB
    - **Craft 模式**：开启 `planner_node`（自动推进，简单问答可直通）→ `executor_node` + 主动 `replanner_node`（支持 3 次重试退化熔断）+ `visual_verify_node`（网页变更后视觉核对）+ `finalize_node`（预留 `artifact_landing` 扩展口子，待 Phase 3B 接入 `.md` 报告落盘或固化为 `SKILL.md`）。
 2. **受控本地 Shell 与脚本执行工具（`workspace_exec`）**
    - 在授权确认与超时/Job Object 约束下，允许在工作目录运行 Python/Node/PowerShell 脚本（如批量处理数据、运行自动化脚本、Git 操作），与现有 Filesystem MCP 形成闭环。
-3. **多格式文档读写与成果交付卡片（Artifacts）**
-   - 在 Python 后端或内置工具中集成 PDF、Word（`.docx`）、Excel（`.xlsx`）、PPT（`.pptx`）解析与生成能力。
-   - 当 Agent 在工作区生成报告、表格、演示文稿或脚本时，在聊天界面渲染独立的 **成果交付卡片**（支持一键打开、在资源管理器定位或预览）。
+3. **多格式文档读写、受控产物预览与成果交付卡片（Artifacts）**
+   - **统一产物工作区与读写原语**：先落地受控产物目录（`<profile>/artifacts/<chatId>/`）的文本/网页产物写入与读取（`.html` / `.css` / `.js` / `.md` / `.json`），再在同一工具契约下集成 PDF、Word（`.docx`）、Excel（`.xlsx`）、PPT（`.pptx`）解析与生成能力，替代借用 `browser_eval` 向外部空白页注入大段 HTML/CSS 的临时做法。
+   - **受控本地预览通道**：通过 Electron 自定义特权协议（如 `artifact://`）或仅映射受控产物目录的本地预览端点，供 `browser_open` / `browser_navigate` 直接打开生成的 HTML 页面进行渲染与 `browser_screenshot` 视觉核对。
+   - **成果交付卡片（接通 `artifact_landing`）**：接通状态机预留的 `artifact_hook` 与 `run["artifacts"]`，当 Agent 生成报告、网页、表格、演示文稿或脚本时，在聊天界面渲染独立的 **成果交付卡片**（支持内置浏览器预览、系统默认打开、在资源管理器定位）。
 
 ---
 

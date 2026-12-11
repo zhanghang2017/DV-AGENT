@@ -288,3 +288,63 @@ class HarnessSafetyTests(unittest.IsolatedAsyncioTestCase):
         ans_idx = session2.running.get("answerMessageIndex")
         self.assertIsNotNone(ans_idx)
         self.assertEqual(session2.context.chat["messages"][ans_idx]["content"], "有效业务分析结论")
+
+    async def test_dsml_rescue_parser_executes_closed_calls_and_rejects_unclosed_exhaustion(self):
+        # Case 1: closed DSML block in tool-enabled Craft turn -> rescued directly into tool_calls
+        async def model_rescue(turn, _messages, _tools, _on_delta=None):
+            if turn == 0:
+                return {
+                    "content": (
+                        "准备更新任务\n"
+                        "<｜DSML｜function_calls>\n"
+                        "<｜DSML｜invoke name=\"todo_update\">\n"
+                        "<｜DSML｜parameter name=\"todos\" string=\"false\">[{\"id\": \"1\", \"title\": \"分析\", \"status\": \"done\", \"result\": \"ok\"}]</｜DSML｜parameter>\n"
+                        "</｜DSML｜invoke>\n"
+                        "</｜DSML｜function_calls>"
+                    ),
+                    "tool_calls": [],
+                }
+            return {"content": "已完成分析", "tool_calls": []}
+
+        class RescueModel:
+            def __init__(self):
+                self.turns = 0
+
+            async def complete(self, model, key, messages, tools, on_delta, **kwargs):
+                res = await model_rescue(self.turns, messages, tools, on_delta)
+                self.turns += 1
+                return res
+
+        rt = fixtures.ModeTests()._make_runtime(RescueModel())
+        await rt.start({
+            "run": {"runId": "dsml-rescue-1", "kind": "agent", "mode": "craft", "tabId": "t1", "chatId": "c1", "modelId": "m1"},
+            "chat": {"id": "c1", "messages": [{"role": "user", "content": "分析"}], "traces": [], "context": {"tokens": 0, "limit": 128000}},
+            "model": {"id": "m1"}, "config": {"skills": [], "mcp": []},
+        })
+        session = rt.runs["dsml-rescue-1"]
+        await session.task
+        self.assertEqual(session.running["status"], "succeeded")
+        self.assertEqual(len(session.running.get("todos") or []), 1)
+        self.assertEqual(session.running["todos"][0]["status"], "done")
+
+        # Case 2: unclosed/unparseable DSML repeated beyond retry cap -> fails loudly instead of false success
+        class BrokenDsmlModel:
+            def __init__(self):
+                self.turns = 0
+
+            async def complete(self, model, key, messages, tools, on_delta, **kwargs):
+                self.turns += 1
+                return {"content": "<｜DSML｜function_calls>\n<｜DSML｜invoke name=\"browser_read\">", "tool_calls": []}
+
+        m2 = BrokenDsmlModel()
+        rt2 = fixtures.ModeTests()._make_runtime(m2)
+        await rt2.start({
+            "run": {"runId": "dsml-broken-2", "kind": "agent", "mode": "craft", "tabId": "t1", "chatId": "c2", "modelId": "m1"},
+            "chat": {"id": "c2", "messages": [{"role": "user", "content": "读取"}], "traces": [], "context": {"tokens": 0, "limit": 128000}},
+            "model": {"id": "m1"}, "config": {"skills": [], "mcp": []},
+        })
+        session2 = rt2.runs["dsml-broken-2"]
+        await session2.task
+        self.assertEqual(m2.turns, 3)
+        self.assertEqual(session2.running["status"], "failed")
+        self.assertEqual(session2.running["executionOutcome"], "incomplete")

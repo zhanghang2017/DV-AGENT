@@ -1,6 +1,8 @@
-import {app,BrowserWindow,Menu,WebContentsView,ipcMain,session,dialog,safeStorage,shell,clipboard} from 'electron';
+import {app,BrowserWindow,Menu,WebContentsView,ipcMain,session,dialog,safeStorage,shell,clipboard,protocol,net} from 'electron';
 import {ChatImages} from './chat-images.js';
 import {ToolResults} from './tool-results.js';
+import {ArtifactsStore} from './artifacts.js';
+import {pathToFileURL} from 'node:url';
 import {decodeChatImage} from './image-codec.js';
 import path from 'node:path';
 import {mkdirSync,existsSync,readFileSync} from 'node:fs';
@@ -35,6 +37,7 @@ const profile=process.env.DV_AGENT_DATA_DIR?path.resolve(process.env.DV_AGENT_DA
 mkdirSync(profile,{recursive:true});
 app.setPath('userData',profile);app.setPath('sessionData',profile);
 app.setAppLogsPath(path.join(profile,'logs'));app.setPath('crashDumps',path.join(profile,'crashes'));
+protocol.registerSchemesAsPrivileged([{scheme:'artifact',privileges:{standard:true,secure:true,supportFetchAPI:true,corsEnabled:true}}]);
 
 let win:BrowserWindow;let tabs:Tabs;let tabStore:TabStore;let backend:BackendBridge;let host:DesktopHost;let service:DesktopApplication;let repository:Repository;let quitting=false;
 if(!app.requestSingleInstanceLock()){
@@ -53,6 +56,18 @@ app.whenReady().then(async()=>{
   await repository.load();
   const images=new ChatImages(path.join(profile,'chat-images'),bytes=>decodeChatImage(win.webContents,bytes));
   const toolResults=new ToolResults(path.join(profile,'tool-results'));
+  const artifacts=new ArtifactsStore(path.join(profile,'artifacts'));
+  session.fromPartition('persist:browser').protocol.handle('artifact',async request=>{
+    try{
+      const {filePath,mimeType}=await artifacts.resolvePreviewUrl(request.url);
+      const res=await net.fetch(pathToFileURL(filePath).href);
+      const headers=new Headers(res.headers);
+      headers.set('content-type',mimeType);
+      return new Response(res.body,{status:res.status,headers});
+    }catch(error:any){
+      return new Response(String(error?.message||'Artifact not found'),{status:404,headers:{'content-type':'text/plain; charset=utf-8'}});
+    }
+  });
   await initializeFilesystem(repository);
   await initializePackageServices(repository);
   repository.onFailure=error=>{host?.reset();void backend?.stop().catch(()=>{});dialog.showErrorBox("Storage unavailable",error.message);};
@@ -269,7 +284,7 @@ app.whenReady().then(async()=>{
   host=new DesktopHost(tabs,()=>emit(),(runId,waiting)=>{if(backend?.status==='ready')void backend.request('run.permission',{runId,waiting}).catch(()=>{});},
     id=>!!repository.publicSettings().mcp.some((config:any)=>config.id===id&&config.enabled),{
       directory:()=>app.getPath('downloads'),save:(url,filename,signal)=>downloads.savePng(url,filename,signal)
-    },undefined,()=>repository.publicSettings().approvalMode==='full_access',path.join(profile,'screenshots'),images,toolResults);
+    },undefined,()=>repository.publicSettings().approvalMode==='full_access',path.join(profile,'screenshots'),images,toolResults,artifacts,()=>{const fsCfg=repository.publicSettings().mcp.find((m:any)=>m.id===FILESYSTEM_ID);return typeof fsCfg?.directory==='string'?fsCfg.directory:undefined;});
   backend=new BackendBridge({root,profile,packaged:app.isPackaged,resources:process.resourcesPath,tools:browserTools,
     config:()=>repository.runtimeConfig(),
     event:event=>{void service.event(event).catch(()=>{});emit(event);},
@@ -280,13 +295,19 @@ app.whenReady().then(async()=>{
       if(method==='run.end')await service.host(method,args);
       return result;
     }});
-  service=new DesktopApplication(repository,backend,()=>emit(),()=>host.reset(),id=>host.revokeMcp(id),skillResources,images,toolResults,runId=>host.finish(runId));
+  service=new DesktopApplication(repository,backend,()=>emit(),()=>host.reset(),id=>host.revokeMcp(id),skillResources,images,toolResults,runId=>host.finish(runId),artifacts,file=>shell.openPath(file),file=>shell.showItemInFolder(file));
   const builtinTools=[
     ...browserTools.map(t=>({name:t.function.name,description:t.function.description,sourceType:'builtin',sourceLabel:t.function.name==='readImage'?'内置 · 图片':'内置 · 浏览器'})),
     {name:'skill_read',description:'按需读取已启用技能的 SKILL.md 或目录内文本资源',sourceType:'builtin',sourceLabel:'内置 · 技能'},
     {name:'tool_result_read',description:'按句柄分段读取或按关键词检索已外存的大型工具返回结果',sourceType:'builtin',sourceLabel:'内置 · 任务'},
     {name:'task_state_read',description:'读取本轮及同一对话此前的模型任务笔记',sourceType:'builtin',sourceLabel:'内置 · 任务'},
-    {name:'task_state_update',description:'完整替换本轮模型任务笔记，结论仍需工具验证',sourceType:'builtin',sourceLabel:'内置 · 任务'}
+    {name:'task_state_update',description:'完整替换本轮模型任务笔记，结论仍需工具验证',sourceType:'builtin',sourceLabel:'内置 · 任务'},
+    {name:'artifact_write',description:'将 HTML、CSS、Markdown、JSON 等交付产物写入受控会话产物目录并返回 artifact:// 预览地址',sourceType:'builtin',sourceLabel:'内置 · 产物'},
+    {name:'artifact_read',description:'分段读取当前会话产物目录中的文本产物内容',sourceType:'builtin',sourceLabel:'内置 · 产物'},
+    {name:'artifact_list',description:'列出当前会话产物目录中已生成的所有交付文件',sourceType:'builtin',sourceLabel:'内置 · 产物'},
+    {name:'doc_read',description:'结构化读取 PDF、Word(.docx)、Excel(.xlsx) 或 PPT(.pptx) 文档内容',sourceType:'builtin',sourceLabel:'内置 · 文档'},
+    {name:'doc_write',description:'生成结构化 Word(.docx)、Excel(.xlsx)、PPT(.pptx) 或 PDF(.pdf) 文档并写入受控产物目录',sourceType:'builtin',sourceLabel:'内置 · 文档'},
+    {name:'workspace_exec',description:'在受控工作目录（当前会话产物目录或已授权本地文件目录）执行 Shell/脚本命令，受授权确认与超时进程树回收约束',sourceType:'builtin',sourceLabel:'内置 · 执行'}
   ];
   const snapshot=async()=>{
     const [state,activeRuns]=await Promise.all([service.snapshot(),service.activeRunsSnapshot()]);
@@ -317,7 +338,7 @@ app.whenReady().then(async()=>{
     emit();
   },file=>shell.openPath(file),file=>shell.showItemInFolder(file),message=>emit({type:'error',message}));
   const getId=(value:any)=>{if(typeof value!=='string'||value.length>100)throw new Error('无效 ID');return value;};
-  const aiMethods=new Set(['model.save','model.remove','model.test','skill.toggle','skill.read','skill.remove','mcp.save','mcp.tools.classify','mcp.test','mcp.toggle','mcp.remove','tools.limit','execution.limits','chat.new','chat.remove','chat.removeMany','chat.compact','chat.pin','chat.list','chat.get','chat.select','run.list','run.get','run.plan.confirm']);
+  const aiMethods=new Set(['model.save','model.remove','model.test','skill.toggle','skill.read','skill.remove','mcp.save','mcp.tools.classify','mcp.test','mcp.toggle','mcp.remove','tools.limit','execution.limits','chat.new','chat.remove','chat.removeMany','chat.compact','chat.pin','chat.list','chat.get','chat.select','run.list','run.get','run.plan.confirm','artifact.open','artifact.reveal']);
   const downloadMethods=new Set(['state','download.cancel','download.open','download.reveal','download.clear','downloads.toggle','downloads.resize']);
   const omniboxMethods=new Set(['omnibox.pick','omnibox.preview','omnibox.close']);
   const findMethods=new Set(['find.query','find.open']);
@@ -345,7 +366,7 @@ app.whenReady().then(async()=>{
     if(dev?.updating&&['chat.send','run.start','backend.restart'].includes(method))throw new Error('开发代码正在更新，请稍后重试');
     switch(method){
       case 'state':return snapshot();
-      case 'tab.new':return tabs.create();
+      case 'tab.new':return tabs.create(typeof args?.url==='string'&&args.url?address(args.url):'');
       case 'tab.select':return tabs.select(getId(args.id));
       case 'tab.close':return tabs.close(getId(args.id));
       case 'tab.menu':{

@@ -3,6 +3,72 @@ export function formatWorkTime(milliseconds=0){
   return `${seconds>=60?`${Math.floor(seconds/60)}m `:''}${seconds%60}s`;
 }
 
+function formatBytes(bytes=0){
+  const n=Math.max(0,Number(bytes)||0);
+  if(n<1024)return `${n} B`;
+  if(n<1024*1024)return `${(n/1024).toFixed(1)} KB`;
+  return `${(n/(1024*1024)).toFixed(1)} MB`;
+}
+
+function previewableArtifact(name=''){
+  const ext=String(name).split('.').pop()?.toLowerCase()??'';
+  return ['html','htm','svg','pdf','png','jpg','jpeg','webp','txt','md','json'].includes(ext);
+}
+
+function renderArtifactCards(container,artifacts,chatId){
+  const list=Array.isArray(artifacts)?artifacts:[];
+  container.hidden=!list.length;
+  if(!list.length){container.dataset.sig='';reconcile(container,[]);return;}
+  const signature=JSON.stringify(list.map(a=>[a.name,a.sizeBytes,a.updatedAt,chatId||'']));
+  if(container.dataset.sig===signature)return;
+  container.dataset.sig=signature;
+  const nodes=list.map(item=>{
+    const card=document.createElement('div');
+    card.className='artifact-card';
+    card.dataset.artifactName=item.name||'';
+    const info=document.createElement('div');
+    info.className='artifact-info';
+    const ext=(String(item.name||'').split('.').pop()||'FILE').toUpperCase().slice(0,8);
+    const badge=document.createElement('span');
+    badge.className='artifact-ext';
+    badge.textContent=ext;
+    const title=document.createElement('span');
+    title.className='artifact-name';
+    title.textContent=item.name||'未命名产物';
+    title.title=item.path||item.name||'';
+    const size=document.createElement('span');
+    size.className='artifact-size';
+    size.textContent=formatBytes(item.sizeBytes);
+    info.append(badge,title,size);
+    const actions=document.createElement('div');
+    actions.className='artifact-actions';
+    if(item.previewUrl&&previewableArtifact(item.name)){
+      const btn=document.createElement('button');
+      btn.type='button';
+      btn.className='ghost artifact-btn';
+      btn.textContent='预览';
+      btn.dataset.artifactPreview=item.previewUrl;
+      actions.append(btn);
+    }
+    const openBtn=document.createElement('button');
+    openBtn.type='button';
+    openBtn.className='ghost artifact-btn';
+    openBtn.textContent='打开';
+    openBtn.dataset.artifactOpen=item.name||'';
+    if(chatId)openBtn.dataset.artifactChat=chatId;
+    const revealBtn=document.createElement('button');
+    revealBtn.type='button';
+    revealBtn.className='ghost artifact-btn';
+    revealBtn.textContent='文件夹';
+    revealBtn.dataset.artifactReveal=item.name||'';
+    if(chatId)revealBtn.dataset.artifactChat=chatId;
+    actions.append(openBtn,revealBtn);
+    card.append(info,actions);
+    return card;
+  });
+  reconcile(container,nodes);
+}
+
 function reconcile(parent,children){
   let next=parent.firstChild;
   for(const child of children){
@@ -59,8 +125,9 @@ export function createTurnView(root){
           const summary=document.createElement('summary'),text=document.createElement('span');summary.append(text);
           const process=document.createElement('div');process.className='work-content';details.append(summary,process);
           const answer=document.createElement('div');answer.className='turn-answer message assistant';
-          node.append(details,answer);
-          turn={id,node,details,label:text,process,answer,phaseText:'',lastTiming:null,userToggled:false,expectedOpen:undefined,wasLive:false};
+          const artifactsEl=document.createElement('div');artifactsEl.className='turn-artifacts';artifactsEl.hidden=true;
+          node.append(details,answer,artifactsEl);
+          turn={id,node,details,label:text,process,answer,artifacts:artifactsEl,phaseText:'',lastTiming:null,userToggled:false,expectedOpen:undefined,wasLive:false};
           details.addEventListener('toggle',()=>{
             if(turn.expectedOpen!==undefined&&details.open===turn.expectedOpen){
               turn.expectedOpen=undefined;
@@ -97,6 +164,7 @@ export function createTurnView(root){
         reconcile(turn.process,items.map(entry=>entry.node));
         reconcile(turn.answer,final?[final.body]:[]);
         turn.answer.hidden=!final;
+        renderArtifactCards(turn.artifacts,turn.run?.artifacts,turn.run?.chatId);
         turn.lastTiming=live?run.timing:null;
         label(turn,turn.lastTiming);
       }

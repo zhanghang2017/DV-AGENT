@@ -1,9 +1,12 @@
 import {randomUUID} from 'node:crypto';
+import path from 'node:path';
 import {BrowserTools} from './browser-tools.js';
 import type {Tabs} from './tabs.js';
 import {builtinPackages,type BuiltinSkillPackage,type PngToolEffect} from './builtin-packages.js';
 import type {ChatImages} from './chat-images.js';
 import type {ToolResults} from './tool-results.js';
+import type {ArtifactsStore} from './artifacts.js';
+import {runWorkspaceCommand} from './workspace-exec.js';
 
 interface PngDownloads {
   directory():string;
@@ -42,7 +45,7 @@ export class DesktopHost {
   private tabLocks=new Map<string,Promise<void>>();
   private tools:BrowserTools;
   constructor(private tabs:Tabs,private changed:()=>void,private waiting:(runId:string,waiting:boolean)=>void,private mcpEnabled:(id:string)=>boolean,
-    private downloads?:PngDownloads,private packages:readonly BuiltinSkillPackage[]=builtinPackages,private isFullAccess:()=>boolean=()=>false,private screenshotDirectory?:string,private images?:ChatImages,private toolResults?:ToolResults){this.tools=new BrowserTools(tabs,screenshotDirectory);}
+    private downloads?:PngDownloads,private packages:readonly BuiltinSkillPackage[]=builtinPackages,private isFullAccess:()=>boolean=()=>false,private screenshotDirectory?:string,private images?:ChatImages,private toolResults?:ToolResults,private artifacts?:ArtifactsStore,private filesystemDir?:()=>string|undefined){this.tools=new BrowserTools(tabs,screenshotDirectory);}
   get active():ActiveRun|undefined{return this.actives.values().next().value;}
   get activeRuns():ActiveRun[]{return [...this.actives.values()];}
   ownerOf(tabId:string):ActiveRun|undefined{const owner=this.owners.get(tabId);return owner?this.actives.get(owner):undefined;}
@@ -165,6 +168,43 @@ export class DesktopHost {
     if(method==='toolResult.read'){
       if(!this.toolResults)throw new Error('结果外存功能未配置');
       return this.toolResults.read(active.chatId,args.ref,{offset:args.offset,limit:args.limit,query:args.query});
+    }
+    if(method==='artifact.write'){
+      if(!this.artifacts)throw new Error('产物工作区未配置');
+      return this.artifacts.write(active.chatId,args.name,args.content,args.encoding==='base64'?'base64':'utf8');
+    }
+    if(method==='artifact.read'){
+      if(!this.artifacts)throw new Error('产物工作区未配置');
+      return this.artifacts.read(active.chatId,args.name,{offset:args.offset,limit:args.limit});
+    }
+    if(method==='artifact.list'){
+      if(!this.artifacts)throw new Error('产物工作区未配置');
+      return this.artifacts.list(active.chatId);
+    }
+    if(method==='doc.resolve'){
+      if(typeof args.artifactName==='string'&&args.artifactName.trim()){
+        if(!this.artifacts)throw new Error('产物工作区未配置');
+        return {path:await this.artifacts.resolveExisting(active.chatId,args.artifactName)};
+      }
+      if(typeof args.path==='string'&&path.isAbsolute(args.path)){
+        const resolved=path.resolve(args.path);
+        await this.authorize(args.runId,'file:'+resolved,'读取本地文档\n'+resolved);
+        active.controller.signal.throwIfAborted();
+        return {path:resolved};
+      }
+      throw new Error('请提供 artifactName 或本地绝对路径 path');
+    }
+    if(method==='workspace.exec'){
+      if(!this.artifacts)throw new Error('产物工作区未配置');
+      return runWorkspaceCommand({
+        command:args.command,
+        cwd:args.cwd,
+        timeoutMs:args.timeoutMs,
+        artifactDir:this.artifacts.folder(active.chatId),
+        filesystemDir:this.filesystemDir?.(),
+        authorize:(scope,detail)=>this.authorize(args.runId,scope,detail).then(()=>{}),
+        signal:active.controller.signal,
+      });
     }
     if(method==='browser.run'){
       if(typeof args.name!=='string'||!args.args||typeof args.args!=='object'||Array.isArray(args.args))throw new Error('无效网页工具参数');

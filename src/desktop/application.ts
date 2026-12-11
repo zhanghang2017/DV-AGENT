@@ -8,6 +8,7 @@ import {builtinServiceDetails,builtinSkillRecords,installedSkillDirectory,packag
 import {copyImportedSkill,installBuiltinSkills,migrateImportedSkills,removeImportedSkill,sameSkillSource} from './skills.js';
 import {ChatImages,MAX_CHAT_IMAGES} from './chat-images.js';
 import type {ToolResults} from './tool-results.js';
+import type {ArtifactsStore} from './artifacts.js';
 
 export class DesktopApplication {
   private actives=new Map<string,{runId:string;chatId:string;modelId:string;tabId:string;sequence:number}>();
@@ -32,7 +33,7 @@ export class DesktopApplication {
   private incompleteBuiltinSkills=new Set<string>();
   private skillMigrationIssues:Record<string,string>={};
   constructor(readonly repository:Repository,readonly backend:BackendBridge,private changed:()=>void,private reset:()=>void,
-    private mcpChanged:(id:string)=>void=()=>{},private builtinSkillRoot=path.join(__dirname,'../defaults/skills'),private images?:ChatImages,private toolResults?:ToolResults,private finishHostRun:(runId:string)=>void=()=>{}){}
+    private mcpChanged:(id:string)=>void=()=>{},private builtinSkillRoot=path.join(__dirname,'../defaults/skills'),private images?:ChatImages,private toolResults?:ToolResults,private finishHostRun:(runId:string)=>void=()=>{},private artifacts?:ArtifactsStore,private openArtifact?:(file:string)=>Promise<string>,private revealArtifact?:(file:string)=>void){}
   async snapshot(){
     const settings=this.repository.publicSettings();
     settings.mcp=settings.mcp.map(server=>({...server,package:server.type==='builtin'?builtinServiceDetails(server.id):undefined}));
@@ -329,8 +330,20 @@ export class DesktopApplication {
     if(method==='chat.remove'&&(this.startPending>0||[...this.actives.values()].some(a=>a.chatId===args.id)))throw new Error('请先停止任务');
     if(method==='chat.removeMany'&&(this.startPending>0||(this.actives.size>0&&(args.all===true||(Array.isArray(args.ids)&&[...this.actives.values()].some(a=>args.ids.includes(a.chatId)))))))throw new Error('请先停止任务');
     if(method==='chat.new'){const id=randomUUID();await this.repository.call('newChat',{id,title:'新对话',modelId:this.repository.publicSettings().selectedModel,messages:[],traces:[],updated:now(),...(args.sourceUrl?{sourceUrl:args.sourceUrl,sourceTitle:args.sourceTitle??'',sourceOrigin:args.sourceOrigin??''}:{})});this.changed();return id;}
-    if(method==='chat.remove'){await this.repository.call('removeChat',args);await this.images?.removeChat(args.id);await this.toolResults?.removeChat(args.id);this.changed();return true;}
-    if(method==='chat.removeMany'){const deleted:string[]=await this.repository.call('removeChats',args);for(const id of deleted){await this.images?.removeChat(id);await this.toolResults?.removeChat(id);}this.changed();return deleted.length;}
+    if(method==='artifact.open'){
+      if(!this.artifacts||!this.openArtifact)throw new Error('产物打开功能未配置');
+      const file=await this.artifacts.resolveExisting(args.chatId,args.name);
+      await this.openArtifact(file);
+      return true;
+    }
+    if(method==='artifact.reveal'){
+      if(!this.artifacts||!this.revealArtifact)throw new Error('产物定位功能未配置');
+      const file=await this.artifacts.resolveExisting(args.chatId,args.name);
+      this.revealArtifact(file);
+      return true;
+    }
+    if(method==='chat.remove'){await this.repository.call('removeChat',args);await this.images?.removeChat(args.id);await this.toolResults?.removeChat(args.id);await this.artifacts?.removeChat(args.id);this.changed();return true;}
+    if(method==='chat.removeMany'){const deleted:string[]=await this.repository.call('removeChats',args);for(const id of deleted){await this.images?.removeChat(id);await this.toolResults?.removeChat(id);await this.artifacts?.removeChat(id);}this.changed();return deleted.length;}
     let removedSkill:{id:string;directory?:string}|undefined;
     const result=await this.repository.editConfig(async data=>{
       const settings=data.settings;

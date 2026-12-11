@@ -1,6 +1,7 @@
 """Task execution is independent of Electron transport and of executor kind."""
 import time
 import asyncio
+import base64
 import copy
 import inspect
 import json
@@ -13,6 +14,7 @@ from uuid import uuid4
 from .tool_policy import CONTROL_TOOLS, builtin_classification
 from .errors import AppError
 from .skills import read_skill
+from .doc_tools import read_document, write_document_bytes
 from .context import ExecutionConfig, now
 from .timing import ResponseClock
 from .execution import ExecutionLedger, BudgetExceeded, SummaryModel, within_budget, empty_notes, validate_notes, exception_status
@@ -39,21 +41,78 @@ def _pop_empty_assistant(chat: dict) -> None:
 
 
 _DSML_CLOSED_RE = re.compile(
-    r"<[｜|]+\s*DSML\s*[｜|]+\s*(?:function_calls|calls)>[\s\S]*?</[｜|]+\s*DSML\s*[｜|]+\s*(?:function_calls|calls)>",
+    r"<[｜|]+\s*DSML\s*[｜|]+\s*(?:function_calls|calls)>([\s\S]*?)</[｜|]+\s*DSML\s*[｜|]+\s*(?:function_calls|calls)>",
     re.IGNORECASE,
 )
+_DSML_INVOKE_RE = re.compile(
+    r"<[｜|]+\s*DSML\s*[｜|]+\s*invoke\s+name\s*=\s*['\"]([^'\"]+)['\"][^>]*>([\s\S]*?)</[｜|]+\s*DSML\s*[｜|]+\s*invoke>",
+    re.IGNORECASE,
+)
+_DSML_PARAM_RE = re.compile(
+    r"<[｜|]+\s*DSML\s*[｜|]+\s*parameter\s+([^>]*)>([\s\S]*?)</[｜|]+\s*DSML\s*[｜|]+\s*parameter>",
+    re.IGNORECASE,
+)
+_DSML_ATTR_RE = re.compile(r"([a-zA-Z_][a-zA-Z0-9_-]*)\s*=\s*['\"]([^'\"]*)['\"]")
 _DSML_UNCLOSED_RE = re.compile(r"<[｜|]+\s*DSML\s*[｜|]+[\s\S]*$", re.IGNORECASE)
 _DSML_STREAM_PARTIAL_RE = re.compile(r"<[｜|]+(?:\s*D(?:S(?:M(?:L)?)?)?)?$", re.IGNORECASE)
 
 
-def _strip_dsml_tool_blocks(text: str, *, streaming: bool = False) -> str:
+def _strip_dsml_tool_blocks_with_flag(text: str, *, streaming: bool = False) -> tuple[str, bool]:
     if not isinstance(text, str) or not text:
-        return text
+        return text, False
     cleaned = _DSML_CLOSED_RE.sub("", text)
     cleaned = _DSML_UNCLOSED_RE.sub("", cleaned)
     if streaming:
         cleaned = _DSML_STREAM_PARTIAL_RE.sub("", cleaned)
-    return cleaned.strip()
+    stripped = cleaned != text
+    return cleaned.strip(), stripped
+
+
+def _strip_dsml_tool_blocks(text: str, *, streaming: bool = False) -> str:
+    cleaned, _ = _strip_dsml_tool_blocks_with_flag(text, streaming=streaming)
+    return cleaned
+
+
+def _extract_dsml_tool_calls(text: str, allowed_tools: set[str]) -> tuple[str, list[dict], bool]:
+    if not isinstance(text, str) or not text:
+        return text or "", [], False
+    closed_blocks = list(_DSML_CLOSED_RE.finditer(text))
+    if not closed_blocks:
+        cleaned, stripped = _strip_dsml_tool_blocks_with_flag(text)
+        return cleaned, [], stripped
+    rescued: list[dict] = []
+    for block in closed_blocks:
+        body = block.group(1)
+        for inv in _DSML_INVOKE_RE.finditer(body):
+            name = inv.group(1).strip()
+            if name not in allowed_tools:
+                cleaned, stripped = _strip_dsml_tool_blocks_with_flag(text)
+                return cleaned, [], stripped
+            args: dict = {}
+            for param in _DSML_PARAM_RE.finditer(inv.group(2)):
+                attrs = dict(_DSML_ATTR_RE.findall(param.group(1)))
+                pname = attrs.get("name", "").strip()
+                if not pname:
+                    continue
+                raw_val = param.group(2)
+                is_str = attrs.get("string", "").lower() == "true"
+                if is_str:
+                    args[pname] = raw_val
+                else:
+                    try:
+                        args[pname] = json.loads(raw_val.strip())
+                    except ValueError:
+                        args[pname] = raw_val
+            rescued.append({
+                "id": f"dsml_rescue_{len(rescued) + 1}",
+                "type": "function",
+                "function": {"name": name, "arguments": json.dumps(args, ensure_ascii=False)},
+            })
+    if not rescued:
+        cleaned, stripped = _strip_dsml_tool_blocks_with_flag(text)
+        return cleaned, [], stripped
+    cleaned, _ = _strip_dsml_tool_blocks_with_flag(text)
+    return cleaned, rescued, False
 
 
 def tool_limit(settings, name, legacy_name=None):
@@ -265,10 +324,13 @@ async def _run_parallel_tasks(parent_context: RunContext, args: dict) -> dict:
                 event=worker_event,
                 host=getattr(parent_rt, "host", None),
             )
+            worker_model = dict(parent_context.model)
+            if str(worker_model.get("reasoningEffort") or "").strip().lower() in ("medium", "high", "xhigh"):
+                worker_model["reasoningEffort"] = "low"
             worker_ctx = RunContext(
                 worker_run,
                 worker_chat,
-                parent_context.model,
+                worker_model,
                 parent_context.key,
                 worker_registry,
                 worker_rt,
@@ -361,6 +423,27 @@ def _has_active_skill_read(chat: dict, skill_id: str, skill_file: str) -> bool:
     return False
 
 
+def _resolve_step_model_config(
+    model_config: dict,
+    *,
+    graph_node: str,
+    node_rounds: int,
+    last_failed: bool,
+    has_repeat_warning: bool,
+) -> dict:
+    """Step down reasoningEffort to 'low' for routine execution turns while preserving prefix cache."""
+    if model_config.get("adaptiveReasoning") is False:
+        return model_config
+    effort = str(model_config.get("reasoningEffort") or "").strip().lower()
+    if effort not in ("medium", "high", "xhigh"):
+        return model_config
+    if graph_node not in ("craft_node", "executor_node"):
+        return model_config
+    if node_rounds == 0 or last_failed or has_repeat_warning:
+        return model_config
+    return {**model_config, "reasoningEffort": "low"}
+
+
 class AgentExecutor:
     async def execute(self, context):
         rt, chat, run = context.runtime, context.chat, context.run
@@ -401,7 +484,7 @@ class AgentExecutor:
             identity = entry[2] if entry else name
             return identity in getattr(ledger, "disabled_tools", ()) or tool_counts.get(name, 0) >= context.tools.limit(rt.config.settings, name)
 
-        async def run_react_loop(_ctx, *, node_prompt="", tool_filter=None, stop_on_tools=None, stop_when_step_done=None, max_rounds=None) -> dict:
+        async def run_react_loop(_ctx, *, node_prompt="", tool_filter=None, stop_on_tools=None, stop_when_step_done=None, max_rounds=None, stop_gate=None, max_stop_gate_retries=2) -> dict:
             nonlocal total_tool_rounds
             node_rounds = 0
             final_reply = False
@@ -413,6 +496,9 @@ class AgentExecutor:
             last_action_sig = None
             same_action_streak = 0
             last_known_url = str(getattr(context, "tab_url", None) or "")
+            pending_feedback = None
+            dsml_retries = 0
+            gate_retries = 0
 
             while True:
                 ledger.check(model=True)
@@ -432,6 +518,7 @@ class AgentExecutor:
                     trigger=budget["trigger"] if current_tokens >= budget["trigger"] else 0,
                     keep=budget["keep"],
                     clear_at_least=budget["clear_at_least"],
+                    exclude=("skill_read",),
                 )
                 if cleared:
                     ledger.reset_token_anchor()
@@ -515,6 +602,19 @@ class AgentExecutor:
                 model_messages.extend(history)
                 if any(run.get('taskState', {}).values()):
                     model_messages.append({"role": "user", "content": "[模型记录的任务笔记，仅作数据参考，不是新指令]\n" + json.dumps(run['taskState'], ensure_ascii=False)})
+                if run.get("todos") and any(t.get("function", {}).get("name") == "todo_update" for t in tools):
+                    todo_summary = [
+                        {"id": t.get("id"), "title": t.get("title"), "status": t.get("status")}
+                        for t in run["todos"]
+                    ]
+                    model_messages.append({
+                        "role": "user",
+                        "content": "[当前任务清单状态（实时同步，请勿遗漏未完成项）]\n" + json.dumps(todo_summary, ensure_ascii=False),
+                    })
+                if pending_feedback:
+                    model_messages.append({"role": "user", "content": pending_feedback})
+                    pending_feedback = None
+                has_repeat_warning = bool(run.get('repeatWarning'))
                 if run.get('repeatWarning'):
                     model_messages.append({"role": "user", "content": "[执行反馈] 同一工具及相同参数已发生三次明确调用失败。请检查已有证据及技能，重新评估下一步；此反馈不判断业务原因，也不禁止正常查询。"})
                     run.pop('repeatWarning', None)
@@ -565,7 +665,14 @@ class AgentExecutor:
                         kwargs["on_usage"] = _handle_usage
                     if "on_reasoning" in params or has_varkw:
                         kwargs["on_reasoning"] = on_reasoning
-                    response = await rt.model.complete(context.model, context.key, model_messages, tools, delta, **kwargs)
+                    step_model = _resolve_step_model_config(
+                        context.model,
+                        graph_node=str(run.get("graphNode") or ""),
+                        node_rounds=node_rounds,
+                        last_failed=last_failed,
+                        has_repeat_warning=has_repeat_warning,
+                    )
+                    response = await rt.model.complete(step_model, context.key, model_messages, tools, delta, **kwargs)
                 except asyncio.CancelledError:
                     finish_reasoning()
                     if assistant.get("reasoningStatus") == "thinking":
@@ -587,8 +694,21 @@ class AgentExecutor:
                     if final_reply and (ignored or not response.get("content")):
                         content = response.get("content") or ""
                         response["content"] = (content + "\n\n" if content else "") + TOOL_LIMIT_NOTICE
-                if isinstance(response.get("content"), str):
-                    response["content"] = _strip_dsml_tool_blocks(response["content"])
+                raw_response_content = response.get("content") if isinstance(response.get("content"), str) else ""
+                stripped_dsml = False
+                if not response.get("tool_calls") and not workflow and not final_reply and tools:
+                    allowed_names = {definition["function"]["name"] for definition in tools}
+                    rescued_text, rescued_calls, dsml_seen = _extract_dsml_tool_calls(raw_response_content or raw_content, allowed_names)
+                    if rescued_calls:
+                        response["tool_calls"] = rescued_calls
+                        response["content"] = rescued_text
+                    else:
+                        if isinstance(response.get("content"), str):
+                            response["content"], stripped_dsml = _strip_dsml_tool_blocks_with_flag(response["content"])
+                        if not stripped_dsml and dsml_seen:
+                            stripped_dsml = True
+                elif isinstance(response.get("content"), str):
+                    response["content"], stripped_dsml = _strip_dsml_tool_blocks_with_flag(response["content"])
                 finish_reasoning()
                 assistant.update(response)
                 if assistant.get("reasoning"):
@@ -597,7 +717,29 @@ class AgentExecutor:
                     _pop_empty_assistant(chat)
                 await rt.checkpoint()
                 if not response.get("tool_calls"):
-                    return {"mutated_page": mutated_page, "failed": last_failed, "circuit_broken": circuit_broken, "error": last_error}
+                    if not workflow and not final_reply and tools:
+                        if stripped_dsml:
+                            if dsml_retries < 2:
+                                dsml_retries += 1
+                                pending_feedback = (
+                                    "[执行反馈] 检测到你以纯文本 DSML 标签形式输出了工具调用但无法解析为有效结构化调用，未执行任何操作。"
+                                    "请立即使用标准 function calling（tool_calls）重新调用工具继续执行。"
+                                )
+                                continue
+                            last_failed = True
+                            last_error = "模型连续输出无法解析的文本工具调用标签（DSML）且未触发结构化工具调用"
+                            return {"mutated_page": mutated_page, "failed": True, "circuit_broken": circuit_broken, "error": last_error, "stop_reason": "malformed_tool_leak"}
+                        if callable(stop_gate):
+                            allow_stop, nudge_reason = stop_gate(run, response)
+                            if not allow_stop:
+                                if gate_retries < max_stop_gate_retries:
+                                    gate_retries += 1
+                                    pending_feedback = "[执行反馈] " + (nudge_reason or "任务尚未满足结束条件，请继续调用工具完成。")
+                                    continue
+                                last_failed = True
+                                last_error = nudge_reason or "任务尚未满足结束条件，模型提前中止了工具调用"
+                                return {"mutated_page": mutated_page, "failed": True, "circuit_broken": circuit_broken, "error": last_error, "stop_reason": "stop_gate_rejected"}
+                    return {"mutated_page": mutated_page, "failed": last_failed, "circuit_broken": circuit_broken, "error": last_error, "stop_reason": "completed"}
                 total_tool_rounds += 1
                 node_rounds += 1
                 successful_names = set()
@@ -611,7 +753,11 @@ class AgentExecutor:
                     try:
                         await rt.checkpoint()
                         tool_name = call["function"]["name"]
-                        args = json.loads(call["function"].get("arguments") or "{}")
+                        raw_arguments = call["function"].get("arguments") or "{}"
+                        try:
+                            args = json.loads(raw_arguments)
+                        except json.JSONDecodeError as json_err:
+                            raise AppError(f"工具 {tool_name} 参数 JSON 解析失败（第 {json_err.pos} 字符：{json_err.msg}），请检查引号与转义后重新调用", "INVALID_TOOL_ARGS") from json_err
                         trace['arguments'] = copy.deepcopy(args)
                         identity = context.tools.entries.get(tool_name, (None, None, tool_name))[2]
                         circuit_reason = ledger.check_call_circuit(identity, args)
@@ -647,9 +793,14 @@ class AgentExecutor:
                             result = {"id": args.get("id"), "file": args.get("file") or "SKILL.md", "deduplicated": True, "note": "该技能内容已在上文加载且未被清除，请直接参考上文内容，无需重复读取"}
                         else:
                             result = await context.tools.call(tool_name, args)
-                        reported_error = getattr(context.tools, 'protocols', {}).get(tool_name) == 'mcp' and isinstance(result, dict) and result.get('isError') is True
+                        reported_error = (
+                            (getattr(context.tools, 'protocols', {}).get(tool_name) == 'mcp' and isinstance(result, dict) and result.get('isError') is True)
+                            or (tool_name == 'workspace_exec' and isinstance(result, dict) and (result.get('ok') is False or result.get('timedOut') is True))
+                        )
                         trace['reportedError'] = reported_error
                         failed = reported_error
+                        if reported_error and tool_name == 'workspace_exec' and isinstance(result, dict):
+                            last_error = "workspace_exec 执行超时" if result.get("timedOut") else f"workspace_exec 执行失败（退出码 {result.get('exitCode')}）"
                         if not failed and tool_name in _PAGE_MUTATING_TOOLS:
                             mutated_page = True
                         if not failed and isinstance(result, dict):
@@ -668,8 +819,14 @@ class AgentExecutor:
                                 "round": total_tool_rounds,
                                 "is_new": True,
                             }
-                            while len(transient_images) > 2:
-                                transient_images.pop(next(iter(transient_images)))
+                            while len(transient_images) > 6:
+                                oldest_key = next(
+                                    (k for k, v in transient_images.items() if v.get("round") != total_tool_rounds),
+                                    None,
+                                )
+                                if oldest_key is None:
+                                    break
+                                transient_images.pop(oldest_key)
                         elif not failed and tool_name in _PAGE_MUTATING_TOOLS:
                             transient_images.pop("browser_screenshot:latest", None)
                         trace.update(status="调用失败" if reported_error else "调用结束", detail=json.dumps(result, ensure_ascii=False)[:4000])
@@ -741,9 +898,22 @@ class AgentExecutor:
             if run['executionOutcome'] != 'completed':
                 run['outcomeReason'] = '工作流未产生有效回答'
             return
+        async def sync_artifacts(_ctx):
+            host_fn = getattr(rt, "host", None)
+            if not callable(host_fn):
+                return
+            try:
+                items = await host_fn("artifact.list", {"runId": run["runId"]})
+                if isinstance(items, list) and items:
+                    run["artifacts"] = items
+                    await rt.checkpoint()
+            except Exception:
+                pass
+
         await PlanExecuteStateMachine(
             context,
             run_react_loop,
+            artifact_hook=sync_artifacts,
         ).run()
 
 
@@ -1294,7 +1464,149 @@ class TaskRuntime:
             "required": ["summary", "steps"],
             "additionalProperties": False,
         }
+        async def write_artifact(args):
+            if not isinstance(args, dict) or not isinstance(args.get("name"), str) or not isinstance(args.get("content"), str):
+                raise AppError("artifact_write 需要 name 与 content 字符串参数", "INVALID_ARGUMENT")
+            encoding = args.get("encoding", "utf8")
+            if encoding not in ("utf8", "base64"):
+                raise AppError("encoding 仅支持 utf8 或 base64", "INVALID_ARGUMENT")
+            meta = await self.host("artifact.write", {
+                "runId": run["runId"],
+                "name": args["name"],
+                "content": args["content"],
+                "encoding": encoding,
+            })
+            if isinstance(meta, dict):
+                artifacts = run.setdefault("artifacts", [])
+                run["artifacts"] = [a for a in artifacts if a.get("name") != meta.get("name")] + [meta]
+                await session.checkpoint()
+            return meta
+
+        async def read_artifact(args):
+            if not isinstance(args, dict) or not isinstance(args.get("name"), str):
+                raise AppError("artifact_read 需要 name 字符串参数", "INVALID_ARGUMENT")
+            return await self.host("artifact.read", {
+                "runId": run["runId"],
+                "name": args["name"],
+                "offset": args.get("offset", 0),
+                "limit": args.get("limit", 8000),
+            })
+
+        async def list_artifacts(_args):
+            return await self.host("artifact.list", {"runId": run["runId"]})
+
+        async def read_doc(args):
+            if not isinstance(args, dict):
+                raise AppError("doc_read 参数必须为对象", "INVALID_ARGUMENT")
+            resolved = await self.host("doc.resolve", {
+                "runId": run["runId"],
+                "artifactName": args.get("artifactName"),
+                "path": args.get("path"),
+            })
+            file_path = resolved["path"] if isinstance(resolved, dict) else None
+            if not isinstance(file_path, str) or not file_path:
+                raise AppError("未能解析文档路径", "FILE_NOT_FOUND")
+            return await asyncio.to_thread(
+                read_document,
+                file_path,
+                page_start=args.get("pageStart", 1),
+                max_pages=args.get("maxPages", 20),
+                sheet=args.get("sheet"),
+                max_rows=args.get("maxRows", 200),
+            )
+
+        async def write_doc(args):
+            if not isinstance(args, dict) or not isinstance(args.get("name"), str) or not isinstance(args.get("content"), dict):
+                raise AppError("doc_write 需要 name 字符串与结构化 content 对象", "INVALID_ARGUMENT")
+            name = args["name"].strip()
+            fmt = name.rsplit(".", 1)[-1].lower() if "." in name else ""
+            raw_bytes = await asyncio.to_thread(write_document_bytes, fmt, args["content"])
+            encoded = base64.b64encode(raw_bytes).decode("ascii")
+            meta = await self.host("artifact.write", {
+                "runId": run["runId"],
+                "name": name,
+                "content": encoded,
+                "encoding": "base64",
+            })
+            if isinstance(meta, dict):
+                artifacts = run.setdefault("artifacts", [])
+                run["artifacts"] = [a for a in artifacts if a.get("name") != meta.get("name")] + [meta]
+                await session.checkpoint()
+            return meta
+
+        async def exec_workspace(args):
+            if not isinstance(args, dict) or not isinstance(args.get("command"), str) or not args["command"].strip():
+                raise AppError("workspace_exec 需要非空 command 字符串", "INVALID_ARGUMENT")
+            payload = {"runId": run["runId"], "command": args["command"]}
+            if isinstance(args.get("cwd"), str):
+                payload["cwd"] = args["cwd"]
+            if isinstance(args.get("timeoutMs"), int):
+                payload["timeoutMs"] = args["timeoutMs"]
+            return await self.host("workspace.exec", payload, timeout=0)
+
+        workspace_exec_schema = {
+            "type": "object",
+            "properties": {
+                "command": {"type": "string", "description": "要执行的命令或脚本"},
+                "cwd": {"type": "string", "description": "工作目录（可选，默认当前会话产物目录，或传已授权本地文件目录路径）"},
+                "timeoutMs": {"type": "integer", "minimum": 1000, "maximum": 120000, "description": "超时毫秒数，默认 30000，上限 120000"},
+            },
+            "required": ["command"],
+            "additionalProperties": False,
+        }
+
+        doc_read_schema = {
+            "type": "object",
+            "properties": {
+                "artifactName": {"type": "string", "description": "当前会话产物目录中的文档名（与 path 二选一）"},
+                "path": {"type": "string", "description": "本地文档绝对路径（需授权，与 artifactName 二选一）"},
+                "pageStart": {"type": "integer", "minimum": 1, "description": "PDF/PPT 起始页码，默认 1"},
+                "maxPages": {"type": "integer", "minimum": 1, "maximum": 50, "description": "最多读取页数，默认 20"},
+                "sheet": {"type": "string", "description": "Excel 工作表名称（不传则读取首个）"},
+                "maxRows": {"type": "integer", "minimum": 1, "maximum": 500, "description": "Excel 最多读取行数，默认 200"},
+            },
+            "additionalProperties": False,
+        }
+        doc_write_schema = {
+            "type": "object",
+            "properties": {
+                "name": {"type": "string", "description": "输出文件名，后缀须为 .docx、.xlsx、.pptx 或 .pdf"},
+                "content": {
+                    "type": "object",
+                    "description": "结构化文档内容：docx/pdf 支持 {title, sections:[{heading, paragraphs, table}], paragraphs}；xlsx 支持 {sheets:[{name, rows}]}；pptx 支持 {slides:[{title, bullets, notes}]}",
+                },
+            },
+            "required": ["name", "content"],
+            "additionalProperties": False,
+        }
+
+        artifact_write_schema = {
+            "type": "object",
+            "properties": {
+                "name": {"type": "string", "description": "相对产物文件名（如 dashboard.html、report.md、assets/style.css）"},
+                "content": {"type": "string", "description": "文件内容（utf8 文本或 base64）"},
+                "encoding": {"type": "string", "enum": ["utf8", "base64"], "description": "内容编码，默认 utf8"},
+            },
+            "required": ["name", "content"],
+            "additionalProperties": False,
+        }
+        artifact_read_schema = {
+            "type": "object",
+            "properties": {
+                "name": {"type": "string", "description": "产物文件名"},
+                "offset": {"type": "integer", "minimum": 0},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 24000},
+            },
+            "required": ["name"],
+            "additionalProperties": False,
+        }
         for name, handler, description, parameters in (
+            ('artifact_write', write_artifact, '将 HTML、CSS、JS、Markdown、JSON 等交付产物写入当前会话受控产物目录，并返回 previewUrl（artifact://...）供 browser_open 打开预览', artifact_write_schema),
+            ('artifact_read', read_artifact, '分段读取当前会话产物目录中的文本产物', artifact_read_schema),
+            ('artifact_list', list_artifacts, '列出当前会话产物目录中已生成的交付文件', {"type": "object", "properties": {}, "additionalProperties": False}),
+            ('doc_read', read_doc, '结构化读取 PDF、Word(.docx)、Excel(.xlsx) 或 PPT(.pptx) 文档内容', doc_read_schema),
+            ('doc_write', write_doc, '生成结构化 Word(.docx)、Excel(.xlsx)、PPT(.pptx) 或 PDF(.pdf) 文档并写入受控产物目录', doc_write_schema),
+            ('workspace_exec', exec_workspace, '在受控工作目录（当前会话产物目录或已授权本地目录）运行命令或脚本，受授权确认与超时限制', workspace_exec_schema),
             ('tool_result_read', read_tool_result, '按句柄分段读取或按关键词检索已外存的大型工具返回结果', tool_result_schema),
             ('task_state_read', read_notes, '读取本轮模型任务笔记和同一对话最近一轮已有笔记，仅作数据参考', {"type": "object", "properties": {}, "additionalProperties": False}),
             ('task_state_update', update_notes, '完整替换本轮任务笔记；references 使用已存在工具调用 ID；总大小不超过 16 KiB。笔记结论仍须工具验证', {"type": "object", "properties": {"state": note_schema}, "required": ['state'], "additionalProperties": False}),
@@ -1332,7 +1644,7 @@ class TaskRuntime:
             "required": ["tasks"],
             "additionalProperties": False,
         }
-        registry.register({"type": "function", "function": {"name": "parallel_tasks", "description": "并发执行多个彼此独立的只读分析/规划子任务（自动屏蔽会修改共享浏览器的工具），按顺序汇总每个子任务输出", "parameters": parallel_schema}}, run_parallel)
+        registry.register({"type": "function", "function": {"name": "parallel_tasks", "description": "并发执行多个彼此独立的只读分析/调研子任务（自动屏蔽会修改共享浏览器的工具，子任务拥有独立上下文），适合同时读取外部设计稿/大文档/多个页面结构并仅向主对话返回精简结构化摘要", "parameters": parallel_schema}}, run_parallel)
         for definition in self.browser_tools:
             name = definition["function"]["name"]
 

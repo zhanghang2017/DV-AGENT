@@ -1,0 +1,232 @@
+import {createHash} from 'node:crypto';
+import {lstat,mkdir,readdir,readFile,realpath,rm,stat,writeFile} from 'node:fs/promises';
+import path from 'node:path';
+
+export const MAX_ARTIFACT_BYTES=10*1024*1024;
+const DEFAULT_READ_LIMIT=8000;
+const MAX_READ_LIMIT=24000;
+
+const MIME_TYPES:Record<string,string>={
+  '.html':'text/html; charset=utf-8',
+  '.htm':'text/html; charset=utf-8',
+  '.css':'text/css; charset=utf-8',
+  '.js':'text/javascript; charset=utf-8',
+  '.mjs':'text/javascript; charset=utf-8',
+  '.json':'application/json; charset=utf-8',
+  '.md':'text/markdown; charset=utf-8',
+  '.txt':'text/plain; charset=utf-8',
+  '.csv':'text/csv; charset=utf-8',
+  '.svg':'image/svg+xml',
+  '.png':'image/png',
+  '.jpg':'image/jpeg',
+  '.jpeg':'image/jpeg',
+  '.webp':'image/webp',
+  '.pdf':'application/pdf',
+  '.docx':'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  '.xlsx':'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  '.pptx':'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+};
+
+export function artifactMimeType(filename:string){
+  return MIME_TYPES[path.extname(filename).toLowerCase()]??'application/octet-stream';
+}
+
+export function chatArtifactHash(chatId:string){
+  if(typeof chatId!=='string'||!chatId||chatId.length>100)throw new Error('无效对话 ID');
+  return createHash('sha256').update(chatId).digest('hex');
+}
+
+export function normalizeArtifactName(raw:unknown):string{
+  if(typeof raw!=='string')throw new Error('产物文件名必须为字符串');
+  const trimmed=raw.trim().replace(/\\/g,'/');
+  if(!trimmed||trimmed.length>200||trimmed.startsWith('/')||/^[A-Za-z]:/.test(trimmed)||trimmed.includes('\0'))throw new Error('无效产物文件名');
+  const parts=trimmed.split('/').filter(Boolean);
+  if(!parts.length||parts.some(p=>p==='.'||p==='..'||/[<>:"|?*\x00-\x1f]/.test(p)))throw new Error('产物文件名包含非法字符');
+  return parts.join('/');
+}
+
+export interface ArtifactMeta{
+  id:string;
+  name:string;
+  path:string;
+  previewUrl:string;
+  mimeType:string;
+  sizeBytes:number;
+  updatedAt:number;
+}
+
+/** Per-conversation controlled artifact workspace with safe artifact:// URL mapping. */
+export class ArtifactsStore{
+  constructor(private directory:string){}
+
+  private baseDir(){return path.resolve(this.directory);}
+
+  folder(chatId:string){
+    const base=this.baseDir(),dir=path.join(base,chatArtifactHash(chatId));
+    if(path.dirname(dir)!==base)throw new Error('无效产物存储目录');
+    return dir;
+  }
+
+  resolvePath(chatId:string,filename:unknown){
+    const name=normalizeArtifactName(filename);
+    const dir=this.folder(chatId);
+    const target=path.resolve(dir,name);
+    if(!target.startsWith(dir+path.sep))throw new Error('产物路径越界');
+    return {name,dir,target};
+  }
+
+  previewUrl(chatId:string,name:string){
+    const hash=chatArtifactHash(chatId);
+    const encoded=name.split('/').map(seg=>encodeURIComponent(seg)).join('/');
+    return `artifact://chat/${hash}/${encoded}`;
+  }
+
+  private meta(chatId:string,name:string,filePath:string,sizeBytes:number,updatedAt:number):ArtifactMeta{
+    const id=createHash('sha256').update(`${chatId}:${name}`).digest('hex').slice(0,16);
+    return {id,name,path:filePath,previewUrl:this.previewUrl(chatId,name),mimeType:artifactMimeType(name),sizeBytes,updatedAt};
+  }
+
+  private isWithinRealDir(realBase:string,realTarget:string){
+    return realTarget===realBase||realTarget.startsWith(realBase+path.sep);
+  }
+
+  private async assertExistingWithin(baseDir:string,targetPath:string):Promise<string>{
+    let realBase:string;
+    try{
+      const baseStat=await lstat(baseDir);
+      if(baseStat.isSymbolicLink())throw new Error('产物目录不允许包含符号链接');
+      realBase=await realpath(baseDir);
+    }catch(error:any){
+      if(error?.code==='ENOENT')throw new Error('产物文件不存在');
+      throw error;
+    }
+    const resolvedBase=path.resolve(baseDir);
+    let current=path.resolve(targetPath);
+    while(true){
+      let st;
+      try{
+        st=await lstat(current);
+      }catch(error:any){
+        if(error?.code==='ENOENT')throw new Error('产物文件不存在');
+        throw error;
+      }
+      if(st.isSymbolicLink())throw new Error('产物路径不允许包含符号链接');
+      if(current===resolvedBase)break;
+      const parent=path.dirname(current);
+      if(parent===current)break;
+      current=parent;
+    }
+    const realTarget=await realpath(targetPath);
+    if(!this.isWithinRealDir(realBase,realTarget))throw new Error('产物路径越界');
+    return realTarget;
+  }
+
+  async write(chatId:string,filename:unknown,content:unknown,encoding:'utf8'|'base64'='utf8'):Promise<ArtifactMeta>{
+    if(typeof content!=='string')throw new Error('产物内容必须为字符串');
+    const buf=encoding==='base64'?Buffer.from(content,'base64'):Buffer.from(content,'utf8');
+    if(buf.byteLength>MAX_ARTIFACT_BYTES)throw new Error('产物文件超过 10 MiB 大小上限');
+    const {name,dir,target}=this.resolvePath(chatId,filename);
+    await mkdir(dir,{recursive:true});
+    const dirStat=await lstat(dir);
+    if(dirStat.isSymbolicLink())throw new Error('产物目录不允许包含符号链接');
+    const realDir=await realpath(dir);
+    const relParts=path.relative(dir,target).split(path.sep).filter(Boolean);
+    let probe=dir;
+    for(const part of relParts){
+      probe=path.join(probe,part);
+      try{
+        const st=await lstat(probe);
+        if(st.isSymbolicLink())throw new Error('产物路径不允许包含符号链接');
+        const realProbe=await realpath(probe);
+        if(!this.isWithinRealDir(realDir,realProbe))throw new Error('产物路径越界');
+      }catch(error:any){
+        if(error?.code==='ENOENT')break;
+        throw error;
+      }
+    }
+    await mkdir(path.dirname(target),{recursive:true});
+    await writeFile(target,buf);
+    const realTarget=await this.assertExistingWithin(dir,target);
+    const st=await stat(realTarget);
+    return this.meta(chatId,name,target,st.size,Math.round(st.mtimeMs));
+  }
+
+  async read(chatId:string,filename:unknown,options:{offset?:unknown;limit?:unknown}={}){
+    const {name,dir,target}=this.resolvePath(chatId,filename);
+    const realTarget=await this.assertExistingWithin(dir,target);
+    const st=await stat(realTarget);
+    if(!st.isFile())throw new Error('目标不是文件');
+    const rawLimit=options.limit===undefined?DEFAULT_READ_LIMIT:Number(options.limit);
+    if(!Number.isFinite(rawLimit)||rawLimit<=0)throw new Error('无效读取长度');
+    const limit=Math.min(MAX_READ_LIMIT,Math.trunc(rawLimit));
+    const rawOffset=options.offset===undefined?0:Number(options.offset);
+    if(!Number.isFinite(rawOffset)||rawOffset<0)throw new Error('无效起始偏移量');
+    const text=await readFile(realTarget,'utf8');
+    const offset=Math.min(text.length,Math.trunc(rawOffset));
+    const slice=text.slice(offset,offset+limit);
+    const nextOffset=offset+slice.length<text.length?offset+slice.length:null;
+    return {name,path:target,previewUrl:this.previewUrl(chatId,name),mimeType:artifactMimeType(name),sizeBytes:st.size,offset,limit,hasMore:nextOffset!==null,nextOffset,content:slice};
+  }
+
+  async list(chatId:string):Promise<ArtifactMeta[]>{
+    const dir=this.folder(chatId);
+    let realDir:string;
+    try{
+      const dirStat=await lstat(dir);
+      if(dirStat.isSymbolicLink())throw new Error('产物目录不允许包含符号链接');
+      realDir=await realpath(dir);
+    }catch(error:any){
+      if(error?.code==='ENOENT')return [];
+      throw error;
+    }
+    const out:ArtifactMeta[]=[];
+    const walk=async(current:string,prefix:string)=>{
+      let entries;
+      try{entries=await readdir(current,{withFileTypes:true});}catch(error:any){if(error?.code==='ENOENT')return;throw error;}
+      for(const entry of entries){
+        if(entry.isSymbolicLink())continue;
+        const nextPath=path.join(current,entry.name);
+        const rel=prefix?`${prefix}/${entry.name}`:entry.name;
+        const lst=await lstat(nextPath);
+        if(lst.isSymbolicLink())continue;
+        const realNext=await realpath(nextPath);
+        if(!this.isWithinRealDir(realDir,realNext))continue;
+        if(lst.isDirectory())await walk(nextPath,rel);
+        else if(lst.isFile()){out.push(this.meta(chatId,rel,nextPath,lst.size,Math.round(lst.mtimeMs)));}
+      }
+    };
+    await walk(dir,'');
+    return out.sort((a,b)=>b.updatedAt-a.updatedAt);
+  }
+
+  async resolveExisting(chatId:string,filename:unknown){
+    const {dir,target}=this.resolvePath(chatId,filename);
+    const realTarget=await this.assertExistingWithin(dir,target);
+    const st=await stat(realTarget);
+    if(!st.isFile())throw new Error('目标不是文件');
+    return realTarget;
+  }
+
+  async resolvePreviewUrl(rawUrl:string):Promise<{filePath:string;mimeType:string}>{
+    let parsed:URL;
+    try{parsed=new URL(rawUrl);}catch{throw new Error('无效产物预览地址');}
+    if(parsed.protocol!=='artifact:'||parsed.hostname!=='chat')throw new Error('不支持的产物协议地址');
+    const segments=parsed.pathname.split('/').filter(Boolean);
+    if(segments.length<2)throw new Error('产物预览路径不完整');
+    const [hash,...rest]=segments;
+    if(!/^[a-f0-9]{64}$/.test(hash))throw new Error('无效产物会话标识');
+    const rel=normalizeArtifactName(rest.map(s=>decodeURIComponent(s)).join('/'));
+    const chatDir=path.resolve(this.baseDir(),hash);
+    if(path.dirname(chatDir)!==this.baseDir())throw new Error('产物目录越界');
+    const filePath=path.resolve(chatDir,rel);
+    if(!filePath.startsWith(chatDir+path.sep))throw new Error('产物路径越界');
+    const realTarget=await this.assertExistingWithin(chatDir,filePath);
+    const st=await stat(realTarget);
+    if(!st.isFile())throw new Error('目标不是文件');
+    return {filePath:realTarget,mimeType:artifactMimeType(rel)};
+  }
+
+  async removeChat(chatId:string){
+    await rm(this.folder(chatId),{recursive:true,force:true});
+  }
+}

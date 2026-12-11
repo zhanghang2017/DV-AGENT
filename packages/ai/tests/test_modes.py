@@ -348,3 +348,89 @@ class ModeTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Craft 自主执行", model.seen_prompts[0])
         self.assertEqual(session.running["status"], "succeeded")
         self.assertEqual(session.running["graphNode"], "end")
+
+    async def test_craft_stop_gate_injects_todos_and_recovers_from_premature_stop(self):
+        seen_todo_sync = []
+        seen_nudge = []
+
+        async def handler(turn, messages, _tools):
+            seen_todo_sync.append(any(
+                isinstance(m.get("content"), str) and "[当前任务清单状态" in m["content"]
+                for m in messages
+            ))
+            seen_nudge.append(any(
+                isinstance(m.get("content"), str) and "仍有未完成的任务步骤" in m["content"]
+                for m in messages
+            ))
+            if turn == 0:
+                return tool_call("t1", "todo_update", {"todos": [
+                    todo("1", "解析页面", "done"),
+                    todo("2", "生成样式", "in_progress"),
+                ]})
+            if turn == 1:
+                return {"content": "现在开始写入完整样式。", "tool_calls": []}
+            if turn == 2:
+                return tool_call("t2", "todo_update", {"todos": [
+                    todo("1", "解析页面", "done"),
+                    todo("2", "生成样式", "done"),
+                ]})
+            return {"content": "全部步骤已完成。", "tool_calls": []}
+
+        model = FakeModel(handler)
+        rt = self._make_runtime(model)
+        res = await rt.start({
+            "run": {"runId": "r-craft-gate-ok", "kind": "agent", "mode": "craft", "tabId": "t1", "chatId": "c1", "modelId": "m1"},
+            "chat": {"id": "c1", "messages": [{"role": "user", "content": "重构页面"}], "traces": [], "context": {"tokens": 0, "limit": 128000}},
+            "model": {"id": "m1", "model": "gpt-4o", "baseURL": "https://example.com/v1"},
+            "config": {"skills": [], "mcp": []},
+        })
+        session = rt.runs[res["runId"]]
+        await session.task
+
+        self.assertEqual(session.running["status"], "succeeded")
+        self.assertEqual(session.running["executionOutcome"], "completed")
+        self.assertFalse(seen_todo_sync[0])
+        self.assertTrue(seen_todo_sync[1])
+        self.assertTrue(seen_nudge[2])
+
+    async def test_craft_stop_gate_marks_failed_when_retries_exhausted_or_todo_failed(self):
+        async def handler(turn, _messages, _tools):
+            if turn == 0:
+                return tool_call("t1", "todo_update", {"todos": [
+                    todo("1", "第一步", "done"),
+                    todo("2", "第二步", "in_progress"),
+                ]})
+            return {"content": "先写样式", "tool_calls": []}
+
+        rt = self._make_runtime(FakeModel(handler))
+        res = await rt.start({
+            "run": {"runId": "r-craft-gate-fail", "kind": "agent", "mode": "craft", "tabId": "t1", "chatId": "c1", "modelId": "m1"},
+            "chat": {"id": "c1", "messages": [{"role": "user", "content": "重构页面"}], "traces": [], "context": {"tokens": 0, "limit": 128000}},
+            "model": {"id": "m1", "model": "gpt-4o", "baseURL": "https://example.com/v1"},
+            "config": {"skills": [], "mcp": []},
+        })
+        session = rt.runs[res["runId"]]
+        await session.task
+
+        self.assertEqual(session.running["status"], "failed")
+        self.assertEqual(session.running["executionOutcome"], "incomplete")
+        self.assertIn("未完成的任务步骤", session.running.get("outcomeReason", ""))
+
+    async def test_malformed_tool_json_returns_precise_parse_feedback(self):
+        async def handler(turn, _messages, _tools):
+            if turn == 0:
+                return {"content": "", "tool_calls": [{"id": "bad1", "type": "function", "function": {"name": "browser_read", "arguments": "{\"bad\": "}}]}
+            return {"content": "已修正", "tool_calls": []}
+
+        rt = self._make_runtime(FakeModel(handler))
+        res = await rt.start({
+            "run": {"runId": "r-bad-json", "kind": "agent", "mode": "craft", "tabId": "t1", "chatId": "c1", "modelId": "m1"},
+            "chat": {"id": "c1", "messages": [{"role": "user", "content": "读取页面"}], "traces": [], "context": {"tokens": 0, "limit": 128000}},
+            "model": {"id": "m1", "model": "gpt-4o", "baseURL": "https://example.com/v1"},
+            "config": {"skills": [], "mcp": []},
+        })
+        session = rt.runs[res["runId"]]
+        await session.task
+
+        tool_msgs = [m for m in session.context.chat["messages"] if m.get("role") == "tool"]
+        self.assertTrue(any("JSON 解析失败" in m.get("content", "") for m in tool_msgs))

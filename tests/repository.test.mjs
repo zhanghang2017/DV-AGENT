@@ -99,6 +99,22 @@ test('reasoning-only live overlays persist through interruption and remain separ
   assert.equal(page.messages.items.at(-1).reasoningStatus,'interrupted');
 });
 
+test('chatPage preserves turnRuns artifacts and chatId across reload',async t=>{
+  const {open}=await fixture(t,seed()),r=await open();
+  const chat=await r.call('chat',{id:'c'});
+  const artifacts=[{id:'a1',name:'report.pdf',path:'/tmp/report.pdf',previewUrl:'artifact://chat/abc/report.pdf',mimeType:'application/pdf',sizeBytes:42,updatedAt:100}];
+  const run={runId:'r-art-page',chatId:'c',status:'done',checkpoint:0,created:1,updated:2,artifacts};
+  await r.call('start',{chatId:'c',modelId:'m',text:'make pdf',run});
+  await r.call('checkpoint',{runId:'r-art-page',sequence:1,chat:{...chat,messages:[...chat.messages,{role:'user',runId:'r-art-page',content:'make pdf'},{role:'assistant',runId:'r-art-page',content:'done'}]},run:{...run,artifacts}});
+  await r.close();
+  const reopened=await open();
+  const page=await reopened.call('chatPage',{id:'c'});
+  const turnRun=page.turnRuns.find(tr=>tr.runId==='r-art-page');
+  assert.ok(turnRun);
+  assert.equal(turnRun.chatId,'c');
+  assert.deepEqual(turnRun.artifacts,artifacts);
+});
+
 test('readImage limit migration persists, prefers the new key and preserves old tool history',async t=>{
   const files=seed();
   const messages=files['browser-v2.json'].conversations[0].messages;

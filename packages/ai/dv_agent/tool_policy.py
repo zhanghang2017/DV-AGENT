@@ -4,8 +4,9 @@ import json
 
 READONLY_BROWSER = {"browser_tabs", "browser_read", "browser_search", "browser_wait", "browser_screenshot", "readImage"}
 NAVIGATION_BROWSER = {"browser_open", "browser_navigate"}
-READONLY_INTERNAL = {"skill_read", "tool_result_read", "task_state_read", "parallel_tasks"}
+READONLY_INTERNAL = {"skill_read", "tool_result_read", "task_state_read", "parallel_tasks", "artifact_read", "artifact_list", "doc_read"}
 CONTROL_TOOLS = {"task_state_update", "todo_update", "plan_submit", "verification_submit"}
+BUILTIN_SIDE_EFFECT = {"artifact_write", "doc_write", "workspace_exec"}
 FILESYSTEM_READONLY = {
     "read_file", "read_text_file", "read_media_file", "read_multiple_files",
     "list_directory", "list_directory_with_sizes", "directory_tree", "search_files",
@@ -21,7 +22,7 @@ def builtin_classification(name):
         return "navigation"
     if name in CONTROL_TOOLS:
         return "control"
-    if name.startswith("browser_"):
+    if name in BUILTIN_SIDE_EFFECT or name.startswith("browser_"):
         return "side_effect"
     return "unknown"
 

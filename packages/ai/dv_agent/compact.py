@@ -215,8 +215,8 @@ def resolve_context_budget(model_config: dict, tool_clear_overrides: dict | None
     window = context_limit(model_config)
     output_reserve = min(16384, max(4096, int(window * 0.12)))
     usable_limit = max(4096, window - output_reserve)
-    trigger = int(usable_limit * 0.68)
-    auto_compact_trigger = int(usable_limit * 0.85)
+    trigger = int(usable_limit * 0.78)
+    auto_compact_trigger = int(usable_limit * 0.88)
     clear_at_least = max(2000, int(usable_limit * 0.15))
     keep = 4
     if isinstance(tool_clear_overrides, dict):

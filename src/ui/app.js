@@ -957,6 +957,9 @@ document.addEventListener('click',async e=>{const b=e.target.closest('button');i
   if('messagesMore' in d&&currentChat){const id=chatId,selection=selectionRevision,page=await call('chat.get',{id,messageBefore:currentChat.messages.nextCursor});if(selection===selectionRevision&&currentChat?.id===id&&page){currentChat.messages={items:[...page.messages.items,...currentChat.messages.items].filter((v,i,a)=>a.findIndex(n=>n._position===v._position)===i),nextCursor:page.messages.nextCursor};currentChat.turnRuns=[...(page.turnRuns??[]),...(currentChat.turnRuns??[])].filter((r,i,a)=>a.findIndex(x=>x.runId===r.runId)===i);currentChat.linkedTraces=mergeLinkedTraces(currentChat.linkedTraces,page.linkedTraces);scheduleMessages();}}
   if(d.prompt){$('prompt').value=d.prompt;$('prompt').focus();renderComposer();}if('configure'in d)openSettings();
   if(d.permit&&state.permission)await act('permission',{id:state.permission.id,choice:d.permit});
+  if(d.artifactPreview){await act('tab.new',{url:d.artifactPreview});return;}
+  if(d.artifactOpen){await act('artifact.open',{chatId:d.artifactChat||chatId,name:d.artifactOpen});return;}
+  if(d.artifactReveal){await act('artifact.reveal',{chatId:d.artifactChat||chatId,name:d.artifactReveal});return;}
   if(d.todoToggle){const {run}=currentPanelRun();const id=run?.runId;if(id){if(todoCollapsedRuns.has(id))todoCollapsedRuns.delete(id);else todoCollapsedRuns.add(id);renderTodoPanel();}}
   if(d.workerToggle){const {run}=currentPanelRun();const id=run?.runId;if(id){if(workerExpandedRuns.has(id))workerExpandedRuns.delete(id);else workerExpandedRuns.add(id);renderWorkerPanel(run);}}
   if(d.planApprove){b.disabled=true;try{await call('run.plan.confirm',{runId:d.planApprove,approved:true});await refresh();}catch{}finally{b.disabled=false;}}

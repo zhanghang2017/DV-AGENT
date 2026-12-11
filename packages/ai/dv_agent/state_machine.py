@@ -97,6 +97,7 @@ class PlanExecuteStateMachine:
             if not result.get("failed") and self._has_answer():
                 run["executionOutcome"] = "completed"
                 run.pop("outcomeReason", None)
+            await self._sync_artifacts()
             await self._set_node("end")
             return
 
@@ -113,11 +114,16 @@ class PlanExecuteStateMachine:
                     else:
                         run["outcomeReason"] = feedback or "未获得明确验收结果"
                     await self._finalize_node()
-                elif not craft_result.get("failed") and self._has_answer():
+                elif not craft_result.get("failed") and self._has_answer() and not self._has_unfinished_todos():
                     run["executionOutcome"] = "completed"
                     run.pop("outcomeReason", None)
+                    await self._sync_artifacts()
                 else:
-                    run["outcomeReason"] = craft_result.get("error") or "任务尚未完成"
+                    if self._has_unfinished_todos():
+                        run["outcomeReason"] = craft_result.get("error") or "存在未完成或失败的任务步骤，任务未全部完成"
+                    else:
+                        run["outcomeReason"] = craft_result.get("error") or "任务尚未完成"
+                    await self._sync_artifacts()
                 await self._set_node("end")
                 return
             plan_result = craft_result
@@ -130,6 +136,7 @@ class PlanExecuteStateMachine:
                     run.pop("outcomeReason", None)
                 else:
                     run["outcomeReason"] = "执行计划未获批准或未有效提交"
+                await self._sync_artifacts()
                 await self._set_node("end")
                 return
 
@@ -176,6 +183,23 @@ class PlanExecuteStateMachine:
         messages = self.context.chat.get("messages") or []
         return bool(messages and messages[-1].get("role") == "assistant" and str(messages[-1].get("content") or "").strip())
 
+    def _has_unfinished_todos(self) -> bool:
+        todos = self.context.run.get("todos") or []
+        return any(t.get("status") in ("pending", "in_progress", "failed") for t in todos)
+
+    @staticmethod
+    def _todo_completion_gate(run: dict, _response: dict) -> tuple[bool, str | None]:
+        incomplete = [t for t in (run.get("todos") or []) if t.get("status") in ("pending", "in_progress")]
+        if not incomplete:
+            return True, None
+        titles = "、".join(str(t.get("title") or t.get("id") or "") for t in incomplete[:4])
+        suffix = f" 等 {len(incomplete)} 项" if len(incomplete) > 4 else ""
+        return (
+            False,
+            f"仍有未完成的任务步骤（{titles}{suffix}）。请继续调用工具完成剩余步骤并更新 todo_update；"
+            "若确认存在阻塞无法继续，请调用 todo_update 将阻塞步骤标记为 failed 后再向用户说明原因。",
+        )
+
     async def _qa_node(self):
         await self._set_node("qa_node")
         return await self.run_react_loop(
@@ -188,8 +212,10 @@ class PlanExecuteStateMachine:
         await self._set_node("craft_node")
         prompt = (
             "\n[当前节点：Craft 自主执行] 你可以直接使用只读、浏览导航、并发子任务（parallel_tasks）及执行工具完成任务。"
+            "若同时存在多个独立的只读调研目标（如解析外部大文档/设计结构与查询当前页面布局状态），优先使用 parallel_tasks 隔离上下文并发执行并只回收结构化摘要；"
             "简单问答或单步操作可直接完成；对于多步骤复杂任务（预计需要 3 步及以上操作，如多页面抓取分析、跨模块修改或生成长报告），"
             "请先调用 todo_update 建立实时任务清单（或调用 plan_submit 提交结构化计划），并在推进过程中同步更新步骤状态；"
+            "若需生成完整 HTML 页面、报告或代码文件，请优先调用 artifact_write 写入产物并用 browser_open(previewUrl) 打开预览核实，避免通过 browser_eval 向无关网页注入大段代码；"
             "若对网页或工作区进行了实际修改，请在当前回合自行调用只读/截图工具核实结果后再回答。"
         )
         return await self.run_react_loop(
@@ -197,6 +223,7 @@ class PlanExecuteStateMachine:
             node_prompt=prompt,
             tool_filter=lambda name, orig: name != "verification_submit",
             stop_on_tools={"plan_submit"},
+            stop_gate=self._todo_completion_gate,
         )
 
     async def _planner_node(self) -> dict:
@@ -316,6 +343,10 @@ class PlanExecuteStateMachine:
         verdict = run.get("verification") or {}
         return verdict.get("passed") is True, verdict.get("summary") or "未提交有效的结构化验收结果"
 
+    async def _sync_artifacts(self):
+        if self.policy.artifact_landing and callable(self.artifact_hook):
+            await self.artifact_hook(self.context)
+
     async def _finalize_node(self):
         await self._set_node("finalize_node")
         await self.run_react_loop(
@@ -327,5 +358,4 @@ class PlanExecuteStateMachine:
             tool_filter=lambda _name, _orig: False,
             max_rounds=1,
         )
-        if self.policy.artifact_landing and callable(self.artifact_hook):
-            await self.artifact_hook(self.context)
+        await self._sync_artifacts()
