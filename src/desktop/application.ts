@@ -318,7 +318,9 @@ export class DesktopApplication {
         const previousTaskState=this.incognito?null:await this.repository.call('previousTaskState',{chatId:args.chatId});
         const {skills,mcp,toolLimits,executionLimits}=this.repository.runtimeConfig();
         run.timing.elapsedMs=Math.floor(Math.max(0,performance.now()-this.liveTimings.get(runId)!.anchor));
-        const input=clone({run,chat,model,tabUrl:args.tabUrl,selectedSkill,previousTaskState,config:{skills,mcp,toolLimits,executionLimits}});
+        const rawTabs=Array.isArray(args.tabContext)?args.tabContext:[];
+        const tabContext=rawTabs.slice(0,20).map((t:any)=>({id:String(t.id??''),url:String(t.url??'').slice(0,300),title:String(t.title??'').slice(0,120),active:Boolean(t.active||t.id===tabId)}));
+        const input=clone({run,chat,model,tabUrl:args.tabUrl,tabContext,selectedSkill,previousTaskState,config:{skills,mcp,toolLimits,executionLimits}});
         this.actives.set(runId,{runId,chatId:args.chatId,modelId:args.modelId,tabId,sequence:0});this.changed();
         try{return await this.backend.request('run.start',input,timeout);}catch(error){this.finishActive(runId);this.finishHostRun(runId);void this.backend.request('chat.stop',{runId}).catch(()=>{});await this.repository.call('recover',{runId}).catch(()=>{});throw error;}
       }finally{this.startPending--;}
@@ -385,7 +387,7 @@ export class DesktopApplication {
       await this.repository.editConfig(data=>{data.settings.executionLimits=limits;});
       this.changed();await this.sync();return limits;
     }
-    const crud=new Set(['model.save','model.remove','chat.new','chat.remove','chat.removeMany','skill.toggle','skill.remove','mcp.save','mcp.toggle','mcp.remove']);
+    const crud=new Set(['model.save','model.remove','chat.new','chat.remove','chat.removeMany','skill.toggle','skill.remove','mcp.save','mcp.toggle','mcp.remove','artifact.open','artifact.reveal']);
     if(!crud.has(method))return this.backend.request(method,args,timeout);
     if(method.startsWith('mcp.')||method.startsWith('skill.')||method==='model.remove')this.idle();
     if(method==='chat.remove'&&(this.startPending>0||[...this.actives.values()].some(a=>a.chatId===args.id)))throw new Error('请先停止任务');

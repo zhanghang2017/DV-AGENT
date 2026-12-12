@@ -1,17 +1,23 @@
+import {mountIcons} from './icons.js';
+
+mountIcons();
 const api = window.agentBrowser;
 const originEl = document.getElementById('pw-origin');
 const userEl = document.getElementById('pw-username');
 const passEl = document.getElementById('pw-password');
 const titleEl = document.getElementById('pw-title');
+const saveEl = document.getElementById('pw-save');
 let currentOrigin = '';
 
 api.onEvent((event) => {
   if (event.type === 'password-prompt-data') {
     currentOrigin = event.origin || '';
     originEl.textContent = currentOrigin;
+    originEl.title = currentOrigin;
     userEl.value = event.username || '';
     passEl.value = event.password || '';
     titleEl.textContent = event.isUpdate ? '要更新已保存的密码吗？' : '要保存此密码吗？';
+    saveEl.textContent = event.isUpdate ? '更新' : '保存';
   }
 });
 

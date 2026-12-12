@@ -397,6 +397,56 @@ class RuntimeOptimizationsTest(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(AppError):
                 read_document(tf.name, page_start="bad")  # type: ignore[arg-type]
 
+    async def test_live_tab_context_updates_across_turns(self):
+        from dv_agent.runtime import TaskRuntime
+
+        observed_tab_contexts = []
+
+        class LiveTabModel:
+            def __init__(self):
+                self.turn = 0
+
+            async def complete(self, model, key, messages, tools, on_delta, **kwargs):
+                self.turn += 1
+                ctx_msgs = [m["content"] for m in messages if "[当前浏览器标签页状态" in str(m.get("content") or "")]
+                observed_tab_contexts.append(ctx_msgs[-1] if ctx_msgs else "")
+                if self.turn == 1:
+                    return {"content": "", "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "browser_open", "arguments": '{"url":"https://www.baidu.com"}'}}]}
+                return {"content": "已为您打开百度。", "tool_calls": []}
+
+        async def host(method, args, timeout=0):
+            if method == "browser.run":
+                return {
+                    "tabId": "t1",
+                    "result": {"tabId": "t1", "url": "https://www.baidu.com/", "title": "百度一下，你就知道", "active": True},
+                    "tabContext": [{"id": "t1", "url": "https://www.baidu.com/", "title": "百度一下，你就知道", "active": True}],
+                }
+            if method == "run.checkpoint":
+                return {"sequence": args["sequence"]}
+            return None
+
+        async def noop(*_, **__):
+            pass
+
+        cfg = SimpleNamespace(settings={"models": [{"id": "m1", "model": "m1", "maxContextTokens": 32000}], "skills": [], "mcp": [], "executionLimits": {}}, secret=lambda _k: asyncio.sleep(0, result=""))
+        mcp = SimpleNamespace(tools=lambda: [])
+        browser_tools = [{"type": "function", "function": {"name": "browser_open", "description": "open", "parameters": {"type": "object", "properties": {"url": {"type": "string"}}, "required": ["url"]}}}]
+        rt = TaskRuntime(cfg, LiveTabModel(), mcp, host, noop, noop, browser_tools, {})
+        await rt.start({
+            "run": {"runId": "live-tab-1", "kind": "agent", "mode": "ask", "tabId": "t1", "chatId": "c-live", "modelId": "m1"},
+            "chat": {"id": "c-live", "messages": [{"role": "user", "content": "打开百度"}], "traces": [], "context": {"tokens": 0, "limit": 32000}},
+            "model": {"id": "m1", "model": "m1", "maxContextTokens": 32000},
+            "tabContext": [{"id": "t1", "url": "", "title": "新标签页", "active": True}],
+            "config": {"skills": [], "mcp": []},
+        })
+        session = rt.runs["live-tab-1"]
+        await session.task
+        self.assertEqual(session.running["status"], "succeeded")
+        self.assertEqual(len(observed_tab_contexts), 2)
+        self.assertIn("新标签页", observed_tab_contexts[0])
+        self.assertIn("https://www.baidu.com/", observed_tab_contexts[1])
+        self.assertNotIn("新标签页", observed_tab_contexts[1])
+
 
 if __name__ == "__main__":
     unittest.main()

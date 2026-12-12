@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import {Tabs} from '../dist/desktop/tabs.js';
+import {Tabs,buildOmniboxDirectSuggestion} from '../dist/desktop/tabs.js';
 
 function mockWebContents(){
   let opened=false;
@@ -118,4 +118,13 @@ test('Ctrl+Shift+N dispatches new incognito window callback',()=>{
   assert.equal(tabs.shortcut(key('n',{control:true,shift:true})),true);
   assert.equal(incognitoCount,1);
   assert.equal(tabs.shortcut(key('n',{control:true})),false);
+});
+
+test('buildOmniboxDirectSuggestion handles empty, domain, and search queries',()=>{
+  assert.equal(buildOmniboxDirectSuggestion('   '),null);
+  assert.deepEqual(buildOmniboxDirectSuggestion('example.com'),{kind:'navigate',title:'https://example.com/',url:'https://example.com/'});
+  const search=buildOmniboxDirectSuggestion('天气预报');
+  assert.equal(search?.kind,'search-direct');
+  assert.equal(search?.query,'天气预报');
+  assert.match(search?.url??'',/^使用 .+ 搜索$/);
 });

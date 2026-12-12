@@ -1,6 +1,7 @@
 import {randomUUID} from 'node:crypto';
 import path from 'node:path';
 import {BrowserTools} from './browser-tools.js';
+import {buildTabContext} from './tabs.js';
 import type {Tabs} from './tabs.js';
 import {builtinPackages,type BuiltinSkillPackage,type PngToolEffect} from './builtin-packages.js';
 import type {ChatImages} from './chat-images.js';
@@ -23,6 +24,8 @@ interface ActiveRun {
   runId:string;
   chatId:string;
   target:{tabId:string};
+  workTabId?:string;
+  agentTabs:Set<string>;
   controller:AbortController;
   effectTicket?:EffectTicket;
 }
@@ -61,7 +64,14 @@ export class DesktopHost {
     }
     this.tabs.get(args.tabId);
     this.claimTab(args.runId,args.tabId);
-    this.actives.set(args.runId,{runId:args.runId,chatId:args.chatId,target:{tabId:args.tabId},controller:new AbortController()});return true;
+    this.actives.set(args.runId,{
+      runId:args.runId,
+      chatId:args.chatId,
+      target:{tabId:args.tabId},
+      workTabId:undefined,
+      agentTabs:new Set(),
+      controller:new AbortController(),
+    });return true;
   }
   private claimTab(runId:string,tabId:string){
     if(typeof tabId!=='string'||!tabId)throw new Error('无效标签页');
@@ -69,6 +79,11 @@ export class DesktopHost {
     const owner=this.owners.get(tabId);
     if(owner&&owner!==runId)throw new Error('标签页已由其他任务占用');
     this.owners.set(tabId,runId);
+  }
+  private liveTabContext(activeTabId:string){
+    const raw=typeof (this.tabs as any)?.state==='function'?(this.tabs as any).state():undefined;
+    if(!Array.isArray(raw))return undefined;
+    return buildTabContext(raw,activeTabId);
   }
   private get(runId:string){const found=this.actives.get(runId);if(!found)throw new Error('任务已失效');return found;}
   private async withTabLock<T>(tabId:string,fn:()=>Promise<T>):Promise<T>{
@@ -179,7 +194,7 @@ export class DesktopHost {
     }
     if(method==='artifact.list'){
       if(!this.artifacts)throw new Error('产物工作区未配置');
-      return this.artifacts.list(active.chatId);
+      return this.artifacts.list(active.chatId,{includeInternal:args?.deliverablesOnly!==true});
     }
     if(method==='doc.resolve'){
       if(typeof args.artifactName==='string'&&args.artifactName.trim()){
@@ -218,15 +233,29 @@ export class DesktopHost {
         else throw new Error('图片来源必须是附件 ID 或本地绝对路径');
         active.controller.signal.throwIfAborted();return {result,tabId:active.target.tabId};
       }
+      if(args.name==='web_search'||args.name==='web_fetch'){
+        const result=await this.tools.run(args.name,args.args,active.target,(scope,detail)=>this.authorize(args.runId,scope,detail).then(()=>{}),active.controller.signal);
+        active.controller.signal.throwIfAborted();
+        const tabContext=this.liveTabContext(active.target.tabId);
+        return {result,tabId:active.target.tabId,...(tabContext?{tabContext}:{})};
+      }
       const result=await this.withTabLock('run:'+active.runId,async()=>{
         active.controller.signal.throwIfAborted();
         const destination=args.name==='browser_select'?args.args.tabId:active.target.tabId;
         this.claimTab(active.runId,destination);
-        return this.withTabLock(destination,()=>this.tools.run(args.name,args.args,active.target,(scope,detail)=>this.authorize(args.runId,scope,detail).then(()=>{}),active.controller.signal,{claimTab:id=>this.claimTab(active.runId,id),resolveAttachment:async id=>{
+        return this.withTabLock(destination,()=>this.tools.run(args.name,args.args,active.target,(scope,detail)=>this.authorize(args.runId,scope,detail).then(()=>{}),active.controller.signal,{
+          claimTab:id=>this.claimTab(active.runId,id),
+          workTabId:active.workTabId,
+          setWorkTab:id=>{active.workTabId=id;active.agentTabs.add(id);},
+          markAgentTab:id=>{active.agentTabs.add(id);},
+          isAgentTab:id=>active.agentTabs.has(id),
+          resolveAttachment:async id=>{
         if(!this.images)throw Object.assign(new Error('当前聊天附件不可用'),{code:'ATTACHMENT_NOT_FOUND',path:'source.id'});
         return this.images.original(active.chatId,id);
       }}));});
-      this.changed();return {result,tabId:active.target.tabId};
+      this.changed();
+      const tabContext=this.liveTabContext(active.target.tabId);
+      return {result,tabId:active.target.tabId,...(tabContext?{tabContext}:{})};
     }
     if(method==='authorization.request'){
       if(typeof args.scope!=='string')throw new Error('无效授权范围');

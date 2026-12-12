@@ -2,7 +2,8 @@ import { BrowserWindow, Menu, WebContentsView, clipboard, session, type WebConte
 import { randomUUID } from 'node:crypto';
 import path from 'node:path';
 import type { Repository } from './repository.js';
-import { Tabs, address, isInternalUrl, clampSideWidth, SASH_WIDTH, MIN_SIDE_WIDTH, MAX_SIDE_WIDTH, MIN_WORKSPACE_WIDTH } from './tabs.js';
+import { Tabs, address, buildOmniboxDirectSuggestion, isInternalUrl, clampSideWidth, SASH_WIDTH, MIN_SIDE_WIDTH, MAX_SIDE_WIDTH, MIN_WORKSPACE_WIDTH } from './tabs.js';
+import { rankOmniboxSuggestions } from './omnibox-ranker.js';
 import { TabStore } from './tab-store.js';
 import { searchURL, currentSearchEngine } from './search-url.js';
 
@@ -57,6 +58,7 @@ export async function createIncognitoWindow(deps: IncognitoWindowDeps): Promise<
   const contextMenuView = createOverlay();
 
   let omniboxOpen = false;
+  let omniboxHold = false;
   let findOverlayOpen = false;
   let browserMenuOpen = false;
   let browserMenuAnchorRight = 0;
@@ -108,6 +110,7 @@ export async function createIncognitoWindow(deps: IncognitoWindowDeps): Promise<
       omniboxView.setBounds(omniboxBounds);
       omniboxView.setVisible(true);
     } else {
+      omniboxHold = false;
       omniboxView.setVisible(false);
     }
   };
@@ -309,17 +312,18 @@ export async function createIncognitoWindow(deps: IncognitoWindowDeps): Promise<
         setBrowserMenuOpen(true, args.anchorRight);
         return true;
       }
+      case 'omnibox.hold': omniboxHold = !!args.hold; return omniboxHold;
       case 'omnibox.open': {
-        if (!args.open) { setOmniboxOpen(false); return; }
+        if (!args.open) { if (!omniboxHold) setOmniboxOpen(false); return; }
         const query = typeof args.query === 'string' ? args.query : '';
         if (Number.isFinite(args.x) && Number.isFinite(args.y) && Number.isFinite(args.width)) {
-          omniboxBounds = { x: Number(args.x), y: Number(args.y), width: Number(args.width), height: Number(args.height) || 320 };
+          omniboxBounds = { x: Number(args.x) - 20, y: Number(args.y) - 6, width: Number(args.width) + 40, height: Number(args.height) || 320 };
         }
-        const q = query.trim().toLowerCase();
-        const openTabs = tabs.state().filter((t) => t.url && (!q || t.title.toLowerCase().includes(q) || t.url.toLowerCase().includes(q))).slice(0, 4);
-        if (!openTabs.length) { setOmniboxOpen(false); return; }
-        omniboxBounds.height = Math.min(340, openTabs.length * 44 + 16);
-        if (!omniboxView.webContents.isDestroyed()) omniboxView.webContents.send('app:event', { type: 'omnibox-data', query, tabs: openTabs, searchHistory: [], bookmarks: [], history: [] });
+        const direct = buildOmniboxDirectSuggestion(query);
+        const items = rankOmniboxSuggestions({ query, direct, openTabs: tabs.state(), maxItems: 8 });
+        if (!items.length) { setOmniboxOpen(false); return; }
+        omniboxBounds.height = Math.min(380, items.length * 40 + 44);
+        if (!omniboxView.webContents.isDestroyed()) omniboxView.webContents.send('app:event', { type: 'omnibox-data', query, items });
         setOmniboxOpen(true);
         return;
       }

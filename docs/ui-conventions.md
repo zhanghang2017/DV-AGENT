@@ -15,5 +15,5 @@
   - 仅在存在 `todos` 或 `plan.status === 'pending'` 时渲染完整的 `.todo-panel` 卡片（`任务清单` / `待确认执行计划`）。
   - 仅有活跃节点状态（`graphNode`）而无任务清单时，使用 `data-status-only="true"` 的轻量单行动画提示（`.todo-status-line`），不得复用任务清单卡片外框或“当前状态”标题。
   - 并发子任务面板（`#worker-panel`）默认折叠于输入框上方，点击可展开查看各子任务状态、耗时与输出摘要。
-- **流式 DOM 缓存**：`renderTodoPanel()` 与 `renderWorkerPanel()` 必须对比上次渲染 HTML 与状态属性（`hidden`、`data-collapsed`、`data-expanded`、`data-status-only`），避免在高频流式 `delta` 期间重复重建带有 `.is-spinning` CSS 动画的 SVG 节点。
-- **工作过程折叠（[turn-view.js](file:///d:/DV-AGENT/src/ui/turn-view.js)）**：流式运行期间默认保持过程展开并实时在摘要行展示当前阶段/工具与耗时；完成并生成最终回答后自动折叠为 `Worked for ... ›`（保留用户手动 `toggle` 优先级）；无工具与思考过程的纯单轮问答隐藏折叠块。
+- **流式增量 DOM 复用**：`renderTodoPanel()` 与 `renderWorkerPanel()` 必须通过 `patchTodoPanel()` / `patchWorkerPanel()` 进行 keyed 增量 DOM 复用，仅在状态变化时更新 `.status-icon-slot` 内图标，避免重建带有 `.is-spinning` CSS 动画的 SVG 节点；图标槽位使用固定尺寸与 `overflow: hidden; contain: layout size style` 隔离旋转包围盒，防止滚动条闪烁。
+- **工作过程折叠（[turn-view.js](file:///d:/DV-AGENT/src/ui/turn-view.js)）**：流式运行期间与完成后默认保持过程折叠（`open = false`），仅在摘要行实时展示当前阶段/正在执行的工具、耗时与工具计数（如 `正在执行 web_search · 12s · 1 次工具`），完成后收口为 `Worked for ... ›`（保留用户手动 `toggle` 优先级）；无工具与思考过程的纯单轮问答隐藏折叠块。

@@ -2,7 +2,7 @@ import { BrowserWindow, WebContentsView } from 'electron';
 import { randomUUID } from 'node:crypto';
 import path from 'node:path';
 import type { TabStore } from './tab-store.js';
-import { searchURL } from './search-url.js';
+import { searchURL, SEARCH_ENGINES, currentSearchEngine } from './search-url.js';
 
 const INTERNAL_PAGES:Record<string,string>={
   'dv://settings':'设置',
@@ -45,6 +45,27 @@ export function address(value:string) {
     else value=searchURL(value);
   }
   const url=new URL(value);if(!['http:','https:'].includes(url.protocol)||url.username||url.password)throw new Error('仅支持 HTTP(S) 网页');return url.href;
+}
+
+export interface OmniboxDirectSuggestion {
+  kind: 'navigate' | 'search-direct';
+  title: string;
+  url: string;
+  query?: string;
+}
+
+export function buildOmniboxDirectSuggestion(rawQuery: string): OmniboxDirectSuggestion | null {
+  const q = String(rawQuery ?? '').trim();
+  if (!q) return null;
+  if (!isSearchInput(q)) {
+    try {
+      const target = address(q);
+      return { kind: 'navigate', title: target, url: target };
+    } catch {}
+  }
+  const { engine } = currentSearchEngine();
+  const engineLabel = engine === 'custom' ? '自定义搜索' : SEARCH_ENGINES[engine].name;
+  return { kind: 'search-direct', query: q, title: q, url: `使用 ${engineLabel} 搜索` };
 }
 const MAX_FAVICON_BYTES=262144;
 const DATA_IMAGE_RE=/^data:image\/(?:png|jpeg|jpg|gif|webp|x-icon|vnd\.microsoft\.icon|svg\+xml)(?:;[a-z0-9=+-]+)*;base64,[A-Za-z0-9+/=]+$/i;
@@ -107,6 +128,25 @@ export function clampSideWidth(width: number, contentWidth?: number): number {
     : MAX_SIDE_WIDTH;
   const maxWidth = Math.min(MAX_SIDE_WIDTH, maxByWindow);
   return Math.max(MIN_SIDE_WIDTH, Math.min(maxWidth, raw));
+}
+
+export function sanitizeOrigin(rawUrl:unknown):string{
+  if(typeof rawUrl!=='string'||!rawUrl.trim())return '';
+  try{
+    const parsed=new URL(rawUrl);
+    return parsed.protocol==='http:'||parsed.protocol==='https:'?parsed.origin:'';
+  }catch{
+    return '';
+  }
+}
+
+export function buildTabContext(
+  rawTabs:ReadonlyArray<{id?:unknown;url?:unknown}>,
+  targetTabId:string,
+):Array<{id:string;origin:string;active:boolean}>{
+  const target=rawTabs.find(t=>String(t?.id??'')===targetTabId);
+  if(!target)return [];
+  return [{id:String(target.id??''),origin:sanitizeOrigin(target.url),active:true}];
 }
 
 export interface Tab {id:string;view:WebContentsView;title:string;url:string;favicon:string;revision:number;error:string;chatId?:string;sideOpen?:boolean}

@@ -12,7 +12,13 @@ function formatBytes(bytes=0){
 
 function previewableArtifact(name=''){
   const ext=String(name).split('.').pop()?.toLowerCase()??'';
-  return ['html','htm','svg','pdf','png','jpg','jpeg','webp','txt','md','json'].includes(ext);
+  return ['html','htm','svg','pdf','png','jpg','jpeg','webp','txt','md','json','csv','tsv'].includes(ext);
+}
+function artifactPreviewUrl(item){
+  const ext=String(item?.name||'').split('.').pop()?.toLowerCase()??'';
+  const url=item?.previewUrl||'';
+  if(!url)return '';
+  return ['csv','tsv','md'].includes(ext)&&!url.includes('?')?`${url}?preview=1`:url;
 }
 
 function renderArtifactCards(container,artifacts,chatId){
@@ -47,7 +53,7 @@ function renderArtifactCards(container,artifacts,chatId){
       btn.type='button';
       btn.className='ghost artifact-btn';
       btn.textContent='预览';
-      btn.dataset.artifactPreview=item.previewUrl;
+      btn.dataset.artifactPreview=artifactPreviewUrl(item);
       actions.append(btn);
     }
     const openBtn=document.createElement('button');
@@ -78,7 +84,7 @@ function reconcile(parent,children){
   while(next){const obsolete=next;next=next.nextSibling;obsolete.remove();}
 }
 
-// A task owns one disclosure. Live runs stay expanded with real-time activity; completed runs collapse to Worked.
+// A task owns one disclosure. Both live and completed runs stay collapsed by default with live status in the header.
 export function createTurnView(root){
   const turns=new Map();
   let active=null;
@@ -91,12 +97,14 @@ export function createTurnView(root){
     const live=active?.runId===turn.id;
     const status=live?active.status:turn.run?.status;
     const elapsed=formatWorkTime(timing?.elapsedMs??turn.run?.timing?.elapsedMs??0);
+    const toolCount=turn.toolCount??0;
+    const toolText=toolCount>0?` · ${toolCount} 次工具`:'';
     const suffix={waiting_permission:'等待授权',cancelled:'已停止',failed:'失败',interrupted:'已中断'}[status];
     if(live){
       const head=turn.phaseText||(status==='waiting_permission'?'等待授权':'Working');
-      turn.label.textContent=`${head} · ${elapsed}${suffix&&head!==suffix?` · ${suffix}`:''}`;
+      turn.label.textContent=`${head} · ${elapsed}${toolText}${suffix&&head!==suffix?` · ${suffix}`:''}`;
     }else{
-      turn.label.textContent=`Worked for ${elapsed}${suffix?` · ${suffix}`:''}`;
+      turn.label.textContent=`Worked for ${elapsed}${toolText}${suffix?` · ${suffix}`:''}`;
     }
   }
   return {
@@ -127,7 +135,7 @@ export function createTurnView(root){
           const answer=document.createElement('div');answer.className='turn-answer message assistant';
           const artifactsEl=document.createElement('div');artifactsEl.className='turn-artifacts';artifactsEl.hidden=true;
           node.append(details,answer,artifactsEl);
-          turn={id,node,details,label:text,process,answer,artifacts:artifactsEl,phaseText:'',lastTiming:null,userToggled:false,expectedOpen:undefined,wasLive:false};
+          turn={id,node,details,label:text,process,answer,artifacts:artifactsEl,phaseText:'',lastTiming:null,toolCount:0,userToggled:false,expectedOpen:undefined};
           details.addEventListener('toggle',()=>{
             if(turn.expectedOpen!==undefined&&details.open===turn.expectedOpen){
               turn.expectedOpen=undefined;
@@ -152,15 +160,11 @@ export function createTurnView(root){
           entry.node.hidden=entry===final&&!entry.message.reasoning&&!entry.message.tool_calls?.length;
         }
         const hasProcess=items.some(entry=>entry!==final||!!entry.message.reasoning||!!entry.message.tool_calls?.length);
+        turn.toolCount=items.reduce((sum,entry)=>sum+(entry.message.tool_calls?.length??0),0);
         turn.details.hidden=!live&&!hasProcess;
         turn.details.dataset.live=String(live);
-        if(live){
-          turn.wasLive=true;
-          if(!turn.userToggled)setDetailsOpen(turn,true);
-        }else if(turn.wasLive){
-          turn.wasLive=false;
-          if(!turn.userToggled&&final)setDetailsOpen(turn,false);
-        }
+        turn.details.dataset.status=live?(run?.status==='waiting_permission'?'waiting_permission':'running'):(turn.run?.status??'completed');
+        if(!turn.userToggled)setDetailsOpen(turn,false);
         reconcile(turn.process,items.map(entry=>entry.node));
         reconcile(turn.answer,final?[final.body]:[]);
         turn.answer.hidden=!final;

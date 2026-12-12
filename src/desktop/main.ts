@@ -2,6 +2,7 @@ import {app,BrowserWindow,Menu,WebContentsView,ipcMain,session,dialog,safeStorag
 import {ChatImages} from './chat-images.js';
 import {ToolResults} from './tool-results.js';
 import {ArtifactsStore} from './artifacts.js';
+import {PREVIEW_MAX_BYTES,readBoundedUtf8,renderCsvPreviewHTML,renderMarkdownPreviewHTML} from './artifact-preview.js';
 import {pathToFileURL} from 'node:url';
 import {decodeChatImage} from './image-codec.js';
 import path from 'node:path';
@@ -10,7 +11,8 @@ import {mkdirSync,existsSync,readFileSync,constants as fsConstants} from 'node:f
 import {access,mkdir,rm} from 'node:fs/promises';
 import {Repository} from './repository.js';
 import {DesktopApplication} from './application.js';
-import {Tabs,isInternalUrl,address,clampSideWidth,SASH_WIDTH,MIN_SIDE_WIDTH,MAX_SIDE_WIDTH,MIN_WORKSPACE_WIDTH} from './tabs.js';
+import {Tabs,isInternalUrl,address,buildOmniboxDirectSuggestion,buildTabContext,clampSideWidth,SASH_WIDTH,MIN_SIDE_WIDTH,MAX_SIDE_WIDTH,MIN_WORKSPACE_WIDTH} from './tabs.js';
+import {rankOmniboxSuggestions} from './omnibox-ranker.js';
 import {createIncognitoWindow} from './incognito-window.js';
 import {PasswordManager} from './password-manager.js';
 import {searchURL,configureSearchEngine,currentSearchEngine} from './search-url.js';
@@ -70,7 +72,14 @@ app.whenReady().then(async()=>{
     sess.setPermissionRequestHandler((_wc,_permission,callback)=>callback(false));
     sess.protocol.handle('artifact',async request=>{
       try{
+        const reqUrl=new URL(request.url);
         const {filePath,mimeType}=await artifacts.resolvePreviewUrl(request.url);
+        const ext=path.extname(filePath).toLowerCase();
+        if(reqUrl.searchParams.get('preview')==='1'&&(ext==='.csv'||ext==='.tsv'||ext==='.md')){
+          const {text:raw,truncated}=await readBoundedUtf8(filePath,PREVIEW_MAX_BYTES);
+          const html=ext==='.md'?renderMarkdownPreviewHTML(path.basename(filePath),raw,truncated):renderCsvPreviewHTML(path.basename(filePath),raw,ext==='.tsv'?'\t':',',{truncatedByBytes:truncated});
+          return new Response(html,{status:200,headers:{'content-type':'text/html; charset=utf-8'}});
+        }
         const res=await net.fetch(pathToFileURL(filePath).href);
         const headers=new Headers(res.headers);
         headers.set('content-type',mimeType);
@@ -117,7 +126,7 @@ app.whenReady().then(async()=>{
   const imagePreviewView=createOverlay();
   const dragShieldView=createOverlay();
   const passwordPromptView=createOverlay();
-  let downloadsOpen=false,downloadsAnchorRight=0,downloadsHeight=140,imagePreviewOpen=false,omniboxOpen=false,sideDragActive=false;
+  let downloadsOpen=false,downloadsAnchorRight=0,downloadsHeight=140,imagePreviewOpen=false,omniboxOpen=false,omniboxHold=false,lastOmniboxQuery='',sideDragActive=false;
   let findOverlayOpen=false,bookmarkOpen=false,bookmarkAnchorRight=0,browserMenuOpen=false,browserMenuRightInset=18,passwordPromptOpen=false;
   let contextMenuOpen=false;
   let contextMenuState:{tabId:string;x:number;y:number;linkHref:string;srcURL:string;selected:string}|null=null;
@@ -157,8 +166,10 @@ app.whenReady().then(async()=>{
   };
   const positionPasswordPrompt=()=>{
     if(win.isDestroyed())return;
-    const [w]=win.getContentSize(),width=336;
-    passwordPromptView.setBounds({x:Math.max(8,w-width-16),y:84,width,height:270});
+    const [w,h]=win.getContentSize();
+    // Leave room for the shadow padding of .password-prompt-page.
+    const width=Math.min(w,368),y=72;
+    passwordPromptView.setBounds({x:w-width,y,width,height:Math.min(h-y,270)});
   };
   const setPasswordPromptOpen=(open:boolean)=>{
     passwordPromptOpen=!!open;
@@ -256,15 +267,25 @@ app.whenReady().then(async()=>{
   const positionOmnibox=()=>{
     if(win.isDestroyed())return;
     const [w]=win.getContentSize();
-    const width=Math.max(260,Math.min(w-16,Math.round(omniboxBounds.width)));
-    const x=Math.max(8,Math.min(w-width-8,Math.round(omniboxBounds.x)));
-    const height=Math.max(60,Math.min(360,Math.round(omniboxBounds.height)));
+    const width=Math.max(300,Math.min(w,Math.round(omniboxBounds.width)));
+    const x=Math.max(0,Math.min(w-width,Math.round(omniboxBounds.x)));
+    const height=Math.max(76,Math.min(390,Math.round(omniboxBounds.height)));
     omniboxView.setBounds({x,y:Math.round(omniboxBounds.y),width,height});
+  };
+  const refreshOmnibox=async(query:string)=>{
+    lastOmniboxQuery=query;
+    const direct=buildOmniboxDirectSuggestion(query);
+    const res=isIncognito||!currentProfile?{searchHistory:[],bookmarks:[],history:[]}:await repository.call('omniboxSuggest',{profileId:currentProfile.id,query});
+    const items=rankOmniboxSuggestions({query,direct,openTabs:tabs.state(),searchHistory:res.searchHistory??[],bookmarks:res.bookmarks??[],history:res.history??[],maxItems:8});
+    if(!items.length){setOmniboxOpen(false);return;}
+    omniboxBounds.height=Math.min(380,items.length*40+44);
+    if(!omniboxView.webContents.isDestroyed())omniboxView.webContents.send('app:event',{type:'omnibox-data',query,items});
+    setOmniboxOpen(true);
   };
   const setOmniboxOpen=(open:boolean)=>{
     omniboxOpen=!!open;
     if(omniboxOpen){win.contentView.addChildView(omniboxView);positionOmnibox();omniboxView.setVisible(true);}
-    else omniboxView.setVisible(false);
+    else{omniboxHold=false;omniboxView.setVisible(false);}
   };
   const positionImagePreview=()=>{
     if(win.isDestroyed())return;
@@ -365,7 +386,7 @@ app.whenReady().then(async()=>{
       if(method==='run.end')await service.host(method,args);
       return result;
     }});
-  service=new DesktopApplication(repository,backend,()=>emit(),()=>host.reset(),id=>host.revokeMcp(id),skillResources,images,toolResults,runId=>host.finish(runId),artifacts,file=>shell.openPath(file),file=>shell.showItemInFolder(file));
+  service=new DesktopApplication(repository,backend,()=>emit(),()=>host.reset(),id=>host.revokeMcp(id),skillResources,images,toolResults,runId=>host.finish(runId),artifacts,async file=>{const error=await shell.openPath(path.normalize(file));if(error)throw new Error(`无法用系统默认应用打开该文件：${error}`);return '';},file=>shell.showItemInFolder(path.normalize(file)));
   service.setProfileContext(currentProfile?.id??'',isIncognito);
   const builtinTools=[
     ...browserTools.map(t=>({name:t.function.name,description:t.function.description,sourceType:'builtin',sourceLabel:t.function.name==='readImage'?'内置 · 图片':'内置 · 浏览器'})),
@@ -412,7 +433,7 @@ app.whenReady().then(async()=>{
   const getId=(value:any)=>{if(typeof value!=='string'||value.length>100)throw new Error('无效 ID');return value;};
   const aiMethods=new Set(['model.save','model.remove','model.test','skill.toggle','skill.read','skill.remove','mcp.save','mcp.tools.classify','mcp.test','mcp.toggle','mcp.remove','tools.limit','execution.limits','chat.new','chat.remove','chat.removeMany','chat.compact','chat.pin','chat.list','chat.get','chat.select','run.list','run.get','run.plan.confirm','artifact.open','artifact.reveal']);
   const downloadMethods=new Set(['state','download.cancel','download.open','download.reveal','download.clear','downloads.toggle','downloads.resize']);
-  const omniboxMethods=new Set(['omnibox.pick','omnibox.preview','omnibox.close']);
+  const omniboxMethods=new Set(['omnibox.pick','omnibox.preview','omnibox.close','omnibox.hold','omnibox.remove']);
   const findMethods=new Set(['find.query','find.open']);
   const bookmarkMethods=new Set(['bookmark.save','bookmark.toggle','bookmark.remove','bookmark.folder.create','bookmark.popover']);
   const passwordMethods=new Set(['login.save','login.neverSave','login.prompt.close']);
@@ -708,20 +729,22 @@ app.whenReady().then(async()=>{
         setBrowserMenuOpen(true,args.anchorRight);
         return true;
       }
+      case 'omnibox.hold':omniboxHold=!!args.hold;return omniboxHold;
       case 'omnibox.open':{
-        if(!args.open){setOmniboxOpen(false);return;}
+        if(!args.open){if(!omniboxHold)setOmniboxOpen(false);return;}
         const query=typeof args.query==='string'?args.query:'';
         if(Number.isFinite(args.x)&&Number.isFinite(args.y)&&Number.isFinite(args.width)){
-          omniboxBounds={x:Number(args.x),y:Number(args.y),width:Number(args.width),height:Number(args.height)||320};
+          omniboxBounds={x:Number(args.x)-20,y:Number(args.y)-6,width:Number(args.width)+40,height:Number(args.height)||320};
         }
-        const q=query.trim().toLowerCase();
-        const openTabs=tabs.state().filter(t=>t.url&&(!q||t.title.toLowerCase().includes(q)||t.url.toLowerCase().includes(q))).slice(0,4);
-        const res=isIncognito||!currentProfile?{searchHistory:[],bookmarks:[],history:[]}:await repository.call('omniboxSuggest',{profileId:currentProfile.id,query});
-        const total=openTabs.length+(res.searchHistory?.length??0)+(res.bookmarks?.length??0)+(res.history?.length??0);
-        if(!total){setOmniboxOpen(false);return;}
-        omniboxBounds.height=Math.min(340,total*44+16);
-        if(!omniboxView.webContents.isDestroyed())omniboxView.webContents.send('app:event',{type:'omnibox-data',query,tabs:openTabs,searchHistory:res.searchHistory??[],bookmarks:res.bookmarks??[],history:res.history??[]});
-        setOmniboxOpen(true);return;
+        await refreshOmnibox(query);return;
+      }
+      case 'omnibox.remove':{
+        if(!isIncognito&&currentProfile&&typeof args.id==='string'&&args.id&&args.id.length<=100){
+          const method=args.kind==='search'?'searchHistoryRemove':'historyRemove';
+          await repository.call(method,{id:args.id,profileId:currentProfile.id});
+          await refreshOmnibox(lastOmniboxQuery);
+        }
+        return true;
       }
       case 'omnibox.nav':if(omniboxOpen&&!omniboxView.webContents.isDestroyed())omniboxView.webContents.send('app:event',{type:'omnibox-nav',key:String(args.key??'')});return;
       case 'omnibox.preview':if(typeof args.url==='string'&&!win.isDestroyed())win.webContents.send('app:event',{type:'omnibox-preview',url:args.url});return;
@@ -842,7 +865,8 @@ app.whenReady().then(async()=>{
         chatId=await service.request('chat.new',sourceMeta);
       }
       if(tab.chatId!==chatId){tab.chatId=chatId;tabs.persist();}
-      const outcome=await service.request(method,{...args,chatId,tabId:tab.id,tabUrl:tab.url,...sourceMeta});
+      const tabContext=buildTabContext(tabs.state(),tab.id);
+      const outcome=await service.request(method,{...args,chatId,tabId:tab.id,tabUrl:tab.url,tabContext,...sourceMeta});
       return outcome&&typeof outcome==='object'?{...outcome,chatId}:outcome;
     }
     if(method==='filesystem.choose'){

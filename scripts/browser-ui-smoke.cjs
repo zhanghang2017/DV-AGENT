@@ -3,7 +3,7 @@ const {createServer} = require('node:http');
 const {writeFileSync} = require('node:fs');
 const {writeFile} = require('node:fs/promises');
 const {join} = require('node:path');
-const {app, BrowserWindow, dialog, ipcMain, session, webContents} = require('electron');
+const {app, BrowserWindow, dialog, ipcMain, session} = require('electron');
 
 const directory = process.env.DV_AGENT_DATA_DIR;
 if (!directory) throw new Error('Run through scripts/run-smoke.mjs --browser-ui');
@@ -33,6 +33,16 @@ async function waitFor(check, label) {
 
 const server = createServer((request, response) => {
   response.setHeader('Content-Type', 'text/html; charset=utf-8');
+  if (request.url === '/login') {
+    response.end('<title>Login fixture</title><form method="post" action="/login-complete"><label>Username <input name="username"></label><label>Password <input name="password" type="password"></label><button>Sign in</button></form>');
+    return;
+  }
+  if (request.url === '/login-complete') {
+    request.resume();
+    // Allow the page preload to stage the submitted credentials before navigation commits.
+    setTimeout(() => response.end('<title>Signed in</title>'), 250);
+    return;
+  }
   response.end('<title>History fixture</title><p>Test page</p>');
 });
 const deadline = setTimeout(() => app.exit(1), 60000);
@@ -433,17 +443,101 @@ const deadline = setTimeout(() => app.exit(1), 60000);
   await assertRegular('#password-dialog[open] h3');
   await assertActionStyle('#password-dialog [type=submit]');
   await click('#pw-dialog-cancel');
-  const passwordPrompt = webContents.getAllWebContents().find(contents => contents.getURL().endsWith('/password-prompt.html'));
-  assert.ok(passwordPrompt);
-  const passwordSaveStyle = () => passwordPrompt.executeJavaScript(`(() => {
-    const style = getComputedStyle(document.querySelector('.pw-save-btn'));
+  const promptView = win.contentView.children.find(view => view.webContents?.getURL().endsWith('/password-prompt.html'));
+  assert.ok(promptView);
+  const passwordPrompt = promptView.webContents;
+  const promptEval = source => passwordPrompt.executeJavaScript(source);
+  const promptClick = selector => promptEval(`${query(selector)}.click()`);
+  const passwordSaveStyle = () => promptEval(`(() => {
+    const style = getComputedStyle(document.getElementById('pw-save'));
     return {background:style.backgroundColor, color:style.color};
   })()`);
+  const loginURL = `${url}/login`;
+  const previousTab = (await invoke('state')).active;
+  const loginTab = await invoke('tab.new',{url:loginURL});
+  let loginPage;
+  await waitFor(() => {
+    loginPage = win.contentView.children.find(view => view.webContents?.getURL() === loginURL)?.webContents;
+    return loginPage && !loginPage.isLoadingMainFrame();
+  },'local login page ready');
+  const promptUsername = 'password-prompt-fixture';
+  const submitLogin = async (password, expectedAction) => {
+    if (loginPage.getURL() !== loginURL) await loginPage.loadURL(loginURL);
+    await loginPage.executeJavaScript(`(() => {
+      const form = document.querySelector('form');
+      form.elements.username.value = ${JSON.stringify(promptUsername)};
+      form.elements.password.value = ${JSON.stringify(password)};
+      form.requestSubmit();
+    })()`);
+    await waitFor(() => promptView.getVisible(), 'password prompt visible after login');
+    await waitFor(() => promptEval(`document.getElementById('pw-save').textContent === ${JSON.stringify(expectedAction)}
+      && document.getElementById('pw-password').value === ${JSON.stringify(password)}`),'password prompt updated for the current submission');
+  };
+  const promptClosed = () => waitFor(() => !promptView.getVisible(),'password prompt closed');
+  const initialPassword = 'fixture-password-first';
+  const updatedPassword = 'fixture-password-updated';
+  await submitLogin(initialPassword,'保存');
+  assert.equal(await promptEval('document.getElementById("pw-origin").textContent'),url);
+  assert.equal(await promptEval('document.getElementById("pw-password").type'),'password');
+  assert.equal(await promptEval('document.getElementById("pw-username").value'),promptUsername);
+  assert.ok(await promptEval(`(() => {
+    const rect = id => document.getElementById(id).getBoundingClientRect();
+    const form = rect('pw-form'), title = rect('pw-title'), close = rect('pw-close');
+    const username = rect('pw-username'), password = rect('pw-password');
+    const buttons = ['pw-never','pw-dismiss','pw-save'].map(rect);
+    const shadow = getComputedStyle(document.getElementById('pw-form')).boxShadow;
+    return form.left >= 20 && form.top >= 16 && innerWidth - form.right >= 20 && innerHeight - form.bottom >= 24
+      && close.right === username.right && close.top < title.bottom && title.top < close.bottom
+      && username.left === password.left && username.width === password.width && username.height === password.height
+      && buttons.every(button => button.height === 30 && button.top === buttons[0].top)
+      && shadow.includes('0px 1px 3px') && shadow.includes('0px 4px 12px');
+  })()`));
   const passwordSave = await passwordSaveStyle();
   assert.deepEqual(passwordSave,{background:(await buttonColors('#download-dir-choose')).color,color:'rgb(255, 255, 255)'});
   await withHover(passwordPrompt,'.pw-save-btn',async () => {
     await waitFor(async () => (await passwordSaveStyle()).background !== passwordSave.background,'password save hover');
   });
+  passwordPrompt.focus();
+  await promptEval('document.getElementById("pw-username").focus()');
+  await assertFocusRing('#pw-username',promptEval);
+  passwordPrompt.sendInputEvent({type:'keyDown',keyCode:'Tab'});
+  passwordPrompt.sendInputEvent({type:'keyUp',keyCode:'Tab'});
+  await waitFor(() => promptEval('document.activeElement.id === "pw-password"'),'Tab reaches password field');
+  await assertFocusRing('#pw-password',promptEval);
+  await promptClick('#pw-save');
+  await promptClosed();
+  const savedPromptLogin = (await invoke('login.list',{query:promptUsername})).items[0];
+  assert.ok(savedPromptLogin);
+  assert.ok((await invoke('login.reveal',{id:savedPromptLogin.id})) === initialPassword,'prompt saved the submitted password');
+
+  await submitLogin(updatedPassword,'更新');
+  assert.match(await promptEval('document.getElementById("pw-title").textContent'),/更新/);
+  await promptClick('#pw-save');
+  await promptClosed();
+  const updatedLogins = (await invoke('login.list',{query:promptUsername})).items;
+  assert.deepEqual(updatedLogins.map(login => login.id),[savedPromptLogin.id]);
+  assert.ok((await invoke('login.reveal',{id:savedPromptLogin.id})) === updatedPassword,'prompt updated the existing password');
+
+  for (const [index, selector] of ['#pw-dismiss','#pw-close','Escape'].entries()) {
+    await submitLogin(`fixture-password-dismiss-${index}`,'更新');
+    if (selector === 'Escape') {
+      passwordPrompt.focus();
+      passwordPrompt.sendInputEvent({type:'keyDown',keyCode:'Escape'});
+      passwordPrompt.sendInputEvent({type:'keyUp',keyCode:'Escape'});
+    } else await promptClick(selector);
+    await promptClosed();
+    assert.ok((await invoke('login.reveal',{id:savedPromptLogin.id})) === updatedPassword,`${selector} leaves the saved password intact`);
+  }
+  await submitLogin('fixture-password-never','更新');
+  await promptClick('#pw-never');
+  await promptClosed();
+  const excludedOrigin = (await invoke('login.list')).neverList.find(item => item.origin === url);
+  assert.ok(excludedOrigin);
+  await invoke('login.remove',{id:excludedOrigin.id});
+  await invoke('login.remove',{id:savedPromptLogin.id});
+  await invoke('tab.close',{id:loginTab});
+  await invoke('tab.select',{id:previousTab});
+  page.focus();
 
   const downloadChoose = '#download-dir-choose';
   const downloadPath = '#download-dir-value';

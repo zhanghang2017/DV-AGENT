@@ -15,7 +15,7 @@ import {createResponseTimer} from './response-timing.js';
 import {createMessageProcess,mergeLinkedTraces} from './message-process.js';
 import {createTurnView} from './turn-view.js';
 import {createChatImages} from './chat-images.js';
-import {renderTodoPanelHTML,renderWorkerPanelHTML} from './task-panels.js';
+import {patchTodoPanel,patchWorkerPanel} from './task-panels.js';
 mountIcons();
 const api=window.agentBrowser,$=id=>document.getElementById(id);
 const isAiFloat=new URLSearchParams(location.search).get('mode')==='ai-float';
@@ -449,34 +449,14 @@ function renderTodoPanel(){
   if(!panel)return;
   const {active,run}=currentPanelRun();
   const runId=run?.runId??'';
-  const result=renderTodoPanelHTML({run,active,collapsed:!!(runId&&todoCollapsedRuns.has(runId))});
-  const collapsedStr=String(result.collapsed);
-  const statusOnlyStr=String(!!result.statusOnly);
-  if(panel._lastHtml!==result.html||panel.hidden===result.visible||panel.dataset.collapsed!==collapsedStr||panel.dataset.statusOnly!==statusOnlyStr){
-    panel.hidden=!result.visible;
-    panel.dataset.collapsed=collapsedStr;
-    panel.dataset.statusOnly=statusOnlyStr;
-    if(panel._lastHtml!==result.html){
-      panel._lastHtml=result.html;
-      panel.innerHTML=result.html;
-    }
-  }
+  patchTodoPanel(panel,{run,active,collapsed:!!(runId&&todoCollapsedRuns.has(runId))});
   renderWorkerPanel(run);
 }
 function renderWorkerPanel(run){
   const panel=$('worker-panel');
   if(!panel)return;
   const runId=run?.runId??'';
-  const result=renderWorkerPanelHTML({run,expanded:!!(runId&&workerExpandedRuns.has(runId))});
-  const expandedStr=String(result.expanded);
-  if(panel._lastHtml!==result.html||panel.hidden===result.visible||panel.dataset.expanded!==expandedStr){
-    panel.hidden=!result.visible;
-    panel.dataset.expanded=expandedStr;
-    if(panel._lastHtml!==result.html){
-      panel._lastHtml=result.html;
-      panel.innerHTML=result.html;
-    }
-  }
+  patchWorkerPanel(panel,{run,expanded:!!(runId&&workerExpandedRuns.has(runId))});
 }
 function renderMessages(){
   renderTodoPanel();
@@ -763,7 +743,7 @@ document.querySelectorAll('[data-window]').forEach(b=>b.onclick=()=>act('window'
 $('navigate').onsubmit=e=>{e.preventDefault();$('url').blur();void act('omnibox.open',{open:false});act('navigate',{url:$('url').value});};
 let omniboxTimer;
 function updateOmnibox(){
-  if(isAiFloat||state?.settingsOpen)return;
+  if(isAiFloat)return;
   const rect=$('navigate').getBoundingClientRect();
   void act('omnibox.open',{open:true,x:Math.round(rect.left),y:Math.round(rect.bottom+4),width:Math.round(rect.width),query:$('url').value});
 }
@@ -1319,8 +1299,8 @@ document.addEventListener('click',async e=>{const b=e.target.closest('button');i
   if(d.prompt){$('prompt').value=d.prompt;$('prompt').focus();renderComposer();}if('configure'in d)openSettings();
   if(d.permit&&state.permission)await act('permission',{id:state.permission.id,choice:d.permit});
   if(d.artifactPreview){await act('tab.new',{url:d.artifactPreview});return;}
-  if(d.artifactOpen){await act('artifact.open',{chatId:d.artifactChat||chatId,name:d.artifactOpen});return;}
-  if(d.artifactReveal){await act('artifact.reveal',{chatId:d.artifactChat||chatId,name:d.artifactReveal});return;}
+  if(d.artifactOpen){await call('artifact.open',{chatId:d.artifactChat||chatId,name:d.artifactOpen}).catch(()=>{});return;}
+  if(d.artifactReveal){await call('artifact.reveal',{chatId:d.artifactChat||chatId,name:d.artifactReveal}).catch(()=>{});return;}
   if(d.todoToggle){const {run}=currentPanelRun();const id=run?.runId;if(id){if(todoCollapsedRuns.has(id))todoCollapsedRuns.delete(id);else todoCollapsedRuns.add(id);renderTodoPanel();}}
   if(d.workerToggle){const {run}=currentPanelRun();const id=run?.runId;if(id){if(workerExpandedRuns.has(id))workerExpandedRuns.delete(id);else workerExpandedRuns.add(id);renderWorkerPanel(run);}}
   if(d.planApprove){b.disabled=true;try{await call('run.plan.confirm',{runId:d.planApprove,approved:true});await refresh();}catch{}finally{b.disabled=false;}}

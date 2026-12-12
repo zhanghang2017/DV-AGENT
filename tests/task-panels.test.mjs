@@ -1,7 +1,73 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import {renderTodoPanelHTML, renderWorkerPanelHTML} from '../src/ui/task-panels.js';
+import {renderTodoPanelHTML, renderWorkerPanelHTML, patchTodoPanel, patchWorkerPanel} from '../src/ui/task-panels.js';
+
+function createPanelMockDoc(){
+  const makeEl=(tag)=>{
+    const el={
+      tagName:tag.toUpperCase(),
+      className:'',
+      hidden:false,
+      dataset:{},
+      children:[],
+      scrollTop:0,
+      _text:'',
+      _innerHTML:'',
+      get firstElementChild(){return this.children[0]??null;},
+      get nextElementSibling(){
+        if(!this.parentNode)return null;
+        const idx=this.parentNode.children.indexOf(this);
+        return this.parentNode.children[idx+1]??null;
+      },
+      get textContent(){return this._text;},
+      set textContent(v){this._text=String(v??'');},
+      get innerHTML(){return this._innerHTML;},
+      set innerHTML(v){
+        this._innerHTML=String(v??'');
+        if(this._innerHTML.includes('worker-toggle-main')){
+          const m=makeEl('span'),r=makeEl('span');
+          m.children=[makeEl('span'),makeEl('span'),makeEl('span'),makeEl('span')];
+          r.children=[makeEl('span'),makeEl('span')];
+          this.children=[m,r];
+        }else if(this._innerHTML.includes('worker-item-row')){
+          const row=makeEl('div'),det=makeEl('div');
+          row.children=[makeEl('span'),makeEl('span'),makeEl('span'),makeEl('span')];
+          this.children=[row,det];
+        }else if(this._innerHTML.includes('todo-header-main')){
+          const m=makeEl('span'),r=makeEl('span');
+          m.children=[makeEl('span'),makeEl('span'),makeEl('span'),makeEl('span')];
+          r.children=[makeEl('span'),makeEl('span')];
+          this.children=[m,r];
+        }else if(this._innerHTML.includes('<svg')){
+          const svg=makeEl('svg');
+          this.children=[svg];
+        }else{
+          this.children=[];
+        }
+      },
+      setAttribute(){},
+      append(...nodes){for(const n of nodes)this.insertBefore(n,null);},
+      insertBefore(node,ref){
+        if(node.parentNode){const i=node.parentNode.children.indexOf(node);if(i>=0)node.parentNode.children.splice(i,1);}
+        node.parentNode=this;
+        const idx=ref?this.children.indexOf(ref):-1;
+        if(idx>=0)this.children.splice(idx,0,node);else this.children.push(node);
+      },
+      remove(){if(this.parentNode){const i=this.parentNode.children.indexOf(this);if(i>=0)this.parentNode.children.splice(i,1);this.parentNode=null;}},
+      replaceChildren(...nodes){this.children=[];this.append(...nodes);},
+      querySelector(sel){
+        const cls=sel.replace(':scope > .','');
+        return this.children.find(c=>c.className.split(' ').includes(cls))??null;
+      },
+      classList:{contains:c=>el.className.split(' ').includes(c)}
+    };
+    el.ownerDocument=doc;
+    return el;
+  };
+  const doc={createElement:makeEl};
+  return doc;
+}
 
 test('renderTodoPanelHTML hides when no todos, plan, or node', () => {
   const res = renderTodoPanelHTML({run: {runId: 'r1'}, active: null, collapsed: false});
@@ -84,4 +150,45 @@ test('renderWorkerPanelHTML is collapsed by default and expands to show worker s
   assert.match(expanded.html, /读取文档 &lt;A&gt;/);
   assert.match(expanded.html, /调用工具: browser_read · 1\.3s/);
   assert.match(expanded.html, /超时/);
+  assert.match(expanded.html, /status-icon-slot/);
+});
+
+test('patchWorkerPanel and patchTodoPanel reuse spinning SVG nodes across progress updates', () => {
+  const doc = createPanelMockDoc();
+  const workerPanel = doc.createElement('div');
+  const run1 = {
+    runId: 'r4',
+    workers: [{id: 'w1', prompt: '抓取数据', status: 'running', activity: '请求中', durationMs: 500}]
+  };
+  patchWorkerPanel(workerPanel, {run: run1, expanded: true});
+  const list = workerPanel.querySelector(':scope > .worker-list');
+  list.scrollTop = 42;
+  const firstSvg = list.children[0].children[0].children[0].firstElementChild;
+  assert.ok(firstSvg);
+
+  const run2 = {
+    runId: 'r4',
+    workers: [{id: 'w1', prompt: '抓取数据', status: 'running', activity: '解析中', durationMs: 1200}]
+  };
+  patchWorkerPanel(workerPanel, {run: run2, expanded: true});
+  const secondSvg = list.children[0].children[0].children[0].firstElementChild;
+  assert.equal(secondSvg, firstSvg);
+  assert.equal(list.scrollTop, 42);
+  assert.equal(list.children[0].children[0].children[3].textContent, '解析中 · 1.2s');
+
+  const todoPanel = doc.createElement('div');
+  patchTodoPanel(todoPanel, {
+    run: {runId: 'r4', graphNode: 'executor_node', todos: [{id: 't1', title: '步骤 1', status: 'in_progress'}]},
+    active: {runId: 'r4'},
+    collapsed: false
+  });
+  const todoList = todoPanel.querySelector(':scope > .todo-list');
+  const todoSvg1 = todoList.children[0].children[0].firstElementChild;
+  patchTodoPanel(todoPanel, {
+    run: {runId: 'r4', graphNode: 'verify_node', todos: [{id: 't1', title: '步骤 1（进行中）', status: 'in_progress'}]},
+    active: {runId: 'r4'},
+    collapsed: false
+  });
+  const todoSvg2 = todoList.children[0].children[0].firstElementChild;
+  assert.equal(todoSvg2, todoSvg1);
 });

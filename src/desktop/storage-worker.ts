@@ -652,14 +652,32 @@ const methods:Record<string,(args:any)=>any>={
     const pid=profileIdOf(args),q=typeof args.query==='string'?args.query.trim():'';
     if(q.length>1000)throw new Error('无效搜索词');
     if(!q)return {
-      searchHistory:all('SELECT id,query,engine_id AS engineId FROM search_history WHERE profile_id=? AND deleted_at IS NULL ORDER BY searched_at DESC LIMIT 5',pid),
-      bookmarks:all('SELECT url,title FROM bookmarks WHERE profile_id=? AND deleted_at IS NULL ORDER BY created_at DESC LIMIT 5',pid),
-      history:all('SELECT url,title FROM browser_history WHERE profile_id=? AND deleted_at IS NULL ORDER BY visited_at DESC LIMIT 8',pid)
+      searchHistory:all('SELECT id,query,engine_id AS engineId,count,searched_at AS searchedAt FROM search_history WHERE profile_id=? AND deleted_at IS NULL ORDER BY count DESC,searched_at DESC LIMIT 10',pid),
+      bookmarks:all('SELECT url,title,created_at AS createdAt FROM bookmarks WHERE profile_id=? AND deleted_at IS NULL ORDER BY created_at DESC LIMIT 10',pid),
+      history:all('SELECT id,url,title,visit_count AS visitCount,typed_count AS typedCount,visited_at AS visitedAt FROM browser_history WHERE profile_id=? AND deleted_at IS NULL ORDER BY (typed_count*4+visit_count) DESC,visited_at DESC LIMIT 20',pid)
     };
+    const qLower=q.toLowerCase();
+    const escLike=qLower.replace(/[\\%_]/g,'\\$&');
+    const likePrefix=`${escLike}%`,likeContains=`%${escLike}%`;
+    const mergeUnique=(primary:any[],fallback:any[],keyOf:(r:any)=>string,cap:number)=>{
+      const out=[...primary],seen=new Set(primary.map(keyOf));
+      for(const row of fallback){
+        if(out.length>=cap)break;
+        const k=keyOf(row);
+        if(!seen.has(k)){seen.add(k);out.push(row);}
+      }
+      return out;
+    };
+    const matchedSearches=all("SELECT id,query,engine_id AS engineId,count,searched_at AS searchedAt FROM search_history WHERE profile_id=? AND deleted_at IS NULL AND LOWER(query) LIKE ? ESCAPE '\\' ORDER BY CASE WHEN LOWER(query)=? THEN 0 WHEN LOWER(query) LIKE ? ESCAPE '\\' THEN 1 ELSE 2 END,count DESC,searched_at DESC LIMIT 50",pid,likeContains,qLower,likePrefix);
+    const fuzzySearches=matchedSearches.length<50?all('SELECT id,query,engine_id AS engineId,count,searched_at AS searchedAt FROM search_history WHERE profile_id=? AND deleted_at IS NULL ORDER BY count DESC,searched_at DESC LIMIT 30',pid):[];
+    const matchedBookmarks=all("SELECT url,title,created_at AS createdAt FROM bookmarks WHERE profile_id=? AND deleted_at IS NULL AND (LOWER(title) LIKE ? ESCAPE '\\' OR LOWER(url) LIKE ? ESCAPE '\\') ORDER BY CASE WHEN LOWER(title)=? OR LOWER(url)=? THEN 0 WHEN LOWER(title) LIKE ? ESCAPE '\\' OR LOWER(url) LIKE ? ESCAPE '\\' THEN 1 ELSE 2 END,created_at DESC LIMIT 50",pid,likeContains,likeContains,qLower,qLower,likePrefix,likePrefix);
+    const fuzzyBookmarks=matchedBookmarks.length<50?all('SELECT url,title,created_at AS createdAt FROM bookmarks WHERE profile_id=? AND deleted_at IS NULL ORDER BY created_at DESC LIMIT 30',pid):[];
+    const matchedHistory=all("SELECT id,url,title,visit_count AS visitCount,typed_count AS typedCount,visited_at AS visitedAt FROM browser_history WHERE profile_id=? AND deleted_at IS NULL AND (LOWER(title) LIKE ? ESCAPE '\\' OR LOWER(url) LIKE ? ESCAPE '\\') ORDER BY CASE WHEN LOWER(title)=? OR LOWER(url)=? THEN 0 WHEN LOWER(title) LIKE ? ESCAPE '\\' OR LOWER(url) LIKE ? ESCAPE '\\' THEN 1 ELSE 2 END,(typed_count*4+visit_count) DESC,visited_at DESC LIMIT 60",pid,likeContains,likeContains,qLower,qLower,likePrefix,likePrefix);
+    const fuzzyHistory=matchedHistory.length<60?all('SELECT id,url,title,visit_count AS visitCount,typed_count AS typedCount,visited_at AS visitedAt FROM browser_history WHERE profile_id=? AND deleted_at IS NULL ORDER BY (typed_count*4+visit_count) DESC,visited_at DESC LIMIT 30',pid):[];
     return {
-      searchHistory:all('SELECT id,query,engine_id AS engineId FROM search_history WHERE profile_id=? AND deleted_at IS NULL AND instr(lower(query),lower(?))>0 ORDER BY count DESC,searched_at DESC LIMIT 5',pid,q),
-      bookmarks:all('SELECT url,title FROM bookmarks WHERE profile_id=? AND deleted_at IS NULL AND (instr(lower(title),lower(?))>0 OR instr(lower(url),lower(?))>0) ORDER BY created_at DESC LIMIT 5',pid,q,q),
-      history:all('SELECT url,title FROM browser_history WHERE profile_id=? AND deleted_at IS NULL AND (instr(lower(title),lower(?))>0 OR instr(lower(url),lower(?))>0) ORDER BY (typed_count*4+visit_count) DESC,visited_at DESC LIMIT 8',pid,q,q)
+      searchHistory:mergeUnique(matchedSearches,fuzzySearches,r=>String(r.id??r.query),50),
+      bookmarks:mergeUnique(matchedBookmarks,fuzzyBookmarks,r=>String(r.url),50),
+      history:mergeUnique(matchedHistory,fuzzyHistory,r=>String(r.id??r.url),60)
     };
   }
 };

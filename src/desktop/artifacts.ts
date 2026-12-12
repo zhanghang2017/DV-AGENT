@@ -56,6 +56,18 @@ export interface ArtifactMeta{
 }
 
 /** Per-conversation controlled artifact workspace with safe artifact:// URL mapping. */
+const IGNORED_DIRS=new Set(['__pycache__','node_modules']);
+const HELPER_SCRIPT_EXTS=new Set(['.py','.sh','.ps1','.bat','.cmd']);
+
+function isIgnoredSegment(name:string){
+  return name.startsWith('.')||IGNORED_DIRS.has(name);
+}
+
+function isHelperScript(name:string){
+  const ext=path.extname(name).toLowerCase();
+  return HELPER_SCRIPT_EXTS.has(ext);
+}
+
 export class ArtifactsStore{
   constructor(private directory:string){}
 
@@ -168,7 +180,8 @@ export class ArtifactsStore{
     return {name,path:target,previewUrl:this.previewUrl(chatId,name),mimeType:artifactMimeType(name),sizeBytes:st.size,offset,limit,hasMore:nextOffset!==null,nextOffset,content:slice};
   }
 
-  async list(chatId:string):Promise<ArtifactMeta[]>{
+  async list(chatId:string,options:{includeInternal?:boolean}={}):Promise<ArtifactMeta[]>{
+    const includeInternal=options.includeInternal!==false;
     const dir=this.folder(chatId);
     let realDir:string;
     try{
@@ -185,6 +198,7 @@ export class ArtifactsStore{
       try{entries=await readdir(current,{withFileTypes:true});}catch(error:any){if(error?.code==='ENOENT')return;throw error;}
       for(const entry of entries){
         if(entry.isSymbolicLink())continue;
+        if(!includeInternal&&isIgnoredSegment(entry.name))continue;
         const nextPath=path.join(current,entry.name);
         const rel=prefix?`${prefix}/${entry.name}`:entry.name;
         const lst=await lstat(nextPath);
@@ -196,7 +210,12 @@ export class ArtifactsStore{
       }
     };
     await walk(dir,'');
-    return out.sort((a,b)=>b.updatedAt-a.updatedAt);
+    const sorted=out.sort((a,b)=>b.updatedAt-a.updatedAt);
+    if(!includeInternal){
+      const deliverables=sorted.filter(item=>!isHelperScript(item.name));
+      if(deliverables.length)return deliverables;
+    }
+    return sorted;
   }
 
   async resolveExisting(chatId:string,filename:unknown){

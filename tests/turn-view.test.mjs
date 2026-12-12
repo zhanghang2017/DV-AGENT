@@ -61,7 +61,7 @@ function makeEntry(message){
   return {message,node,body,footer};
 }
 
-test('createTurnView expands during live run, shows live phase + elapsed, and collapses on completion',()=>{
+test('createTurnView stays collapsed during live run, shows live phase + elapsed + tool count, and respects manual toggle',()=>{
   const root=createMockElement('div');
   const view=createTurnView(root);
   const run={runId:'r1',status:'running',timing:{runId:'r1',elapsedMs:12000}};
@@ -74,13 +74,13 @@ test('createTurnView expands during live run, shows live phase + elapsed, and co
   const section=root.children[0];
   const details=section.children[0];
   const label=details.children[0].children[0];
-  assert.equal(details.open,true);
+  assert.equal(details.open,false);
   assert.equal(details.hidden,false);
   assert.equal(details.dataset.live,'true');
-  assert.equal(label.textContent,'正在执行 browser_search · 12s');
+  assert.equal(label.textContent,'正在执行 browser_search · 12s · 1 次工具');
 
   view.tick({runId:'r1',elapsedMs:38000});
-  assert.equal(label.textContent,'正在执行 browser_search · 38s');
+  assert.equal(label.textContent,'正在执行 browser_search · 38s · 1 次工具');
 
   const msg2={_position:1,role:'assistant',runId:'r1',content:'Final answer'};
   entries.set(1,makeEntry(msg2));
@@ -89,7 +89,7 @@ test('createTurnView expands during live run, shows live phase + elapsed, and co
   assert.equal(details.open,false);
   assert.equal(details.hidden,false);
   assert.equal(details.dataset.live,'false');
-  assert.equal(label.textContent,'Worked for 42s');
+  assert.equal(label.textContent,'Worked for 42s · 1 次工具');
   assert.equal(section.children[1].hidden,false);
 });
 
@@ -102,12 +102,12 @@ test('createTurnView respects manual user toggle and hides details for plain sin
 
   view.render([msg],entries,[],run);
   const details=root.children[0].children[0];
-  assert.equal(details.open,true);
-
-  // Simulate user manually collapsing while live
-  details.open=false;
-  view.render([msg],entries,[],run);
   assert.equal(details.open,false);
+
+  // Simulate user manually expanding while live
+  details.open=true;
+  view.render([msg],entries,[],run);
+  assert.equal(details.open,true);
 
   // Plain Q&A completed turn with no reasoning or tool calls hides details
   const root2=createMockElement('div');
@@ -118,16 +118,21 @@ test('createTurnView respects manual user toggle and hides details for plain sin
   assert.equal(root2.children[0].children[1].hidden,false);
   assert.equal(root2.children[0].children[2].hidden,true);
 
-  // Run with artifacts renders delivery card with preview/open/reveal buttons
+  // Run with artifacts renders delivery card with preview/open/reveal buttons (including csv preview?preview=1)
   const root3=createMockElement('div');
   const view3=createTurnView(root3);
   const ans={_position:0,role:'assistant',runId:'r4',content:'Done'};
   view3.render([ans],new Map([[0,makeEntry(ans)]]),[{
     runId:'r4',chatId:'c4',status:'succeeded',timing:{elapsedMs:1200},answerMessageIndex:0,
-    artifacts:[{id:'a1',name:'dashboard.html',path:'C:/tmp/dashboard.html',previewUrl:'artifact://chat/'+'0'.repeat(64)+'/dashboard.html',sizeBytes:2048,updatedAt:1}],
+    artifacts:[
+      {id:'a1',name:'dashboard.html',path:'C:/tmp/dashboard.html',previewUrl:'artifact://chat/'+'0'.repeat(64)+'/dashboard.html',sizeBytes:2048,updatedAt:1},
+      {id:'a2',name:'stats-2026.csv',path:'C:/tmp/stats-2026.csv',previewUrl:'artifact://chat/'+'0'.repeat(64)+'/stats-2026.csv',sizeBytes:1024,updatedAt:1},
+    ],
   }],null);
   const artifactsContainer=root3.children[0].children[2];
   assert.equal(artifactsContainer.hidden,false);
-  assert.equal(artifactsContainer.children.length,1);
+  assert.equal(artifactsContainer.children.length,2);
   assert.equal(artifactsContainer.children[0].dataset.artifactName,'dashboard.html');
+  assert.equal(artifactsContainer.children[1].dataset.artifactName,'stats-2026.csv');
+  assert.equal(artifactsContainer.children[1].children[1].children[0].dataset.artifactPreview,'artifact://chat/'+'0'.repeat(64)+'/stats-2026.csv?preview=1');
 });
