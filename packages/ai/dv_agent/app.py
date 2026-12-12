@@ -57,7 +57,7 @@ class Application:
             # Classification changes affect dispatch, not the running transport.
             old_transport = {k: v for k, v in old.items() if k != 'toolPolicies'}
             new_transport = {k: v for k, v in current.get(identifier, {}).items() if k != 'toolPolicies'}
-            if old_transport != new_transport or not current[identifier].get("enabled") or identifier in reconnect:
+            if old_transport != new_transport or not current.get(identifier, {}).get("enabled") or identifier in reconnect:
                 await self.mcp.disconnect(identifier)
         self.config.settings = copy.deepcopy(config)
         for server in config["mcp"] if self.restore_mcp else []:
@@ -132,7 +132,10 @@ class Application:
                 self.idle()
                 await self.mcp.disconnect(args["id"])
                 await self.mcp.connect(args["id"])
-                return next(state for state in self.mcp.state() if state["id"] == args["id"])
+                matched = next((state for state in self.mcp.state() if state["id"] == args["id"]), None)
+                if not matched:
+                    raise AppError("MCP 服务不存在", "NOT_FOUND")
+                return matched
         if method == "skill.inspect":
             def inspect():
                 record = import_skill(args["directory"])

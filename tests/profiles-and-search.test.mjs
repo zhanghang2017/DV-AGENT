@@ -82,3 +82,52 @@ test('multi-search-engine configuration formats URLs',()=>{
   assert.equal(searchURL('hello'),'https://kagi.com/search?q=hello');
   configureSearchEngine('bing');
 });
+
+test('autofill and download preferences persist via browserPrefs',async t=>{
+  const repo=await openRepo(t);
+  const initial=await repo.call('browserPrefs');
+  assert.equal(initial.passwordSavePrompt,true);
+  assert.equal(initial.passwordAutoFill,true);
+  assert.equal(initial.downloadDir,'');
+  assert.equal(initial.downloadAskSave,false);
+
+  await repo.call('autofillPrefsSet',{savePrompt:false,autoFill:false});
+  await repo.call('downloadPrefsSet',{downloadDir:'D:\\Downloads',askSave:true});
+  const updated=await repo.call('browserPrefs');
+  assert.equal(updated.passwordSavePrompt,false);
+  assert.equal(updated.passwordAutoFill,false);
+  assert.equal(updated.downloadDir,'D:\\Downloads');
+  assert.equal(updated.downloadAskSave,true);
+});
+
+test('DownloadManager respects custom directory and shouldAskSave option',async()=>{
+  const {DownloadManager}=await import('../dist/desktop/downloads.js');
+  const dir=await mkdtemp(path.join(tmpdir(),'dv-dl-'));
+  try{
+    let ask=false;
+    const manager=new DownloadManager(()=>dir,()=>{},async()=>'',()=>{},()=>{},()=>ask);
+    let savedPath='';
+    let dialogOpts=null;
+    const fakeItem=name=>({
+      getFilename:()=>name,
+      getURL:()=>`https://example.com/${name}`,
+      getReceivedBytes:()=>0,
+      getTotalBytes:()=>100,
+      setSavePath:p=>{savedPath=p;},
+      setSaveDialogOptions:opts=>{dialogOpts=opts;},
+      getSavePath:()=>savedPath,
+      on:()=>{},
+      once:()=>{}
+    });
+    manager.handleItem(fakeItem('report.pdf'));
+    assert.equal(savedPath,path.join(dir,'report.pdf'));
+    assert.equal(dialogOpts,null);
+
+    savedPath='';dialogOpts=null;ask=true;
+    manager.handleItem(fakeItem('manual.pdf'));
+    assert.equal(savedPath,'');
+    assert.equal(dialogOpts?.defaultPath,path.join(dir,'manual.pdf'));
+  }finally{
+    await rm(dir,{recursive:true,force:true});
+  }
+});

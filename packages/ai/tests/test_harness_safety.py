@@ -196,7 +196,7 @@ class HarnessSafetyTests(unittest.IsolatedAsyncioTestCase):
         generation = 0
         async def model(turn, messages, tools):
             nonlocal generation
-            prompt = messages[0]["content"]
+            prompt = "\n".join(str(m.get("content") or "") for m in messages)
             if "[当前节点：Craft " in prompt or "[当前节点：Replanner" in prompt:
                 generation += 1
                 return fixtures.tool_call("plan" + str(turn), "plan_submit", {"summary": "分析", "steps": ["分析"]})
@@ -228,7 +228,7 @@ class HarnessSafetyTests(unittest.IsolatedAsyncioTestCase):
                 events.append(payload.get("content", ""))
 
         async def model_fn(turn, messages, tools, on_delta=None):
-            prompt = messages[0]["content"]
+            prompt = "\n".join(str(m.get("content") or "") for m in messages)
             if "[当前节点：Craft" in prompt:
                 return fixtures.tool_call("p1", "plan_submit", {"summary": "计划", "steps": ["分析"]})
             if "[当前节点：Executor" in prompt:
@@ -259,7 +259,7 @@ class HarnessSafetyTests(unittest.IsolatedAsyncioTestCase):
 
         # Case 2: finalize returns ONLY a leaked DSML block -> empty message popped, previous assistant answer preserved
         async def model_only_dsml(turn, messages, tools, on_delta=None):
-            prompt = messages[0]["content"]
+            prompt = "\n".join(str(m.get("content") or "") for m in messages)
             if "[当前节点：Craft" in prompt:
                 return fixtures.tool_call("p1", "plan_submit", {"summary": "计划", "steps": ["分析"]})
             if "[当前节点：Executor" in prompt:

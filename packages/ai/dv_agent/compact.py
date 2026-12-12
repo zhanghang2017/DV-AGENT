@@ -106,6 +106,9 @@ def clear_tool_results(
     if not isinstance(raw_upto, int) or isinstance(raw_upto, bool) or not 0 <= raw_upto <= len(raw_messages):
         raw_upto = 0
 
+    if trigger <= 0 and raw_upto <= upto:
+        return history, False
+
     call_names: dict[str, str] = {}
     for msg in history:
         for tc in msg.get("tool_calls") or []:
@@ -122,9 +125,12 @@ def clear_tool_results(
             if tname not in excluded:
                 msg["content"] = _mask_tool_observation(msg["content"], tname)
 
+    if trigger <= 0:
+        return result, False
+
     base = ([system] if system else []) + result
     current_tokens = estimate_messages_tokens(base)
-    if trigger <= 0 or current_tokens <= trigger:
+    if current_tokens <= trigger:
         return result, False
 
     tool_indices = [i for i in range(prefix_len, len(result)) if result[i].get("role") == "tool"]
@@ -154,7 +160,7 @@ def clear_tool_results(
         if freed >= clear_at_least and current_tokens <= trigger:
             break
 
-    if new_raw_upto > raw_upto:
+    if freed > 0 and new_raw_upto > raw_upto:
         chat["toolClear"] = {"upto": new_raw_upto}
         return result, True
     return result, False

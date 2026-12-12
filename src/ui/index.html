@@ -1,18 +1,30 @@
 <!doctype html>
-<html lang="zh-CN"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'none'; object-src 'none'; base-uri 'none'"><title>DV-AGENT</title><link rel="stylesheet" href="style.css"></head>
+<html lang="zh-CN"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'none'; object-src 'none'; base-uri 'none'"><title>DV-AGENT</title><link rel="stylesheet" href="style.css"><link rel="stylesheet" href="onboarding.css"></head>
 <body>
 <header class="titlebar"><span class="app-mark" title="DV-AGENT">a<span>✦</span></span><div id="tabs" class="tabs" role="tablist"></div><button id="new-tab" class="icon" title="新建标签页 (Ctrl+T)"><span data-icon="plus"></span></button><div class="drag-space"></div><div class="window-actions"><button data-window="minimize" aria-label="最小化"><span data-icon="minimize"></span></button><button data-window="maximize" aria-label="最大化"><span data-icon="maximize"></span></button><button data-window="close" class="window-close" aria-label="关闭窗口"><span data-icon="close"></span></button></div></header>
 <nav class="toolbar"><button id="back" class="icon" title="后退"><span data-icon="back"></span></button><button id="forward" class="icon" title="前进"><span data-icon="forward"></span></button><button id="reload" class="icon" title="刷新"><span data-icon="reload"></span></button><form id="navigate" class="address"><span id="site-icon"><span data-icon="globe"></span></span><input id="url" autocomplete="off" spellcheck="false" aria-label="网址或搜索词" placeholder="搜索或输入网址"><button id="bookmark-toggle" class="bookmark-toggle" type="button" title="收藏此页 (Ctrl+D)" aria-label="收藏此页" hidden><span data-icon="star"></span></button></form><div id="downloads-picker" class="downloads-picker"><button id="downloads-toggle" class="icon" title="下载" aria-label="下载" aria-haspopup="menu" aria-expanded="false"><svg id="downloads-ring" class="downloads-ring" viewBox="0 0 28 28" aria-hidden="true" hidden><circle class="downloads-ring-track" cx="14" cy="14" r="12"></circle><circle id="downloads-ring-fill" class="downloads-ring-fill" cx="14" cy="14" r="12"></circle></svg><span data-icon="download"></span><span id="downloads-dot" class="downloads-dot" hidden></span></button></div><button id="ai-toggle" class="ai-button" title="打开 AI 助手"><span><span data-icon="sparkle"></span></span> AI 助手</button><button id="profile-toggle" class="profile-pill" type="button" title="身份与无痕模式"><span id="profile-dot" class="profile-dot"></span><span id="profile-label">本地身份</span></button><button id="settings-toggle" class="icon" title="自定义及控制" aria-label="自定义及控制"><span data-icon="moreVertical"></span></button></nav>
 <main id="workspace"><section id="new-page" class="new-page"><div class="start-content"><div class="wordmark">Agent<span>Browser</span><sup>✦</sup></div><p class="start-subtitle">自由浏览，让想法开始行动。</p><form id="search-form" class="search-box"><span><span data-icon="search"></span></span><input id="search" placeholder="搜索互联网，或输入一个网址" aria-label="搜索互联网"><button type="submit" aria-label="搜索"><span data-icon="forward"></span></button></form><div class="start-links"><button data-open="https://www.bing.com"><span class="quick-icon"><span data-icon="search"></span></span>搜索</button><button data-open="https://github.com"><span class="quick-icon"><span data-icon="github"></span></span>GitHub</button><button data-open="https://www.figma.com"><span class="quick-icon"><span data-icon="figma"></span></span>Figma</button><button id="start-ai"><span class="quick-icon accent"><span data-icon="sparkle"></span></span>问问 AI</button></div><div class="start-note"><span class="dot"></span> 你的浏览器，你的智能助手</div></div></section>
 <section id="page-error" class="page-error" hidden><span><span data-icon="external"></span></span><h2>暂时无法打开这个页面</h2><p id="page-error-text"></p><button id="retry" class="primary">重新加载</button></section>
-<section id="settings-page" class="settings-page" hidden><div class="settings-shell"><aside class="settings-nav"><span class="eyebrow">PREFERENCES</span><h1>设置</h1><div class="settings-group-label">AI 设置</div><button data-section="models" class="selected"><span data-icon="layers"></span> <span>模型</span></button><button data-section="skills"><span data-icon="skill"></span> <span>技能</span></button><button data-section="mcp"><span data-icon="plug"></span> <span>MCP 服务</span></button><button data-section="tools"><span data-icon="tool"></span> <span>工具</span></button><div class="settings-group-label">浏览器设置</div><button data-section="browser"><span data-icon="globe"></span> <span>通用与隐私</span></button><button data-section="profiles"><span data-icon="shield"></span> <span>身份管理</span></button><small>DV-AGENT · 0.4.0</small></aside><div class="settings-content">
-<section id="section-models"><div class="settings-heading"><div><h2>模型连接</h2><p>连接你自己的模型，在对话中自由切换。</p></div><button id="model-add" class="primary"><span data-icon="plus"></span> 添加模型</button></div><div id="model-list" class="config-list"></div><form id="model-form" class="editor" hidden><h3 id="model-form-title">添加模型</h3><input id="model-id" type="hidden"><label>名称<input id="model-name" placeholder="例如：我的 Agent" required></label><label>Base URL<input id="model-base" placeholder="https://api.example.com/v1" required></label><label>API Key<input id="model-key" type="text" autocomplete="off" spellcheck="false" placeholder="输入 API Key（可选）"></label><p class="field-hint">编辑时留空保留现有密钥。密钥加密保存在本机，编辑时显示完整明文。</p><label>模型 ID<input id="model-name-id" placeholder="服务商提供的模型 ID" required></label><label>上下文阈值（Tokens）<input id="model-context" type="number" min="4096" max="10000000" step="1024" placeholder="131072（默认 128K）"></label><div class="field-group"><span class="field-label" id="model-reasoning-label">推理强度（Reasoning Effort）</span><input id="model-reasoning" type="hidden" value=""><div class="ui-picker editor-picker"><button id="model-reasoning-trigger" class="ui-picker-trigger" type="button" aria-labelledby="model-reasoning-label model-reasoning-trigger" aria-haspopup="menu" aria-controls="model-reasoning-menu" aria-expanded="false"><span class="source-label">默认（不传，由服务商决定）</span><span data-icon="chevronDown"></span></button><div id="model-reasoning-menu" class="ui-picker-menu" role="menu" aria-label="推理强度" hidden><button type="button" role="menuitemradio" aria-checked="true" tabindex="-1" data-value=""><span class="source-label">默认（不传，由服务商决定）</span><span class="source-check"><span data-icon="check"></span></span></button><button type="button" role="menuitemradio" aria-checked="false" tabindex="-1" data-value="minimal"><span class="source-label">极低 (minimal)</span><span class="source-check"></span></button><button type="button" role="menuitemradio" aria-checked="false" tabindex="-1" data-value="low"><span class="source-label">低 (low)</span><span class="source-check"></span></button><button type="button" role="menuitemradio" aria-checked="false" tabindex="-1" data-value="medium"><span class="source-label">中 (medium)</span><span class="source-check"></span></button><button type="button" role="menuitemradio" aria-checked="false" tabindex="-1" data-value="high"><span class="source-label">高 (high)</span><span class="source-check"></span></button><button type="button" role="menuitemradio" aria-checked="false" tabindex="-1" data-value="none"><span class="source-label">关闭 (none)</span><span class="source-check"></span></button></div></div></div><p class="field-hint">仅对支持 reasoning_effort 的模型生效；设为“默认”时不传该参数，切换其他服务商模型不受影响。</p><div class="form-actions"><button type="button" data-cancel="model-form">取消</button><button class="primary" type="submit">保存配置</button></div></form></section>
+<section id="settings-page" class="settings-page" hidden><div class="settings-shell"><aside class="settings-nav"><span class="eyebrow">PREFERENCES</span><h1>设置</h1><div class="settings-group-label">AI 设置</div><button data-section="models" class="selected"><span data-icon="layers"></span> <span>模型</span></button><button data-section="skills"><span data-icon="skill"></span> <span>技能</span></button><button data-section="mcp"><span data-icon="plug"></span> <span>MCP 服务</span></button><button data-section="tools"><span data-icon="tool"></span> <span>工具</span></button><div class="settings-group-label">浏览器设置</div><button data-section="browser"><span data-icon="globe"></span> <span>通用与隐私</span></button><button data-section="autofill"><span data-icon="key"></span> <span>自动填充和密码</span></button><button data-section="downloads"><span data-icon="download"></span> <span>下载设置</span></button><button data-section="profiles"><span data-icon="shield"></span> <span>身份管理</span></button><small>DV-AGENT · 0.4.0</small></aside><div class="settings-content">
+<section id="section-models"><div class="settings-heading"><div><h2>模型连接</h2><p>连接你自己的模型，在对话中自由切换。</p></div><button id="model-add" class="primary"><span data-icon="plus"></span> 添加模型</button></div><div id="model-list" class="config-list"></div><form id="model-form" class="editor" hidden><h3 id="model-form-title">添加模型</h3><input id="model-id" type="hidden">
+<fieldset class="config-fieldset"><legend>连接</legend><div class="config-field-pair config-field-pair--endpoint"><label>名称<input id="model-name" placeholder="例如：我的 Agent" required></label><label>Base URL<input id="model-base" placeholder="https://api.example.com/v1" required></label></div></fieldset>
+
+<fieldset class="config-fieldset"><legend>凭据</legend><label>API Key<input id="model-key" type="text" autocomplete="off" spellcheck="false" placeholder="输入 API Key（可选）"></label><p class="field-hint">编辑时留空保留现有密钥。密钥加密保存在本机，编辑时显示完整明文。</p></fieldset>
+
+<fieldset class="config-fieldset"><legend>模型参数</legend><label>模型 ID<input id="model-name-id" placeholder="服务商提供的模型 ID" required></label><div class="config-field-pair"><label>上下文阈值（Tokens）<input id="model-context" type="number" min="4096" max="10000000" step="1024" placeholder="131072（默认 128K）"></label><div class="field-group"><span class="field-label" id="model-reasoning-label">推理强度（Reasoning Effort）</span><input id="model-reasoning" type="hidden" value=""><div class="ui-picker editor-picker"><button id="model-reasoning-trigger" class="ui-picker-trigger" type="button" aria-labelledby="model-reasoning-label model-reasoning-trigger" aria-haspopup="menu" aria-controls="model-reasoning-menu" aria-expanded="false"><span class="source-label">默认（不传，由服务商决定）</span><span data-icon="chevronDown"></span></button><div id="model-reasoning-menu" class="ui-picker-menu" role="menu" aria-label="推理强度" hidden><button type="button" role="menuitemradio" aria-checked="true" tabindex="-1" data-value=""><span class="source-label">默认（不传，由服务商决定）</span><span class="source-check"><span data-icon="check"></span></span></button><button type="button" role="menuitemradio" aria-checked="false" tabindex="-1" data-value="minimal"><span class="source-label">极低 (minimal)</span><span class="source-check"></span></button><button type="button" role="menuitemradio" aria-checked="false" tabindex="-1" data-value="low"><span class="source-label">低 (low)</span><span class="source-check"></span></button><button type="button" role="menuitemradio" aria-checked="false" tabindex="-1" data-value="medium"><span class="source-label">中 (medium)</span><span class="source-check"></span></button><button type="button" role="menuitemradio" aria-checked="false" tabindex="-1" data-value="high"><span class="source-label">高 (high)</span><span class="source-check"></span></button><button type="button" role="menuitemradio" aria-checked="false" tabindex="-1" data-value="none"><span class="source-label">关闭 (none)</span><span class="source-check"></span></button></div></div></div></div><p class="field-hint">仅对支持 reasoning_effort 的模型生效；设为“默认”时不传该参数，切换其他服务商模型不受影响。</p></fieldset>
+<div class="form-actions"><button type="button" data-cancel="model-form">取消</button><button class="primary" type="submit">保存配置</button></div></form></section>
 <section id="section-skills" hidden><div class="settings-heading"><div><h2>技能</h2><p>使用内置技能，或导入自己的工作流程。</p></div><button id="skill-import" class="primary"><span data-icon="plus"></span> 导入技能</button></div><div class="info-card">导入本地技能时，请选择包含 <code>SKILL.md</code> 的目录；再次选择同一来源可更新已导入技能。</div>
 <div id="skill-list" class="config-list">
   <div id="builtin-skills"></div>
   <div id="imported-skills" class="imported-skills"></div>
 </div></section>
-<section id="section-mcp" hidden><div class="settings-heading"><div><h2>MCP 服务</h2><p>连接外部工具，扩展助手的行动能力。</p></div><button id="mcp-add" class="primary"><span data-icon="plus"></span> 添加服务</button></div><div id="mcp-list" class="config-list"></div><form id="mcp-form" class="editor" hidden><h3>配置 MCP 服务</h3><input id="mcp-id" type="hidden"><label>名称<input id="mcp-name" required placeholder="例如：本地文件工具"></label><div class="field-group"><span class="field-label" id="mcp-type-label">连接方式</span><input id="mcp-type" type="hidden" value="stdio"><div class="ui-picker editor-picker"><button id="mcp-type-trigger" class="ui-picker-trigger" type="button" aria-labelledby="mcp-type-label mcp-type-trigger" aria-haspopup="menu" aria-controls="mcp-type-menu" aria-expanded="false"><span class="source-label">本地 stdio</span><span data-icon="chevronDown"></span></button><div id="mcp-type-menu" class="ui-picker-menu" role="menu" aria-label="连接方式" hidden><button type="button" role="menuitemradio" aria-checked="true" tabindex="-1" data-value="stdio"><span class="source-label">本地 stdio</span><span class="source-check"><span data-icon="check"></span></span></button><button type="button" role="menuitemradio" aria-checked="false" tabindex="-1" data-value="http"><span class="source-label">远程 Streamable HTTP</span><span class="source-check"></span></button></div></div></div><div id="mcp-stdio"><label>命令<input id="mcp-command" placeholder="例如 node、npx 或可执行文件完整路径"></label><label>参数（JSON 数组）<textarea id="mcp-args" rows="3" spellcheck="false" placeholder='["path/to/server.js"]'></textarea></label></div><div id="mcp-http" hidden><label>服务 URL<input id="mcp-url" placeholder="https://example.com/mcp"></label></div><label id="mcp-secrets-label">环境变量 / HTTP 请求头（JSON 对象）<textarea id="mcp-secrets" rows="3" spellcheck="false" autocomplete="off" placeholder='{"TOKEN":"..."}'></textarea></label><p class="field-hint">敏感配置加密保存，编辑时显示完整明文；留空保留，输入 {} 清空。启用服务会启动本地进程或连接远程服务。</p><label class="checkbox"><input id="mcp-enabled" type="checkbox">保存后启用</label><div class="form-actions"><button type="button" data-cancel="mcp-form">取消</button><button type="submit" class="primary">保存配置</button></div></form>
+<section id="section-mcp" hidden><div class="settings-heading"><div><h2>MCP 服务</h2><p>连接外部工具，扩展助手的行动能力。</p></div><button id="mcp-add" class="primary"><span data-icon="plus"></span> 添加服务</button></div><div id="mcp-list" class="config-list"></div><form id="mcp-form" class="editor" hidden><h3>配置 MCP 服务</h3><input id="mcp-id" type="hidden">
+<fieldset class="config-fieldset"><legend>连接</legend><div class="config-field-pair"><label>名称<input id="mcp-name" required placeholder="例如：本地文件工具"></label><div class="field-group"><span class="field-label" id="mcp-type-label">连接方式</span><input id="mcp-type" type="hidden" value="stdio"><div class="ui-picker editor-picker"><button id="mcp-type-trigger" class="ui-picker-trigger" type="button" aria-labelledby="mcp-type-label mcp-type-trigger" aria-haspopup="menu" aria-controls="mcp-type-menu" aria-expanded="false"><span class="source-label">本地 stdio</span><span data-icon="chevronDown"></span></button><div id="mcp-type-menu" class="ui-picker-menu" role="menu" aria-label="连接方式" hidden><button type="button" role="menuitemradio" aria-checked="true" tabindex="-1" data-value="stdio"><span class="source-label">本地 stdio</span><span class="source-check"><span data-icon="check"></span></span></button><button type="button" role="menuitemradio" aria-checked="false" tabindex="-1" data-value="http"><span class="source-label">远程 Streamable HTTP</span><span class="source-check"></span></button></div></div></div></div></fieldset>
+
+<fieldset class="config-fieldset"><legend>连接参数</legend><div id="mcp-stdio"><label>命令<input id="mcp-command" placeholder="例如 node、npx 或可执行文件完整路径"></label><label>参数（JSON 数组）<textarea id="mcp-args" rows="3" spellcheck="false" placeholder='["path/to/server.js"]'></textarea></label></div><div id="mcp-http" hidden><label>服务 URL<input id="mcp-url" placeholder="https://example.com/mcp"></label></div></fieldset>
+
+<fieldset class="config-fieldset"><legend>凭据</legend><label id="mcp-secrets-label">环境变量 / HTTP 请求头（JSON 对象）<textarea id="mcp-secrets" rows="3" spellcheck="false" autocomplete="off" placeholder='{"TOKEN":"..."}'></textarea></label><p class="field-hint">敏感配置加密保存，编辑时显示完整明文；留空保留，输入 {} 清空。启用服务会启动本地进程或连接远程服务。</p></fieldset>
+<div class="mcp-form-footer"><label class="checkbox"><input id="mcp-enabled" type="checkbox">保存后启用</label><div class="form-actions"><button type="button" data-cancel="mcp-form">取消</button><button type="submit" class="primary">保存配置</button></div></div></form>
 <form id="builtin-credential-form" class="editor" hidden>
   <h3 id="builtin-credential-title"></h3>
   <label><span id="builtin-credential-label"></span><input id="builtin-token" type="text" autocomplete="off" spellcheck="false" maxlength="1024" required></label>
@@ -22,16 +34,16 @@
 <section id="section-tools" hidden>
 <div class="settings-heading"><div><h2>可用工具</h2><p>查看当前助手可调用的内置工具与来自 MCP 服务的外部工具。</p></div><span id="tools-count" class="badge">0 个工具</span></div>
 <div class="tools-toolbar"><input id="tools-search" type="search" aria-label="搜索工具" placeholder="搜索工具名称、描述或 MCP 来源…">
-<div class="tools-source-picker"><button id="tools-source" type="button" aria-label="筛选工具来源" aria-haspopup="menu" aria-controls="tools-source-menu" aria-expanded="false"><span class="source-label">全部来源</span><span data-icon="chevronDown"></span></button>
-<div id="tools-source-menu" class="tools-source-menu" role="menu" aria-label="工具来源" hidden>
+<div class="ui-picker"><button id="tools-source" class="ui-picker-trigger" type="button" aria-label="筛选工具来源" aria-haspopup="menu" aria-controls="tools-source-menu" aria-expanded="false"><span class="source-label">全部来源</span><span data-icon="chevronDown"></span></button>
+<div id="tools-source-menu" class="ui-picker-menu" role="menu" aria-label="工具来源" hidden>
 <button type="button" role="menuitemradio" aria-checked="true" tabindex="-1" data-source="all"><span class="source-label">全部来源</span><span class="source-check"><span data-icon="check"></span></span></button>
 <button type="button" role="menuitemradio" aria-checked="false" tabindex="-1" data-source="builtin"><span class="source-label">内置工具</span><span class="source-check"></span></button>
 <button type="button" role="menuitemradio" aria-checked="false" tabindex="-1" data-source="mcp"><span class="source-label">MCP 工具</span><span class="source-check"></span></button>
 </div></div></div>
 <div id="tools-notice" class="info-card" hidden></div><div id="tool-list" class="config-list"></div>
 <nav id="tools-pagination" class="tools-pagination" aria-label="工具分页" hidden><span id="tools-page-info" aria-live="polite"></span><div>
-<div class="tools-source-picker tools-size-picker"><button id="tools-page-size" type="button" aria-label="每页工具数量" aria-haspopup="menu" aria-controls="tools-page-size-menu" aria-expanded="false"><span class="source-label">5 项 / 页</span><span data-icon="chevronDown"></span></button>
-<div id="tools-page-size-menu" class="tools-source-menu tools-size-menu" role="menu" aria-label="每页工具数量" hidden>
+<div class="ui-picker"><button id="tools-page-size" class="ui-picker-trigger" type="button" aria-label="每页工具数量" aria-haspopup="menu" aria-controls="tools-page-size-menu" aria-expanded="false"><span class="source-label">5 项 / 页</span><span data-icon="chevronDown"></span></button>
+<div id="tools-page-size-menu" class="ui-picker-menu tools-size-menu" role="menu" aria-label="每页工具数量" hidden>
 <button type="button" role="menuitemradio" aria-checked="true" tabindex="-1" data-page-size="5"><span class="source-label">5 项 / 页</span><span class="source-check"><span data-icon="check"></span></span></button>
 <button type="button" role="menuitemradio" aria-checked="false" tabindex="-1" data-page-size="10"><span class="source-label">10 项 / 页</span><span class="source-check"></span></button>
 <button type="button" role="menuitemradio" aria-checked="false" tabindex="-1" data-page-size="15"><span class="source-label">15 项 / 页</span><span class="source-check"></span></button>
@@ -41,53 +53,84 @@
 </section>
 <section id="section-browser" hidden><div class="settings-heading"><div><h2>通用与隐私</h2><p>管理默认搜索引擎、清理浏览数据及安全沙盒策略。</p></div></div>
 <article class="config-card">
-  <div class="config-top"><h3>默认搜索引擎</h3><span id="search-engine-badge" class="badge">Bing</span></div>
+  <div class="config-top"><h3 id="search-engine-title">默认搜索引擎</h3><span id="search-engine-badge" class="badge">Bing</span></div>
   <p>地址栏与新标签页搜索框输入非网址关键词时使用的搜索引擎。</p>
   <div class="browser-pref-row">
-    <select id="search-engine-select" aria-label="选择搜索引擎">
-      <option value="bing">Bing（https://www.bing.com）</option>
-      <option value="google">Google（https://www.google.com）</option>
-      <option value="baidu">百度（https://www.baidu.com）</option>
-      <option value="duckduckgo">DuckDuckGo（https://duckduckgo.com）</option>
-      <option value="custom">自定义模板</option>
-    </select>
-    <input id="search-engine-custom" type="url" placeholder="https://example.com/search?q={query}" hidden>
+    <div class="ui-picker editor-picker search-engine-picker">
+      <button id="search-engine-trigger" type="button" class="ui-picker-trigger" aria-labelledby="search-engine-title search-engine-label" aria-haspopup="menu" aria-controls="search-engine-menu" aria-expanded="false">
+        <span id="search-engine-label" class="source-label">Bing（https://www.bing.com）</span><span data-icon="chevronDown"></span>
+      </button>
+      <div id="search-engine-menu" class="ui-picker-menu" role="menu" aria-label="搜索引擎" hidden>
+        <button type="button" role="menuitemradio" aria-checked="true" tabindex="-1" data-value="bing"><span class="source-label">Bing（https://www.bing.com）</span><span class="source-check"><span data-icon="check"></span></span></button>
+        <button type="button" role="menuitemradio" aria-checked="false" tabindex="-1" data-value="google"><span class="source-label">Google（https://www.google.com）</span><span class="source-check"></span></button>
+        <button type="button" role="menuitemradio" aria-checked="false" tabindex="-1" data-value="baidu"><span class="source-label">百度（https://www.baidu.com）</span><span class="source-check"></span></button>
+        <button type="button" role="menuitemradio" aria-checked="false" tabindex="-1" data-value="duckduckgo"><span class="source-label">DuckDuckGo（https://duckduckgo.com）</span><span class="source-check"></span></button>
+        <button type="button" role="menuitemradio" aria-checked="false" tabindex="-1" data-value="custom"><span class="source-label">自定义模板</span><span class="source-check"></span></button>
+      </div>
+    </div>
+    <input id="search-engine-custom" type="url" aria-label="自定义搜索网址模板" placeholder="https://example.com/search?q={query}" hidden>
     <button id="search-engine-save" type="button" class="primary">保存</button>
   </div>
 </article>
 <article class="config-card">
-  <div class="config-top"><h3>清除浏览数据</h3><span class="badge">按当前身份</span></div>
-  <p>按时间范围清理当前身份下的历史记录、搜索词、Cookie 与缓存文件。</p>
-  <div class="browser-pref-row">
-    <select id="clear-data-range" aria-label="清理时间范围">
-      <option value="hour">过去 1 小时</option>
-      <option value="day">过去 24 小时</option>
-      <option value="week">过去 7 天</option>
-      <option value="month">过去 4 周</option>
-      <option value="all" selected>全部时间</option>
-    </select>
-  </div>
-  <div class="clear-data-checks">
-    <label class="checkbox"><input id="clear-history" type="checkbox" checked> 浏览历史记录</label>
-    <label class="checkbox"><input id="clear-search-history" type="checkbox" checked> 地址栏搜索词缓存</label>
-    <label class="checkbox"><input id="clear-cookies" type="checkbox"> Cookie 及网站登录状态</label>
-    <label class="checkbox"><input id="clear-cache" type="checkbox" checked> 缓存的图片和文件</label>
-    <label class="checkbox"><input id="clear-passwords" type="checkbox"> 已保存的密码</label>
-  </div>
-  <div class="form-actions"><button id="clear-data-run" type="button" class="danger">立即清理</button></div>
+  <button id="clear-data-open" class="settings-link-row" type="button" aria-haspopup="dialog">
+    <span><strong>清除浏览数据</strong><small>管理此身份的历史记录、网站数据、缓存和密码</small></span><span data-icon="chevronRight"></span>
+  </button>
 </article>
 <article class="config-card"><div class="config-top"><h3>页面隔离与沙盒</h3><span class="badge">强制开启</span></div><p>每个本地身份拥有独立的 Chromium 分区（persist:browser-&lt;id&gt;），启用 contextIsolation 与 sandbox，禁止访问本地 Node/桌面凭据。</p></article>
 <article class="config-card"><div class="config-top"><h3>站点权限与下载保护</h3><span class="badge">默认拦截</span></div><p>自动拒绝网页摄像头、麦克风、地理位置等权限请求，并阻止未授权文件下载；Agent 操作网页需按源站确认授权。</p></article></section>
+<section id="section-autofill" hidden>
+  <div class="settings-heading">
+    <div><h2>自动填充和密码</h2><p>管理网站登录凭据保存提示、自动填充建议以及当前身份的已保存密码。</p></div>
+    <button id="autofill-open-passwords" type="button" class="primary">管理已保存密码</button>
+  </div>
+  <article class="config-card">
+    <button id="autofill-passwords-link" class="settings-link-row" type="button">
+      <span><strong>密码管理器</strong><small>查看、搜索、编辑或删除已保存的网站账号与密码</small></span>
+      <span class="settings-link-right"><span id="autofill-password-count" class="badge">0 条</span><span data-icon="chevronRight"></span></span>
+    </button>
+  </article>
+  <article class="config-card settings-option-row">
+    <div class="settings-option-info"><h3 id="save-password-title">提示保存密码</h3><p>在网页提交登录表单并成功跳转后，弹出保存或更新密码提示。</p></div>
+    <label class="switch"><input id="pref-save-password" type="checkbox" aria-labelledby="save-password-title" checked><span class="switch-slider"></span></label>
+  </article>
+  <article class="config-card settings-option-row">
+    <div class="settings-option-info"><h3 id="autofill-password-title">自动填充登录凭据</h3><p>点击网页用户名或密码输入框时，显示已保存账号供一键填充。</p></div>
+    <label class="switch"><input id="pref-autofill-password" type="checkbox" aria-labelledby="autofill-password-title" checked><span class="switch-slider"></span></label>
+  </article>
+  <article class="config-card"><div class="config-top"><h3>本地安全加密</h3><span class="badge">safeStorage</span></div><p>所有密码均使用系统安全存储（Electron safeStorage）加密后保存在当前身份的本地数据库中，无痕模式下不会提示保存或读取凭据。</p></article>
+</section>
+<section id="section-downloads" hidden>
+  <div class="settings-heading">
+    <div><h2>下载设置</h2><p>配置默认文件保存位置与下载前询问策略，管理本地下载目录。</p></div>
+    <button id="downloads-open-popover" type="button">查看下载列表</button>
+  </div>
+  <article class="config-card settings-option-row">
+    <div class="settings-option-info"><h3>默认下载位置</h3><p id="download-dir-value" aria-live="polite">—</p></div>
+    <button id="download-dir-choose" type="button" aria-label="更改默认下载位置">更改</button>
+  </article>
+  <article class="config-card settings-option-row">
+    <div class="settings-option-info"><h3 id="download-ask-title">下载前询问每个文件的保存位置</h3><p>开启后，每次下载文件前都会弹出系统「另存为」窗口由你确认路径与文件名。</p></div>
+    <label class="switch"><input id="pref-download-ask" type="checkbox" aria-labelledby="download-ask-title"><span class="switch-slider"></span></label>
+  </article>
+  <article class="config-card"><div class="config-top"><h3>下载安全保护</h3><span class="badge">自动校验</span></div><p>自动清洗不安全文件名并避免同名文件覆盖；可在顶部下载栏随时暂停、取消或定位已下载文件。</p></article>
+</section>
 <section id="section-profiles" hidden>
-  <div class="settings-heading"><div><h2>身份管理</h2><p>每个本地身份独立隔离 Cookie、历史、书签与 AI 对话；无痕窗口不保存任何记录。</p></div><div class="browser-records-actions"><button id="profile-incognito-btn" type="button">新建无痕窗口</button><button id="profile-add-btn" type="button" class="primary"><span data-icon="plus"></span> 新建本地身份</button></div></div>
-  <div id="profile-list" class="config-list"></div>
+  <div class="settings-heading">
+    <div><h2>身份管理</h2><p>每个本地身份独立隔离 Cookie、历史、书签与 AI 对话；无痕窗口不保存任何记录。</p></div>
+    <div class="profile-heading-actions">
+      <button id="profile-incognito-btn" type="button">新建无痕窗口</button>
+      <button id="profile-add-btn" type="button" class="primary"><span data-icon="plus"></span>新建本地身份</button>
+    </div>
+  </div>
+  <div id="profile-create"></div><div id="profile-list" class="config-list"></div>
 </section>
 </div></div></section>
 <section id="bookmarks-page" class="chrome-page" hidden>
   <div class="chrome-page-shell bookmarks-shell">
     <aside class="bookmarks-sidebar">
       <div class="bookmarks-sidebar-head"><h1>书签</h1><button id="bookmark-folder-add" type="button" class="primary"><span data-icon="plus"></span> 新建文件夹</button></div>
-      <div id="bookmark-folders" class="bookmark-folder-tree"></div>
+      <div id="bookmark-folder-create"></div><div id="bookmark-folders" class="bookmark-folder-tree"></div>
     </aside>
     <div class="chrome-page-main">
       <div class="chrome-page-head"><h2 id="bookmark-folder-title">书签栏</h2><input id="bookmark-search" class="inline-search" type="search" placeholder="搜索全部书签…"></div>
@@ -99,7 +142,7 @@
   <div class="chrome-page-shell history-shell">
     <div class="chrome-page-main">
       <div class="chrome-page-head"><h1>历史记录</h1><div class="browser-records-actions"><input id="browser-history-search" class="inline-search" type="search" placeholder="搜索历史记录或搜索词…"><button id="browser-history-clear" type="button" class="danger">清空全部历史</button></div></div>
-      <div class="history-subtabs"><button type="button" class="history-subtab active" data-history-tab="visits">访问网页</button><button type="button" class="history-subtab" data-history-tab="searches">地址栏搜索词</button></div>
+      <div class="history-subtabs" role="group" aria-label="历史记录类型"><button type="button" class="history-subtab active" data-history-tab="visits" aria-pressed="true">访问网页</button><button type="button" class="history-subtab" data-history-tab="searches" aria-pressed="false">地址栏搜索词</button></div>
       <div id="browser-history-list" class="chrome-page-list"></div>
     </div>
   </div>
@@ -129,11 +172,35 @@
     <div><button value="cancel" id="settings-confirm-cancel" autofocus>取消</button><button value="confirm" id="settings-confirm-action" class="danger">确认</button></div>
   </form>
 </dialog>
-<dialog id="folder-dialog" class="confirmation-dialog" aria-labelledby="folder-dialog-title">
-  <form method="dialog">
-    <h3 id="folder-dialog-title">新建文件夹</h3>
-    <input id="folder-dialog-input" class="folder-dialog-input" type="text" maxlength="120" required autocomplete="off" placeholder="输入文件夹名称">
-    <div><button type="button" value="cancel" id="folder-dialog-cancel">取消</button><button type="submit" value="confirm" id="folder-dialog-confirm" class="primary">确定</button></div>
+<template id="name-editor-template"><form class="name-editor"><input name="name" type="text" autocomplete="off" aria-describedby="name-editor-error"><div class="name-editor-actions"><button type="button">取消</button><button type="submit" class="primary">保存</button></div><p id="name-editor-error" class="form-error" role="alert" hidden></p></form></template>
+<div id="record-menu" class="record-menu" popover="manual" role="menu" aria-label="记录操作"></div>
+<dialog id="clear-data-dialog" class="confirmation-dialog clear-data-dialog" aria-labelledby="clear-data-title" aria-describedby="clear-data-detail">
+  <form id="clear-data-form">
+    <h3 id="clear-data-title">清除浏览数据</h3>
+    <p id="clear-data-detail">清除当前身份中选中的数据。此操作无法撤销。</p>
+    <fieldset>
+      <legend>清理时间范围</legend>
+      <div class="clear-data-ranges">
+        <label><input type="radio" name="range" value="hour"><span>过去 1 小时</span></label>
+        <label><input type="radio" name="range" value="day"><span>过去 24 小时</span></label>
+        <label><input type="radio" name="range" value="week"><span>过去 7 天</span></label>
+        <label><input type="radio" name="range" value="month"><span>过去 4 周</span></label>
+        <label><input type="radio" name="range" value="all" checked autofocus><span>全部时间</span></label>
+      </div>
+    </fieldset>
+    <fieldset class="clear-data-group">
+      <legend>按所选时间范围清理</legend>
+      <label><input name="history" type="checkbox" checked>浏览历史记录</label>
+      <label><input name="searchHistory" type="checkbox" checked>地址栏搜索记录</label>
+      <label><input name="passwords" type="checkbox">已保存的密码</label>
+    </fieldset>
+    <fieldset class="clear-data-group">
+      <legend>清理全部时间的数据</legend>
+      <label><input name="cookies" type="checkbox"><span>Cookie 及其他网站数据<small>可能会退出已登录的网站</small></span></label>
+      <label><input name="cache" type="checkbox" checked>缓存的图片和文件</label>
+    </fieldset>
+    <p id="clear-data-error" class="form-error" role="alert" hidden></p>
+    <div class="dialog-actions"><button id="clear-data-cancel" type="button">取消</button><button id="clear-data-run" type="submit" class="solid-action">清除数据</button></div>
   </form>
 </dialog>
 <dialog id="password-dialog" class="confirmation-dialog" aria-labelledby="password-dialog-title">
@@ -146,8 +213,7 @@
     <div><button type="button" id="pw-dialog-cancel">取消</button><button type="submit" class="primary">保存</button></div>
   </form>
 </dialog>
-<div id="profile-onboarding" class="onboarding-backdrop" hidden>
-  <div class="onboarding-card" role="dialog" aria-modal="true" aria-labelledby="onboarding-title">
+<dialog id="profile-onboarding" class="onboarding-card" aria-labelledby="onboarding-title">
     <div class="onboarding-header">
       <div class="onboarding-brand">DV-<span>AGENT</span><sup>✦</sup></div>
       <span class="onboarding-pill">AGENT BROWSER</span>
@@ -156,13 +222,13 @@
     <div class="onboarding-security"><span data-icon="shield"></span><span>本地安全存储</span></div>
     <label class="onboarding-name-label">
       <span>昵称（可选）</span>
-      <span class="onboarding-input-wrap"><span class="onboarding-input-icon" data-icon="sparkle"></span><input id="onboarding-profile-name" type="text" maxlength="60" placeholder="请输入昵称"></span>
+      <span class="onboarding-input-wrap"><span class="onboarding-input-icon" data-icon="sparkle"></span><input id="onboarding-profile-name" type="text" maxlength="60" autofocus placeholder="请输入昵称"></span>
     </label>
+    <p id="onboarding-error" class="onboarding-error" role="alert" hidden></p>
     <div class="onboarding-actions">
       <button id="onboarding-local" type="button" class="onboarding-primary"><span>使用本地身份进入</span><span data-icon="forward"></span></button>
       <button id="onboarding-exit" type="button" class="onboarding-secondary">退出</button>
     </div>
     <div class="onboarding-footer"><span data-icon="check"></span><span>数据完全保存在本地 · 支持多身份隔离</span></div>
-  </div>
-</div>
+</dialog>
 <div id="toast" class="toast" role="status" hidden></div><script type="module" src="app.js"></script></body></html>

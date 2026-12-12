@@ -314,7 +314,8 @@ class PlanExecuteStateMachine:
             f"请结合当前进展与页面/工作区状态，调用 plan_submit 提交调整后的剩余执行步骤；"
             f"若确认无法继续，请直接向用户说明阻塞原因。"
         )
-        run["plan"]["status"] = "replanning"
+        if isinstance(run.get("plan"), dict):
+            run["plan"]["status"] = "replanning"
         await self.run_react_loop(
             self.context,
             node_prompt=prompt,

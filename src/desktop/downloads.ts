@@ -58,7 +58,8 @@ export class DownloadManager{
     private readonly emit:()=>void,
     private readonly openFile:(file:string)=>Promise<string>,
     private readonly revealFile:(file:string)=>void,
-    private readonly onSaveError:(message:string)=>void=()=>{}
+    private readonly onSaveError:(message:string)=>void=()=>{},
+    private readonly shouldAskSave:()=>boolean=()=>false
   ){}
 
   attach(browserSession:Electron.Session){
@@ -69,13 +70,15 @@ export class DownloadManager{
 
   handleItem(item:Electron.DownloadItem){
     let savePath:string;
+    const askSave=this.shouldAskSave();
     try{
       const dir=this.directory();
       mkdirSync(dir,{recursive:true});
       accessSync(dir,constants.W_OK);
       const reserved=new Set(this.entries.filter(e=>e.state==='progressing').map(e=>e.savePath));
       savePath=uniqueDownloadPath(dir,item.getFilename(),reserved);
-      item.setSavePath(savePath);
+      if(askSave)item.setSaveDialogOptions({defaultPath:savePath});
+      else item.setSavePath(savePath);
     }catch{
       item.cancel();
       this.onSaveError('无法保存下载，请检查系统下载目录');
@@ -94,12 +97,16 @@ export class DownloadManager{
     };
     this.addEntry(entry);
     item.on('updated',(_e,state)=>{
+      const actual=item.getSavePath?.();
+      if(actual){entry.savePath=actual;entry.filename=path.basename(actual);}
       entry.receivedBytes=item.getReceivedBytes();
       entry.totalBytes=item.getTotalBytes();
       if(state==='interrupted')entry.state='interrupted';
       this.scheduleEmit();
     });
     item.once('done',(_e,state)=>{
+      const actual=item.getSavePath?.();
+      if(actual){entry.savePath=actual;entry.filename=path.basename(actual);}
       entry.receivedBytes=item.getReceivedBytes();
       entry.totalBytes=item.getTotalBytes();
       entry.state=state==='completed'?'completed':state==='cancelled'?'cancelled':'interrupted';

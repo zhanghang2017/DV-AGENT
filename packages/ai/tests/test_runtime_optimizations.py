@@ -1,9 +1,12 @@
+import asyncio
 import copy
 import json
+import tempfile
 import unittest
 from types import SimpleNamespace
 
 from dv_agent.compact import clear_tool_results, resolve_context_budget
+from dv_agent.errors import AppError
 from dv_agent.runtime import (
     AgentExecutor,
     RunContext,
@@ -232,6 +235,167 @@ class RuntimeOptimizationsTest(unittest.IsolatedAsyncioTestCase):
         ctx = RunContext(run, chat, {"model": "m1", "reasoningEffort": "medium"}, "", registry, rt)
         await AgentExecutor().execute(ctx)
         self.assertEqual(run.get("artifacts"), [{"name": "out.txt", "path": "/tmp/out.txt"}])
+
+    async def test_recovery_after_tool_failure_marks_completed(self):
+        registry = ToolRegistry()
+
+        async def flaky_read(args):
+            if args.get("ok"):
+                return {"data": "ok"}
+            raise AppError("temporary failure", "TEMP_FAIL")
+
+        registry.register(
+            {"type": "function", "function": {"name": "flaky_read", "parameters": {"type": "object", "properties": {"ok": {"type": "boolean"}}}}},
+            flaky_read,
+            classification="readonly",
+        )
+        calls = 0
+
+        async def complete(config, key, messages, tools, delta):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                return {"role": "assistant", "content": "", "tool_calls": [{"id": "tc1", "type": "function", "function": {"name": "flaky_read", "arguments": "{}"}}]}
+            if calls == 2:
+                return {"role": "assistant", "content": "", "tool_calls": [{"id": "tc2", "type": "function", "function": {"name": "flaky_read", "arguments": '{"ok":true}'}}]}
+            return {"role": "assistant", "content": "已通过重试读取成功并给出完整结论。"}
+
+        async def noop(*_, **__):
+            pass
+
+        rt = SimpleNamespace(
+            config=SimpleNamespace(settings={"skills": [], "executionLimits": {}}),
+            model=SimpleNamespace(complete=complete),
+            checkpoint=noop,
+            event=noop,
+        )
+        chat = {"id": "c-rec", "messages": [{"role": "user", "content": "read"}], "traces": []}
+        run = {"runId": "r-rec", "tabId": "t", "mode": "ask"}
+        ctx = RunContext(run, chat, {"model": "m1"}, "", registry, rt)
+        await AgentExecutor().execute(ctx)
+        self.assertEqual(run.get("executionOutcome"), "completed")
+        self.assertIsNone(run.get("outcomeReason"))
+
+    async def test_plan_rejection_allows_revision_with_feedback(self):
+        from dv_agent.runtime import TaskRuntime
+
+        class PlanModel:
+            def __init__(self):
+                self.turn = 0
+
+            async def complete(self, model, key, messages, tools, on_delta, **kwargs):
+                self.turn += 1
+                if self.turn == 1:
+                    return {"content": "", "tool_calls": [{"id": "p1", "type": "function", "function": {"name": "plan_submit", "arguments": json.dumps({"summary": "初版", "steps": ["步骤1"]})}}]}
+                if self.turn == 2:
+                    joined = "\n".join(str(m.get("content") or "") for m in messages)
+                    assert "补充验证步骤" in joined
+                    return {"content": "", "tool_calls": [{"id": "p2", "type": "function", "function": {"name": "plan_submit", "arguments": json.dumps({"summary": "修订版", "steps": ["步骤1", "验证"]})}}]}
+                if self.turn == 3:
+                    return {"content": "", "tool_calls": [{"id": "t1", "type": "function", "function": {"name": "todo_update", "arguments": json.dumps({"todos": [{"id": "1", "title": "步骤1", "status": "done", "result": "ok", "references": []}, {"id": "2", "title": "验证", "status": "pending"}]})}}]}
+                if self.turn == 4:
+                    return {"content": "", "tool_calls": [{"id": "t2", "type": "function", "function": {"name": "todo_update", "arguments": json.dumps({"todos": [{"id": "1", "title": "步骤1", "status": "done", "result": "ok", "references": []}, {"id": "2", "title": "验证", "status": "done", "result": "ok", "references": []}]})}}]}
+                return {"content": "全部执行完成", "tool_calls": []}
+
+        checkpoints = 0
+
+        async def host(method, args, timeout=0):
+            nonlocal checkpoints
+            if method == "run.checkpoint":
+                checkpoints += 1
+                return {"sequence": args["sequence"]}
+            return None
+
+        async def noop(*_, **__):
+            pass
+
+        cfg = SimpleNamespace(settings={"models": [{"id": "m1", "model": "m1", "maxContextTokens": 32000}], "skills": [], "mcp": [], "executionLimits": {}}, secret=lambda _k: asyncio.sleep(0, result=""))
+        mcp = SimpleNamespace(tools=lambda: [])
+        plan_model = PlanModel()
+        rt = TaskRuntime(cfg, plan_model, mcp, host, noop, noop, [], {})
+        await rt.start({
+            "run": {"runId": "plan-rev-1", "kind": "agent", "mode": "plan", "tabId": "t1", "chatId": "c1", "modelId": "m1"},
+            "chat": {"id": "c1", "messages": [{"role": "user", "content": "帮我执行"}], "traces": [], "context": {"tokens": 0, "limit": 32000}},
+            "model": {"id": "m1", "model": "m1", "maxContextTokens": 32000},
+            "config": {"skills": [], "mcp": []},
+        })
+        session = rt.runs["plan-rev-1"]
+        for _ in range(50):
+            if session.plan_event is not None:
+                break
+            await asyncio.sleep(0.01)
+        await rt.confirm_plan(False, "请补充验证步骤", run_id="plan-rev-1")
+        for _ in range(50):
+            if plan_model.turn >= 2 and session.plan_event is not None:
+                break
+            await asyncio.sleep(0.01)
+        await rt.confirm_plan(True, "", run_id="plan-rev-1")
+        await session.task
+        self.assertEqual(session.running["status"], "succeeded", session.running)
+        self.assertEqual(session.running["plan"]["summary"], "修订版")
+
+    async def test_system_prompt_prefix_cache_stable_across_nodes(self):
+        seen_system_prompts = []
+
+        async def complete(config, key, messages, tools, delta):
+            seen_system_prompts.append(messages[0]["content"])
+            joined = "\n".join(str(m.get("content") or "") for m in messages)
+            if "[当前节点：Craft" in joined:
+                return {"role": "assistant", "content": "", "tool_calls": [{"id": "p1", "type": "function", "function": {"name": "plan_submit", "arguments": json.dumps({"summary": "计划", "steps": ["s1"]})}}]}
+            if "[当前节点：Executor" in joined:
+                return {"role": "assistant", "content": "", "tool_calls": [{"id": "d1", "type": "function", "function": {"name": "todo_update", "arguments": json.dumps({"todos": [{"id": "1", "title": "s1", "status": "done"}]})}}]}
+            return {"role": "assistant", "content": "ok"}
+
+        async def noop(*_, **__):
+            pass
+
+        rt = SimpleNamespace(
+            config=SimpleNamespace(settings={"skills": [], "executionLimits": {}}),
+            model=SimpleNamespace(complete=complete),
+            checkpoint=noop,
+            event=noop,
+        )
+        registry = ToolRegistry()
+        async def plan_submit(args):
+            ctx.run["plan"] = {"status": "approved", "summary": args["summary"], "steps": args["steps"]}
+            ctx.run["todos"] = [{"id": "1", "title": "s1", "status": "pending"}]
+            return {"approved": True}
+        async def todo_update(args):
+            ctx.run["todos"] = args["todos"]
+            return {"todos": args["todos"]}
+        registry.register({"type": "function", "function": {"name": "plan_submit", "parameters": {"type": "object"}}}, plan_submit, classification="readonly")
+        registry.register({"type": "function", "function": {"name": "todo_update", "parameters": {"type": "object"}}}, todo_update, classification="readonly")
+        chat = {"id": "c-cache", "messages": [{"role": "user", "content": "hi"}], "traces": []}
+        run = {"runId": "r-cache", "tabId": "t", "mode": "craft"}
+        ctx = RunContext(run, chat, {"model": "m1"}, "", registry, rt)
+        await AgentExecutor().execute(ctx)
+        self.assertGreaterEqual(len(seen_system_prompts), 2)
+        self.assertEqual(len(set(seen_system_prompts)), 1)
+
+    def test_clear_tool_results_fast_path_and_mcp_doc_hardening(self):
+        from dv_agent.compact import clear_tool_results
+        from dv_agent.mcp_client import _stdio_env
+        from dv_agent.doc_tools import read_document
+
+        history = [{"role": "user", "content": "hi"}, {"role": "assistant", "content": "", "tool_calls": [{"id": "1", "function": {"name": "x"}}]}, {"role": "tool", "tool_call_id": "1", "content": "short"}]
+        chat = {"messages": list(history)}
+        out, cleared = clear_tool_results(chat, history, trigger=0)
+        self.assertIs(out, history)
+        self.assertFalse(cleared)
+
+        out2, cleared2 = clear_tool_results(chat, history, trigger=1, keep=0)
+        self.assertFalse(cleared2)
+        self.assertNotIn("toolClear", chat)
+
+        env = _stdio_env({"PYTHONPATH": "/evil", "LD_PRELOAD": "/evil.so", "API_KEY": "bad", "CUSTOM": "1"}, {"API_KEY": "real"})
+        self.assertNotIn("PYTHONPATH", env)
+        self.assertNotIn("LD_PRELOAD", env)
+        self.assertEqual(env["API_KEY"], "real")
+        self.assertEqual(env["CUSTOM"], "1")
+
+        with tempfile.NamedTemporaryFile(suffix=".pdf") as tf:
+            with self.assertRaises(AppError):
+                read_document(tf.name, page_start="bad")  # type: ignore[arg-type]
 
 
 if __name__ == "__main__":

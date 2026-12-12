@@ -1,0 +1,30 @@
+#profile-onboarding::backdrop{background:rgba(15,23,20,.36);backdrop-filter:blur(8px)}
+#profile-onboarding{width:min(400px,calc(100vw - 48px));max-height:calc(100vh - 48px);margin:auto;color:#27332d;background:radial-gradient(circle at 92% 6%,rgba(56,189,168,.18),transparent 54%),#fff;border:1px solid rgba(255,255,255,.75);border-radius:20px;padding:30px 28px 24px;box-shadow:0 24px 60px rgba(0,0,0,.18),0 0 0 6px rgba(255,255,255,.26);flex-direction:column;gap:14px}
+#profile-onboarding[open]{display:flex}
+#profile-onboarding .onboarding-header{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+#profile-onboarding .onboarding-brand{font-size:28px;font-weight:800;letter-spacing:-.02em;line-height:1;background:linear-gradient(90deg,#111827 0%,#1d5c55 52%,#38bda8 100%);-webkit-background-clip:text;background-clip:text;color:transparent}
+#profile-onboarding .onboarding-brand span{font-weight:500}
+#profile-onboarding .onboarding-brand sup{font-size:16px;color:#38bda8;-webkit-text-fill-color:#38bda8;margin-left:2px;vertical-align:super}
+#profile-onboarding .onboarding-pill{font-size:11px;font-weight:600;letter-spacing:.03em;padding:3px 9px;border-radius:999px;background:#e6f7f4;color:#1c7c6e;border:1px solid #bce8e0}
+#profile-onboarding .onboarding-desc{margin:4px 0 0;font-size:14px;line-height:1.6;color:#374151}
+#profile-onboarding .onboarding-security{display:inline-flex;align-items:center;gap:6px;font-size:12px;color:#6b7280}
+#profile-onboarding .onboarding-security .svg-icon{width:14px;height:14px}
+#profile-onboarding .onboarding-name-label{display:flex;flex-direction:column;gap:8px;font-size:13px;font-weight:600;color:#1f2937;margin-top:2px}
+#profile-onboarding .onboarding-input-wrap{display:flex;align-items:center;gap:8px;height:40px;padding:0 12px;border:1px solid #d5dcd7;border-radius:10px;background:#fff;transition:border-color .15s,box-shadow .15s}
+#profile-onboarding .onboarding-input-wrap:focus-within{border-color:#1b7a5e;box-shadow:0 0 0 3px rgba(27,122,94,.12)}
+#profile-onboarding .onboarding-input-icon{color:#9ca3af;display:inline-flex}
+#profile-onboarding .onboarding-input-icon .svg-icon{width:15px;height:15px}
+#profile-onboarding .onboarding-input-wrap input{border:0;outline:0;background:transparent;width:100%;font-size:13.5px;color:#111827}
+#profile-onboarding .onboarding-actions{display:flex;flex-direction:column;gap:10px;margin-top:6px}
+#profile-onboarding .onboarding-primary{height:42px;border:0;border-radius:10px;background:linear-gradient(135deg,#1b7a5e,#0d5c46);color:#fff;font-size:14px;font-weight:600;display:flex;align-items:center;justify-content:center;gap:8px;cursor:pointer;box-shadow:0 6px 16px rgba(13,92,70,.24);position:relative}
+#profile-onboarding .onboarding-primary:hover:not(:disabled){background:linear-gradient(135deg,#218c6d,#116d53);color:#fff;box-shadow:0 8px 20px rgba(13,92,70,.3)}
+#profile-onboarding .onboarding-primary .svg-icon{position:absolute;right:16px;width:15px;height:15px}
+#profile-onboarding .onboarding-secondary{height:40px;border:1px solid #d5dcd7;border-radius:10px;background:#fff;color:#374151;font-size:13.5px;font-weight:500;cursor:pointer}
+#profile-onboarding .onboarding-secondary:hover{background:#f3f6f4;border-color:#c5cfc9;color:#1f2937}
+#profile-onboarding .onboarding-footer{display:flex;align-items:center;justify-content:center;gap:5px;font-size:12px;color:#6b7280;margin-top:4px}
+#profile-onboarding .onboarding-footer .svg-icon{width:13px;height:13px;color:#1b7a5e}
+#profile-onboarding .onboarding-error{margin:0;color:#8a371f;font-size:12px;overflow-wrap:anywhere}
+@media (max-width:360px){
+  #profile-onboarding{padding-inline:16px}
+  #profile-onboarding .onboarding-primary .svg-icon{position:static}
+}

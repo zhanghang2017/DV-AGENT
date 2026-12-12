@@ -23,7 +23,7 @@ class FakeModel:
 
     async def complete(self, model, key, messages, tools, on_delta, **kwargs):
         self.seen_tools.append([t["function"]["name"] for t in tools])
-        self.seen_prompts.append(messages[0]["content"])
+        self.seen_prompts.append("\n".join(str(m.get("content") or "") for m in messages))
         return await self.handler(len(self.seen_tools) - 1, messages, tools)
 
 

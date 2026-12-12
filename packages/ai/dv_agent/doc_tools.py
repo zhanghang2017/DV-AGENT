@@ -6,6 +6,13 @@ from pathlib import Path
 from .errors import AppError
 
 SUPPORTED_DOC_FORMATS = {"pdf", "docx", "xlsx", "pptx"}
+MAX_DOC_BYTES = 50 * 1024 * 1024
+
+
+def _require_int_arg(value, name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise AppError(f"{name} 必须为整数", "INVALID_ARGUMENT")
+    return value
 
 
 def _require_module(module_name: str, package_hint: str):
@@ -26,16 +33,21 @@ def read_document(
     path = Path(file_path)
     if not path.is_file():
         raise AppError(f"文档不存在：{file_path}", "FILE_NOT_FOUND")
+    if path.stat().st_size > MAX_DOC_BYTES:
+        raise AppError("文档超过 50 MiB 读取上限", "INVALID_ARGUMENT")
     ext = path.suffix.lower().lstrip(".")
     if ext not in SUPPORTED_DOC_FORMATS:
         raise AppError(f"不支持的文档格式 .{ext}，仅支持 pdf、docx、xlsx、pptx", "INVALID_ARGUMENT")
+    page_start_i = _require_int_arg(page_start, "pageStart")
+    max_pages_i = _require_int_arg(max_pages, "maxPages")
+    max_rows_i = _require_int_arg(max_rows, "maxRows")
 
     if ext == "pdf":
         pypdf = _require_module("pypdf", "pypdf")
         reader = pypdf.PdfReader(str(path))
         total = len(reader.pages)
-        start_idx = max(0, int(page_start) - 1)
-        end_idx = min(total, start_idx + max(1, min(50, int(max_pages))))
+        start_idx = max(0, page_start_i - 1)
+        end_idx = min(total, start_idx + max(1, min(50, max_pages_i)))
         pages = []
         for idx in range(start_idx, end_idx):
             text = (reader.pages[idx].extract_text() or "").strip()
@@ -61,7 +73,7 @@ def read_document(
             if not target_name:
                 return {"format": "xlsx", "sheets": [], "activeSheet": None, "rows": []}
             ws = wb[target_name]
-            limit = max(1, min(500, int(max_rows)))
+            limit = max(1, min(500, max_rows_i))
             rows = []
             for idx, row in enumerate(ws.iter_rows(values_only=True)):
                 if idx >= limit:
@@ -74,8 +86,8 @@ def read_document(
     pptx = _require_module("pptx", "python-pptx")
     prs = pptx.Presentation(str(path))
     total_slides = len(prs.slides)
-    start_idx = max(0, int(page_start) - 1)
-    end_idx = min(total_slides, start_idx + max(1, min(50, int(max_pages))))
+    start_idx = max(0, page_start_i - 1)
+    end_idx = min(total_slides, start_idx + max(1, min(50, max_pages_i)))
     slides = []
     for idx in range(start_idx, end_idx):
         slide = prs.slides[idx]
@@ -185,7 +197,8 @@ def write_document_bytes(fmt: str, spec: dict) -> bytes:
             slide = prs.slides.add_slide(layout)
             if slide.shapes.title and isinstance(item.get("title"), str):
                 slide.shapes.title.text = item["title"]
-            bullets = item.get("bullets") or []
+            raw_bullets = item.get("bullets")
+            bullets = raw_bullets if isinstance(raw_bullets, list) else ([raw_bullets] if isinstance(raw_bullets, str) and raw_bullets.strip() else [])
             if bullets and len(slide.placeholders) > 1:
                 tf = slide.placeholders[1].text_frame
                 tf.clear()

@@ -380,7 +380,24 @@ const methods:Record<string,(args:any)=>any>={
     if(customUrl||engine!=='custom')setMeta('searchEngineCustomUrl',customUrl);
     return {engine,customUrl:meta('searchEngineCustomUrl','')};
   }),
-  browserPrefs:()=>({searchEngine:meta('searchEngine','bing'),customSearchUrl:meta('searchEngineCustomUrl','')}),
+  browserPrefs:()=>({
+    searchEngine:meta('searchEngine','bing'),
+    customSearchUrl:meta('searchEngineCustomUrl',''),
+    passwordSavePrompt:meta('passwordSavePrompt',true)!==false,
+    passwordAutoFill:meta('passwordAutoFill',true)!==false,
+    downloadDir:String(meta('downloadDir','')??''),
+    downloadAskSave:!!meta('downloadAskSave',false)
+  }),
+  autofillPrefsSet:args=>transaction(()=>{
+    if(typeof args?.savePrompt==='boolean')setMeta('passwordSavePrompt',args.savePrompt);
+    if(typeof args?.autoFill==='boolean')setMeta('passwordAutoFill',args.autoFill);
+    return {passwordSavePrompt:meta('passwordSavePrompt',true)!==false,passwordAutoFill:meta('passwordAutoFill',true)!==false};
+  }),
+  downloadPrefsSet:args=>transaction(()=>{
+    if(typeof args?.downloadDir==='string')setMeta('downloadDir',args.downloadDir.trim().slice(0,500));
+    if(typeof args?.askSave==='boolean')setMeta('downloadAskSave',args.askSave);
+    return {downloadDir:String(meta('downloadDir','')??''),downloadAskSave:!!meta('downloadAskSave',false)};
+  }),
   selection:()=>meta('activeChat',''),select:args=>transaction(()=>{if(typeof args.id!=='string'||args.id.length>100)throw new Error('无效对话 ID');if(args.id&&!get('SELECT id FROM conversations WHERE id=?',args.id))throw new Error('对话不存在');setMeta('activeChat',args.id);}),
   chatList:args=>list('conversations',args),runList:args=>list('runs',args),
   pin:args=>transaction(()=>{
@@ -619,6 +636,7 @@ const methods:Record<string,(args:any)=>any>={
   bookmarkFolderRemove:args=>transaction(()=>{
     const pid=profileIdOf(args);
     if(typeof args.id!=='string'||!args.id||args.id==='bar'||args.id==='other'||args.id===defaultFolderId(pid)||args.id===otherFolderId(pid))throw new Error('默认文件夹不能删除');
+    if(args.onlyIfEmpty&&(get('SELECT 1 FROM bookmarks WHERE folder_id=? AND profile_id=?',args.id,pid)||get('SELECT 1 FROM bookmark_folders WHERE parent_id=? AND profile_id=?',args.id,pid)))return false;
     const queue=[args.id],visited=new Set<string>(),toDelete:string[]=[];
     while(queue.length){
       const cur=queue.shift()!;

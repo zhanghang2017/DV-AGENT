@@ -1,24 +1,24 @@
 <!doctype html>
 <html lang="zh-CN" class="overlay-page"><head><meta charset="UTF-8"><meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'none'; object-src 'none'; base-uri 'none'"><title>Browser Menu</title><link rel="stylesheet" href="style.css"></head>
-<body><div id="browser-menu" class="browser-menu-float" role="menu" aria-label="浏览器菜单">
-  <button type="button" role="menuitem" data-action="new-tab"><span>新建标签页</span><kbd>Ctrl+T</kbd></button>
-  <button type="button" role="menuitem" data-action="new-incognito-window"><span>新建无痕窗口</span><kbd>Ctrl+Shift+N</kbd></button>
-  <button type="button" role="menuitem" data-action="history"><span>历史记录</span><kbd>Ctrl+H</kbd></button>
-  <button type="button" role="menuitem" data-action="bookmarks"><span>书签收藏</span><kbd>Ctrl+Shift+O</kbd></button>
-  <button type="button" role="menuitem" data-action="passwords"><span>密码管理</span></button>
-  <button type="button" role="menuitem" data-action="downloads"><span>下载内容</span><kbd>Ctrl+J</kbd></button>
+<body class="browser-menu-page"><div id="browser-menu" class="browser-menu-float" role="menu" aria-label="浏览器菜单">
+  <button type="button" role="menuitem" data-action="new-tab"><span class="browser-menu-label"><span data-icon="plus"></span>新建标签页</span><kbd>Ctrl+T</kbd></button>
+  <button type="button" role="menuitem" data-action="new-incognito-window"><span class="browser-menu-label"><span data-icon="shield"></span>新建无痕窗口</span><kbd>Ctrl+Shift+N</kbd></button>
+  <button type="button" role="menuitem" data-action="history"><span class="browser-menu-label"><span data-icon="history"></span>历史记录</span><kbd>Ctrl+H</kbd></button>
+  <button type="button" role="menuitem" data-action="bookmarks"><span class="browser-menu-label"><span data-icon="star"></span>书签收藏</span><kbd>Ctrl+Shift+O</kbd></button>
+  <button type="button" role="menuitem" data-action="passwords"><span class="browser-menu-label"><span data-icon="key"></span>密码管理</span></button>
+  <button type="button" role="menuitem" data-action="downloads"><span class="browser-menu-label"><span data-icon="download"></span>下载内容</span><kbd>Ctrl+J</kbd></button>
   <div class="browser-menu-sep"></div>
   <div class="browser-menu-zoom">
-    <span>缩放</span>
+    <span class="browser-menu-label"><span data-icon="zoomIn"></span>缩放</span>
     <div class="browser-menu-zoom-controls">
       <button type="button" data-zoom="out" aria-label="缩小">−</button>
       <button type="button" data-zoom="reset" id="menu-zoom-val" title="重置缩放">100%</button>
       <button type="button" data-zoom="in" aria-label="放大">+</button>
     </div>
   </div>
-  <button type="button" role="menuitem" data-action="find"><span>页内查找</span><kbd>Ctrl+F</kbd></button>
-  <button type="button" role="menuitem" data-action="devtools"><span>开发者工具</span><kbd>F12</kbd></button>
+  <button type="button" role="menuitem" data-action="find"><span class="browser-menu-label"><span data-icon="search"></span>页内查找</span><kbd>Ctrl+F</kbd></button>
+  <button type="button" role="menuitem" data-action="devtools"><span class="browser-menu-label"><span data-icon="code"></span>开发者工具</span><kbd>F12</kbd></button>
   <div class="browser-menu-sep"></div>
-  <button type="button" role="menuitem" data-action="settings-models"><span>AI 设置</span></button>
-  <button type="button" role="menuitem" data-action="settings-browser"><span>设置</span></button>
+  <button type="button" role="menuitem" data-action="settings-models"><span class="browser-menu-label"><span data-icon="sparkle"></span>AI 设置</span></button>
+  <button type="button" role="menuitem" data-action="settings-browser"><span class="browser-menu-label"><span data-icon="settings"></span>设置</span></button>
 </div><script type="module" src="browser-menu.js"></script></body></html>

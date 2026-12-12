@@ -414,7 +414,7 @@ class ExecutionTests(unittest.IsolatedAsyncioTestCase):
             prompt = messages[1]['content']
             if 'fail-me' in prompt:
                 raise AppError('worker boom', 'WORKER_ERR')
-            if len(messages) == 2:
+            if not any(m.get('role') == 'tool' for m in messages):
                 return {'role': 'assistant', 'content': '', 'tool_calls': [{'id': 'c1', 'function': {'name': 'mcp_read', 'arguments': json.dumps({'v': prompt})}}]}
             return {'role': 'assistant', 'content': f'plan:{prompt}'}
 

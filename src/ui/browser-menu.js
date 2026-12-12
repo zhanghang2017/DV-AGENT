@@ -1,7 +1,15 @@
+import {mountIcons} from './icons.js';
+
 const api=window.agentBrowser;
 const zoomVal=document.getElementById('menu-zoom-val');
+const menu=document.getElementById('browser-menu');
+mountIcons(menu);
 
-document.getElementById('browser-menu').addEventListener('click',async e=>{
+document.addEventListener('pointerdown',e=>{
+  if(!menu.contains(e.target))void api.invoke('browser.menu',{open:false});
+});
+
+menu.addEventListener('click',async e=>{
   const zoomBtn=e.target.closest('[data-zoom]');
   if(zoomBtn){
     await api.invoke('tab.zoom',{mode:zoomBtn.dataset.zoom});
@@ -22,7 +30,19 @@ document.getElementById('browser-menu').addEventListener('click',async e=>{
 });
 
 window.addEventListener('keydown',e=>{
-  if(e.key==='Escape'){e.preventDefault();void api.invoke('browser.menu',{open:false});}
+  if(e.key==='Escape'){
+    e.preventDefault();void api.invoke('browser.menu',{open:false});
+    return;
+  }
+  if(!['ArrowDown','ArrowUp','Home','End'].includes(e.key))return;
+  e.preventDefault();
+  const items=[...menu.querySelectorAll('button:not(:disabled)')];
+  const index=items.indexOf(document.activeElement);
+  let next=0;
+  if(e.key==='End'||(e.key==='ArrowUp'&&index<0))next=items.length-1;
+  else if(e.key==='ArrowDown')next=(index+1)%items.length;
+  else if(e.key==='ArrowUp')next=(index-1+items.length)%items.length;
+  items[next]?.focus();
 });
 window.addEventListener('blur',()=>{void api.invoke('browser.menu',{open:false});});
 

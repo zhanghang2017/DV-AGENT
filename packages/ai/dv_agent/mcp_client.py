@@ -20,14 +20,20 @@ _SAFE_ENV_KEYS = (
 )
 
 
+_BLOCKED_RUNTIME_ENV_KEYS = (
+    "NODE_OPTIONS", "NODE_PATH", "PYTHONPATH", "PYTHONHOME",
+    "LD_PRELOAD", "LD_LIBRARY_PATH", "DYLD_INSERT_LIBRARIES",
+)
+
+
 def _stdio_env(runtime_env, secrets):
     env = {k: os.environ[k] for k in _SAFE_ENV_KEYS if k in os.environ}
+    if runtime_env:
+        for k, v in runtime_env.items():
+            if k not in _BLOCKED_RUNTIME_ENV_KEYS:
+                env[k] = v
     if secrets:
         env.update(secrets)
-    if runtime_env:
-        env.update(runtime_env)
-        env.pop("NODE_OPTIONS", None)
-        env.pop("NODE_PATH", None)
     return env
 
 

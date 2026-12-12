@@ -8,6 +8,7 @@ import {createApprovalPicker} from './approval-picker.js';
 import {createModePicker} from './mode-picker.js';
 import {createToolsView} from './tools-view.js';
 import {bindDropdown} from './dropdown.js';
+import {createNameEditor,createRecordMenu} from './browser-controls.js';
 import {builtinSkillStatus,createSkillPicker} from './skill-picker.js';
 import {createCredentialEditor} from './credential-editor.js';
 import {createResponseTimer} from './response-timing.js';
@@ -336,7 +337,7 @@ function render(){
   const pageKind=active?.url==='dv://bookmarks'?'bookmarks':active?.url==='dv://history'?'history':active?.url==='dv://passwords'?'passwords':isInternal?'settings':'';
   if(pageKind==='settings'){
     const mapped=active.url.startsWith('dv://settings/')?active.url.slice('dv://settings/'.length):section;
-    section=['models','skills','mcp','tools','browser','profiles'].includes(mapped)?mapped:'models';
+    section=['models','skills','mcp','tools','browser','autofill','downloads','profiles'].includes(mapped)?mapped:'models';
   }
   $('bookmark-toggle').hidden=!active?.url||isInternal;
   $('bookmark-toggle').classList.toggle('active',!!state.bookmarked);
@@ -363,30 +364,31 @@ function render(){
   $('bookmarks-page').hidden=pageKind!=='bookmarks';
   $('history-page').hidden=pageKind!=='history';
   $('passwords-page').hidden=pageKind!=='passwords';
+  syncBrowserControls(pageKind);
   if(pageKind!=='settings')closeCredentialEditors();
   if(enteredBookmarks)void loadBookmarks();
   if(enteredHistory)void loadBrowserHistory();
   if(enteredPasswords)void loadPasswords();
-  for(const id of ['models','skills','mcp','tools','browser','profiles'])$('section-'+id).hidden=id!==section;
+  for(const id of ['models','skills','mcp','tools','browser','autofill','downloads','profiles'])$('section-'+id).hidden=id!==section;
   document.querySelectorAll('[data-section]').forEach(e=>e.classList.toggle('selected',e.dataset.section===section));
   const isIncognitoWin=!!state.incognito||new URLSearchParams(location.search).get('incognito')==='1';
   document.body.classList.toggle('incognito-window',isIncognitoWin);
   const onboarding=$('profile-onboarding');
-  if(onboarding)onboarding.hidden=!state.needsProfileOnboarding||isAiFloat||isIncognitoWin;
+  if(onboarding){
+    const show=state.needsProfileOnboarding&&!isAiFloat&&!isIncognitoWin;
+    if(show&&!onboarding.open)onboarding.showModal();
+    if(!show&&onboarding.open)onboarding.close();
+  }
   const pBtn=$('profile-toggle'),pDot=$('profile-dot'),pLabel=$('profile-label');
   if(pBtn&&pDot&&pLabel){
     pBtn.classList.toggle('incognito',isIncognitoWin);
     pDot.style.background=isIncognitoWin?'#9aa0a6':(state.profile?.avatarColor||'#2f6f4e');
     pLabel.textContent=isIncognitoWin?'无痕模式':(state.profile?.name||'本地身份');
   }
-  const seBadge=$('search-engine-badge'),seSelect=$('search-engine-select'),seCustom=$('search-engine-custom');
-  if(seBadge&&seSelect&&seCustom&&state.browserPrefs){
-    const names={bing:'Bing',google:'Google',baidu:'百度',duckduckgo:'DuckDuckGo',custom:'自定义'};
-    seBadge.textContent=names[state.browserPrefs.searchEngine]||'Bing';
-    if(document.activeElement!==seSelect)seSelect.value=state.browserPrefs.searchEngine||'bing';
-    seCustom.hidden=seSelect.value!=='custom';
-    if(document.activeElement!==seCustom&&state.browserPrefs.customUrl)seCustom.value=state.browserPrefs.customUrl;
-  }
+  renderSearchEngine(state.browserPrefs);
+  renderAutofillAndDownloadPrefs(state.browserPrefs);
+  if(pageKind==='settings'&&section==='autofill')void refreshAutofillCount();
+  if(pageKind!=='settings'||section!=='browser')searchEnginePicker.close();
   renderProfiles();
   renderConfigs();
   const chat=currentChat;
@@ -579,23 +581,40 @@ function renderConfigs(){
     const tools=status?.tools??[];
     const classifications=[['unknown','未确认'],['readonly','只读'],['side_effect','有副作用']];
     const classificationControls=builtin?'':`<p class="field-hint">只读分类由你确认；服务声明仅供参考。工具定义变化后需重新确认。</p><div class="config-actions">${classifications.map(([value,label])=>`<button data-mcp-classify="${esc(m.id)}" data-classification="${value}" data-all="true" data-tool-snapshot="${esc(JSON.stringify(tools.map(t=>({name:t.name,fingerprint:t.fingerprint}))))}" ${busy?'disabled':''}>全部设为${label}</button>`).join('')}</div>${tools.map(t=>`<div class="meta"><strong>${esc(t.name)}</strong> · ${esc(classifications.find(([v])=>v===t.classification)?.[1]||'未确认')}${t.readOnlyHint===true?' · 服务声明只读':''}<p>${esc(t.description||'')}</p><div class="config-actions">${classifications.map(([value,label])=>`<button data-mcp-classify="${esc(m.id)}" data-tool-name="${esc(t.name)}" data-fingerprint="${esc(t.fingerprint)}" data-classification="${value}" aria-pressed="${t.classification===value}" ${busy?'disabled':''}>${label}</button>`).join('')}</div></div>`).join('')}`;
+    const id=esc(m.id), disabled=busy?'disabled':'';
+    const credential=m.package?.credentialLabel;
+    const source=m.package?'内置 MCP':builtin?'内置 · Filesystem':m.type==='stdio'?'本地 stdio':'Streamable HTTP';
+    const endpoint=m.package?'':builtin?m.directory:m.command||m.url;
+    const description=m.package?.description??(builtin?'AI 仅可在此工作目录内读取和写入文件，无需 API Key。':'');
+    let configure='';
     if(m.package){
-      const disabled=busy?'disabled':'';
-      const label=m.package.credentialLabel;
-      return `<article class="config-card" data-mcp-card="${esc(m.id)}">
-        <div class="config-top"><h3>${esc(m.name)}</h3><span class="badge">内置 MCP</span></div>
-        <p>${m.enabled?esc(status?.status||'未连接'):'已停用'} · ${tools.length} 个工具</p>
-        ${label?`<div class="meta">${esc(label)} · ${m.hasSecrets?'已保存':'未设置'}</div>`:''}
-        ${m.package.description?`<p class="field-hint">${esc(m.package.description)}</p>`:''}
+      if(credential)configure=`<button data-builtin-credential-edit="${id}" ${disabled}>配置令牌</button>`;
+    }else if(builtin){
+      configure=`<button data-filesystem-choose ${disabled}>选择目录</button><button data-filesystem-open>打开目录</button>`;
+    }else{
+      configure=`<button data-mcp-edit="${id}" ${disabled}>编辑</button>`;
+    }
+    return `<article class="config-card mcp-card" data-mcp-card="${id}">
+      <div class="config-top">
+        <h3>${esc(m.name)}</h3>
+        <span class="badge">${source}</span>
+        <div class="mcp-summary">
+          <span>${m.enabled?esc(status?.status||'未连接'):'已停用'} · ${tools.length} 个工具</span>
+          ${credential?`<span>${esc(credential)} · ${m.hasSecrets?'已保存':'未设置'}</span>`:!builtin?`<span>敏感配置 · ${m.hasSecrets?'••••••••':'未设置'}</span>`:''}
+        </div>
+      </div>
+      ${endpoint?`<div class="meta">${esc(endpoint)}</div>`:''}
+      ${description?`<p class="mcp-description">${esc(description)}</p>`:''}
+      <div class="mcp-card-footer">
         ${tools.length?`<details><summary>查看工具</summary>${classificationControls||`<p>${tools.map(t=>esc(t.name)).join(' / ')}</p>`}</details>`:''}
         <div class="config-actions">
-          ${label?`<button data-builtin-credential-edit="${esc(m.id)}" ${disabled}>配置令牌</button>`:''}
-          <button data-mcp-test="${esc(m.id)}" ${disabled}>测试连接</button>
-          <button data-mcp-toggle="${esc(m.id)}" data-enabled="${!m.enabled}" ${busy||(label&&!m.hasSecrets)?'disabled':''}>${m.enabled?'停用':'启用'}</button>
+          ${configure}
+          <button data-mcp-test="${id}" ${disabled}>测试连接</button>
+          <button data-mcp-toggle="${id}" data-enabled="${!m.enabled}" ${busy||(credential&&!m.hasSecrets)?'disabled':''}>${m.enabled?'停用':'启用'}</button>
+          ${builtin||m.package?'':`<button data-mcp-remove="${id}" ${disabled}>移除</button>`}
         </div>
-      </article>`;
-    }
-    return `<article class="config-card" data-mcp-card="${esc(m.id)}"><div class="config-top"><h3>${esc(m.name)}</h3><span class="badge">${builtin?'内置 · Filesystem':m.type==='stdio'?'本地 stdio':'Streamable HTTP'}</span></div><p>${m.enabled?esc(status?.status||'未连接'):'已停用'} · ${tools.length} 个工具</p><div class="meta">${esc(builtin?m.directory:m.command||m.url)}${builtin?'':`<br>敏感配置 · ${m.hasSecrets?'••••••••':'未设置'}`}</div>${builtin?'<p class="field-hint">AI 仅可在此工作目录内读取和写入文件，无需 API Key。</p>':''}${tools.length?`<details><summary>查看 ${tools.length} 个工具</summary>${classificationControls||`<p>${tools.map(t=>esc(t.name)).join(' / ')}</p>`}</details>`:''}<div class="config-actions">${builtin?`<button data-filesystem-choose ${busy?'disabled':''}>选择目录</button><button data-filesystem-open>打开目录</button>`:`<button data-mcp-edit="${esc(m.id)}" ${busy?'disabled':''}>编辑</button>`}<button data-mcp-test="${esc(m.id)}" ${busy?'disabled':''}>测试连接</button><button data-mcp-toggle="${esc(m.id)}" data-enabled="${!m.enabled}" ${busy?'disabled':''}>${m.enabled?'停用':'启用'}</button>${builtin?'':`<button data-mcp-remove="${esc(m.id)}" ${busy?'disabled':''}>移除</button>`}</div></article>`;
+      </div>
+    </article>`;
   },'连接你的工具与服务<br>支持本地 stdio 和远程 Streamable HTTP。');
   renderTools();
 }
@@ -628,6 +647,8 @@ async function confirmSettingsChange(title,detail,label,action){
     settingsConfirm.showModal();
     await new Promise(resolve=>settingsConfirm.addEventListener('close',resolve,{once:true}));
     if(settingsConfirm.returnValue==='confirm')await action();
+  }catch{
+    // call() already reports the failure.
   }finally{
     settingsConfirmationPending=false;
   }
@@ -657,7 +678,7 @@ for(const [formId,inputId,read] of [
 ]){
   const form=$(formId),status=document.createElement('p');
   status.className='field-hint';status.setAttribute('role','status');
-  form.insertBefore(status,form.querySelector('.form-actions'));
+  form.insertBefore(status,form.querySelector(':scope > :is(.form-actions,.mcp-form-footer)'));
   credentialEditors[formId]=createCredentialEditor({input:$(inputId),submit:form.querySelector('[type="submit"]'),status,read});
 }
 function closeCredentialEditor(id){
@@ -705,10 +726,10 @@ function placeEditor(formId,id=''){
   if(form.parentElement!==parent)parent.appendChild(form);
 }
 const modelReasoningPicker=bindDropdown($('model-reasoning-trigger'),$('model-reasoning-menu'),option=>{$('model-reasoning').value=option.dataset.value;});
-function editModel(id){closeCredentialEditors();const m=state.settings.models.find(m=>m.id===id);$('model-form').hidden=false;$('model-id').value=m?.id??'';$('model-name').value=m?.name??'';$('model-base').value=m?.baseURL??'';$('model-name-id').value=m?.model??'';$('model-context').value=m?.contextWindow??DEFAULT_CONTEXT_WINDOW;$('model-reasoning').value=m?.reasoningEffort??'';modelReasoningPicker.close();modelReasoningPicker.setValue($('model-reasoning').value);$('model-key').placeholder='输入 API Key（可选）';$('model-form-title').textContent=m?'编辑模型':'添加模型';placeEditor('model-form',m?.id);void credentialEditors['model-form'].load(m?.id);$('model-form').scrollIntoView({behavior:'smooth',block:'nearest'});$('model-name').focus();}
+function editModel(id){closeCredentialEditors();const m=state.settings.models.find(m=>m.id===id);$('model-form').hidden=false;$('model-id').value=m?.id??'';$('model-name').value=m?.name??'';$('model-base').value=m?.baseURL??'';$('model-name-id').value=m?.model??'';$('model-context').value=m?.contextWindow??DEFAULT_CONTEXT_WINDOW;$('model-reasoning').value=m?.reasoningEffort??'';modelReasoningPicker.close();modelReasoningPicker.setValue($('model-reasoning').value);$('model-key').placeholder='输入 API Key（可选）';$('model-form-title').textContent=m?'编辑模型':'添加模型';placeEditor('model-form',m?.id);void credentialEditors['model-form'].load(m?.id);$('model-name').focus({preventScroll:true});$('model-form').scrollIntoView({block:'start'});}
 const mcpTypePicker=bindDropdown($('mcp-type-trigger'),$('mcp-type-menu'),option=>{$('mcp-type').value=option.dataset.value;mcpType();});
 function mcpType(){const http=$('mcp-type').value==='http';$('mcp-http').hidden=!http;$('mcp-stdio').hidden=http;}
-function editMCP(id){closeCredentialEditors();const m=state.settings.mcp.find(m=>m.id===id);$('mcp-form').hidden=false;$('mcp-id').value=m?.id??'';$('mcp-name').value=m?.name??'';$('mcp-type').value=m?.type??'stdio';mcpTypePicker.close();mcpTypePicker.setValue($('mcp-type').value);$('mcp-command').value=m?.command??'';$('mcp-args').value=JSON.stringify(m?.args??[],null,2);$('mcp-url').value=m?.url??'';$('mcp-enabled').checked=m?.enabled??false;mcpType();placeEditor('mcp-form',m?.id);void credentialEditors['mcp-form'].load(m?.id);$('mcp-form').scrollIntoView({behavior:'smooth',block:'nearest'});$('mcp-name').focus();}
+function editMCP(id){closeCredentialEditors();const m=state.settings.mcp.find(m=>m.id===id);$('mcp-form').hidden=false;$('mcp-id').value=m?.id??'';$('mcp-name').value=m?.name??'';$('mcp-type').value=m?.type??'stdio';mcpTypePicker.close();mcpTypePicker.setValue($('mcp-type').value);$('mcp-command').value=m?.command??'';$('mcp-args').value=JSON.stringify(m?.args??[],null,2);$('mcp-url').value=m?.url??'';$('mcp-enabled').checked=m?.enabled??false;mcpType();placeEditor('mcp-form',m?.id);void credentialEditors['mcp-form'].load(m?.id);$('mcp-name').focus({preventScroll:true});$('mcp-form').scrollIntoView({block:'start'});}
 function editBuiltinCredential(id){
   const server=state.settings.mcp.find(service=>service.id===id);
   if(!server?.package?.credentialLabel)return;
@@ -760,29 +781,32 @@ async function openBookmarkPopover(){
   void act('bookmark.popover',{open:true,anchorRight:Math.round(rect.right)});
 }
 $('bookmark-toggle').onclick=()=>void openBookmarkPopover();
-let activeBookmarkFolder='bar';
+let activeBookmarkFolder='';
 let bookmarkFoldersCache=[];
 let bookmarkSearchTimer,browserHistorySearchTimer;
-const folderDialog=$('folder-dialog'),folderDialogInput=$('folder-dialog-input');
-let folderDialogPending=false;
-$('folder-dialog-cancel').onclick=()=>folderDialog.close('cancel');
-async function promptFolderName(title,initialValue=''){
-  if(folderDialogPending)return '';
-  folderDialogPending=true;
-  try{
-    $('folder-dialog-title').textContent=title;
-    folderDialogInput.value=initialValue;
-    folderDialog.returnValue='cancel';
-    folderDialog.showModal();
-    folderDialogInput.focus();
-    folderDialogInput.select();
-    await new Promise(resolve=>folderDialog.addEventListener('close',resolve,{once:true}));
-    return folderDialog.returnValue==='confirm'?folderDialogInput.value.trim():'';
-  }finally{
-    folderDialogPending=false;
+const recordMenu=createRecordMenu($('record-menu'));
+const nameEditor=createNameEditor($('name-editor-template').content.firstElementChild.cloneNode(true));
+const browserListMarkup=new WeakMap();
+let editorPage,editorProfileId,bookmarkProfileId,bookmarkRequest=0,browserHistoryRequest=0;
+function syncBrowserControls(page){
+  recordMenu.sync();
+  if(editorPage && (editorPage!==page || editorProfileId!==state.profile?.id || (page==='settings'&&section!=='profiles'))){
+    nameEditor.close();
+    editorPage=null;
   }
 }
-let bookmarkMoveAbort;
+function updateBrowserList(id,markup){
+  const list=$(id);
+  if(browserListMarkup.get(list)===markup)return;
+  const editorFocused=list.contains(document.activeElement)&&nameEditor.isFocused();
+  list.innerHTML=markup;
+  browserListMarkup.set(list,markup);
+  nameEditor.sync(editorFocused);
+  recordMenu.sync();
+}
+function recordMenuButton(type,id,label,folderId=''){
+  return `<button type="button" class="record-more" data-record-menu="${type}" data-record-id="${esc(id)}" data-folder-id="${esc(folderId)}" aria-label="${esc(label)}" title="更多操作" aria-haspopup="menu" aria-controls="record-menu" aria-expanded="false">${icon('moreVertical')}</button>`;
+}
 function walkFolderTree(folders,visit){
   const byParent=new Map();
   for(const f of folders){const p=f.parentId||'';if(!byParent.has(p))byParent.set(p,[]);byParent.get(p).push(f);}
@@ -791,48 +815,34 @@ function walkFolderTree(folders,visit){
   };
   walk('',0);
 }
-function buildFolderPickerData(selectedId){
-  const opts=[];
-  let selectedLabel='书签栏';
-  walkFolderTree(bookmarkFoldersCache,(f,depth)=>{
-    const prefix=depth>0?'\u3000'.repeat(depth)+'└ ':'';
-    const active=f.id===selectedId;
-    if(active)selectedLabel=f.name;
-    opts.push(`<button type="button" role="menuitemradio" aria-checked="${active}" tabindex="-1" data-value="${esc(f.id)}"><span class="source-label">${prefix}${esc(f.name)}</span><span class="source-check">${active?icon('check'):''}</span></button>`);
-  });
-  return {label:selectedLabel,html:opts.join('')};
-}
 const formatHistoryDay=formatDayLabel;
 function formatTimeHM(ts){const d=new Date(ts||0);return `${String(d.getHours()).padStart(2,'0')}:${String(d.getMinutes()).padStart(2,'0')}`;}
 async function loadBookmarks(){
+  const request=++bookmarkRequest;
+  const profileId=state.profile?.id;
+  if(bookmarkProfileId!==profileId){
+    bookmarkProfileId=profileId;
+    activeBookmarkFolder=profileId?`${profileId}:bar`:'bar';
+  }
   try{
     const bmQuery=$('bookmark-search').value.trim();
-    const bRes=await call('bookmark.list',{folderId:bmQuery?'':activeBookmarkFolder,query:bmQuery});
+    let bRes=await call('bookmark.list',{folderId:bmQuery?'':activeBookmarkFolder,query:bmQuery});
+    if(request!==bookmarkRequest||profileId!==state.profile?.id)return;
     bookmarkFoldersCache=bRes.folders??[];
-    if(!bookmarkFoldersCache.some(f=>f.id===activeBookmarkFolder))activeBookmarkFolder='bar';
+    $('bookmark-folder-add').disabled=!bookmarkFoldersCache.length;
+    if(bookmarkFoldersCache.length&&!bookmarkFoldersCache.some(f=>f.id===activeBookmarkFolder)){
+      activeBookmarkFolder=bookmarkFoldersCache[0].id;
+      if(!bmQuery)bRes=await call('bookmark.list',{folderId:activeBookmarkFolder});
+      if(request!==bookmarkRequest||profileId!==state.profile?.id)return;
+    }
     const treeRows=[];
     walkFolderTree(bookmarkFoldersCache,(f,depth)=>{
-      const custom=f.id!=='bar'&&f.id!=='other';
-      treeRows.push(`<div class="bookmark-folder-row ${!bmQuery&&f.id===activeBookmarkFolder?'active':''}" style="padding-left:${depth*14}px"><button type="button" class="bookmark-folder-btn" data-bm-folder="${esc(f.id)}">${icon('folder')}<span>${esc(f.name)}</span></button>${custom?`<div class="bookmark-folder-actions"><button type="button" data-rename-folder="${esc(f.id)}" title="重命名">改名</button><button type="button" data-del-folder="${esc(f.id)}" title="删除">删</button></div>`:''}</div>`);
+      treeRows.push(`<div class="bookmark-folder-row${!bmQuery&&f.id===activeBookmarkFolder?' active':''}" data-folder-row="${esc(f.id)}" data-depth="${Math.min(depth,6)}"><button type="button" class="bookmark-folder-btn" data-bm-folder="${esc(f.id)}"${!bmQuery&&f.id===activeBookmarkFolder?' aria-current="true"':''}>${icon('folder')}<span>${esc(f.name)}</span></button>${f.parentId?recordMenuButton('folder',f.id,`文件夹“${f.name}”的操作`):''}</div>`);
     });
-    $('bookmark-folders').innerHTML=treeRows.join('');
+    updateBrowserList('bookmark-folders',treeRows.join(''));
     const curFolder=bookmarkFoldersCache.find(f=>f.id===activeBookmarkFolder);
     $('bookmark-folder-title').textContent=bmQuery?`搜索：${bmQuery}`:(curFolder?.name??'书签栏');
-    bookmarkMoveAbort?.abort();
-    bookmarkMoveAbort=new AbortController();
-    $('bookmark-list').innerHTML=(bRes.items??[]).map(b=>{
-      const picker=buildFolderPickerData(b.folderId||'bar');
-      return `<div class="browser-record"><button type="button" class="browser-record-open" data-record-url="${esc(b.url)}"><span class="browser-record-title">${esc(b.title)}</span><span class="browser-record-url">${esc(b.url)}</span></button><div class="ui-picker bookmark-move-picker" data-move-bookmark="${esc(b.id)}"><button type="button" class="ui-picker-trigger" aria-label="移动到文件夹" aria-haspopup="menu" aria-expanded="false"><span class="source-label">${esc(picker.label)}</span><span data-icon="chevronDown"></span></button><div class="ui-picker-menu" role="menu" aria-label="移动到文件夹" hidden>${picker.html}</div></div><button type="button" class="browser-record-del" data-del-bookmark="${esc(b.id)}">删除</button></div>`;
-    }).join('')||'<div class="browser-records-empty">此文件夹暂无书签</div>';
-    for(const el of $('bookmark-list').querySelectorAll('.bookmark-move-picker')){
-      const trigger=el.querySelector('.ui-picker-trigger'),menu=el.querySelector('.ui-picker-menu');
-      const chevron=trigger.querySelector('[data-icon="chevronDown"]');
-      if(chevron)chevron.innerHTML=icon('chevronDown');
-      bindDropdown(trigger,menu,async option=>{
-        await call('bookmark.move',{id:el.dataset.moveBookmark,folderId:option.dataset.value});
-        await loadBookmarks();
-      },{signal:bookmarkMoveAbort.signal});
-    }
+    updateBrowserList('bookmark-list',(bRes.items??[]).map(b=>`<div class="browser-record"><button type="button" class="browser-record-open" data-record-url="${esc(b.url)}"><span class="browser-record-title">${esc(b.title)}</span><span class="browser-record-url">${esc(b.url)}</span></button>${recordMenuButton('bookmark',b.id,`书签“${b.title}”的操作`,b.folderId)}</div>`).join('')||`<div class="browser-records-empty">${bmQuery?'没有匹配的书签':'此文件夹暂无书签'}</div>`);
   }catch{}
 }
 let historySubTab='visits';
@@ -840,94 +850,271 @@ function renderProfiles(){
   const list=$('profile-list');if(!list)return;
   const items=state?.profiles??[];
   const activeId=state?.incognito?'':(state?.profile?.id??'');
-  list.innerHTML=items.map(p=>{
+  updateBrowserList('profile-list',items.map(p=>{
     const isCurrent=p.id===activeId;
-    return `<article class="config-card"><div class="config-top"><div class="profile-card-title"><span class="profile-dot" style="background:${esc(p.avatarColor||'#2f6f4e')}"></span><h3>${esc(p.name)}</h3>${isCurrent?'<span class="badge">当前使用</span>':''}</div><div class="config-actions">${isCurrent?'':`<button type="button" class="primary" data-profile-select="${esc(p.id)}">切换</button>`}<button type="button" data-profile-rename="${esc(p.id)}">重命名</button><button type="button" class="danger" data-profile-delete="${esc(p.id)}">删除身份</button></div></div><div class="meta">分区：${esc(p.partitionName)} · ID：${esc(p.id)}</div></article>`;
-  }).join('')||'<div class="browser-records-empty">暂无本地身份，请点击右上角“新建本地身份”</div>';
+    return `<article class="config-card profile-row" data-profile-row="${esc(p.id)}"><div class="config-top"><div class="profile-card-title"><span class="profile-dot" data-avatar-color="${esc(p.avatarColor||'#2f6f4e')}"></span><h3>${esc(p.name)}</h3>${isCurrent?'<span class="badge">当前使用</span>':''}</div><div class="profile-actions">${isCurrent?'':`<button type="button" class="text-button" data-profile-select="${esc(p.id)}">切换</button>`}${recordMenuButton('profile',p.id,`身份“${p.name}”的操作`)}</div></div></article>`;
+  }).join('')||'<div class="browser-records-empty">暂无本地身份</div>');
+  for(const dot of list.querySelectorAll('[data-avatar-color]'))dot.style.backgroundColor=dot.dataset.avatarColor;
 }
 async function loadBrowserHistory(){
+  const request=++browserHistoryRequest;
+  const profileId=state.profile?.id;
   try{
     const q=$('browser-history-search').value;
     if(historySubTab==='searches'){
       const sRes=await call('searchHistory.list',{query:q});
+      if(request!==browserHistoryRequest||profileId!==state.profile?.id)return;
       let lastDay='';
-      $('browser-history-list').innerHTML=(sRes.items??[]).map(s=>{
+      updateBrowserList('browser-history-list',(sRes.items??[]).map(s=>{
         const day=formatHistoryDay(s.searchedAt),head=day!==lastDay?`<h3 class="history-day-group">${esc(day)}</h3>`:'';lastDay=day;
-        return `${head}<div class="browser-record"><span class="browser-record-time">${esc(formatTimeHM(s.searchedAt))}</span><button type="button" class="browser-record-open" data-record-url="${esc(s.query)}"><span class="browser-record-title">${esc(s.query)}</span><span class="browser-record-url">搜索词 · ${esc(s.engineId||'bing')} · ${s.count||1} 次</span></button><button type="button" class="browser-record-del" data-del-search="${esc(s.id)}">删除</button></div>`;
-      }).join('')||'<div class="browser-records-empty">暂无地址栏搜索记录</div>';
+        return `${head}<div class="browser-record"><span class="browser-record-time">${esc(formatTimeHM(s.searchedAt))}</span><button type="button" class="browser-record-open" data-record-url="${esc(s.query)}"><span class="browser-record-title">${esc(s.query)}</span><span class="browser-record-url">搜索词 · ${esc(s.engineId||'bing')} · ${s.count||1} 次</span></button>${recordMenuButton('search',s.id,`搜索记录“${s.query}”的操作`)}</div>`;
+      }).join('')||'<div class="browser-records-empty">暂无地址栏搜索记录</div>');
       return;
     }
     const hRes=await call('history.list',{query:q});
+    if(request!==browserHistoryRequest||profileId!==state.profile?.id)return;
     let lastDay='';
-    $('browser-history-list').innerHTML=(hRes.items??[]).map(h=>{
+    updateBrowserList('browser-history-list',(hRes.items??[]).map(h=>{
       const day=formatHistoryDay(h.visitedAt),head=day!==lastDay?`<h3 class="history-day-group">${esc(day)}</h3>`:'';lastDay=day;
-      return `${head}<div class="browser-record"><span class="browser-record-time">${esc(formatTimeHM(h.visitedAt))}</span><button type="button" class="browser-record-open" data-record-url="${esc(h.url)}"><span class="browser-record-title">${esc(h.title)}</span><span class="browser-record-url">${esc(h.url)}</span></button><button type="button" class="browser-record-del" data-del-history="${esc(h.id)}">删除</button></div>`;
-    }).join('')||'<div class="browser-records-empty">暂无浏览历史</div>';
+      return `${head}<div class="browser-record"><span class="browser-record-time">${esc(formatTimeHM(h.visitedAt))}</span><button type="button" class="browser-record-open" data-record-url="${esc(h.url)}"><span class="browser-record-title">${esc(h.title)}</span><span class="browser-record-url">${esc(h.url)}</span></button>${recordMenuButton('history',h.id,`历史记录“${h.title}”的操作`)}</div>`;
+    }).join('')||'<div class="browser-records-empty">暂无浏览历史</div>');
   }catch{}
 }
 $('bookmark-search').oninput=()=>{clearTimeout(bookmarkSearchTimer);bookmarkSearchTimer=setTimeout(()=>void loadBookmarks(),200);};
 $('browser-history-search').oninput=()=>{clearTimeout(browserHistorySearchTimer);browserHistorySearchTimer=setTimeout(()=>void loadBrowserHistory(),200);};
 document.querySelectorAll('[data-history-tab]').forEach(btn=>btn.onclick=()=>{
   historySubTab=btn.dataset.historyTab;
-  document.querySelectorAll('[data-history-tab]').forEach(b=>b.classList.toggle('active',b.dataset.historyTab===historySubTab));
+  document.querySelectorAll('[data-history-tab]').forEach(b=>{
+    const selected=b.dataset.historyTab===historySubTab;
+    b.classList.toggle('active',selected);
+    b.setAttribute('aria-pressed',String(selected));
+  });
   void loadBrowserHistory();
 });
 $('browser-history-clear').onclick=()=>void confirmSettingsChange('清空全部历史？','这将永久删除当前身份下的浏览历史与地址栏搜索词记录，无法恢复。','清空',async()=>{
-  await call('history.clear');await call('searchHistory.clear');await loadBrowserHistory();toast('已清空全部历史');
+  await call('browser.clearData',{range:'all',history:true,searchHistory:true});
+  await loadBrowserHistory();toast('已清空全部历史');
 });
-$('bookmark-folder-add').onclick=async()=>{
-  const name=await promptFolderName('新建文件夹','新建文件夹');
-  if(!name)return;
-  try{const created=await call('bookmark.folder.create',{name,parentId:activeBookmarkFolder});activeBookmarkFolder=created.id;await loadBookmarks();}catch{}
-};
+function editBrowserName(type,id=''){
+  const folder=type==='folder',creating=!id;
+  const item=(folder?bookmarkFoldersCache:state.profiles??[]).find(entry=>entry.id===id);
+  if(!creating&&!item)return;
+  const createId=folder?'bookmark-folder-create':'profile-create';
+  const addId=folder?'bookmark-folder-add':'profile-add-btn';
+  const locate=()=>creating?$(createId):document.querySelector(`[data-${type}-row="${CSS.escape(id)}"]`);
+  const parentId=activeBookmarkFolder;
+  editorPage=folder?'bookmarks':'settings';
+  editorProfileId=state.profile?.id;
+  nameEditor.open({
+    locate,creating,label:folder?'文件夹名称':'身份名称',maxLength:folder?120:60,name:item?.name??'',
+    focusTarget:()=>locate()?.querySelector('.record-more')??$(addId),
+    save:async name=>{
+      if(folder){
+        if(creating){
+          const created=await api.invoke('bookmark.folder.create',{name,parentId});
+          activeBookmarkFolder=created.id;
+          $('bookmark-search').value='';
+        }else await api.invoke('bookmark.folder.rename',{id,name});
+        await loadBookmarks();
+      }else{
+        await api.invoke(creating?'profile.create':'profile.update',creating?{name}:{id,name});
+        if(creating)await resetHistory().catch(()=>{});
+        await refresh();
+        if(creating)toast('已创建并切换到新身份');
+      }
+    }
+  });
+}
+$('bookmark-folder-add').onclick=()=>editBrowserName('folder');
+
+function removeRecord(trigger,method,update,fallback,params={}){
+  const {recordMenu:type,recordId:id}=trigger.dataset;
+  const selector=`[data-record-menu="${type}"]`;
+  const buttons=[...document.querySelectorAll(selector)];
+  const index=buttons.indexOf(trigger);
+  const nextId=(buttons[index+1]??buttons[index-1])?.dataset.recordId;
+  void (async()=>{
+    try{
+      await call(method,{id,...params});
+      const restoreFocus=document.activeElement===trigger;
+      await update();
+      if(restoreFocus&&document.activeElement===document.body){
+        const next=nextId&&document.querySelector(`${selector}[data-record-id="${CSS.escape(nextId)}"]`);
+        (next||$(fallback)).focus({preventScroll:true});
+      }
+    }catch{}
+  })();
+}
+
+async function removeBookmarkFolder(folder){
+  const id=folder.id,profileId=state.profile?.id;
+  async function update(){
+    await loadBookmarks();
+    if(document.activeElement===document.body)$('bookmark-folder-add').focus();
+  }
+  try{
+    if(await call('bookmark.folder.remove',{id,onlyIfEmpty:true})){
+      await update();
+      return;
+    }
+    if(state.profile?.id!==profileId||$('bookmarks-page').hidden)return;
+    await confirmSettingsChange(`删除文件夹“${folder.name}”？`,'将同时删除该文件夹及其子文件夹内的所有书签，无法恢复。','删除',async()=>{
+      await call('bookmark.folder.remove',{id});
+      await update();
+    });
+  }catch{}
+}
+
+function toggleRecordMenu(trigger,edge){
+  const {recordMenu:type,recordId:id,folderId}=trigger.dataset;
+  let items;
+  if(type==='folder'){
+    const folder=bookmarkFoldersCache.find(entry=>entry.id===id);
+    if(!folder)return;
+    items=[
+      {text:'重命名',action:()=>editBrowserName('folder',id)},
+      {text:'删除文件夹',action:()=>void removeBookmarkFolder(folder)}
+    ];
+  }else if(type==='profile'){
+    const profile=state.profiles.find(entry=>entry.id===id);
+    if(!profile)return;
+    items=[
+      {text:'重命名',action:()=>editBrowserName('profile',id)},
+      {text:'删除身份',action:()=>void confirmSettingsChange(`删除身份“${profile.name}”？`,'将永久删除该身份的历史记录、书签、网站登录状态和 AI 对话，无法恢复。','删除身份',async()=>{
+        await call('profile.delete',{id});
+        await resetHistory().catch(()=>{});await refresh();toast('身份及关联数据已删除');
+      })}
+    ];
+  }else if(type==='bookmark'){
+    items=[
+      {text:'移动到文件夹…',keepOpen:true,action:()=>{
+        const folders=[];
+        walkFolderTree(bookmarkFoldersCache,(folder,depth)=>folders.push({
+          text:`${'　'.repeat(Math.min(depth,6))}${folder.name}`,current:folder.id===folderId,
+          action:()=>{if(folder.id!==folderId)removeRecord(trigger,'bookmark.move',loadBookmarks,'bookmark-search',{folderId:folder.id});}
+        }));
+        recordMenu.open(trigger,folders,{label:'移动到文件夹'});
+      }},
+      {text:'删除书签',action:()=>removeRecord(trigger,'bookmark.remove',loadBookmarks,'bookmark-search')}
+    ];
+  }else{
+    const method=type==='search'?'searchHistory.remove':'history.remove';
+    items=[{text:'删除记录',action:()=>removeRecord(trigger,method,loadBrowserHistory,'browser-history-search')}];
+  }
+  recordMenu.toggle(trigger,items,{edge});
+}
+$('workspace').addEventListener('keydown',event=>{
+  const trigger=event.target.closest('[data-record-menu]');
+  if(!trigger||!['ArrowDown','ArrowUp'].includes(event.key))return;
+  event.preventDefault();
+  toggleRecordMenu(trigger,event.key==='ArrowUp'?'last':'first');
+});
 $('workspace').addEventListener('click',async e=>{
+  const more=e.target.closest('[data-record-menu]');
+  if(more){toggleRecordMenu(more);return;}
   const folderBtn=e.target.closest('[data-bm-folder]');
   if(folderBtn){activeBookmarkFolder=folderBtn.dataset.bmFolder;$('bookmark-search').value='';await loadBookmarks();return;}
-  const renFolder=e.target.closest('[data-rename-folder]');
-  if(renFolder){const cur=bookmarkFoldersCache.find(f=>f.id===renFolder.dataset.renameFolder);const next=await promptFolderName('重命名文件夹',cur?.name??'');if(next){await call('bookmark.folder.rename',{id:renFolder.dataset.renameFolder,name:next});await loadBookmarks();}return;}
-  const delFolder=e.target.closest('[data-del-folder]');
-  if(delFolder){
-    const fid=delFolder.dataset.delFolder;
-    const cur=bookmarkFoldersCache.find(f=>f.id===fid);
-    await confirmSettingsChange(`删除文件夹“${cur?.name??''}”？`,'将同时删除该文件夹及其子文件夹内的所有书签，无法恢复。','删除',async()=>{
-      await call('bookmark.folder.remove',{id:fid});
-      if(activeBookmarkFolder===fid)activeBookmarkFolder='bar';
-      await loadBookmarks();
-    });
-    return;
-  }
   const openBtn=e.target.closest('[data-record-url]');
   if(openBtn){await act('navigate',{url:openBtn.dataset.recordUrl});return;}
-  const delBm=e.target.closest('[data-del-bookmark]');
-  if(delBm){await act('bookmark.remove',{id:delBm.dataset.delBookmark});await loadBookmarks();return;}
-  const delHist=e.target.closest('[data-del-history]');
-  if(delHist){await act('history.remove',{id:delHist.dataset.delHistory});await loadBrowserHistory();return;}
-  const delSearch=e.target.closest('[data-del-search]');
-  if(delSearch){await act('searchHistory.remove',{id:delSearch.dataset.delSearch});await loadBrowserHistory();return;}
   const selProf=e.target.closest('[data-profile-select]');
-  if(selProf){await act('profile.select',{id:selProf.dataset.profileSelect});await resetHistory();await refresh();toast('已切换身份');return;}
-  const renProf=e.target.closest('[data-profile-rename]');
-  if(renProf){
-    const cur=(state?.profiles??[]).find(p=>p.id===renProf.dataset.profileRename);
-    const next=await promptFolderName('重命名身份',cur?.name??'');
-    if(next){await act('profile.update',{id:renProf.dataset.profileRename,name:next});await refresh();}
-    return;
-  }
-  const delProf=e.target.closest('[data-profile-delete]');
-  if(delProf){
-    const cur=(state?.profiles??[]).find(p=>p.id===delProf.dataset.profileDelete);
-    await confirmSettingsChange(`删除身份“${cur?.name??''}”？`,'确认后将永久删除该身份下的所有浏览历史、书签、网站登录态以及全部 AI 对话记录（AI 模型配置与 MCP 保留），操作不可恢复。','确认删除',async()=>{
-      await act('profile.delete',{id:delProf.dataset.profileDelete});await resetHistory();await refresh();toast('身份及关联数据已删除');
-    });
+  if(selProf){
+    try{
+      await call('profile.select',{id:selProf.dataset.profileSelect});
+      await resetHistory().catch(()=>{});await refresh();toast('已切换身份');
+    }catch{}
   }
 });
 $('profile-toggle').onclick=()=>{if(!state?.incognito)void act('navigate',{url:'dv://settings/profiles'});};
-$('onboarding-local').onclick=async()=>{const name=$('onboarding-profile-name').value.trim();await act('profile.create',{name});await resetHistory();await refresh();};
+const onboardingDialog=$('profile-onboarding');
+onboardingDialog.addEventListener('cancel',event=>event.preventDefault());
+onboardingDialog.addEventListener('keydown',event=>{if(event.key==='Escape')event.preventDefault();});
+$('onboarding-profile-name').onkeydown=event=>{
+  if(event.key==='Enter'&&!event.isComposing&&!event.repeat)$('onboarding-local').click();
+};
+$('onboarding-local').onclick=async()=>{
+  const button=$('onboarding-local'),errorMessage=$('onboarding-error');
+  button.disabled=true;
+  errorMessage.hidden=true;
+  try{
+    await api.invoke('profile.create',{name:$('onboarding-profile-name').value.trim()});
+    await resetHistory().catch(()=>{});await refresh();
+  }catch(error){
+    errorMessage.textContent=error.message.replace(/^Error invoking remote method '[^']+': Error: /,'');
+    errorMessage.hidden=false;
+    $('onboarding-profile-name').focus();
+  }finally{button.disabled=false;}
+};
 $('onboarding-exit').onclick=()=>void act('window',{action:'close'});
-$('profile-add-btn').onclick=async()=>{const name=await promptFolderName('新建本地身份','本地身份');if(name){await act('profile.create',{name});await resetHistory();await refresh();toast('已创建并切换到新身份');}};
+$('profile-add-btn').onclick=()=>editBrowserName('profile');
 $('profile-incognito-btn').onclick=()=>void act('window.newIncognito',{});
-$('search-engine-select').onchange=()=>{$('search-engine-custom').hidden=$('search-engine-select').value!=='custom';};
-$('search-engine-save').onclick=async()=>{await act('browser.prefs.setSearchEngine',{engine:$('search-engine-select').value,customUrl:$('search-engine-custom').value});await refresh();toast('搜索引擎已更新');};
+const searchEngineTrigger=$('search-engine-trigger'),searchEngineCustom=$('search-engine-custom');
+const searchEngineNames={bing:'Bing',google:'Google',baidu:'百度',duckduckgo:'DuckDuckGo',custom:'自定义'};
+let searchEngineDraft=null;
+const searchEnginePicker=bindDropdown(searchEngineTrigger,$('search-engine-menu'),option=>{
+  searchEngineDraft={engine:option.dataset.value,customUrl:searchEngineCustom.value};
+  searchEngineCustom.hidden=searchEngineDraft.engine!=='custom';
+});
+function renderSearchEngine(prefs){
+  if(!prefs)return;
+  const {engine,customUrl}=searchEngineDraft??prefs;
+  $('search-engine-badge').textContent=searchEngineNames[prefs.engine]??'Bing';
+  searchEnginePicker.setValue(engine);
+  searchEngineCustom.hidden=engine!=='custom';
+  if(searchEngineCustom.value!==customUrl)searchEngineCustom.value=customUrl;
+}
+searchEngineCustom.oninput=()=>{
+  searchEngineDraft={engine:'custom',customUrl:searchEngineCustom.value};
+};
+$('search-engine-save').onclick=async event=>{
+  const button=event.currentTarget;
+  const preferences=searchEngineDraft??state?.browserPrefs;
+  if(!preferences||button.disabled)return;
+  searchEnginePicker.close();
+  button.disabled=searchEngineTrigger.disabled=searchEngineCustom.disabled=true;
+  try{
+    const saved=await call('browser.prefs.setSearchEngine',preferences);
+    await refresh();
+    searchEngineDraft=null;
+    renderSearchEngine(saved);
+    toast('搜索引擎已更新');
+  }catch{
+    // call() reports the error. Keep the draft available for retry.
+  }finally{
+    button.disabled=searchEngineTrigger.disabled=searchEngineCustom.disabled=false;
+  }
+};
+function renderAutofillAndDownloadPrefs(prefs){
+  if(!prefs)return;
+  if($('pref-save-password'))$('pref-save-password').checked=prefs.passwordSavePrompt!==false;
+  if($('pref-autofill-password'))$('pref-autofill-password').checked=prefs.passwordAutoFill!==false;
+  if($('pref-download-ask'))$('pref-download-ask').checked=!!prefs.downloadAskSave;
+  const effectiveDir=prefs.downloadDir||prefs.defaultDownloadDir||'—';
+  const downloadDirValue=$('download-dir-value');
+  if(downloadDirValue&&downloadDirValue.textContent!==effectiveDir)downloadDirValue.textContent=effectiveDir;
+}
+async function refreshAutofillCount(){
+  try{
+    const res=await call('login.list',{query:''});
+    const count=(res?.items??[]).length;
+    if($('autofill-password-count'))$('autofill-password-count').textContent=`${count} 条`;
+  }catch{}
+}
+for(const openBtn of [$('autofill-open-passwords'),$('autofill-passwords-link')]){
+  if(openBtn)openBtn.onclick=()=>void act('tab.new',{url:'dv://passwords'});
+}
+if($('pref-save-password'))$('pref-save-password').onchange=async e=>{
+  try{await act('browser.prefs.setAutofill',{savePrompt:e.target.checked});toast(e.target.checked?'已开启密码保存提示':'已关闭密码保存提示');}catch{renderAutofillAndDownloadPrefs(state?.browserPrefs);}
+};
+if($('pref-autofill-password'))$('pref-autofill-password').onchange=async e=>{
+  try{await act('browser.prefs.setAutofill',{autoFill:e.target.checked});toast(e.target.checked?'已开启自动填充':'已关闭自动填充');}catch{renderAutofillAndDownloadPrefs(state?.browserPrefs);}
+};
+if($('downloads-open-popover'))$('downloads-open-popover').onclick=()=>{const rect=$('downloads-toggle').getBoundingClientRect();void act('downloads.toggle',{open:true,anchorRight:Math.round(rect.right)});};
+if($('download-dir-choose'))$('download-dir-choose').onclick=async()=>{
+  try{const res=await call('browser.downloads.chooseDir',{});if(res)toast('默认下载目录已更新');}catch{}
+};
+if($('pref-download-ask'))$('pref-download-ask').onchange=async e=>{
+  try{await act('browser.prefs.setDownloads',{askSave:e.target.checked});toast(e.target.checked?'下载前将询问保存位置':'已恢复直接保存到默认目录');}catch{renderAutofillAndDownloadPrefs(state?.browserPrefs);}
+};
 let passwordsSearchTimer;
 const revealedPasswords=new Map();
 async function loadPasswords(){
@@ -984,10 +1171,52 @@ if($('passwords-page'))$('passwords-page').addEventListener('click',async e=>{
   const del=e.target.closest('[data-pw-del]');
   if(del){await act('login.remove',{id:del.dataset.pwDel});revealedPasswords.delete(del.dataset.pwDel);await loadPasswords();}
 });
-$('clear-data-run').onclick=()=>void confirmSettingsChange('清除所选浏览数据？','将按所选时间范围永久清理当前身份的数据。','立即清理',async()=>{
-  await act('browser.clearData',{range:$('clear-data-range').value,history:$('clear-history').checked,searchHistory:$('clear-search-history').checked,cookies:$('clear-cookies').checked,cache:$('clear-cache').checked,passwords:!!$('clear-passwords')?.checked});
-  revealedPasswords.clear();await refresh();toast('浏览数据已清理');
-});
+const clearDataDialog=$('clear-data-dialog'),clearDataForm=$('clear-data-form');
+const clearDataOptions=[...clearDataForm.querySelectorAll('input[type=checkbox]')];
+const clearDataInputs=[...clearDataForm.querySelectorAll('input')];
+const clearDataSubmit=$('clear-data-run'),clearDataCancel=$('clear-data-cancel'),clearDataError=$('clear-data-error');
+let clearingData=false;
+function updateClearDataSubmit(){
+  clearDataSubmit.disabled=clearingData||!clearDataOptions.some(input=>input.checked);
+}
+$('clear-data-open').onclick=()=>{
+  clearDataError.hidden=true;
+  updateClearDataSubmit();
+  clearDataDialog.showModal();
+  clearDataForm.querySelector('input[name=range]:checked')?.focus();
+};
+clearDataCancel.onclick=()=>clearDataDialog.close();
+clearDataDialog.oncancel=event=>{if(clearingData)event.preventDefault();};
+clearDataForm.onchange=()=>{clearDataError.hidden=true;updateClearDataSubmit();};
+clearDataForm.onsubmit=async event=>{
+  event.preventDefault();
+  if(clearingData||clearDataSubmit.disabled)return;
+  const args={range:clearDataForm.elements.range.value};
+  for(const input of clearDataOptions)args[input.name]=input.checked;
+  clearingData=true;
+  clearDataError.hidden=true;
+  for(const input of clearDataInputs)input.disabled=true;
+  clearDataCancel.disabled=true;
+  clearDataSubmit.textContent='正在清除…';
+  updateClearDataSubmit();
+  try{
+    await api.invoke('browser.clearData',args);
+    revealedPasswords.clear();
+    clearDataDialog.close();
+    toast('浏览数据已清理');
+    await refresh();
+  }catch(error){
+    clearDataError.textContent=error.message.replace(/^Error invoking remote method '[^']+': Error: /,'');
+    clearDataError.hidden=false;
+  }finally{
+    clearingData=false;
+    for(const input of clearDataInputs)input.disabled=false;
+    clearDataCancel.disabled=false;
+    clearDataSubmit.textContent='清除数据';
+    updateClearDataSubmit();
+    if(clearDataDialog.open)clearDataSubmit.focus();
+  }
+};
 $('search-form').onsubmit=e=>{e.preventDefault();act('navigate',{url:$('search').value});};
 $('back').onclick=()=>act('navigation',{action:'back'});$('forward').onclick=()=>act('navigation',{action:'forward'});$('reload').onclick=()=>act('navigation',{action:state.tabs.find(t=>t.id===state.active)?.loading?'stop':'reload'});$('reload').oncontextmenu=e=>{e.preventDefault();void act('navigation.menu');};$('retry').onclick=()=>act('navigation',{action:'reload'});
 $('ai-toggle').onclick=()=>{if(state?.aiFloating)void act('ai.float',{open:true});else void act('side',{open:!state?.side});};$('start-ai').onclick=()=>{if(state?.aiFloating)void act('ai.float',{open:true});else void act('side',{open:true});};$('ai-popout').onclick=()=>act('ai.float',{open:!isAiFloat,dock:isAiFloat});$('ai-float-pin').onclick=()=>act('ai.float.pin',{pinned:!state?.aiFloatPinned});$('ai-close').onclick=()=>isAiFloat?act('ai.float',{open:false,dock:false}):act('side',{open:false});
@@ -1059,7 +1288,7 @@ function renderDownloads(){
 }
 $('downloads-toggle').onclick=()=>{const rect=$('downloads-toggle').getBoundingClientRect();void act('downloads.toggle',{open:!state?.downloadsOpen,anchorRight:Math.round(rect.right)});};
 document.addEventListener('pointerdown',e=>{if(state?.downloadsOpen&&!e.target.closest('.downloads-picker'))void act('downloads.toggle',{open:false});});
-document.addEventListener('keydown',e=>{if(e.key==='Escape'&&!settingsConfirm.open&&!folderDialog.open&&state?.downloadsOpen){void act('downloads.toggle',{open:false});$('downloads-toggle').focus();}});
+document.addEventListener('keydown',e=>{if(e.key==='Escape'&&!document.querySelector('dialog[open]')&&state?.downloadsOpen){void act('downloads.toggle',{open:false});$('downloads-toggle').focus();}});
 document.addEventListener('click',async e=>{const b=e.target.closest('button');if(!b)return;const d=b.dataset;
   if(b.hasAttribute('data-filesystem-choose')||b.hasAttribute('data-filesystem-open')){
     b.disabled=true;try{await call(b.hasAttribute('data-filesystem-choose')?'filesystem.choose':'filesystem.open');await refresh();}catch{}finally{b.disabled=false;}return;
@@ -1142,7 +1371,7 @@ $('history-delete-all').onclick=()=>{
 $('history-search').oninput=()=>{clearTimeout(historyTimer);historyQuery=$('history-search').value.trim();historyRevision++;historyExpanded=false;historyCursor=null;chatItems=[];historyMenu='';historyLoading=true;renderHistory();historyTimer=setTimeout(()=>void resetHistory().catch(()=>{}),200);};
 document.addEventListener('click',e=>{if(historyMenu&&!e.target.closest('.history-item')){historyMenu='';renderHistory();}});
 document.addEventListener('keydown',e=>{const menu=e.target.closest('.history-menu');if(menu&&['ArrowDown','ArrowUp','Home','End'].includes(e.key)){e.preventDefault();const items=[...menu.querySelectorAll('button:not(:disabled)')],index=items.indexOf(document.activeElement);items[e.key==='Home'?0:e.key==='End'?items.length-1:(index+(e.key==='ArrowDown'?1:-1)+items.length)%items.length]?.focus();}});
-document.addEventListener('keydown',e=>{if(e.key==='Escape'&&!$('history').hidden&&!$('history-delete').open&&!folderDialog.open){if(historyMenu){const id=historyMenu;historyMenu='';renderHistory();[...document.querySelectorAll('[data-history-menu]')].find(b=>b.dataset.historyMenu===id)?.focus();}else showHistory(false);}});
+document.addEventListener('keydown',e=>{if(e.key==='Escape'&&!$('history').hidden&&!document.querySelector('dialog[open]')){if(historyMenu){const id=historyMenu;historyMenu='';renderHistory();[...document.querySelectorAll('[data-history-menu]')].find(b=>b.dataset.historyMenu===id)?.focus();}else showHistory(false);}});
 $('prompt').oninput=()=>{
   const command=$('prompt').value.trimStart().match(/^\/\S+(?=\s)/)?.[0].toLowerCase();
   if(command&&state?.builtinSkills?.some(skill=>skill.id!==selectedSkill?.id&&skill.command.toLowerCase()===command))selectedSkill=null;

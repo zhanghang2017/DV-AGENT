@@ -11,6 +11,8 @@ const INTERNAL_PAGES:Record<string,string>={
   'dv://settings/mcp':'设置 - MCP 服务',
   'dv://settings/tools':'设置 - 工具',
   'dv://settings/browser':'设置 - 通用与隐私',
+  'dv://settings/autofill':'设置 - 自动填充和密码',
+  'dv://settings/downloads':'设置 - 下载设置',
   'dv://settings/profiles':'设置 - 身份管理',
   'dv://bookmarks':'书签',
   'dv://history':'历史记录',

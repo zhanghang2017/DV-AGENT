@@ -114,10 +114,18 @@ export async function createIncognitoWindow(deps: IncognitoWindowDeps): Promise<
   const positionBrowserMenu = () => {
     if (win.isDestroyed()) return;
     const [w, h] = win.getContentSize();
-    const width = 268;
-    const height = Math.min(430, Math.max(260, h - 96));
-    const anchor = browserMenuAnchorRight || (w - 14);
-    browserMenuView.setBounds({ x: Math.max(8, Math.min(w - width - 8, Math.round(anchor - width))), y: 84, width, height });
+    const top = 88;
+    const shadow = { inline: 20, top: 16, bottom: 24 };
+    const width = Math.min(260, w - shadow.inline * 2);
+    const height = Math.min(410, h - top - shadow.bottom);
+    const rightInset = Math.max(shadow.inline, browserMenuAnchorRight ? (w - Math.round(browserMenuAnchorRight) + 4) : 18);
+    const left = Math.max(shadow.inline, w - width - rightInset);
+    browserMenuView.setBounds({
+      x: left - shadow.inline,
+      y: top - shadow.top,
+      width: width + shadow.inline * 2,
+      height: height + shadow.top + shadow.bottom,
+    });
   };
   const setBrowserMenuOpen = (open: boolean, anchorRight?: number) => {
     if (typeof anchorRight === 'number' && Number.isFinite(anchorRight)) browserMenuAnchorRight = anchorRight;
@@ -363,7 +371,9 @@ export async function createIncognitoWindow(deps: IncognitoWindowDeps): Promise<
         return true;
       }
       case 'history.list': case 'searchHistory.list': return { items: [] };
+      case 'history.remove': case 'history.clear': case 'searchHistory.remove': case 'searchHistory.clear': return true;
       case 'bookmark.list': return { folders: [], items: [] };
+      case 'login.list': return { items: [], neverList: [] };
       case 'chat.list': return { items: [...chats.values()], nextCursor: null };
       case 'chat.new': {
         const id = randomUUID();
