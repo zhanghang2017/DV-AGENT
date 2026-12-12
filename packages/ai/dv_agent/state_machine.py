@@ -114,7 +114,7 @@ class PlanExecuteStateMachine:
                     else:
                         run["outcomeReason"] = feedback or "未获得明确验收结果"
                     await self._finalize_node()
-                elif not craft_result.get("failed") and self._has_answer() and not self._has_unfinished_todos():
+                elif not craft_result.get("failed") and (self._has_answer() or run.get("deliveryReceipts")) and not self._has_unfinished_todos():
                     run["executionOutcome"] = "completed"
                     run.pop("outcomeReason", None)
                     await self._sync_artifacts()
@@ -192,6 +192,21 @@ class PlanExecuteStateMachine:
         return any(t.get("status") in ("pending", "in_progress", "failed") for t in todos)
 
     @staticmethod
+    def _craft_completion_gate(run: dict, response: dict) -> tuple[bool, str | None]:
+        ok, reason = PlanExecuteStateMachine._todo_completion_gate(run, response)
+        if not ok:
+            return False, reason
+        pending_nav = run.get("pendingNavigationTarget")
+        if isinstance(pending_nav, dict) and pending_nav.get("requestedUrl"):
+            return (
+                False,
+                f"此前请求访问 {pending_nav.get('requestedUrl')}，但页面偏离并停留在 {pending_nav.get('landedUrl')}，尚未到达目标页面也未完成用户接管。"
+                "如需用户登录、扫码或验证，请立即调用 browser_handoff 挂起等待用户接管（切勿仅输出文字说明）；"
+                "若确认无需继续访问原目标，请先调用 todo_update 或相应工具明确收尾后再结束。",
+            )
+        return True, None
+
+    @staticmethod
     def _todo_completion_gate(run: dict, _response: dict) -> tuple[bool, str | None]:
         incomplete = [t for t in (run.get("todos") or []) if t.get("status") in ("pending", "in_progress")]
         if not incomplete:
@@ -226,7 +241,7 @@ class PlanExecuteStateMachine:
             node_prompt=prompt,
             tool_filter=lambda name, orig: name != "verification_submit",
             stop_on_tools={"plan_submit"},
-            stop_gate=self._todo_completion_gate,
+            stop_gate=self._craft_completion_gate,
         )
 
     async def _planner_node(self) -> dict:
@@ -285,7 +300,7 @@ class PlanExecuteStateMachine:
                         last_error = outcome.get("error") or "工具连续失败或触发局部熔断"
                         continue
                     step = next((t for t in run.get("todos", []) if t["id"] == original_step["id"]), None)
-                    if step and step.get("status") == "done":
+                    if step and step.get("status") == "done" and not run.get("browserBlock"):
                         succeeded = True
                         break
                     last_error = "执行已结束，但当前步骤没有通过 todo_update 明确完成"

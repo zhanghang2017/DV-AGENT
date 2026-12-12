@@ -1,6 +1,6 @@
 import {randomUUID} from 'node:crypto';
 import path from 'node:path';
-import {BrowserTools} from './browser-tools.js';
+import {BrowserTools,handoffPageUrl} from './browser-tools.js';
 import {buildTabContext} from './tabs.js';
 import type {Tabs} from './tabs.js';
 import {builtinPackages,type BuiltinSkillPackage,type PngToolEffect} from './builtin-packages.js';
@@ -20,11 +20,6 @@ const toolScopeServer=(scope:string)=>{
   try{return JSON.parse(scope.slice(9))[0];}catch{return undefined;}
 };
 
-const sanitizeHandoffUrl=(raw:string)=>{
-  try{const u=new URL(raw);if(u.protocol==='http:'||u.protocol==='https:')return u.origin+u.pathname;}catch{}
-  return '';
-};
-
 interface ActiveRun {
   runId:string;
   chatId:string;
@@ -32,6 +27,8 @@ interface ActiveRun {
   workTabId?:string;
   agentTabs:Set<string>;
   handoffPending?:boolean;
+  handoffTab?:ReturnType<Tabs['get']>;
+  handedOffTabs?:Set<string>;
   controller:AbortController;
   effectTicket?:EffectTicket;
 }
@@ -147,6 +144,7 @@ export class DesktopHost {
   grantPending(){for(const p of [...this.permissions])if(!p.critical)p.resolve('once');}
   private async authorize(runId:string,scope:string,detail:string,options?:{critical?:boolean}){
     const active=this.get(runId),signal=active.controller.signal;signal.throwIfAborted();
+    this.assertBrowserAvailable(active);
     const critical=Boolean(options?.critical);
     if(!critical&&this.isFullAccess())return true;
     if(!critical&&this.grants.get(active.chatId)?.has(scope))return true;
@@ -175,32 +173,59 @@ export class DesktopHost {
     if(!effects||!Object.hasOwn(effects,tool))throw new Error('工具未注册桌面操作');
     return effects[tool];
   }
+  private assertBrowserAvailable(active:ActiveRun){
+    if(active.handoffPending)throw Object.assign(new Error('已暂停网页操作，等待用户归还控制权'),{code:'HANDOFF_PENDING'});
+  }
+
+  private async handoff(active:ActiveRun,resume:boolean,tabId?:string){
+    if(!resume){
+      active.handoffPending=true;
+      delete active.effectTicket;
+      for(const permission of this.permissions)if(permission.runId===active.runId)permission.resolve('deny');
+      this.changed();
+    }
+    try{
+      return await this.withTabLock('run:'+active.runId,async()=>{
+        const signal=active.controller.signal;
+        signal.throwIfAborted();
+        const tab=active.handoffTab??this.tabs.items.find(item=>item.id===(tabId||active.target.tabId));
+        if(!tab||!this.tabs.items.includes(tab)||this.owners.get(tab.id)!==active.runId||(resume&&!active.handoffTab)||(tabId&&tabId!==tab.id)){
+          throw Object.assign(new Error('接管标签页已关闭或已不属于当前任务'),{code:'HANDOFF_TAB_UNAVAILABLE'});
+        }
+        if(!resume&&!active.handoffTab){
+          this.tabs.select(tab.id);
+          active.target.tabId=tab.id;
+          active.handoffTab=tab;
+          (active.handedOffTabs??=new Set()).add(tab.id);
+          this.changed();
+        }
+        const wc=tab.view?.webContents;
+        const currentUrl=handoffPageUrl(wc?.getURL?.()||tab.url||'');
+        let currentOrigin='';
+        if(currentUrl)currentOrigin=new URL(currentUrl).origin;
+        if(!resume)return {tabId:tab.id,currentUrl,currentOrigin,title:tab.title||'',revision:tab.revision};
+        this.tools.clearTabSnapshots(tab.id);
+        await this.tools.clearImages(tab.id);
+        if(!this.tabs.items.includes(tab)||wc.isDestroyed?.()||this.owners.get(tab.id)!==active.runId){
+          throw Object.assign(new Error('接管标签页已关闭或已不属于当前任务'),{code:'HANDOFF_TAB_UNAVAILABLE'});
+        }
+        return {tabId:tab.id,currentUrl,currentOrigin,title:tab.title||'',revision:tab.revision};
+      });
+    }finally{
+      if(resume||!active.handoffTab){
+        active.handoffPending=false;
+        delete active.handoffTab;
+        this.changed();
+      }
+    }
+  }
+
   async execute(method:string,args:any):Promise<any>{
     if(method==='run.register')return this.register(args);
     if(method==='run.cancel')return this.cancel(args.runId);
     if(method==='run.end')return this.finish(args.runId);
     const active=this.get(args.runId);active.controller.signal.throwIfAborted();
-    if(method==='browser.activate'||method==='browser.handoff_state'||method==='run.handoff.pending'){
-      const preferredId=active.workTabId&&this.tabs.items.some(t=>t.id===active.workTabId)?active.workTabId:active.target.tabId;
-      const tab=this.tabs.items.find(t=>t.id===preferredId)??this.tabs.items.find(t=>t.id===this.tabs.active);
-      if(method==='run.handoff.pending'){active.handoffPending=true;this.changed();}
-      if(!tab)return {tabId:'',currentUrl:'',currentOrigin:'',title:'',revision:0};
-      if(method==='browser.activate'||method==='run.handoff.pending'){
-        if(args?.handoff)active.handoffPending=true;
-        this.tabs.select(tab.id);
-        active.target.tabId=tab.id;
-        this.changed();
-      }
-      if(method==='browser.handoff_state'){
-        active.handoffPending=false;
-        this.tools.clearTabSnapshots(tab.id);
-        this.changed();
-      }
-      const rawUrl=tab.view?.webContents?.getURL?.()||tab.url||'';
-      let currentOrigin='';
-      try{const u=new URL(rawUrl);if(u.protocol==='http:'||u.protocol==='https:')currentOrigin=u.origin;}catch{}
-      return {tabId:tab.id,currentUrl:sanitizeHandoffUrl(rawUrl),currentOrigin,title:tab.title||'',revision:tab.revision};
-    }
+    if(method==='run.handoff.pending'||method==='browser.handoff_state')return this.handoff(active,method==='browser.handoff_state',args.tabId);
     if(method==='image.resolve'){
       if(!this.images||!Array.isArray(args.attachmentIds)||args.attachmentIds.length>5)throw new Error('无效图片请求');
       return Promise.all(args.attachmentIds.map((id:string)=>this.images!.image(active.chatId,id)));
@@ -213,22 +238,26 @@ export class DesktopHost {
       if(!this.toolResults)throw new Error('结果外存功能未配置');
       return this.toolResults.read(active.chatId,args.ref,{offset:args.offset,limit:args.limit,query:args.query});
     }
+    if(method==='artifact.submit'){
+      if(!this.artifacts||args.scoped!==true)throw new Error('本轮产物工作区未配置');
+      return this.artifacts.submit(active.chatId,active.runId,args.name,args,args.prior,active.controller.signal);
+    }
     if(method==='artifact.write'){
       if(!this.artifacts)throw new Error('产物工作区未配置');
-      return this.artifacts.write(active.chatId,args.name,args.content,args.encoding==='base64'?'base64':'utf8');
+      return this.artifacts.write(active.chatId,args.name,args.content,args.encoding==='base64'?'base64':'utf8',args.scoped===true?active.runId:undefined);
     }
     if(method==='artifact.read'){
       if(!this.artifacts)throw new Error('产物工作区未配置');
-      return this.artifacts.read(active.chatId,args.name,{offset:args.offset,limit:args.limit});
+      return this.artifacts.read(active.chatId,args.scoped===true?this.artifacts.draftName(active.runId,args.name):args.name,{offset:args.offset,limit:args.limit});
     }
     if(method==='artifact.list'){
       if(!this.artifacts)throw new Error('产物工作区未配置');
-      return this.artifacts.list(active.chatId,{includeInternal:args?.deliverablesOnly!==true});
+      return this.artifacts.list(active.chatId,{includeInternal:args?.deliverablesOnly!==true,runId:args.scoped===true?active.runId:undefined});
     }
     if(method==='doc.resolve'){
       if(typeof args.artifactName==='string'&&args.artifactName.trim()){
         if(!this.artifacts)throw new Error('产物工作区未配置');
-        return {path:await this.artifacts.resolveExisting(active.chatId,args.artifactName)};
+        return {path:await this.artifacts.resolveExisting(active.chatId,args.scoped===true?this.artifacts.draftName(active.runId,args.artifactName):args.artifactName)};
       }
       if(typeof args.path==='string'&&path.isAbsolute(args.path)){
         const resolved=path.resolve(args.path);
@@ -244,48 +273,55 @@ export class DesktopHost {
         command:args.command,
         cwd:args.cwd,
         timeoutMs:args.timeoutMs,
-        artifactDir:this.artifacts.folder(active.chatId),
+        artifactDir:args.scoped===true?await this.artifacts.workspace(active.chatId,active.runId):this.artifacts.folder(active.chatId),
         filesystemDir:this.filesystemDir?.(),
         authorize:(scope,detail)=>this.authorize(args.runId,scope,detail).then(()=>{}),
         signal:active.controller.signal,
       });
     }
     if(method==='browser.run'){
-      if(active.handoffPending)throw Object.assign(new Error('用户已发起网页接管，已阻止新的浏览器操作'),{code:'HANDOFF_PENDING'});
+      this.assertBrowserAvailable(active);
       if(typeof args.name!=='string'||!args.args||typeof args.args!=='object'||Array.isArray(args.args))throw new Error('无效网页工具参数');
-      if(args.name==='readImage'){
-        if(!this.images)throw new Error('图片功能未配置');
-        const source=args.args.source;
-        if(Object.keys(args.args).some(key=>key!=='source')||!source||typeof source!=='object'||Array.isArray(source))throw new Error('无效图片来源');
-        let result;
-        if(source.type==='attachment'&&Object.keys(source).every(key=>key==='type'||key==='id'))result=await this.images.image(active.chatId,source.id);
-        else if(source.type==='file'&&Object.keys(source).every(key=>key==='type'||key==='path'))result=await this.images.local(active.chatId,source.path,(scope,detail)=>this.authorize(args.runId,scope,detail).then(()=>{}),active.controller.signal);
-        else throw new Error('图片来源必须是附件 ID 或本地绝对路径');
-        active.controller.signal.throwIfAborted();return {result,tabId:active.target.tabId};
-      }
-      if(args.name==='web_search'||args.name==='web_fetch'){
-        const result=await this.tools.run(args.name,args.args,active.target,(scope,detail)=>this.authorize(args.runId,scope,detail).then(()=>{}),active.controller.signal);
+      return this.withTabLock('run:'+active.runId,async()=>{
+        this.assertBrowserAvailable(active);
         active.controller.signal.throwIfAborted();
-        const tabContext=this.liveTabContext(active.target.tabId);
-        return {result,tabId:active.target.tabId,...(tabContext?{tabContext}:{})};
-      }
-      const result=await this.withTabLock('run:'+active.runId,async()=>{
-        active.controller.signal.throwIfAborted();
+        if(args.name==='readImage'){
+          if(!this.images)throw new Error('图片功能未配置');
+          const source=args.args.source;
+          if(Object.keys(args.args).some(key=>key!=='source')||!source||typeof source!=='object'||Array.isArray(source))throw new Error('无效图片来源');
+          let result;
+          if(source.type==='attachment'&&Object.keys(source).every(key=>key==='type'||key==='id'))result=await this.images.image(active.chatId,source.id);
+          else if(source.type==='file'&&Object.keys(source).every(key=>key==='type'||key==='path'))result=await this.images.local(active.chatId,source.path,(scope,detail)=>this.authorize(args.runId,scope,detail).then(()=>{}),active.controller.signal);
+          else throw new Error('图片来源必须是附件 ID 或本地绝对路径');
+          active.controller.signal.throwIfAborted();return {result,tabId:active.target.tabId};
+        }
+        if(args.name==='web_search'||args.name==='web_fetch'){
+          const result=await this.tools.run(args.name,args.args,active.target,(scope,detail)=>this.authorize(args.runId,scope,detail).then(()=>{}),active.controller.signal);
+          active.controller.signal.throwIfAborted();
+          const tabContext=this.liveTabContext(active.target.tabId);
+          return {result,tabId:active.target.tabId,...(tabContext?{tabContext}:{})};
+        }
         const destination=args.name==='browser_select'?args.args.tabId:active.target.tabId;
         this.claimTab(active.runId,destination);
-        return this.withTabLock(destination,()=>this.tools.run(args.name,args.args,active.target,(scope,detail,options)=>this.authorize(args.runId,scope,detail,options).then(()=>{}),active.controller.signal,{
-          claimTab:id=>this.claimTab(active.runId,id),
-          workTabId:active.workTabId,
-          setWorkTab:id=>{active.workTabId=id;active.agentTabs.add(id);},
-          markAgentTab:id=>{active.agentTabs.add(id);},
-          isAgentTab:id=>active.agentTabs.has(id),
-          resolveAttachment:async id=>{
-        if(!this.images)throw Object.assign(new Error('当前聊天附件不可用'),{code:'ATTACHMENT_NOT_FOUND',path:'source.id'});
-        return this.images.original(active.chatId,id);
-      }}));});
-      this.changed();
-      const tabContext=this.liveTabContext(active.target.tabId);
-      return {result,tabId:active.target.tabId,...(tabContext?{tabContext}:{})};
+        const result=await this.withTabLock(destination,()=>{
+          this.assertBrowserAvailable(active);
+          return this.tools.run(args.name,args.args,active.target,(scope,detail,options)=>this.authorize(args.runId,scope,detail,options).then(()=>{}),active.controller.signal,{
+            protectedTabs:active.handedOffTabs,
+            claimTab:id=>this.claimTab(active.runId,id),
+            workTabId:active.workTabId,
+            setWorkTab:id=>{active.workTabId=id;active.agentTabs.add(id);},
+            markAgentTab:id=>{active.agentTabs.add(id);},
+            isAgentTab:id=>active.agentTabs.has(id),
+            resolveAttachment:async id=>{
+              if(!this.images)throw Object.assign(new Error('当前聊天附件不可用'),{code:'ATTACHMENT_NOT_FOUND',path:'source.id'});
+              return this.images.original(active.chatId,id);
+            },
+          });
+        });
+        this.changed();
+        const tabContext=this.liveTabContext(active.target.tabId);
+        return {result,tabId:active.target.tabId,...(tabContext?{tabContext}:{})};
+      });
     }
     if(method==='authorization.request'){
       if(typeof args.scope!=='string')throw new Error('无效授权范围');

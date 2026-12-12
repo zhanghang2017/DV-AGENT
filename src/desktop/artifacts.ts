@@ -1,5 +1,5 @@
-import {createHash} from 'node:crypto';
-import {lstat,mkdir,readdir,readFile,realpath,rm,stat,writeFile} from 'node:fs/promises';
+import {createHash,randomUUID} from 'node:crypto';
+import {link,lstat,mkdir,open,readdir,readFile,realpath,rm,stat,writeFile} from 'node:fs/promises';
 import path from 'node:path';
 
 export const MAX_ARTIFACT_BYTES=10*1024*1024;
@@ -41,13 +41,19 @@ export function normalizeArtifactName(raw:unknown):string{
   const trimmed=raw.trim().replace(/\\/g,'/');
   if(!trimmed||trimmed.length>200||trimmed.startsWith('/')||/^[A-Za-z]:/.test(trimmed)||trimmed.includes('\0'))throw new Error('无效产物文件名');
   const parts=trimmed.split('/').filter(Boolean);
-  if(!parts.length||parts.some(p=>p==='.'||p==='..'||/[<>:"|?*\x00-\x1f]/.test(p)))throw new Error('产物文件名包含非法字符');
+  if(!parts.length||parts.some(p=>p==='.'||p==='..'||(process.platform==='win32'&&/[. ]$/.test(p))||/[<>:"|?*\x00-\x1f]/.test(p)))throw new Error('产物文件名包含非法字符');
   return parts.join('/');
 }
+
+const RUN_DRAFTS = '.run-files';
+const RUN_DELIVERIES = '.deliveries';
+const isRunDirectory = (name:string) => [RUN_DRAFTS,RUN_DELIVERIES].includes(name.toLowerCase());
+const runKey = (runId:string) => createHash('sha256').update(runId).digest('hex').slice(0,24);
 
 export interface ArtifactMeta{
   id:string;
   name:string;
+  displayName?:string;
   path:string;
   previewUrl:string;
   mimeType:string;
@@ -133,11 +139,13 @@ export class ArtifactsStore{
     return realTarget;
   }
 
-  async write(chatId:string,filename:unknown,content:unknown,encoding:'utf8'|'base64'='utf8'):Promise<ArtifactMeta>{
+  async write(chatId:string,filename:unknown,content:unknown,encoding:'utf8'|'base64'='utf8',runId?:string):Promise<ArtifactMeta>{
     if(typeof content!=='string')throw new Error('产物内容必须为字符串');
     const buf=encoding==='base64'?Buffer.from(content,'base64'):Buffer.from(content,'utf8');
     if(buf.byteLength>MAX_ARTIFACT_BYTES)throw new Error('产物文件超过 10 MiB 大小上限');
-    const {name,dir,target}=this.resolvePath(chatId,filename);
+    const relative=normalizeArtifactName(filename);
+    if(isRunDirectory(relative.split('/')[0]))throw new Error('内部产物目录不可写');
+    const {name,dir,target}=this.resolvePath(chatId,runId?this.draftName(runId,relative):relative);
     await mkdir(dir,{recursive:true});
     const dirStat=await lstat(dir);
     if(dirStat.isSymbolicLink())throw new Error('产物目录不允许包含符号链接');
@@ -160,7 +168,104 @@ export class ArtifactsStore{
     await writeFile(target,buf);
     const realTarget=await this.assertExistingWithin(dir,target);
     const st=await stat(realTarget);
-    return this.meta(chatId,name,target,st.size,Math.round(st.mtimeMs));
+    const meta=this.meta(chatId,name,target,st.size,Math.round(st.mtimeMs));
+    return runId?{...meta,name:relative}:meta;
+  }
+
+  draftName(runId:string,filename:unknown){
+    return `${RUN_DRAFTS}/${runKey(runId)}/${normalizeArtifactName(filename)}`;
+  }
+
+  private async ensureDirectory(dir:string,target:string){
+    await mkdir(dir,{recursive:true});
+    await this.assertExistingWithin(dir,dir);
+    let current=dir;
+    for(const part of path.relative(dir,target).split(path.sep).filter(Boolean)){
+      current=path.join(current,part);
+      try{
+        await mkdir(current);
+      }catch(error:any){
+        if(error?.code!=='EEXIST')throw error;
+      }
+      await this.assertExistingWithin(dir,current);
+    }
+  }
+
+  async workspace(chatId:string,runId:string){
+    const {dir,target}=this.resolvePath(chatId,`${RUN_DRAFTS}/${runKey(runId)}`);
+    await this.ensureDirectory(dir,target);
+    return this.assertExistingWithin(dir,target);
+  }
+
+  async submit(
+    chatId:string,runId:string,filename:unknown,constraints:{filename?:string;extension?:string},
+    prior:{name:string;digest:string}|undefined,signal:AbortSignal,
+  ){
+    signal.throwIfAborted();
+    const sourceName=normalizeArtifactName(filename);
+    const basename=path.posix.basename(sourceName);
+    if(constraints.filename&&basename!==constraints.filename)throw new Error('文件名与交付要求不一致');
+    if(constraints.extension&&!basename.toLowerCase().endsWith(constraints.extension.toLowerCase())){
+      throw new Error('文件后缀与交付要求不一致');
+    }
+    const source=await this.resolveExisting(chatId,this.draftName(runId,sourceName));
+    const sourceFile=await open(source,'r');
+    let content:Buffer;
+    try{
+      const info=await sourceFile.stat();
+      if(!info.isFile()||info.size>MAX_ARTIFACT_BYTES)throw new Error('交付文件无效或超过大小上限');
+      const buffer=Buffer.alloc(info.size+1);
+      let offset=0;
+      while(offset<buffer.length){
+        const {bytesRead}=await sourceFile.read(buffer,offset,buffer.length-offset,offset);
+        if(!bytesRead)break;
+        offset+=bytesRead;
+      }
+      if(offset!==info.size||(await sourceFile.stat()).mtimeMs!==info.mtimeMs)throw new Error('源文件正在变化，请重新提交');
+      content=buffer.subarray(0,offset);
+    }finally{
+      await sourceFile.close();
+    }
+    const digest=createHash('sha256').update(content).digest('hex');
+    const {dir,name,target}=this.resolvePath(chatId,`${RUN_DELIVERIES}/${runKey(runId)}/${sourceName}`);
+    if(prior&&(prior.name!==name||prior.digest!==digest))throw new Error('交付项与已发布文件不一致');
+    await this.ensureDirectory(dir,path.dirname(target));
+    const temporary=path.join(path.dirname(target),'.submit-'+randomUUID()+'.tmp');
+    const file=await open(temporary,'wx',0o600);
+    try{
+      try{
+        await file.writeFile(content);
+        await file.sync();
+      }finally{
+        await file.close();
+      }
+      signal.throwIfAborted();
+      try{
+        await link(temporary,target);
+      }catch(error:any){
+        if(error?.code==='EPERM'||error?.code==='EXDEV'){
+          try{
+            const direct=await open(target,'wx',0o600);
+            try{
+              await direct.writeFile(content);
+              await direct.sync();
+            }finally{
+              await direct.close();
+            }
+          }catch(writeErr:any){
+            if(writeErr?.code!=='EEXIST')throw writeErr;
+          }
+        }else if(error?.code!=='EEXIST')throw error;
+      }
+      const published=await this.resolveExisting(chatId,name);
+      const info=await stat(published);
+      if(info.size!==content.length||createHash('sha256').update(await readFile(published)).digest('hex')!==digest){
+        throw new Error('交付文件与已发布内容不一致');
+      }
+      return {...this.meta(chatId,name,target,info.size,Math.round(info.mtimeMs)),displayName:basename,sourceName,digest};
+    }finally{
+      await rm(temporary,{force:true});
+    }
   }
 
   async read(chatId:string,filename:unknown,options:{offset?:unknown;limit?:unknown}={}){
@@ -180,14 +285,15 @@ export class ArtifactsStore{
     return {name,path:target,previewUrl:this.previewUrl(chatId,name),mimeType:artifactMimeType(name),sizeBytes:st.size,offset,limit,hasMore:nextOffset!==null,nextOffset,content:slice};
   }
 
-  async list(chatId:string,options:{includeInternal?:boolean}={}):Promise<ArtifactMeta[]>{
+  async list(chatId:string,options:{includeInternal?:boolean;runId?:string}={}):Promise<ArtifactMeta[]>{
     const includeInternal=options.includeInternal!==false;
-    const dir=this.folder(chatId);
+    const chatDir=this.folder(chatId);
+    const dir=options.runId?this.resolvePath(chatId,`${RUN_DRAFTS}/${runKey(options.runId)}`).target:chatDir;
     let realDir:string;
     try{
       const dirStat=await lstat(dir);
       if(dirStat.isSymbolicLink())throw new Error('产物目录不允许包含符号链接');
-      realDir=await realpath(dir);
+      realDir=await this.assertExistingWithin(chatDir,dir);
     }catch(error:any){
       if(error?.code==='ENOENT')return [];
       throw error;
@@ -197,7 +303,7 @@ export class ArtifactsStore{
       let entries;
       try{entries=await readdir(current,{withFileTypes:true});}catch(error:any){if(error?.code==='ENOENT')return;throw error;}
       for(const entry of entries){
-        if(entry.isSymbolicLink())continue;
+        if(entry.isSymbolicLink()||(!prefix&&!options.runId&&isRunDirectory(entry.name)))continue;
         if(!includeInternal&&isIgnoredSegment(entry.name))continue;
         const nextPath=path.join(current,entry.name);
         const rel=prefix?`${prefix}/${entry.name}`:entry.name;
@@ -206,7 +312,7 @@ export class ArtifactsStore{
         const realNext=await realpath(nextPath);
         if(!this.isWithinRealDir(realDir,realNext))continue;
         if(lst.isDirectory())await walk(nextPath,rel);
-        else if(lst.isFile()){out.push(this.meta(chatId,rel,nextPath,lst.size,Math.round(lst.mtimeMs)));}
+        else if(lst.isFile()){const meta=this.meta(chatId,options.runId?this.draftName(options.runId,rel):rel,nextPath,lst.size,Math.round(lst.mtimeMs));out.push({...meta,name:rel});}
       }
     };
     await walk(dir,'');

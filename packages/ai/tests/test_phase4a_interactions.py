@@ -16,17 +16,18 @@ from dv_agent.runtime import (
 from dv_agent.tool_policy import builtin_classification
 
 
-def _make_session():
+def _make_session(handoff_site="https://example.com", handoff_states=None):
     checkpoints = []
 
     async def host(method, args=None, timeout=None):
         if method == "run.checkpoint":
             checkpoints.append(args)
             return {"sequence": args["sequence"]}
-        if method == "browser.activate":
-            return {"tabId": "tab-1", "currentUrl": "https://example.com/login", "currentOrigin": "https://example.com", "title": "Login"}
+        if method == "run.handoff.pending":
+            return {"tabId": "tab-1", "currentUrl": f"{handoff_site}/login", "currentOrigin": handoff_site, "title": "Login"}
         if method == "browser.handoff_state":
-            return {"tabId": "tab-1", "currentUrl": "https://example.com/dashboard", "currentOrigin": "https://example.com", "title": "Dashboard"}
+            path, login_required = next(handoff_states) if handoff_states is not None else ("/dashboard", False)
+            return {"tabId": "tab-1", "currentUrl": handoff_site + path, "currentOrigin": handoff_site, "loginRequired": login_required}
         return {}
 
     async def event(*_args, **_kwargs):
@@ -46,6 +47,12 @@ def _make_session():
 
 
 class Phase4AInteractionsTest(unittest.IsolatedAsyncioTestCase):
+    async def _interaction(self, run, previous_id=None):
+        async with asyncio.timeout(2):
+            while run.get("status") != "waiting_user" or run["pendingInteraction"]["id"] == previous_id:
+                await asyncio.sleep(0.005)
+        return run["pendingInteraction"]["id"]
+
     def test_tool_policy_control_classification(self):
         self.assertEqual(builtin_classification("ask_user"), "control")
         self.assertEqual(builtin_classification("browser_handoff"), "control")
@@ -65,12 +72,14 @@ class Phase4AInteractionsTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(run["pendingInteraction"]["kind"], "ask_user")
         interaction_id = run["pendingInteraction"]["id"]
 
-        await runtime.respond_interaction(interaction_id, {"selectedIds": ["csv"], "customText": "保留两位小数"}, run_id="run-1")
+        with self.assertRaises(AppError):
+            await runtime.respond_interaction("stale", {"selectedIds": ["csv"]}, run_id="run-1")
+        await runtime.respond_interaction(interaction_id, {"selectedIds": ["md"], "customText": "md格式"}, run_id="run-1")
         result = await task
         self.assertTrue(result["answered"])
-        self.assertEqual(result["selectedIds"], ["csv"])
-        self.assertEqual(result["selectedLabels"], ["导出 CSV 表格"])
-        self.assertEqual(result["customText"], "保留两位小数")
+        self.assertEqual(result["selectedIds"], ["md"])
+        self.assertEqual(result["selectedLabels"], ["对话内 Markdown 总结"])
+        self.assertEqual(result["customText"], "md格式")
         self.assertEqual(run["status"], "running")
         self.assertNotIn("pendingInteraction", run)
 
@@ -248,3 +257,132 @@ class Phase4AInteractionsTest(unittest.IsolatedAsyncioTestCase):
         await exec_task
         self.assertEqual(executed, ["step_one"])
         self.assertTrue(any("用户已主动接管网页" in str(m.get("content")) for m in chat["messages"] if m.get("role") == "tool"))
+
+    async def test_login_wall_requires_fresh_evidence_after_user_returns_control(self):
+        handoffs = iter([("/sessions/two-factor", False), ("/settings/profile", False)])
+        runtime, session, run, chat = _make_session("https://github.com", handoffs)
+        session.context.tools = runtime.make_tools(run, session)
+        run["todos"] = [{"id": "profile", "title": "Read the profile", "status": "in_progress"}]
+        destination = "https://github.com/settings/profile"
+
+        async def nav(args):
+            if args["url"] != destination:
+                return {"tabId": "tab-1", "requestedUrl": args["url"], "url": args["url"], "redirected": False}
+            return {
+                "tabId": "tab-1", "requestedUrl": args["url"], "url": "https://github.com/login",
+                "redirected": True,
+            }
+
+        async def read(args):
+            if args.get("old"):
+                return {"url": destination, "text": "Old profile"}
+            return {"url": destination, "text": "Current account bio"}
+
+        for name, handler, classification in (
+            ("browser_navigate", nav, "navigation"), ("browser_read", read, "readonly"),
+        ):
+            session.context.tools.register(
+                {"type": "function", "function": {"name": name, "parameters": {"type": "object"}}},
+                handler, classification=classification,
+            )
+
+        calls = iter([
+            ("old", "browser_read", {"old": True}),
+            ("navigate", "browser_navigate", {"url": destination}),
+            ("first_handoff", "browser_handoff", {"reason": "Please sign in"}),
+            ("format", "ask_user", {"question": "Output format?", "options": [{"id": "md", "label": "Markdown"}, {"id": "txt", "label": "Text"}]}),
+            ("unrelated", "browser_navigate", {"url": "https://example.org/"}),
+            ("early", "todo_update", {"todos": [{"id": "profile", "status": "done", "result": "Old profile", "references": ["old"]}]}),
+            ("stale", "browser_task_resolve", {"summary": "Old profile", "references": ["old"]}),
+            ("retry", "browser_handoff", {"reason": "Please finish 2FA"}),
+            ("read", "browser_read", {}),
+            ("resolve", "browser_task_resolve", {"summary": "Current account bio", "references": ["read"]}),
+            ("done", "todo_update", {"todos": [{"id": "profile", "status": "done", "result": "Current account bio", "references": ["read"]}]}),
+        ])
+
+        async def complete(_config, _key, _messages, tools, _delta):
+            item = next(calls, None)
+            if item is None:
+                return {"content": "Current account bio", "tool_calls": [], "reasoning": ""}
+            call_id, name, args = item
+            self.assertIn(name, {tool["function"]["name"] for tool in tools})
+            return _tool_response(call_id, name, args)
+
+        runtime.model = SimpleNamespace(complete=complete)
+        task = asyncio.create_task(AgentExecutor().execute(session.context))
+        first = await self._interaction(run)
+        self.assertEqual(run["pendingInteraction"]["tabId"], "tab-1")
+        await runtime.respond_interaction(first, {"resumed": True}, run_id="run-1")
+        question = await self._interaction(run, first)
+        self.assertEqual(run["pendingInteraction"]["kind"], "ask_user")
+        self.assertEqual(run["browserBlock"]["state"], "rechecking")
+        await runtime.respond_interaction(question, {"selectedIds": ["md"]}, run_id="run-1")
+        second = await self._interaction(run, question)
+        self.assertNotEqual(first, second)
+        self.assertEqual(run["browserBlock"]["state"], "blocked")
+        # Multi-hop same-site auth still retains the original requested destination URL
+        self.assertEqual(run["browserBlock"]["targetUrl"], destination)
+        self.assertEqual(run["browserBlock"]["stepId"], "profile")
+        self.assertEqual(run["todos"][0]["status"], "in_progress")
+        await runtime.respond_interaction(second, {"resumed": True}, run_id="run-1")
+        await asyncio.wait_for(task, timeout=2)
+        self.assertEqual(run["executionOutcome"], "completed")
+        self.assertEqual(run["browserResolution"]["references"], ["read"])
+        self.assertNotIn("browserBlock", run)
+        self.assertEqual(run["todos"][0]["status"], "done")
+        for trace in [trace for trace in chat["traces"] if trace["id"] in ("early", "stale")]:
+            self.assertEqual(trace["invocationStatus"], "failed")
+
+    async def test_redirected_navigation_blocks_premature_completion_and_skip_stays_incomplete(self):
+        for skip_handoff in (False, True):
+            with self.subTest(skip_handoff=skip_handoff):
+                runtime, session, run, _ = _make_session()
+                session.context.tools = runtime.make_tools(run, session)
+                dest = "https://example.com/profile"
+                handoff_done = False
+
+                async def nav(_args):
+                    return {
+                        "tabId": "tab-1", "requestedUrl": dest, "redirected": not handoff_done,
+                        "url": dest if handoff_done else "https://example.com/login",
+                    }
+
+                async def read(_args):
+                    return {"url": dest, "text": "Profile content"}
+
+                session.context.tools.register(
+                    {"type": "function", "function": {"name": "browser_navigate", "parameters": {"type": "object"}}},
+                    nav, classification="navigation",
+                )
+                session.context.tools.register(
+                    {"type": "function", "function": {"name": "browser_read", "parameters": {"type": "object"}}},
+                    read, classification="readonly",
+                )
+                responses = iter([
+                    _tool_response("nav", "browser_navigate", {"url": dest}),
+                    {"content": "请先登录。", "tool_calls": [], "reasoning": ""},
+                    _tool_response("ho", "browser_handoff", {"reason": "请完成登录或扫码"}),
+                    _tool_response("rd", "browser_read", {}),
+                    _tool_response("res", "browser_task_resolve", {"summary": "Profile content", "references": ["rd"]}),
+                ])
+
+                async def complete(*_args):
+                    return next(responses, {"content": "Current page", "tool_calls": [], "reasoning": ""})
+
+                runtime.model = SimpleNamespace(complete=complete)
+                task = asyncio.create_task(AgentExecutor().execute(session.context))
+                interaction = await self._interaction(run)
+                if skip_handoff:
+                    await runtime.respond_interaction(interaction, {"cancelled": True, "skipStep": True}, run_id="run-1")
+                else:
+                    handoff_done = True
+                    await runtime.respond_interaction(interaction, {"resumed": True}, run_id="run-1")
+                await asyncio.wait_for(task, timeout=2)
+                self.assertEqual(run["executionOutcome"], "incomplete" if skip_handoff else "completed")
+
+
+def _tool_response(call_id, name, args):
+    return {
+        "content": "", "reasoning": "",
+        "tool_calls": [{"id": call_id, "type": "function", "function": {"name": name, "arguments": json.dumps(args)}}],
+    }

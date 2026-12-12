@@ -11,12 +11,21 @@ import {dispatchDrag,dispatchKeyCombo,dispatchMouse,setFileInputFiles,type Mouse
 import { runWebFetch, runWebSearch } from './web-tools.js';
 
 export interface BrowserRunContext {
+  protectedTabs?:ReadonlySet<string>;
   claimTab?: (id: string) => void;
   resolveAttachment?: (id: string) => Promise<OriginalImage>;
   workTabId?: string;
   setWorkTab?: (id: string) => void;
   markAgentTab?: (id: string) => void;
   isAgentTab?: (id: string) => boolean;
+}
+
+export function handoffPageUrl(raw:string):string {
+  try{
+    const url=new URL(raw);
+    if(url.protocol==='http:'||url.protocol==='https:')return url.origin+url.pathname;
+  }catch{}
+  return '';
 }
 
 export const browserTools=[
@@ -273,6 +282,37 @@ export class BrowserTools {
     return out;
   }
 
+  private async navigateWithMetadata(tabId:string,requestedUrl:string,signal:AbortSignal) {
+    const wc=this.tabs.get(tabId).view.webContents;
+    let httpRedirected=false;
+    const onRedirect=(details:{isMainFrame?:boolean},_url?:string,_inPlace?:boolean,isMainFrame?:boolean)=>{
+      if(details.isMainFrame??isMainFrame)httpRedirected=true;
+    };
+    const normalizePathKey=(raw:string)=>{
+      try{
+        const u=new URL(raw);
+        return `${u.origin}${u.pathname.replace(/\/+$/,'')||'/'}`;
+      }catch{
+        return raw.trim();
+      }
+    };
+    wc.on?.('did-redirect-navigation',onRedirect);
+    try{
+      await bounded(this.tabs.navigate(tabId,requestedUrl),signal);
+      const tab=this.tabs.get(tabId);
+      const url=wc.getURL()||tab.url||requestedUrl;
+      const redirected=httpRedirected||normalizePathKey(requestedUrl)!==normalizePathKey(url);
+      return {tabId,requestedUrl,url,revision:tab.revision,redirected,title:wc.getTitle?.()??tab.title??''};
+    }finally{
+      wc.removeListener?.('did-redirect-navigation',onRedirect);
+    }
+  }
+
+  private async navigationResult(result:Awaited<ReturnType<BrowserTools['navigateWithMetadata']>>,_signal:AbortSignal,context:BrowserRunContext) {
+    if(!context.protectedTabs?.has(result.tabId))return result;
+    return {...result,url:handoffPageUrl(result.url)||result.url};
+  }
+
   private hasTab(id?: string): id is string {
     if (!id) return false;
     try { this.tabs.get(id); return true; } catch { return false; }
@@ -295,7 +335,9 @@ export class BrowserTools {
     signal.throwIfAborted();
     if(name==='web_search')return runWebSearch(args.query,authorize,signal);
     if(name==='web_fetch')return runWebFetch(args,authorize,signal);
-    if(name==='browser_tabs')return this.tabs.state().map(({favicon:_favicon,...tab})=>tab);
+    if(name==='browser_tabs')return this.tabs.state().map(({favicon:_favicon,...tab})=>
+      context.protectedTabs?.has(tab.id)?{...tab,url:handoffPageUrl(tab.url),error:''}:tab
+    );
     if(name==='browser_select'){this.tabs.get(args.tabId);context.claimTab?.(args.tabId);if(args.tabId!==target.tabId&&this.transfers.size)await this.clearImages();target.tabId=args.tabId;this.tabs.select(args.tabId);return {tabId:args.tabId};}
     if(name==='browser_open'||name==='browser_search'){
       if(this.transfers.size)await this.clearImages();
@@ -339,16 +381,14 @@ export class BrowserTools {
         if(!this.hasTab(context.workTabId))context.setWorkTab?.(id);
         context.claimTab?.(id);
       }
-      await bounded(this.tabs.navigate(id,href),signal);
-      const openedTab=this.tabs.get(id);
-      const openedWc=openedTab.view.webContents;
-      const finalURL=openedWc.getURL();
+      const navigation=await this.navigateWithMetadata(id,href,signal);
+      const finalURL=this.tabs.get(id).view.webContents.getURL();
       if(/^https?:/.test(finalURL)&&new URL(finalURL).origin!==origin)await authorize('web:'+new URL(finalURL).origin,finalURL);
       signal.throwIfAborted();
       if(name==='browser_search'&&!/^https?:/.test(finalURL))throw new Error('搜索结果页未加载');
       target.tabId=id;
       if(name==='browser_search')return {tabId:id,url:finalURL};
-      return {tabId:id,url:finalURL||href,title:openedWc.getTitle?.()??openedTab.title??'',active:shouldActivate};
+      return {...await this.navigationResult(navigation,signal,context),active:shouldActivate};
     }
     const t=this.tabs.get(target.tabId),wc=t.view.webContents;
     if(name==='browser_navigate'){
@@ -361,23 +401,23 @@ export class BrowserTools {
       if(isProtectedUserTab){
         const workId=this.ensureWorkTab(context);
         await this.clearImages(workId);
-        await bounded(this.tabs.navigate(workId,href),signal);
-        const workTab=this.tabs.get(workId);
-        const workWc=workTab.view.webContents;
-        const finalURL=workWc.getURL();
+        const navigation=await this.navigateWithMetadata(workId,href,signal);
+        const finalURL=navigation.url;
         if(/^https?:/.test(finalURL)&&new URL(finalURL).origin!==origin)await authorize('web:'+new URL(finalURL).origin,finalURL);
         signal.throwIfAborted();
         target.tabId=workId;
-        return {tabId:workId,url:finalURL||workTab.url,title:workWc.getTitle?.()??workTab.title??'',routedToWorkTab:true};
+        return {...await this.navigationResult(navigation,signal,context),routedToWorkTab:true};
       }
       await this.clearImages(t.id);
-      await bounded(this.tabs.navigate(t.id,href),signal);
-      const finalURL=wc.getURL();
+      const navigation=await this.navigateWithMetadata(t.id,href,signal);
+      const finalURL=navigation.url;
       if(/^https?:/.test(finalURL)&&new URL(finalURL).origin!==origin)await authorize('web:'+new URL(finalURL).origin,finalURL);
-      signal.throwIfAborted();return {url:finalURL||t.url,title:wc.getTitle?.()??t.title??''};
+      signal.throwIfAborted();
+      return this.navigationResult(navigation,signal,context);
     }
     if(!/^(?:https?|artifact):/.test(wc.getURL()))throw new Error('请先打开一个网页');
     const revision=t.revision;const currentURL=wc.getURL();
+    const protectedTab=Boolean(context.protectedTabs?.has(t.id)&&/^https?:/.test(currentURL));
     if(name==='browser_screenshot'){
       if(!args||typeof args!=='object'||Array.isArray(args)||Object.keys(args).some(key=>key!=='fullPage'&&key!=='selector'&&key!=='annotate')||(args.fullPage!==undefined&&typeof args.fullPage!=='boolean')||(args.annotate!==undefined&&typeof args.annotate!=='boolean')||(args.selector!==undefined&&(typeof args.selector!=='string'||!args.selector.trim()||args.selector.length>500)))throw new Error('无效截图参数');
       const selector=typeof args.selector==='string'?args.selector.trim():undefined;
@@ -476,7 +516,7 @@ export class BrowserTools {
                 tag: e.tagName.toLowerCase(),
                 type: e.getAttribute('type'),
                 label: (e.getAttribute('aria-label') || e.getAttribute('placeholder') || e.innerText || e.getAttribute('title') || e.getAttribute('name') || '').trim().slice(0, 180),
-                value: (e.type === 'password' || /one-time-code|cc-/.test((e.getAttribute('autocomplete') || '').toLowerCase()) || /password|passwd|otp|pin|cvv|secret|token/i.test((e.getAttribute('name') || e.getAttribute('aria-label') || ''))) ? '[redacted]' : String(e.value ?? '').slice(0, 200),
+                value: ((${protectedTab} && e.matches('input,textarea,select,[contenteditable]')) || e.type === 'password' || e.form?.querySelector('input[type=password]') && e.matches('input,textarea,select') || /one-time-code|cc-/.test((e.getAttribute('autocomplete') || '').toLowerCase()) || /password|passwd|otp|pin|cvv|secret|token/i.test((e.getAttribute('name') || e.getAttribute('aria-label') || ''))) ? '[redacted]' : String(e.value ?? '').slice(0, 200),
                 rect: { x: Math.round(r.left), y: Math.round(r.top), w: Math.round(r.width), h: Math.round(r.height) },
                 inViewport: r.bottom > 0 && r.right > 0 && r.top < window.innerHeight && r.left < window.innerWidth
               };
@@ -507,7 +547,7 @@ export class BrowserTools {
         remainingElements=Math.max(0,remainingElements-frameEls.length);
         const frameText=typeof frameResult.text==='string'?frameResult.text.trim():'';
         if(frameText&&remainingText>0){
-          const chunk=frame.frameId==='f0'?frameText:`[iframe:${frame.frameId} ${frame.url}]\n${frameText}`;
+          const chunk=frame.frameId==='f0'?frameText:`[iframe:${frame.frameId} ${protectedTab?handoffPageUrl(frame.url):frame.url}]\n${frameText}`;
           textParts.push(chunk.slice(0,remainingText));
           remainingText=Math.max(0,remainingText-chunk.length);
         }
@@ -515,7 +555,10 @@ export class BrowserTools {
       const dialogs=await this.drainDialogs(wc,signal);
       const errors=this.consoleErrors.get(t.id)??[];
       if(errors.length)this.consoleErrors.delete(t.id);
-      return {url:mainUrl,title:mainTitle,text:textParts.join('\n\n'),elements:allElements,...(dialogs.length?{dialogs}:{}),...(errors.length?{consoleErrors:errors}:{})};
+      return {url:protectedTab?handoffPageUrl(mainUrl):mainUrl,
+        ...(protectedTab?{pageKey:createHash('sha256').update(mainUrl).digest('hex')}:{}),
+        title:mainTitle,text:textParts.join('\n\n'),elements:allElements,
+        ...(!protectedTab&&dialogs.length?{dialogs}:{}),...(!protectedTab&&errors.length?{consoleErrors:errors}:{})};
     }
     if(name==='browser_wait'){
       if(!args||typeof args!=='object'||Array.isArray(args))throw new Error('无效等待参数');
@@ -530,7 +573,8 @@ export class BrowserTools {
       const timeoutMs=args.ms!==undefined?Number(args.ms):5000;
       if(!hasCondition){
         await sleepAbortable(timeoutMs,signal);
-        return {waited:true,ms:timeoutMs,url:wc.getURL()};
+        const url=wc.getURL();
+        return {waited:true,ms:timeoutMs,url:protectedTab?handoffPageUrl(url):url};
       }
       const deadline=Date.now()+timeoutMs;
       while(true){
@@ -582,7 +626,7 @@ export class BrowserTools {
           if(selector&&(state==='visible'?!anyVisible:anyVisible))matched=false;
           if(matched&&text&&!anyHasText)matched=false;
         }
-        if(matched)return {waited:true,url:liveURL,matched:{...(selector?{selector,state}:{}),...(text?{text}:{}),...(urlIncludes?{urlIncludes}:{})}};
+        if(matched)return {waited:true,url:protectedTab?handoffPageUrl(liveURL):liveURL,matched:{...(selector?{selector,state}:{}),...(text?{text}:{}),...(urlIncludes?{urlIncludes}:{})}};
         if(Date.now()>=deadline)throw new Error('等待超时：页面未在规定时间内满足条件');
         await sleepAbortable(Math.min(120,Math.max(20,deadline-Date.now())),signal);
       }

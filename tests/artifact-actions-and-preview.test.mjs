@@ -1,9 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import path from 'node:path';
-import {mkdir,rm} from 'node:fs/promises';
+import {mkdir,readFile,rm} from 'node:fs/promises';
 import {ArtifactsStore} from '../dist/desktop/artifacts.js';
 import {DesktopApplication} from '../dist/desktop/application.js';
+import {Repository} from '../dist/desktop/repository.js';
 import {
   CSV_MAX_CELLS,
   CSV_MAX_COLS,
@@ -14,6 +15,38 @@ import {
 } from '../dist/desktop/artifact-preview.js';
 
 const tmpBase=path.join(process.cwd(),'.tmp-artifact-test-'+process.pid);
+
+test('file publication is scoped to the run, idempotent and supports binary bytes',async()=>{
+  const dir=path.join(tmpBase,'delivery');
+  try{
+    const store=new ArtifactsStore(dir);
+    const chatId='delivery-chat',runId='delivery-run',other='other-run';
+    const signal=new AbortController().signal;
+    const name='slides/deck.dat',bytes=Buffer.from([0,255,128,1]);
+    await store.write(chatId,name,bytes.toString('base64'),'base64',runId);
+    await store.write(chatId,'intermediate.csv','a,b','utf8',runId);
+    await store.write(chatId,'legacy.md','# History');
+    assert.deepEqual((await store.list(chatId)).map(file=>file.name),['legacy.md']);
+    assert.deepEqual((await store.list(chatId,{runId})).map(file=>file.name).sort(),['intermediate.csv',name]);
+    await assert.rejects(store.submit(chatId,other,name,{},undefined,signal),/文件不存在/);
+    await assert.rejects(store.submit(chatId,runId,name,{extension:'.csv'},undefined,signal),/文件后缀/);
+    await assert.rejects(store.submit(chatId,runId,'../legacy.md',{},undefined,signal),/非法/);
+    await assert.rejects(store.submit(chatId,runId,name,{},undefined,AbortSignal.abort()),/abort/i);
+    const [receipt,duplicate]=await Promise.all([
+      store.submit(chatId,runId,name,{filename:'deck.dat'},undefined,signal),
+      store.submit(chatId,runId,name,{filename:'deck.dat'},undefined,signal),
+    ]);
+    assert.deepEqual(receipt,duplicate);
+    assert.equal(receipt.displayName,'deck.dat');
+    assert.deepEqual(await readFile((await store.resolvePreviewUrl(receipt.previewUrl)).filePath),bytes);
+    await assert.rejects(store.write(chatId,receipt.name,'tamper'),/内部/);
+    await store.write(chatId,name,'conflict','utf8',runId);
+    await assert.rejects(store.submit(chatId,runId,name,{},receipt,signal),/不一致/);
+    assert.deepEqual(await readFile(receipt.path),bytes);
+  }finally{
+    await rm(dir,{recursive:true,force:true});
+  }
+});
 
 test('ArtifactsStore.list filters .scratch and helper scripts for deliverablesOnly while preserving pure script tasks',async()=>{
   const dir=path.join(tmpBase,'store');

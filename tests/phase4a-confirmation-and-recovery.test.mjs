@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { EventEmitter } from 'node:events';
 import { DesktopHost } from '../dist/desktop/host.js';
 import { validateData, emptyData } from '../dist/desktop/data-validation.js';
 
@@ -191,4 +192,89 @@ test('validateData accepts waiting_user status in saved runs', () => {
   data.chats.push({ id: 'c1', title: 'Test', modelId: 'm1', messages: [], traces: [], updated: 1 });
   data.runs.push({ runId: 'r1', chatId: 'c1', modelId: 'm1', status: 'waiting_user', created: 1, updated: 1 });
   assert.doesNotThrow(() => validateData(data));
+});
+
+test('browser_navigate reports objective requestedUrl and redirected flag on cross-path redirect', async () => {
+  let currentUrl = 'https://github.com/';
+  const wc = Object.assign(new EventEmitter(), {
+    getURL: () => currentUrl,
+    getTitle: () => 'GitHub',
+    executeJavaScriptInIsolatedWorld: async () => new URL(currentUrl).pathname === '/login',
+  });
+  const tabs = {
+    get: () => ({
+      id: 't1',
+      url: currentUrl,
+      title: 'GitHub',
+      revision: 1,
+      view: { webContents: wc },
+    }),
+    navigate: async (_id, href) => {
+      currentUrl = href.includes('/settings/profile')
+        ? 'https://github.com/login?return_to=https%3A%2F%2Fgithub.com%2Fsettings%2Fprofile'
+        : href;
+      wc.emit('did-redirect-navigation', { isMainFrame: false });
+      if (currentUrl !== href) wc.emit('did-redirect-navigation', { isMainFrame: true });
+    },
+  };
+  const { BrowserTools } = await import('../dist/desktop/browser-tools.js');
+  const bt = new BrowserTools(tabs);
+  const redirectedRes = await bt.run(
+    'browser_navigate',
+    { url: 'https://github.com/settings/profile' },
+    { tabId: 't1' },
+    async () => {},
+    new AbortController().signal,
+    { isAgentTab: () => true }
+  );
+  assert.equal(redirectedRes.requestedUrl, 'https://github.com/settings/profile');
+  assert.equal(redirectedRes.url, 'https://github.com/login?return_to=https%3A%2F%2Fgithub.com%2Fsettings%2Fprofile');
+  assert.equal(redirectedRes.tabId, 't1');
+  assert.equal(redirectedRes.revision, 1);
+  assert.equal(redirectedRes.redirected, true);
+
+  const directRes = await bt.run(
+    'browser_navigate',
+    { url: 'https://github.com/explore/' },
+    { tabId: 't1' },
+    async () => {},
+    new AbortController().signal,
+    { isAgentTab: () => true }
+  );
+  assert.equal(directRes.requestedUrl, 'https://github.com/explore/');
+  assert.equal(directRes.redirected, false);
+  assert.equal(wc.listenerCount('did-redirect-navigation'), 0);
+});
+
+test('handoff drains the active call, rejects queued calls, and never falls back to another tab', async () => {
+  const tabs = createMockTabs([
+    { id: 'other', url: 'https://example.com/other' },
+    { id: 'task', url: 'https://example.com/start' },
+  ]);
+  const host = new DesktopHost(tabs, () => {}, () => {}, () => false, undefined, undefined, () => true);
+  host.register({ runId: 'r1', chatId: 'c1', tabId: 'task' });
+  let inProgress, finishNavigation;
+  const started = new Promise(resolve => { inProgress = resolve; });
+  const release = new Promise(resolve => { finishNavigation = resolve; });
+  tabs.navigate = async (id, url) => {
+    inProgress();
+    await release;
+    tabs.get(id).url = url;
+  };
+  const running = host.execute('browser.run', { runId: 'r1', name: 'browser_navigate', args: { url: 'https://example.com/next' } });
+  await started;
+  const queued = assert.rejects(
+    host.execute('browser.run', { runId: 'r1', name: 'browser_tabs', args: {} }),
+    { code: 'HANDOFF_PENDING' },
+  );
+  const pending = host.execute('run.handoff.pending', { runId: 'r1', tabId: 'task' });
+  assert.deepEqual(tabs.selectedIds, []);
+  finishNavigation();
+  await running;
+  await queued;
+  assert.equal((await pending).tabId, 'task');
+  assert.deepEqual(tabs.selectedIds, ['task']);
+  tabs.items.pop();
+  await assert.rejects(host.execute('browser.handoff_state', { runId: 'r1', tabId: 'task' }), { code: 'HANDOFF_TAB_UNAVAILABLE' });
+  assert.deepEqual(tabs.selectedIds, ['task']);
 });

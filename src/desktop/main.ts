@@ -8,7 +8,7 @@ import {decodeChatImage} from './image-codec.js';
 import path from 'node:path';
 import {randomUUID} from 'node:crypto';
 import {mkdirSync,existsSync,readFileSync,constants as fsConstants} from 'node:fs';
-import {access,mkdir,rm} from 'node:fs/promises';
+import {access,copyFile,mkdir,rm} from 'node:fs/promises';
 import {Repository} from './repository.js';
 import {DesktopApplication} from './application.js';
 import {Tabs,isInternalUrl,address,buildOmniboxDirectSuggestion,buildTabContext,clampSideWidth,SASH_WIDTH,MIN_SIDE_WIDTH,MAX_SIDE_WIDTH,MIN_WORKSPACE_WIDTH} from './tabs.js';
@@ -386,7 +386,12 @@ app.whenReady().then(async()=>{
       if(method==='run.end')await service.host(method,args);
       return result;
     }});
-  service=new DesktopApplication(repository,backend,()=>emit(),()=>host.reset(),id=>host.revokeMcp(id),skillResources,images,toolResults,runId=>host.finish(runId),artifacts,async file=>{const error=await shell.openPath(path.normalize(file));if(error)throw new Error(`无法用系统默认应用打开该文件：${error}`);return '';},file=>shell.showItemInFolder(path.normalize(file)));
+  service=new DesktopApplication(repository,backend,()=>emit(),()=>host.reset(),id=>host.revokeMcp(id),skillResources,images,toolResults,runId=>host.finish(runId),artifacts,async file=>{const error=await shell.openPath(path.normalize(file));if(error)throw new Error(`无法用系统默认应用打开该文件：${error}`);return '';},file=>shell.showItemInFolder(path.normalize(file)),async file=>{
+    const choice=await dialog.showSaveDialog(win,{title:'保存文件副本',defaultPath:path.basename(file)});
+    if(choice.canceled||!choice.filePath)return false;
+    await copyFile(file,choice.filePath);
+    return true;
+  });
   service.setProfileContext(currentProfile?.id??'',isIncognito);
   const builtinTools=[
     ...browserTools.map(t=>({name:t.function.name,description:t.function.description,sourceType:'builtin',sourceLabel:t.function.name==='readImage'?'内置 · 图片':'内置 · 浏览器'})),
@@ -431,7 +436,7 @@ app.whenReady().then(async()=>{
     emit();
   },file=>shell.openPath(file),file=>shell.showItemInFolder(file),message=>emit({type:'error',message}),()=>autofillAndDownloadPrefs.downloadAskSave);
   const getId=(value:any)=>{if(typeof value!=='string'||value.length>100)throw new Error('无效 ID');return value;};
-  const aiMethods=new Set(['model.save','model.remove','model.test','skill.toggle','skill.read','skill.remove','mcp.save','mcp.tools.classify','mcp.test','mcp.toggle','mcp.remove','tools.limit','execution.limits','chat.new','chat.remove','chat.removeMany','chat.compact','chat.pin','chat.list','chat.get','chat.select','run.list','run.get','run.plan.confirm','run.interaction.respond','run.handoff.start','artifact.open','artifact.reveal']);
+  const aiMethods=new Set(['model.save','model.remove','model.test','skill.toggle','skill.read','skill.remove','mcp.save','mcp.tools.classify','mcp.test','mcp.toggle','mcp.remove','tools.limit','execution.limits','chat.new','chat.remove','chat.removeMany','chat.compact','chat.pin','chat.list','chat.get','chat.select','run.list','run.get','run.plan.confirm','run.interaction.respond','run.handoff.start','artifact.open','artifact.reveal','artifact.saveCopy']);
   const downloadMethods=new Set(['state','download.cancel','download.open','download.reveal','download.clear','downloads.toggle','downloads.resize']);
   const omniboxMethods=new Set(['omnibox.pick','omnibox.preview','omnibox.close','omnibox.hold','omnibox.remove']);
   const findMethods=new Set(['find.query','find.open']);

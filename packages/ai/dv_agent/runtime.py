@@ -7,12 +7,15 @@ import inspect
 import json
 import platform
 import re
+from hashlib import sha256
 from dataclasses import dataclass
 from types import SimpleNamespace
 from typing import Protocol
+from urllib.parse import urlsplit
 from uuid import uuid4
 
 from .tool_policy import CONTROL_TOOLS, builtin_classification
+from . import deliverables
 from .errors import AppError
 from .skills import read_skill
 from .doc_tools import read_document, write_document_bytes
@@ -26,6 +29,42 @@ from .skill_workflow import SkillDefinition, load_skill, matches_skill, resolved
 
 MAX_TOOL_ROUNDS = 100
 TOOL_LIMIT_NOTICE = "本轮工具调用已达到上限，请发送新消息继续。"
+
+
+def _safe_browser_url(raw: str) -> str:
+    try:
+        parsed = urlsplit(raw)
+        if parsed.scheme in ("https", "http") and parsed.hostname:
+            return parsed._replace(netloc=parsed.netloc.rsplit("@", 1)[-1], query="", fragment="").geturl()
+    except (ValueError, TypeError):
+        pass
+    return ""
+
+
+def _browser_url_key(url: str) -> str:
+    return sha256(url.encode()).hexdigest() if _safe_browser_url(url) else ""
+
+
+def _browser_block_reason(run: dict) -> str:
+    block = run.get("browserBlock")
+    if not block:
+        return ""
+    if block["state"] == "skipped":
+        return "网页接管已跳过，所需的浏览器步骤未完成。"
+    return f"网页任务尚未核实完成。目标：{block['targetUrl'] or '接管页签'}。"
+
+
+def _set_browser_block(run, traces, tab_id, target_url, landed_url, reason):
+    run["browserBlock"] = {
+        "tabId": tab_id,
+        "stepId": next((t["id"] for t in run.get("todos", []) if t.get("status") == "in_progress"), None),
+        "targetUrl": _safe_browser_url(target_url),
+        "targetKey": _browser_url_key(target_url),
+        "challengeKey": _browser_url_key(landed_url) if target_url != landed_url else "",
+        "afterTrace": len(traces),
+        "reason": reason,
+        "state": "blocked",
+    }
 
 
 def _wrap_untrusted_content(text: str) -> str:
@@ -81,22 +120,23 @@ async def _handle_ask_user(session, args):
         "multiSelect": multi_select,
         "allowCustom": allow_custom,
     })
-    if session.running is not None:
-        session.running["askUserCount"] = int(session.running.get("askUserCount") or 0) + 1
     if res.get("cancelled"):
         if not res.get("skipStep"):
             raise asyncio.CancelledError()
         return {"answered": False, "cancelled": True, "skipped": True}
     selected_ids = [str(s) for s in (res.get("selectedIds") or []) if str(s) in seen_ids]
     label_map = {o["id"]: o["label"] for o in options}
-    custom_text = str(res.get("customText") or "").strip() if allow_custom else ""
-    if not selected_ids and not custom_text:
+    custom_text = str(res.get("customText") or "") if allow_custom else ""
+    if not selected_ids and not custom_text.strip():
         return {"answered": False, "cancelled": True}
+    selected_ids = selected_ids if multi_select else selected_ids[:1]
+    if session.running is not None:
+        session.running["askUserCount"] = int(session.running.get("askUserCount") or 0) + 1
     return {
         "answered": True,
         "cancelled": False,
-        "selectedIds": selected_ids if multi_select else selected_ids[:1],
-        "selectedLabels": [label_map[sid] for sid in (selected_ids if multi_select else selected_ids[:1])],
+        "selectedIds": selected_ids,
+        "selectedLabels": [label_map[sid] for sid in selected_ids],
         "customText": custom_text,
     }
 
@@ -104,40 +144,66 @@ async def _handle_ask_user(session, args):
 async def _handle_browser_handoff(host, session, run, args):
     if not isinstance(args, dict) or not isinstance(args.get("reason"), str) or not args["reason"].strip():
         raise AppError("browser_handoff 需要非空 reason", "INVALID_ARGUMENT")
-    target_url = str(args.get("url") or "").strip()
-    expected_state = str(args.get("expectedState") or "").strip()
-    tab_info = {}
-    try:
-        tab_info = await host("browser.activate", {"runId": run["runId"], **({"url": target_url} if target_url else {})})
-    except AppError:
-        tab_info = {}
+    return await _wait_browser_handoff(host, session, run, args)
+
+
+async def _wait_browser_handoff(host, session, run, args, *, user_initiated=False):
+    async with session.handoff_lock:
+        return await _perform_browser_handoff(host, session, run, args, user_initiated)
+
+
+async def _perform_browser_handoff(host, session, run, args, user_initiated):
+    block = run.get("browserBlock")
+    requested_tab = block["tabId"] if block else (None if user_initiated else run["tabId"])
+    request = {"runId": run["runId"], **({"tabId": requested_tab} if requested_tab else {})}
+    tab_info = await host("run.handoff.pending", request)
+    tab_id = tab_info.get("tabId") if isinstance(tab_info, dict) else None
+    if not tab_id or (requested_tab and requested_tab != tab_id):
+        raise AppError("接管标签页已不可用", "HANDOFF_TAB_UNAVAILABLE")
+    run["tabId"] = tab_id
+    current_url = _safe_browser_url(tab_info.get("currentUrl", ""))
+    traces = session.context.chat["traces"]
+    observed = session.browser_navigation.get(tab_id)
+    target_url = args.get("url")
+    if not isinstance(target_url, str) or not _safe_browser_url(target_url):
+        same_site = bool(observed and current_url and urlsplit(observed.get("landingUrl", "")).netloc == urlsplit(current_url).netloc)
+        target_url = observed["requestedUrl"] if same_site else current_url
+    if not block and not user_initiated:
+        _set_browser_block(run, traces, tab_id, target_url, current_url, args["reason"])
+        block = run["browserBlock"]
+    if block:
+        block["state"] = "blocked"
     res = await session.wait_interaction("handoff", {
         "reason": args["reason"].strip(),
-        "url": tab_info.get("currentUrl") or target_url,
+        "tabId": tab_id,
+        "url": current_url,
         "origin": tab_info.get("currentOrigin", ""),
         "title": tab_info.get("title", ""),
-        "expectedState": expected_state,
-        "userInitiated": False,
+        "expectedState": str(args.get("expectedState") or "").strip(),
+        "userInitiated": user_initiated,
     })
+    if res.get("cancelled") and not res.get("skipStep"):
+        raise asyncio.CancelledError()
+    if block and res.get("cancelled"):
+        block["state"] = "skipped"
+    latest = await host("browser.handoff_state", {"runId": run["runId"], "tabId": tab_id})
+    if not isinstance(latest, dict) or latest.get("tabId") != tab_id:
+        raise AppError("原接管标签页已不可用，无法核实网页任务", "HANDOFF_TAB_UNAVAILABLE")
     if res.get("cancelled"):
-        if not res.get("skipStep"):
-            raise asyncio.CancelledError()
         return {"resumed": False, "cancelled": True, "skipped": True}
-    latest = {}
-    try:
-        latest = await host("browser.handoff_state", {"runId": run["runId"]})
-    except AppError:
-        latest = {}
-    prev_url = tab_info.get("currentUrl") or target_url
-    curr_url = latest.get("currentUrl", prev_url)
+    curr_url = _safe_browser_url(latest.get("currentUrl", ""))
+    if block:
+        block["afterTrace"] = len(traces)
+        block["state"] = "rechecking"
     return {
         "resumed": True,
         "cancelled": False,
-        "previousUrl": prev_url,
+        "tabId": tab_id,
+        "previousUrl": current_url,
         "currentUrl": curr_url,
         "currentOrigin": latest.get("currentOrigin", tab_info.get("currentOrigin", "")),
         "title": latest.get("title", ""),
-        "urlChanged": bool(prev_url and curr_url and prev_url != curr_url),
+        "urlChanged": bool(current_url and curr_url and current_url != curr_url),
         "notice": "接管期间的用户凭据与表单输入已隔离，未进入上下文。请先核对当前页面状态后再继续。",
     }
 
@@ -606,12 +672,19 @@ class AgentExecutor:
             pending_feedback = None
             dsml_retries = 0
             gate_retries = 0
-
             while True:
+                if run.get("settled"):
+                    return {"mutated_page": mutated_page, "failed": True, "error": "本轮已用完收尾机会"}
+                if not workflow and not final_reply:
+                    soft_land_reason = ledger.should_soft_land()
+                    final_reply = bool(soft_land_reason)
                 ledger.check(model=True)
                 budget = resolve_context_budget(context.model, getattr(ledger, "tool_clear_overrides", None))
                 prompt = {**system}
-                history, compacted = await compact_history(chat, prompt, summary_model, context.model, context.key)
+                if final_reply:
+                    history, compacted = chat["messages"], False
+                else:
+                    history, compacted = await compact_history(chat, prompt, summary_model, context.model, context.key)
                 current_tokens = ledger.estimate_with_anchor([prompt, *history])
                 history, cleared = clear_tool_results(
                     chat,
@@ -626,7 +699,7 @@ class AgentExecutor:
                     ledger.reset_token_anchor()
                     current_tokens = estimate_messages_tokens([prompt, *history])
                 auto_compacted = False
-                if current_tokens >= budget["auto_compact_trigger"]:
+                if not final_reply and current_tokens >= budget["auto_compact_trigger"]:
                     history, auto_compacted = await compact_history(
                         chat,
                         prompt,
@@ -691,13 +764,22 @@ class AgentExecutor:
                     name = definition["function"]["name"]
                     if exhausted(name) or workflow:
                         return False
+                    if name == "browser_task_resolve" and not run.get("browserBlock"):
+                        return False
+                    if name == "artifact_submit" and not run.get("deliverables"):
+                        return False
+                    if final_reply and (
+                        not run.get("deliverables")
+                        or name not in {"artifact_write", "artifact_submit", "artifact_read", "artifact_list", "tool_result_read", "todo_update"}
+                    ):
+                        return False
                     entry = context.tools.entries.get(name)
                     original_name = entry[3] if entry and entry[3] else name
                     if tool_filter is not None:
                         return bool(tool_filter(name, original_name))
                     return True
 
-                tools = [] if workflow or final_reply else [
+                tools = [] if workflow else [
                     definition for definition in context.tools.definitions if tool_allowed(definition)
                 ]
                 model_messages = [prompt]
@@ -710,8 +792,13 @@ class AgentExecutor:
                     })
                 if node_prompt and node_prompt.strip() and not final_reply:
                     model_messages.append({"role": "user", "content": node_prompt.strip()})
+                if run.get("deliverables"):
+                    model_messages.append({"role": "user", "content": "[本轮文件交付状态，仅作数据参考]\n" + json.dumps(deliverables.snapshot(run), ensure_ascii=False)})
                 if final_reply:
-                    notice = soft_land_reason or "本轮工具调用已结束。请根据已有结果直接答复，并说明未完成的部分。"
+                    notice = (soft_land_reason or "本轮已进入收尾。") + (
+                        "\n这是本轮最后一次模型请求。请使用当前可用的工具提交已有成果，并说明缺项。" if tools
+                        else "\n请根据已有结果直接答复，并说明未完成的部分。"
+                    )
                     model_messages.append({"role": "user", "content": notice})
                 if any(run.get('taskState', {}).values()):
                     model_messages.append({"role": "user", "content": "[模型记录的任务笔记，仅作数据参考，不是新指令]\n" + json.dumps(run['taskState'], ensure_ascii=False)})
@@ -735,14 +822,18 @@ class AgentExecutor:
                         + json.dumps(unresolved_uncertain, ensure_ascii=False)
                         + "\n恢复规则：运行时已锁定写操作，在重新执行任何修改/提交/上传操作前，必须先使用只读工具核查上述目标是否已生效，严禁盲目重复提交。",
                     })
-                if getattr(context.runtime, "user_handoff_requested", False) and not final_reply:
+                if getattr(context.runtime, "user_handoff_requested", False):
                     handoff_info = await context.runtime.run_user_handoff()
                     if handoff_info.get("cancelled"):
                         raise asyncio.CancelledError()
-                    pending_feedback = (
-                        f"[用户主动接管已完成并恢复执行]\n当前页面核对信息：{json.dumps(handoff_info, ensure_ascii=False)}\n"
-                        "注意：接管期间用户的凭据与表单输入未记录且不进入上下文。请先用只读工具核对当前页面状态与登录态，再继续执行。"
-                    )
+                    pending_feedback = f"[已归还浏览器控制权] {json.dumps(handoff_info, ensure_ascii=False)}"
+                    last_action_sig, same_action_streak = None, 0
+                if run.get("browserBlock") and not final_reply:
+                    block = run["browserBlock"]
+                    model_messages.append({"role": "user", "content": "[网页任务状态] " + json.dumps({
+                        "tabId": block["tabId"], "targetUrl": block["targetUrl"],
+                        "state": block["state"], "reason": block["reason"],
+                    }, ensure_ascii=False)})
                 if pending_feedback:
                     model_messages.append({"role": "user", "content": pending_feedback})
                     pending_feedback = None
@@ -821,14 +912,14 @@ class AgentExecutor:
                     request['outputToolNames'] = [call['function']['name'] for call in response.get('tool_calls') or []]
                     request['outputToolCount'] = len(request['outputToolNames'])
                     ledger.finish(request, 'succeeded')
-                if workflow or final_reply:
+                if workflow or (final_reply and not tools):
                     ignored = response.pop("tool_calls", None)
                     if final_reply and (ignored or not response.get("content")):
                         content = response.get("content") or ""
                         response["content"] = (content + "\n\n" if content else "") + TOOL_LIMIT_NOTICE
                 raw_response_content = response.get("content") if isinstance(response.get("content"), str) else ""
                 stripped_dsml = False
-                if not response.get("tool_calls") and not workflow and not final_reply and tools:
+                if not response.get("tool_calls") and not workflow and tools:
                     allowed_names = {definition["function"]["name"] for definition in tools}
                     rescued_text, rescued_calls, dsml_seen = _extract_dsml_tool_calls(raw_response_content or raw_content, allowed_names)
                     if rescued_calls:
@@ -849,13 +940,22 @@ class AgentExecutor:
                     _pop_empty_assistant(chat)
                 await rt.checkpoint()
                 if not response.get("tool_calls"):
-                    if final_reply and stripped_dsml and len(str(response.get("content") or "").strip()) < 80 and dsml_retries < 1:
+                    if getattr(rt, "user_handoff_requested", False):
+                        continue
+                    max_requests = ledger.limits["maxModelRequests"]
+                    can_retry_reply = not max_requests or run["metrics"]["modelRequests"] < max_requests
+                    if (final_reply and not tools and can_retry_reply and stripped_dsml
+                        and len(str(response.get("content") or "").strip()) < 80 and dsml_retries < 1):
                         dsml_retries += 1
                         pending_feedback = (
                             "[执行反馈] 当前收尾阶段所有工具调用已关闭，系统已忽略你输出的工具调用标签，且正文尚未包含完整结果。"
                             "请不要输出任何工具调用或“开始写入”等过渡语，直接在本回复中输出完整正文分析与未完成项说明。"
                         )
                         continue
+                    if final_reply:
+                        run["settled"] = True
+                    if final_reply and _browser_block_reason(run):
+                        return {"mutated_page": mutated_page, "failed": True, "error": _browser_block_reason(run)}
                     if not workflow and not final_reply and tools:
                         if stripped_dsml:
                             if dsml_retries < 2:
@@ -868,8 +968,15 @@ class AgentExecutor:
                             last_failed = True
                             last_error = "模型连续输出无法解析的文本工具调用标签（DSML）且未触发结构化工具调用"
                             return {"mutated_page": mutated_page, "failed": True, "circuit_broken": circuit_broken, "error": last_error, "stop_reason": "malformed_tool_leak"}
-                        if callable(stop_gate):
-                            allow_stop, nudge_reason = stop_gate(run, response)
+                        delivery = deliverables.summary(run)
+                        missing_files = delivery["missing"] if delivery and run.get("graphNode") == "craft_node" else []
+                        if run.get("browserBlock") or missing_files or callable(stop_gate):
+                            nudge_reason = _browser_block_reason(run)
+                            if not nudge_reason and missing_files:
+                                nudge_reason = "仍缺少已登记的交付项：" + "、".join(missing_files)
+                            allow_stop = False
+                            if not nudge_reason and callable(stop_gate):
+                                allow_stop, nudge_reason = stop_gate(run, response)
                             if not allow_stop:
                                 if gate_retries < max_stop_gate_retries:
                                     gate_retries += 1
@@ -882,13 +989,14 @@ class AgentExecutor:
                 total_tool_rounds += 1
                 node_rounds += 1
                 stop_tool_hit = False
+                auto_handoff = False
                 only_exhausted = all(exhausted(call["function"]["name"]) for call in response["tool_calls"])
                 for call in response["tool_calls"]:
                     ledger.check()
                     trace = {"id": call["id"], "runId": run["runId"], "name": call["function"]["name"], "target": run["tabId"], "status": "执行中", "detail": ""}
                     chat["traces"].append(trace)
-                    if getattr(context.runtime, "user_handoff_requested", False):
-                        msg = "用户已主动接管网页，本批后续未执行操作已取消"
+                    if auto_handoff or getattr(context.runtime, "user_handoff_requested", False):
+                        msg = "即将请求网页接管，本批后续未执行操作已取消" if auto_handoff else "用户已主动接管网页，本批后续未执行操作已取消"
                         trace.update(status="已取消", detail=msg)
                         trace["invocationStatus"] = "cancelled"
                         chat["messages"].append({
@@ -909,6 +1017,8 @@ class AgentExecutor:
                         except json.JSONDecodeError as json_err:
                             raise AppError(f"工具 {tool_name} 参数 JSON 解析失败（第 {json_err.pos} 字符：{json_err.msg}），请检查引号与转义后重新调用", "INVALID_TOOL_ARGS") from json_err
                         trace['arguments'] = copy.deepcopy(args)
+                        if tool_name == "workspace_exec" and isinstance(args, dict):
+                            deliverables.check_workspace_retry(chat["traces"], run["runId"], args)
                         identity = context.tools.entries.get(tool_name, (None, None, tool_name))[2]
                         circuit_reason = ledger.check_call_circuit(identity, args)
                         if not circuit_reason and tool_name.startswith("browser_"):
@@ -935,6 +1045,10 @@ class AgentExecutor:
                             continue
                         if tool_name not in {definition["function"]["name"] for definition in tools}:
                             raise AppError("当前模式或执行阶段不允许调用此工具", "TOOL_NOT_ALLOWED")
+                        if run.get("browserBlock") and (tool_name in ("browser_eval", "browser_screenshot") or (
+                            tool_name.startswith("browser_") and context.tools.classifications.get(tool_name) == "side_effect" and tool_name != "browser_select"
+                        )):
+                            raise AppError("网页控制权归还后须先读取并核实网页任务状态", "BROWSER_RECHECK_REQUIRED")
                         if run.get("unresolvedUncertainActions") and context.tools.classifications.get(tool_name) in ("side_effect", "unknown"):
                             raise AppError("上轮中断存在结果未知的写操作，请先调用只读工具（如 browser_read / web_fetch）核查目标状态，或交由用户确认后再执行", "UNCERTAIN_ACTION_BLOCKED")
                         limit = context.tools.limit(rt.config.settings, tool_name)
@@ -952,14 +1066,46 @@ class AgentExecutor:
                         trace['reportedError'] = reported_error
                         failed = reported_error
                         if reported_error and tool_name == 'workspace_exec' and isinstance(result, dict):
+                            if result.get("timedOut"):
+                                trace["resultState"] = "unknown"
+                                result = {**result, "errorCode": "TOOL_TIMEOUT", "effectState": "unknown"}
                             last_error = "workspace_exec 执行超时" if result.get("timedOut") else f"workspace_exec 执行失败（退出码 {result.get('exitCode')}）"
-                        if not failed and (context.tools.classifications.get(tool_name) == "readonly" or tool_name in ("browser_handoff", "ask_user")):
+                        if not failed and context.tools.classifications.get(tool_name) == "readonly" and tool_name not in {"task_state_read", "tool_result_read", "skill_read", "parallel_tasks"}:
+                            trace["verifiedRead"] = True
+                        if not failed and context.tools.classifications.get(tool_name) == "readonly":
                             run["unresolvedUncertainActions"] = []
                         if not failed and tool_name in _PAGE_MUTATING_TOOLS:
                             mutated_page = True
                         if not failed and isinstance(result, dict):
+                            read_page_key = result.pop("pageKey", None) if tool_name == "browser_read" else None
                             if isinstance(result.get("url"), str) and result["url"]:
                                 last_known_url = result["url"]
+                            if tool_name in ("browser_open", "browser_navigate") and result.get("requestedUrl") and hasattr(rt, "browser_navigation"):
+                                rt.browser_navigation[run["tabId"]] = {
+                                    "requestedUrl": result["requestedUrl"],
+                                    "landingUrl": _safe_browser_url(result.get("url", "")),
+                                }
+                            if tool_name in ("browser_open", "browser_navigate"):
+                                req_url = str(result.get("requestedUrl") or "")
+                                landed_url = str(result.get("url") or "")
+                                if result.get("redirected") is True and req_url and landed_url and _safe_browser_url(req_url) != _safe_browser_url(landed_url):
+                                    run["pendingNavigationTarget"] = {"requestedUrl": req_url, "landedUrl": landed_url}
+                                elif result.get("redirected") is False:
+                                    run.pop("pendingNavigationTarget", None)
+                            elif tool_name == "browser_read" and isinstance(run.get("pendingNavigationTarget"), dict):
+                                if _safe_browser_url(run["pendingNavigationTarget"].get("requestedUrl", "")) == _safe_browser_url(result.get("url", "")):
+                                    run.pop("pendingNavigationTarget", None)
+                            elif tool_name in ("browser_handoff", "ask_user") and not result.get("cancelled"):
+                                run.pop("pendingNavigationTarget", None)
+                            if run.get("browserBlock") and tool_name in ("browser_read", "browser_open", "browser_navigate"):
+                                trace["browserTabId"] = run["tabId"]
+                                if tool_name == "browser_read" and result.get("url") and str(result.get("text") or "").strip():
+                                    trace["browserEvidence"] = {
+                                        "tabId": run["tabId"], "url": _safe_browser_url(result["url"]),
+                                        "pageKey": read_page_key or _browser_url_key(result["url"]),
+                                    }
+                            if tool_name == "browser_handoff" and result.get("resumed"):
+                                last_action_sig, same_action_streak = None, 0
                             if result.get("navigated") is True:
                                 last_action_sig = None
                                 same_action_streak = 0
@@ -984,7 +1130,7 @@ class AgentExecutor:
                         elif not failed and tool_name in _PAGE_MUTATING_TOOLS:
                             transient_images.pop("browser_screenshot:latest", None)
                         trace.update(status="调用失败" if reported_error else "调用结束", detail=json.dumps(result, ensure_ascii=False)[:4000])
-                        ledger.finish(trace, 'failed' if reported_error else 'succeeded')
+                        ledger.finish(trace, 'timeout' if trace.get('resultState') == 'unknown' else 'failed' if reported_error else 'succeeded')
                     except asyncio.CancelledError:
                         trace.update(status="已停止", detail="已停止；已发出的操作可能已经生效")
                         ledger.finish(trace, 'cancelled')
@@ -1039,13 +1185,25 @@ class AgentExecutor:
                         message_content = _wrap_untrusted_content(message_content)
                     chat["messages"].append({"role": "tool", "tool_call_id": call["id"], "content": message_content})
                     await rt.checkpoint()
+                if auto_handoff:
+                    block = run["browserBlock"]
+                    if getattr(rt, "user_handoff_requested", False):
+                        handoff_info = await rt.run_user_handoff()
+                    else:
+                        handoff_info = await _wait_browser_handoff(rt.host, rt, run, {"reason": block["reason"], "expectedState": "登录后返回目标页面"})
+                    pending_feedback = f"[网页接管结果] {json.dumps(handoff_info, ensure_ascii=False)}"
+                    last_action_sig, same_action_streak = None, 0
+                if final_reply:
+                    run["settled"] = True
                 if stop_tool_hit:
                     return {"mutated_page": mutated_page, "failed": last_failed, "circuit_broken": circuit_broken, "error": last_error}
                 if stop_when_step_done is not None:
                     matched_step = next((s for s in (run.get("todos") or []) if s.get("id") == stop_when_step_done), None)
-                    if matched_step and matched_step.get("status") == "done":
+                    if matched_step and matched_step.get("status") == "done" and not _browser_block_reason(run):
                         return {"mutated_page": mutated_page, "failed": last_failed, "circuit_broken": circuit_broken, "error": last_error}
-                soft_land_reason = None if final_reply else ledger.should_soft_land()
+                if final_reply:
+                    return {"mutated_page": mutated_page, "failed": last_failed, "error": last_error}
+                soft_land_reason = ledger.should_soft_land()
                 final_reply = only_exhausted or total_tool_rounds >= MAX_TOOL_ROUNDS or (max_rounds is not None and node_rounds >= max_rounds) or bool(soft_land_reason)
 
         if workflow:
@@ -1056,6 +1214,8 @@ class AgentExecutor:
                 run['outcomeReason'] = '工作流未产生有效回答'
             return
         async def sync_artifacts(_ctx):
+            if "deliverables" in run:
+                return
             host_fn = getattr(rt, "host", None)
             if not callable(host_fn):
                 return
@@ -1072,6 +1232,18 @@ class AgentExecutor:
             run_react_loop,
             artifact_hook=sync_artifacts,
         ).run()
+        summary = deliverables.summary(run)
+        if summary and summary["missing"]:
+            reason = "未交付：" + "、".join(summary["missing"])
+            run.update(executionOutcome="incomplete", outcomeReason=reason)
+            _append_terminal_assistant_notice(chat, run["runId"], reason)
+        elif summary and run.get("artifacts") and not any(
+            m.get("runId") == run["runId"] and m.get("role") == "assistant"
+            and str(m.get("content") or "").strip() and not m.get("tool_calls") for m in chat["messages"]
+        ):
+            _append_terminal_assistant_notice(chat, run["runId"], "已提交文件，可在成果区查看。")
+        if reason := _browser_block_reason(run):
+            run.update(executionOutcome="incomplete", outcomeReason=reason)
 
 
 MAX_CONCURRENT_RUNS = 5
@@ -1088,6 +1260,7 @@ class RunSession:
         self.sequence = 0
         self.checkpoint_lock = asyncio.Lock()
         self.authorization_lock = asyncio.Lock()
+        self.handoff_lock = asyncio.Lock()
         settings = copy.deepcopy(runtime.config.settings)
         if run_config:
             settings.update(copy.deepcopy(run_config))
@@ -1100,6 +1273,7 @@ class RunSession:
         self.interaction_response: dict | None = None
         self.user_handoff_requested = False
         self.user_handoff_reason = ""
+        self.browser_navigation: dict[str, dict[str, str]] = {}
         self.cancelled = False
 
     async def confirm_plan(self, approved: bool, feedback: str = ""):
@@ -1119,8 +1293,8 @@ class RunSession:
             self.running["status"] = "waiting_user"
             self.running["pendingInteraction"] = {"id": interaction_id, "kind": kind, **payload, "createdAt": now()}
             self.running["updated"] = now()
-        await self.checkpoint()
         try:
+            await self.checkpoint()
             await self.interaction_event.wait()
             return dict(self.interaction_response or {"cancelled": True})
         finally:
@@ -1138,8 +1312,10 @@ class RunSession:
 
     async def respond_interaction(self, interaction_id: str, response: dict):
         pending = (self.running or {}).get("pendingInteraction") or {}
-        if interaction_id and pending.get("id") and pending.get("id") != interaction_id:
+        if not interaction_id or pending.get("id") != interaction_id or not self.interaction_event or self.interaction_event.is_set():
             raise AppError("当前交互请求已失效，请刷新后重试", "INVALID_STATE")
+        if pending.get("kind") == "handoff" and not (response.get("resumed") is True or response.get("cancelled") is True):
+            raise AppError("请选择归还控制权、跳过或取消", "INVALID_ARGUMENT")
         self.interaction_response = dict(response or {})
         if self.interaction_event and not self.interaction_event.is_set():
             self.interaction_event.set()
@@ -1147,47 +1323,26 @@ class RunSession:
     async def request_user_handoff(self, reason: str = "用户主动接管网页操作") -> dict:
         if not self.running:
             raise AppError("当前没有运行中的任务", "INVALID_STATE")
+        if self.running.get("pendingInteraction") or self.user_handoff_requested or self.handoff_lock.locked():
+            raise AppError("当前已有待处理的用户交互", "INVALID_STATE")
         self.user_handoff_requested = True
         self.user_handoff_reason = reason.strip() or "用户主动接管网页操作"
         self.running["handoffQueued"] = True
         try:
-            await self.host("browser.activate", {"runId": self.running["runId"]})
+            block = self.running.get("browserBlock")
+            await self.host("run.handoff.pending", {"runId": self.running["runId"], **({"tabId": block["tabId"]} if block else {})})
+            await self.checkpoint()
         except AppError:
-            pass
-        await self.checkpoint()
+            self.user_handoff_requested = False
+            self.running.pop("handoffQueued", None)
+            raise
         return {"queued": True}
 
     async def run_user_handoff(self) -> dict:
         self.user_handoff_requested = False
         reason = self.user_handoff_reason or "用户主动接管网页操作"
         self.user_handoff_reason = ""
-        tab_info = {}
-        try:
-            tab_info = await self.host("browser.activate", {"runId": self.running["runId"]})
-        except AppError:
-            tab_info = {}
-        result = await self.wait_interaction("handoff", {
-            "reason": reason,
-            "url": tab_info.get("currentUrl", ""),
-            "origin": tab_info.get("currentOrigin", ""),
-            "title": tab_info.get("title", ""),
-            "userInitiated": True,
-        })
-        if result.get("cancelled"):
-            return {"resumed": False, "cancelled": True}
-        try:
-            latest = await self.host("browser.handoff_state", {"runId": self.running["runId"]})
-        except AppError:
-            latest = {}
-        return {
-            "resumed": True,
-            "cancelled": False,
-            "previousUrl": tab_info.get("currentUrl", ""),
-            "currentUrl": latest.get("currentUrl", tab_info.get("currentUrl", "")),
-            "currentOrigin": latest.get("currentOrigin", tab_info.get("currentOrigin", "")),
-            "title": latest.get("title", ""),
-            "urlChanged": latest.get("currentUrl", "") != tab_info.get("currentUrl", ""),
-        }
+        return await _wait_browser_handoff(self.host, self, self.running, {"reason": reason}, user_initiated=True)
 
     @property
     def config(self):
@@ -1545,11 +1700,23 @@ class TaskRuntime:
             return {"current": copy.deepcopy(run['taskState']), "previous": copy.deepcopy(run.get('previousTaskState'))}
 
         async def update_notes(args):
-            if set(args) != {'state'}:
-                raise AppError('请通过 state 完整替换任务笔记')
-            run['taskState'] = validate_notes(args['state'], session.context.chat)
+            if not args or set(args) - {"state", "deliverables"}:
+                raise AppError("请提供任务笔记或交付要求", "INVALID_ARGUMENT")
+            state = validate_notes(args["state"], session.context.chat) if "state" in args else None
+            if "deliverables" in args:
+                policy = resolve_mode_policy(run.get("mode"))
+                if not policy.allow_mutating:
+                    raise AppError("当前模式仅支持问答", "INVALID_STATE")
+                if policy.require_plan_confirm or (run.get("plan") or {}).get("status") == "approved":
+                    raise AppError("请通过计划确认交付要求的变更", "INVALID_STATE")
+                deliverables.apply(run, deliverables.validate(args["deliverables"]), require_clarification=True)
+            if state is not None:
+                run["taskState"] = state
             await session.checkpoint()
-            return {"state": copy.deepcopy(run['taskState']), "source": "model"}
+            return {
+                "state": copy.deepcopy(run["taskState"]), "source": "model",
+                **({"deliverables": deliverables.snapshot(run)} if "deliverables" in run else {}),
+            }
 
         async def read_tool_result(args):
             if not isinstance(args, dict) or not isinstance(args.get("ref"), str) or not args["ref"].strip():
@@ -1597,8 +1764,12 @@ class TaskRuntime:
                 valid_refs = {t["id"] for t in session.context.chat.get("traces", []) if t.get("invocationStatus") == "succeeded"}
                 if not isinstance(result, str) or not isinstance(refs, list) or not all(isinstance(ref, str) and ref in valid_refs for ref in refs):
                     raise AppError("步骤结果或证据引用无效", "INVALID_ARGUMENT")
-                if status == "done" and not result.strip():
-                    raise AppError("完成步骤时必须提供非空 result；有工具证据时请附 references", "INVALID_ARGUMENT")
+                if status == "done":
+                    block = run.get("browserBlock")
+                    if block and existing_by_id.get(tid, {}).get("status") != "done" and block["stepId"] in (None, tid):
+                        raise AppError(_browser_block_reason(run), "BROWSER_RECHECK_REQUIRED")
+                    if not result.strip():
+                        raise AppError("完成步骤时必须提供非空 result；有工具证据时请附 references", "INVALID_ARGUMENT")
                 normalized.append({"id": tid, "title": title, "status": status, "result": result.strip(), "references": refs})
             if len({t["id"] for t in normalized}) != len(normalized):
                 raise AppError("todo id 不得重复", "INVALID_ARGUMENT")
@@ -1635,6 +1806,32 @@ class TaskRuntime:
             await session.checkpoint()
             return {"ok": True}
 
+        async def resolve_browser_task(args):
+            block = run.get("browserBlock")
+            if not block or block["state"] == "skipped":
+                raise AppError("当前没有可核实的网页阻塞", "INVALID_STATE")
+            summary, refs = args.get("summary"), args.get("references")
+            alternative = args.get("alternative") is True
+            if not isinstance(summary, str) or not summary.strip() or not isinstance(refs, list) or not refs or not all(isinstance(ref, str) for ref in refs):
+                raise AppError("请提供结果摘要和新读取的证据引用", "INVALID_ARGUMENT")
+            latest_by_tab = {}
+            for trace in session.context.chat["traces"][block["afterTrace"]:]:
+                if trace.get("runId") == run["runId"] and trace.get("invocationStatus") == "succeeded" and trace.get("browserTabId"):
+                    latest_by_tab[trace["browserTabId"]] = trace
+            reads = {trace["id"]: trace["browserEvidence"] for trace in latest_by_tab.values() if trace.get("browserEvidence")}
+            target = urlsplit(block["targetUrl"])
+            for ref in refs:
+                evidence = reads.get(ref) or {}
+                page = urlsplit(evidence.get("url", ""))
+                key = evidence.get("pageKey")
+                exact = evidence.get("tabId") == block["tabId"] and key == block["targetKey"]
+                equivalent = alternative and block["state"] == "rechecking" and (page.scheme, page.netloc) == (target.scheme, target.netloc)
+                if not key or key == block["challengeKey"] or not (exact or equivalent):
+                    raise AppError("证据必须来自归还控制权后成功读取的目标网页或同站点等效页面", "INVALID_ARGUMENT")
+            run["browserResolution"] = {"summary": summary.strip(), "references": refs}
+            del run["browserBlock"]
+            return {"ok": True, **run["browserResolution"]}
+
         async def submit_plan(args):
             if not isinstance(args, dict) or not isinstance(args.get("summary"), str) or not args["summary"].strip():
                 raise AppError("plan_submit 需要非空 summary", "INVALID_ARGUMENT")
@@ -1651,6 +1848,17 @@ class TaskRuntime:
                     raise AppError("每个步骤必须包含非空标题", "INVALID_ARGUMENT")
             is_replanning = (run.get("plan") or {}).get("status") == "replanning"
             policy = resolve_mode_policy(run.get("mode"))
+            proposed = deliverables.validate(args["deliverables"]) if "deliverables" in args else run.get("deliverables")
+            summary = args["summary"].strip()
+            if proposed:
+                summary += "\n交付要求：" + "、".join(
+                    ("" if item["required"] else "可选 ") + item["requirement"]
+                    + (f"（{constraint}）" if (constraint := item.get("filename") or item.get("extension")) else "")
+                    for item in proposed
+                )
+            plan_details = {"summary": summary, "steps": steps}
+            if proposed is not None:
+                plan_details["deliverables"] = proposed
             if is_replanning:
                 done_todos = [t for t in (run.get("todos") or []) if t.get("status") == "done"]
                 new_todos = [{"id": f"r{run.get('replanCount', 1)}-{s['id']}", "title": s["title"], "status": "pending"} for s in steps]
@@ -1658,11 +1866,13 @@ class TaskRuntime:
             else:
                 run["todos"] = [{"id": s["id"], "title": s["title"], "status": "pending"} for s in steps]
             if not policy.require_plan_confirm:
-                run["plan"] = {"status": "approved", "summary": args["summary"].strip(), "steps": steps}
+                run["plan"] = {"status": "approved", **plan_details}
+                if proposed is not None:
+                    deliverables.apply(run, proposed)
                 await session.checkpoint()
                 return {"approved": True, "message": "计划已自动确认，进入分步执行阶段。"}
             run["graphNode"] = "await_confirm"
-            run["plan"] = {"status": "pending", "summary": args["summary"].strip(), "steps": steps}
+            run["plan"] = {"status": "pending", **plan_details}
             session.plan_event = asyncio.Event()
             session.plan_decision = None
             if session.execution:
@@ -1678,6 +1888,8 @@ class TaskRuntime:
             approved = bool(decision.get("approved"))
             feedback = str(decision.get("feedback") or "").strip()
             run["plan"]["status"] = "approved" if approved else "rejected"
+            if approved and proposed is not None:
+                deliverables.apply(run, proposed)
             if feedback:
                 run["plan"]["feedback"] = feedback
             await session.checkpoint()
@@ -1712,6 +1924,7 @@ class TaskRuntime:
             "type": "object",
             "properties": {
                 "summary": {"type": "string", "description": "计划总览与目标说明"},
+                "deliverables": deliverables.SCHEMA,
                 "steps": {
                     "type": "array",
                     "minItems": 1,
@@ -1723,12 +1936,36 @@ class TaskRuntime:
             "required": ["summary", "steps"],
             "additionalProperties": False,
         }
+        def artifact_payload(**fields):
+            return {"runId": run["runId"], "scoped": "deliverables" in run, **fields}
+
         async def _record_artifact(meta):
-            if isinstance(meta, dict):
-                artifacts = run.setdefault("artifacts", [])
-                run["artifacts"] = [a for a in artifacts if a.get("name") != meta.get("name")] + [meta]
+            if isinstance(meta, dict) and "deliverables" not in run:
+                run["artifacts"] = [a for a in run.get("artifacts", []) if a.get("name") != meta.get("name")] + [meta]
                 await session.checkpoint()
             return meta
+
+        async def submit_artifact(args):
+            item = next((item for item in run.get("deliverables", []) if item["id"] == args.get("id")), None)
+            name = args.get("name")
+            if not item or not isinstance(name, str) or not name.strip():
+                raise AppError("请提供已登记的交付项 ID 和文件相对路径", "INVALID_ARGUMENT")
+            receipts = run.setdefault("deliveryReceipts", {})
+            prior = receipts.get(item["id"])
+            if any(other["sourceName"].casefold() == name.strip().replace("\\", "/").casefold() for key, other in receipts.items() if key != item["id"]):
+                raise AppError("该文件已绑定其他交付项", "INVALID_ARGUMENT")
+            receipt = await self.host("artifact.submit", artifact_payload(
+                name=name, filename=item.get("filename"), extension=item.get("extension"), prior=prior,
+            ))
+            if not isinstance(receipt, dict) or not receipt.get("digest") or not receipt.get("previewUrl"):
+                raise AppError("宿主未返回有效交付回执", "INVALID_STATE")
+            if any(other["id"] == receipt["id"] for key, other in receipts.items() if key != item["id"]):
+                raise AppError("该文件已绑定其他交付项", "INVALID_ARGUMENT")
+            receipts[item["id"]] = receipt
+            run["artifacts"] = list(receipts.values())
+            run["deliverySummary"] = deliverables.summary(run)
+            await session.checkpoint()
+            return receipt
 
         async def write_artifact(args):
             if not isinstance(args, dict) or not isinstance(args.get("name"), str) or not isinstance(args.get("content"), str):
@@ -1736,32 +1973,29 @@ class TaskRuntime:
             encoding = args.get("encoding", "utf8")
             if encoding not in ("utf8", "base64"):
                 raise AppError("encoding 仅支持 utf8 或 base64", "INVALID_ARGUMENT")
-            meta = await self.host("artifact.write", {
-                "runId": run["runId"],
-                "name": args["name"],
-                "content": args["content"],
-                "encoding": encoding,
-            })
+            meta = await self.host("artifact.write", artifact_payload(
+                name=args["name"], content=args["content"], encoding=encoding,
+            ))
             return await _record_artifact(meta)
 
         async def read_artifact(args):
             if not isinstance(args, dict) or not isinstance(args.get("name"), str):
                 raise AppError("artifact_read 需要 name 字符串参数", "INVALID_ARGUMENT")
             return await self.host("artifact.read", {
-                "runId": run["runId"],
+                **artifact_payload(),
                 "name": args["name"],
                 "offset": args.get("offset", 0),
                 "limit": args.get("limit", 8000),
             })
 
         async def list_artifacts(_args):
-            return await self.host("artifact.list", {"runId": run["runId"]})
+            return await self.host("artifact.list", artifact_payload())
 
         async def read_doc(args):
             if not isinstance(args, dict):
                 raise AppError("doc_read 参数必须为对象", "INVALID_ARGUMENT")
             resolved = await self.host("doc.resolve", {
-                "runId": run["runId"],
+                **artifact_payload(),
                 "artifactName": args.get("artifactName"),
                 "path": args.get("path"),
             })
@@ -1785,7 +2019,7 @@ class TaskRuntime:
             raw_bytes = await asyncio.to_thread(write_document_bytes, fmt, args["content"])
             encoded = base64.b64encode(raw_bytes).decode("ascii")
             meta = await self.host("artifact.write", {
-                "runId": run["runId"],
+                **artifact_payload(),
                 "name": name,
                 "content": encoded,
                 "encoding": "base64",
@@ -1795,18 +2029,26 @@ class TaskRuntime:
         async def exec_workspace(args):
             if not isinstance(args, dict) or not isinstance(args.get("command"), str) or not args["command"].strip():
                 raise AppError("workspace_exec 需要非空 command 字符串", "INVALID_ARGUMENT")
-            payload = {"runId": run["runId"], "command": args["command"]}
+            payload = artifact_payload(command=args["command"])
             if isinstance(args.get("cwd"), str):
                 payload["cwd"] = args["cwd"]
             if isinstance(args.get("timeoutMs"), int):
                 payload["timeoutMs"] = args["timeoutMs"]
+            ledger = getattr(session, "execution", None)
+            if ledger and ledger.limits["maxActiveMs"]:
+                limit = ledger.limits["maxActiveMs"]
+                remaining = int(limit * 0.95) - ledger.active_ms()
+                if remaining < 1000:
+                    raise AppError("剩余执行时间不足以启动命令", "TOOL_BUDGET")
+                payload["timeoutMs"] = min(payload.get("timeoutMs", 30000), remaining)
             return await self.host("workspace.exec", payload, timeout=0)
 
         workspace_exec_schema = {
             "type": "object",
             "properties": {
                 "command": {"type": "string", "description": "要执行的命令或脚本"},
-                "cwd": {"type": "string", "description": "工作目录（可选，默认当前会话产物目录，或传已授权本地文件目录路径）"},
+                "recoveryReferences": {"type": "array", "items": {"type": "string"}, "description": "重试超时命令时，引用超时后核实结果的成功只读工具调用 ID"},
+                "cwd": {"type": "string", "description": "工作目录（可选，默认产物工作区，也可传已授权本地目录）"},
                 "timeoutMs": {"type": "integer", "minimum": 1000, "maximum": 120000, "description": "超时毫秒数，默认 30000，上限 120000"},
             },
             "required": ["command"],
@@ -1860,18 +2102,22 @@ class TaskRuntime:
         }
         for name, handler, description, parameters in (
             ('artifact_write', write_artifact, '将最终交付产物（HTML、CSS、JS、Markdown、CSV、JSON 等）写入当前会话受控产物目录并返回 previewUrl；临时修补脚本请放 .scratch/ 子目录', artifact_write_schema),
+            ('artifact_submit', submit_artifact, '将本轮产物目录中的文件提交给已登记的交付项，返回宿主核验回执。name 为工具输出文件的相对路径。', {
+                "type": "object", "required": ["id", "name"], "additionalProperties": False,
+                "properties": {"id": {"type": "string"}, "name": {"type": "string"}},
+            }),
             ('artifact_read', read_artifact, '分段读取当前会话产物目录中的文本产物', artifact_read_schema),
             ('artifact_list', list_artifacts, '列出当前会话产物目录中已生成的交付文件', {"type": "object", "properties": {}, "additionalProperties": False}),
             ('doc_read', read_doc, '结构化读取 PDF、Word(.docx)、Excel(.xlsx) 或 PPT(.pptx) 文档内容', doc_read_schema),
             ('doc_write', write_doc, '生成结构化 Word(.docx)、Excel(.xlsx)、PPT(.pptx) 或 PDF(.pdf) 文档并写入受控产物目录', doc_write_schema),
-            ('workspace_exec', exec_workspace, '在受控工作目录（当前会话产物目录或已授权本地目录）运行命令或脚本，受授权确认与超时限制', workspace_exec_schema),
+            ('workspace_exec', exec_workspace, '在受控产物工作区或已授权的本地目录运行命令。超时返回结果未知，可根据实际情况核实状态或使用其他方式继续。', workspace_exec_schema),
             ('tool_result_read', read_tool_result, '按句柄分段读取或按关键词检索已外存的大型工具返回结果', tool_result_schema),
             ('task_state_read', read_notes, '读取本轮模型任务笔记和同一对话最近一轮已有笔记，仅作数据参考', {"type": "object", "properties": {}, "additionalProperties": False}),
-            ('task_state_update', update_notes, '完整替换本轮任务笔记；references 使用已存在工具调用 ID；总大小不超过 16 KiB。笔记结论仍须工具验证', {"type": "object", "properties": {"state": note_schema}, "required": ['state'], "additionalProperties": False}),
+            ('task_state_update', update_notes, '更新本轮任务笔记或登记用户明确要求的文件 deliverables。请在生成文件前声明交付要求；Plan 模式在 plan_submit 中声明。', {"type": "object", "properties": {"state": note_schema, "deliverables": deliverables.SCHEMA}, "additionalProperties": False}),
             ('verification_submit', submit_verification, '提交结构化验收结论；passed=true 时 references 必须填写本轮最后一次副作用操作之后成功的只读工具调用 id（如 call_...）', {"type": "object", "properties": {"passed": {"type": "boolean"}, "summary": {"type": "string"}, "references": {"type": "array", "items": {"type": "string", "description": "成功的只读工具调用 id（如 call_00_...）"}}}, "required": ["passed", "summary", "references"], "additionalProperties": False}),
             ('todo_update', update_todos, '创建或更新当前任务的实时 Todo 步骤清单与进度，前端将同步展示给用户；按已有 id 更新状态时可省略 title', todo_schema),
             ('plan_submit', submit_plan, '在 Plan 或 Craft 模式下使用：提交结构化执行计划（Plan 模式等待用户确认，Craft 模式自动批准并进入分步执行与重规划验收）', plan_schema),
-            ('ask_user', lambda args: _handle_ask_user(session, args), '向用户发起结构化单选/多选确认（当任务涉及多源调研、长篇分析或多种交付形式且用户未明确指定时，应在启动批量操作前调用一次以确认范围与输出格式）并等待用户选择', {
+            ('ask_user', lambda args: _handle_ask_user(session, args), '向用户发起结构化单选或多选确认，等待用户选择以解决影响执行的不确定要求', {
                 "type": "object",
                 "properties": {
                     "question": {"type": "string", "description": "需要用户确认的问题"},
@@ -1904,6 +2150,16 @@ class TaskRuntime:
                     "expectedState": {"type": "string", "description": "可选，接管完成后期望达成的状态说明"},
                 },
                 "required": ["reason"],
+                "additionalProperties": False,
+            }),
+            ('browser_task_resolve', resolve_browser_task, '核实待完成网页任务。引用归还控制权后成功的 browser_read，并概述已经核实的任务结果。', {
+                "type": "object",
+                "properties": {
+                    "summary": {"type": "string", "description": "页面证据支持的任务结果"},
+                    "references": {"type": "array", "items": {"type": "string"}, "minItems": 1, "description": "成功的 browser_read 工具调用 ID"},
+                    "alternative": {"type": "boolean", "description": "证据来自同站点的其他页面，且已经满足原任务目标"},
+                },
+                "required": ["summary", "references"],
                 "additionalProperties": False,
             }),
         ):
@@ -2019,6 +2275,8 @@ class TaskRuntime:
             run["error"] = detail
             _append_terminal_assistant_notice(chat, run.get("runId", ""), "执行失败：" + detail)
         finally:
+            if summary := deliverables.summary(run):
+                run["deliverySummary"] = summary
             # Preserve valid tool groups when cancellation interrupts a multi-call response.
             for message in list(chat["messages"]):
                 if not message.get("tool_calls"):

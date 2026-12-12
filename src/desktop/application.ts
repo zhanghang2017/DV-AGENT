@@ -54,7 +54,7 @@ export class DesktopApplication {
     }
   }
   constructor(readonly repository:Repository,readonly backend:BackendBridge,private changed:()=>void,private reset:()=>void,
-    private mcpChanged:(id:string)=>void=()=>{},private builtinSkillRoot=path.join(__dirname,'../defaults/skills'),private images?:ChatImages,private toolResults?:ToolResults,private finishHostRun:(runId:string)=>void=()=>{},private artifacts?:ArtifactsStore,private openArtifact?:(file:string)=>Promise<string>,private revealArtifact?:(file:string)=>void){}
+    private mcpChanged:(id:string)=>void=()=>{},private builtinSkillRoot=path.join(__dirname,'../defaults/skills'),private images?:ChatImages,private toolResults?:ToolResults,private finishHostRun:(runId:string)=>void=()=>{},private artifacts?:ArtifactsStore,private openArtifact?:(file:string)=>Promise<string>,private revealArtifact?:(file:string)=>void,private saveArtifact?:(file:string)=>Promise<boolean>){}
   async snapshot(){
     const settings=this.repository.publicSettings();
     settings.mcp=settings.mcp.map(server=>({...server,package:server.type==='builtin'?builtinServiceDetails(server.id):undefined}));
@@ -92,7 +92,7 @@ export class DesktopApplication {
         if(item)Object.assign(item,fields);
         else msgs.push({role:'assistant',...fields,_id:`stream:${stream.runId}:${stream.messageIndex}`,_position:stream.messageIndex});
       }
-      return {...c,messages:{items:msgs,nextCursor:null},traces:{items:traces,nextCursor:null},linkedTraces:[],turnRuns:[...this.incognitoRuns.values()].filter(r=>r.chatId===c.id).map(r=>({runId:r.runId,chatId:r.chatId,status:r.status,timing:r.timing,answerMessageIndex:r.answerMessageIndex,artifacts:r.artifacts})),...(stream?.chatId===c.id&&args.messageBefore===undefined?{streaming:{runId:stream.runId,messageIndex:stream.messageIndex,...(stream.phase?{phase:stream.phase}:{})}}:{})};
+      return {...c,messages:{items:msgs,nextCursor:null},traces:{items:traces,nextCursor:null},linkedTraces:[],turnRuns:[...this.incognitoRuns.values()].filter(r=>r.chatId===c.id).map(r=>({runId:r.runId,chatId:r.chatId,status:r.status,timing:r.timing,answerMessageIndex:r.answerMessageIndex,artifacts:r.artifacts,deliverySummary:r.deliverySummary})),...(stream?.chatId===c.id&&args.messageBefore===undefined?{streaming:{runId:stream.runId,messageIndex:stream.messageIndex,...(stream.phase?{phase:stream.phase}:{})}}:{})};
     }
     const value=await this.repository.call('chatPage',args),stream=value?this.streams.get(value.id):undefined;
     if(value){
@@ -108,6 +108,7 @@ export class DesktopApplication {
     }
     return value;
   }
+
   get status(){return this.backend.status;}
   get busy(){return this.actives.size>0||this.startPending>0;}
   get message(){return this.streamError||this.backend.message;}
@@ -329,7 +330,7 @@ export class DesktopApplication {
     if(method==='run.permission'){if(!this.actives.has(args.runId))return true;return this.backend.request(method,args,timeout);}
     if(method==='run.plan.confirm'){if(!this.actives.has(args.runId))return true;return this.backend.request(method,args,timeout);}
     if(method==='run.interaction.respond'){if(!this.actives.has(args.runId))return true;return this.backend.request(method,args,timeout);}
-    if(method==='run.handoff.start'){if(!this.actives.has(args.runId))throw new Error('当前没有运行中的任务');await this.host('run.handoff.pending',{runId:args.runId}).catch(()=>{});return this.backend.request(method,args,timeout);}
+    if(method==='run.handoff.start'){if(!this.actives.has(args.runId))throw new Error('当前没有运行中的任务');return this.backend.request(method,args,timeout);}
     if(['model.test','mcp.test','skill.read'].includes(method)){
       this.ready();
       if(method==='mcp.test'){this.idle();this.mcpChanged(args.id);this.startPending++;try{return await this.backend.request(method,args,timeout);}finally{this.startPending--;}}
@@ -389,7 +390,7 @@ export class DesktopApplication {
       await this.repository.editConfig(data=>{data.settings.executionLimits=limits;});
       this.changed();await this.sync();return limits;
     }
-    const crud=new Set(['model.save','model.remove','chat.new','chat.remove','chat.removeMany','skill.toggle','skill.remove','mcp.save','mcp.toggle','mcp.remove','artifact.open','artifact.reveal']);
+    const crud=new Set(['model.save','model.remove','chat.new','chat.remove','chat.removeMany','skill.toggle','skill.remove','mcp.save','mcp.toggle','mcp.remove','artifact.open','artifact.reveal','artifact.saveCopy']);
     if(!crud.has(method))return this.backend.request(method,args,timeout);
     if(method.startsWith('mcp.')||method.startsWith('skill.')||method==='model.remove')this.idle();
     if(method==='chat.remove'&&(this.startPending>0||[...this.actives.values()].some(a=>a.chatId===args.id)))throw new Error('请先停止任务');
@@ -412,6 +413,10 @@ export class DesktopApplication {
       const file=await this.artifacts.resolveExisting(args.chatId,args.name);
       this.revealArtifact(file);
       return true;
+    }
+    if(method==='artifact.saveCopy'){
+      if(!this.artifacts||!this.saveArtifact)throw new Error('保存副本功能未配置');
+      return this.saveArtifact(await this.artifacts.resolveExisting(args.chatId,args.name));
     }
     if(method==='chat.remove'){if(this.incognito){this.incognitoChats.delete(args.id);if(this.incognitoActiveChat===args.id)this.incognitoActiveChat=[...this.incognitoChats.keys()][0]??'';}else await this.repository.call('removeChat',args);await this.images?.removeChat(args.id);await this.toolResults?.removeChat(args.id);await this.artifacts?.removeChat(args.id);this.changed();return true;}
     if(method==='chat.removeMany'){let deleted:string[];if(this.incognito){deleted=args.all===true?[...this.incognitoChats.keys()]:(args.ids??[]);for(const id of deleted)this.incognitoChats.delete(id);if(deleted.includes(this.incognitoActiveChat))this.incognitoActiveChat=[...this.incognitoChats.keys()][0]??'';}else deleted=await this.repository.call('removeChats',args);for(const id of deleted){await this.images?.removeChat(id);await this.toolResults?.removeChat(id);await this.artifacts?.removeChat(id);}this.changed();return deleted.length;}

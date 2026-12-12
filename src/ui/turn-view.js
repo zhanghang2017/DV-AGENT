@@ -21,11 +21,12 @@ function artifactPreviewUrl(item){
   return ['csv','tsv','md'].includes(ext)&&!url.includes('?')?`${url}?preview=1`:url;
 }
 
-function renderArtifactCards(container,artifacts,chatId){
+function renderArtifactCards(container,artifacts,chatId,delivery){
   const list=Array.isArray(artifacts)?artifacts:[];
-  container.hidden=!list.length;
-  if(!list.length){container.dataset.sig='';reconcile(container,[]);return;}
-  const signature=JSON.stringify(list.map(a=>[a.name,a.sizeBytes,a.updatedAt,chatId||'']));
+  const missing=delivery?.missing??[];
+  container.hidden=!list.length&&!missing.length;
+  if(container.hidden){container.dataset.sig='';reconcile(container,[]);return;}
+  const signature=JSON.stringify([missing,list.map(a=>[a.name,a.sizeBytes,a.updatedAt,chatId||''])]);
   if(container.dataset.sig===signature)return;
   container.dataset.sig=signature;
   const nodes=list.map(item=>{
@@ -40,7 +41,7 @@ function renderArtifactCards(container,artifacts,chatId){
     badge.textContent=ext;
     const title=document.createElement('span');
     title.className='artifact-name';
-    title.textContent=item.name||'未命名产物';
+    title.textContent=item.displayName||item.name||'未命名产物';
     title.title=item.path||item.name||'';
     const size=document.createElement('span');
     size.className='artifact-size';
@@ -69,9 +70,28 @@ function renderArtifactCards(container,artifacts,chatId){
     revealBtn.dataset.artifactReveal=item.name||'';
     if(chatId)revealBtn.dataset.artifactChat=chatId;
     actions.append(openBtn,revealBtn);
+    if(item.name){
+      const save=document.createElement('button');
+      save.type='button';
+      save.className='ghost artifact-btn';
+      save.textContent='保存副本';
+      save.dataset.artifactSave=item.name;
+      if(chatId)save.dataset.artifactChat=chatId;
+      actions.append(save);
+    }
     card.append(info,actions);
     return card;
   });
+  if(missing.length){
+    const status=document.createElement('div');
+    status.className='turn-delivery-status';
+    for(const requirement of missing){
+      const item=document.createElement('div');
+      item.textContent=`未交付 · ${requirement}`;
+      status.append(item);
+    }
+    nodes.unshift(status);
+  }
   reconcile(container,nodes);
 }
 
@@ -99,7 +119,8 @@ export function createTurnView(root){
     const elapsed=formatWorkTime(timing?.elapsedMs??turn.run?.timing?.elapsedMs??0);
     const toolCount=turn.toolCount??0;
     const toolText=toolCount>0?` · ${toolCount} 次工具`:'';
-    const suffix={waiting_permission:'等待授权',waiting_user:'等待确认',cancelled:'已停止',failed:'失败',interrupted:'已中断'}[status];
+    const suffix=!live&&status==='failed'&&turn.run?.deliverySummary?.published>0&&turn.run?.deliverySummary?.missing?.length?'部分完成':
+      {waiting_permission:'等待授权',waiting_user:'等待确认',cancelled:'已停止',failed:'失败',interrupted:'已中断'}[status];
     if(live){
       const head=turn.phaseText||(status==='waiting_permission'?'等待授权':status==='waiting_user'?'等待确认':'Working');
       turn.label.textContent=`${head} · ${elapsed}${toolText}${suffix&&head!==suffix?` · ${suffix}`:''}`;
@@ -168,7 +189,9 @@ export function createTurnView(root){
         reconcile(turn.process,items.map(entry=>entry.node));
         reconcile(turn.answer,final?[final.body]:[]);
         turn.answer.hidden=!final;
-        renderArtifactCards(turn.artifacts,turn.run?.artifacts,turn.run?.chatId);
+        renderArtifactCards(
+          turn.artifacts,live?run.artifacts:turn.run?.artifacts,turn.run?.chatId??run?.chatId,turn.run?.deliverySummary,
+        );
         turn.lastTiming=live?run.timing:null;
         label(turn,turn.lastTiming);
       }
