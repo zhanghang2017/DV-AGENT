@@ -205,7 +205,7 @@ export class DesktopApplication {
     const a=this.actives.get(args.runId);
     if(!a){if(this.completed.get(args.runId)===args.sequence)return {sequence:args.sequence};throw new Error('任务已失效');}
     if(args.sequence===a.sequence)return {sequence:a.sequence};
-    if(!Number.isInteger(args.sequence)||args.sequence!==a.sequence+1||args.chat?.id!==a.chatId||args.run?.runId!==a.runId||args.run?.chatId!==a.chatId||args.run?.modelId!==a.modelId||!Array.isArray(args.chat.messages)||!Array.isArray(args.chat.traces)||!['running','waiting_permission','succeeded','failed','cancelled'].includes(args.run.status))throw new Error('任务检查点无效或乱序');
+    if(!Number.isInteger(args.sequence)||args.sequence!==a.sequence+1||args.chat?.id!==a.chatId||args.run?.runId!==a.runId||args.run?.chatId!==a.chatId||args.run?.modelId!==a.modelId||!Array.isArray(args.chat.messages)||!Array.isArray(args.chat.traces)||!['running','waiting_permission','waiting_user','succeeded','failed','cancelled'].includes(args.run.status))throw new Error('任务检查点无效或乱序');
     const timer=this.streamTimers.get(a.runId);if(timer){clearTimeout(timer);this.streamTimers.delete(a.runId);}
     this.pendingStreams.delete(a.runId);
     const timingAnchor=performance.now();
@@ -328,6 +328,8 @@ export class DesktopApplication {
     if(method==='chat.stop'){if(this.actives.size>0)return this.backend.request(method,args,timeout);return true;}
     if(method==='run.permission'){if(!this.actives.has(args.runId))return true;return this.backend.request(method,args,timeout);}
     if(method==='run.plan.confirm'){if(!this.actives.has(args.runId))return true;return this.backend.request(method,args,timeout);}
+    if(method==='run.interaction.respond'){if(!this.actives.has(args.runId))return true;return this.backend.request(method,args,timeout);}
+    if(method==='run.handoff.start'){if(!this.actives.has(args.runId))throw new Error('当前没有运行中的任务');await this.host('run.handoff.pending',{runId:args.runId}).catch(()=>{});return this.backend.request(method,args,timeout);}
     if(['model.test','mcp.test','skill.read'].includes(method)){
       this.ready();
       if(method==='mcp.test'){this.idle();this.mcpChanged(args.id);this.startPending++;try{return await this.backend.request(method,args,timeout);}finally{this.startPending--;}}

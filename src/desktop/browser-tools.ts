@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { realpath, stat } from 'node:fs/promises';
 import path from 'node:path';
 import type { Tabs } from './tabs.js';
@@ -110,6 +111,81 @@ export class BrowserTools {
   constructor(private tabs:Tabs,private screenshotDirectory?:string){}
   private transfers=new Map<string,{tabId:string;cleanup:()=>Promise<void>;detach:()=>void}>();
   private discard(ref:string){const entry=this.transfers.get(ref);if(entry){this.transfers.delete(ref);entry.detach();return entry.cleanup();}return Promise.resolve();}
+  clearTabSnapshots(tabId:string){this.snapshots.delete(tabId);}
+  private async inspectCriticalTarget(
+    runner:any,
+    target:{ref?:string;point?:{x:number;y:number};activeElement?:boolean},
+    currentURL:string,
+    revision:number,
+    signal:AbortSignal
+  ){
+    const locator=target.ref
+      ?`globalThis.__agentElements?.get(${JSON.stringify(target.ref)})`
+      :target.point
+        ?`document.elementFromPoint(${Number(target.point.x)},${Number(target.point.y)})`
+        :`document.activeElement`;
+    const raw=await bounded(runner.executeJavaScriptInIsolatedWorld(999,[{code:`(() => {
+      const e=${locator};
+      if(!e||!e.isConnected)return {found:false};
+      const tag=(e.tagName||'').toLowerCase();
+      const type=(e.getAttribute?.('type')||'').toLowerCase();
+      const label=(e.innerText||e.value||e.getAttribute?.('aria-label')||e.getAttribute?.('title')||e.getAttribute?.('name')||'').trim().replace(/\\s+/g,' ').slice(0,80);
+      const form=e.closest?.('form,[role="dialog"],[role="form"]')||e.form||null;
+      const formAction=form&&form.getAttribute?String(form.getAttribute('action')||''):'';
+      const inForm=Boolean(e.form||e.closest?.('form'));
+      const activeTextInput=tag==='input'||tag==='textarea'||e.isContentEditable;
+      const critical=type==='submit'||/\\b(submit|send|pay|checkout|delete|remove|publish|confirm|transfer|order)\\b|提交|发送|支付|下单|删除|确认提交|发布|转账/i.test(label)||(Boolean(${Boolean(target.activeElement)})&&inForm&&activeTextInput&&type!=='search');
+      const fields=[];
+      if(form&&form.querySelectorAll){
+        for(const f of form.querySelectorAll('input,textarea,select')){
+          if(fields.length>=6)break;
+          const ft=(f.getAttribute?.('type')||'').toLowerCase();
+          if(['hidden','submit','button','reset','image'].includes(ft))continue;
+          const fn=(f.getAttribute?.('aria-label')||f.getAttribute?.('placeholder')||f.getAttribute?.('name')||f.id||ft||'field').trim().slice(0,40);
+          const ac=(f.getAttribute?.('autocomplete')||'').toLowerCase();
+          const sensitive=ft==='password'||/one-time-code|cc-/.test(ac)||/password|passwd|otp|pin|cvv|secret|token/i.test(fn);
+          const fv=sensitive?'***':String(f.value??'').trim().slice(0,60);
+          if(fv)fields.push({name:fn,value:fv});
+        }
+      }
+      return {found:true,critical,tag,type,label,formAction,fields};
+    })()`}]),signal) as {found:boolean;critical?:boolean;tag?:string;type?:string;label?:string;formAction?:string;fields?:Array<{name:string;value:string}>}|null;
+    const info=raw??{found:false};
+    const origin=(()=>{try{return new URL(currentURL).origin;}catch{return '';}})();
+    const fingerprint=createHash('sha256').update(JSON.stringify({origin,url:currentURL,revision,tag:info.tag??'',type:info.type??'',label:info.label??'',formAction:info.formAction??'',fields:info.fields??[]})).digest('hex');
+    return {...info,origin,fingerprint};
+  }
+  private async authorizeCritical(
+    actionName:string,
+    tab:{id:string;revision:number;title?:string},
+    wc:any,
+    runner:any,
+    target:{ref?:string;point?:{x:number;y:number};activeElement?:boolean},
+    currentURL:string,
+    revision:number,
+    authorize:(scope:string,detail:string,options?:{critical?:boolean})=>Promise<void>,
+    signal:AbortSignal
+  ){
+    const before=await this.inspectCriticalTarget(runner,target,currentURL,revision,signal);
+    if(!before.found||!before.critical)return;
+    const pageTitle=wc.getTitle?.()||tab.title||currentURL;
+    const summary=before.fields?.length
+      ?before.fields.map(f=>`${f.name}: ${f.value}`).join(' | ')
+      :'无法自动核实提交对象与表单内容，建议确认页面信息或改由人工接管完成';
+    const detail=[
+      `[关键动作确认] ${actionName}`,
+      `目标站点: ${before.origin}`,
+      `页面: ${pageTitle}`,
+      `操作元素: ${before.label||before.tag||'未命名控件'}`,
+      ...(before.formAction?[`表单目标: ${before.formAction}`]:[]),
+      `数据摘要: ${summary}`,
+    ].join('\n');
+    await authorize('web:'+before.origin,detail,{critical:true});
+    signal.throwIfAborted();
+    if(tab.revision!==revision||wc.getURL()!==currentURL)throw new Error('页面已变化，原确认已失效，请重新核实');
+    const after=await this.inspectCriticalTarget(runner,target,currentURL,revision,signal);
+    if(!after.found||after.fingerprint!==before.fingerprint)throw new Error('目标页面、收件人或表单内容已变化，原确认已失效，请重新核实');
+  }
   async clearImages(tabId?:string){await Promise.all([...this.transfers].filter(([,entry])=>!tabId||entry.tabId===tabId).map(([ref])=>this.discard(ref)));}
   forget(tabId:string){this.snapshots.delete(tabId);this.dialogGuarded.delete(tabId);this.consoleErrors.delete(tabId);void this.clearImages(tabId);}
 
@@ -215,7 +291,7 @@ export class BrowserTools {
     return id;
   }
 
-  async run(name:string,args:any,target:{tabId:string},authorize:(scope:string,detail:string)=>Promise<void>,signal:AbortSignal=new AbortController().signal,context:BrowserRunContext={}) {
+  async run(name:string,args:any,target:{tabId:string},authorize:(scope:string,detail:string,options?:{critical?:boolean})=>Promise<void>,signal:AbortSignal=new AbortController().signal,context:BrowserRunContext={}) {
     signal.throwIfAborted();
     if(name==='web_search')return runWebSearch(args.query,authorize,signal);
     if(name==='web_fetch')return runWebFetch(args,authorize,signal);
@@ -400,7 +476,7 @@ export class BrowserTools {
                 tag: e.tagName.toLowerCase(),
                 type: e.getAttribute('type'),
                 label: (e.getAttribute('aria-label') || e.getAttribute('placeholder') || e.innerText || e.getAttribute('title') || e.getAttribute('name') || '').trim().slice(0, 180),
-                value: e.type === 'password' ? '[password]' : String(e.value ?? '').slice(0, 200),
+                value: (e.type === 'password' || /one-time-code|cc-/.test((e.getAttribute('autocomplete') || '').toLowerCase()) || /password|passwd|otp|pin|cvv|secret|token/i.test((e.getAttribute('name') || e.getAttribute('aria-label') || ''))) ? '[redacted]' : String(e.value ?? '').slice(0, 200),
                 rect: { x: Math.round(r.left), y: Math.round(r.top), w: Math.round(r.width), h: Math.round(r.height) },
                 inViewport: r.bottom > 0 && r.right > 0 && r.top < window.innerHeight && r.left < window.innerWidth
               };
@@ -515,8 +591,9 @@ export class BrowserTools {
       if(typeof args?.script!=='string'||!args.script.trim())throw new Error('请输入要执行的 JavaScript 代码');
       if(args.script.trim().length>20000)throw new Error('JavaScript 代码长度不能超过 20000 字符');
     }
-    const authDetail=name==='browser_eval'?`${name} · ${currentURL}\n${args.script.trim().slice(0,300)}`:`${name} · ${currentURL}`;
-    await authorize('web:'+new URL(currentURL).origin,authDetail);
+    const isCriticalEval=name==='browser_eval'&&/\b(submit|sendBeacon|fetch|XMLHttpRequest|\.click\s*\()/i.test(String(args?.script??''));
+    const authDetail=name==='browser_eval'?`${isCriticalEval?'[关键脚本确认] ':''}${name} · ${currentURL}\n${args.script.trim().slice(0,300)}`:`${name} · ${currentURL}`;
+    await authorize('web:'+new URL(currentURL).origin,authDetail,isCriticalEval?{critical:true}:undefined);
     signal.throwIfAborted();
     if(t.revision!==revision||wc.getURL()!==currentURL)throw new Error('页面已变化，请重新读取');
     if(name==='browser_eval'){
@@ -534,6 +611,9 @@ export class BrowserTools {
       const key=String(args?.key??'').trim();
       if(!key)throw new Error('请提供按键名称');
       if(wc.isDestroyed())throw new Error('目标标签已关闭');
+      if(key==='Enter'||/(?:^|\+)Enter$/i.test(key)){
+        await this.authorizeCritical('按键提交 ('+key+')',t,wc,wc,{activeElement:true},currentURL,revision,authorize,signal);
+      }
       if(['Enter','Tab','Escape','ArrowDown','ArrowUp','Backspace'].includes(key)){
         wc.sendInputEvent({type:'keyDown',keyCode:key});wc.sendInputEvent({type:'keyUp',keyCode:key});return {sent:key};
       }
@@ -551,13 +631,19 @@ export class BrowserTools {
       const action=args?.action as MouseAction;
       if(!['move','click','dblclick','rightclick'].includes(action))throw new Error('不支持的鼠标动作');
       let x=args?.x,y=args?.y;
-      if(typeof args?.ref==='string'&&args.ref.trim()){
+      let refRunner:any=wc;
+      const hasRef=typeof args?.ref==='string'&&args.ref.trim();
+      if(hasRef){
         const snapshot=this.snapshots.get(t.id);
         if(!snapshot||snapshot.revision!==revision||!args.ref.startsWith(snapshot.prefix+'-'))throw new Error('元素引用已失效，请重新读取网页');
+        refRunner=snapshot.frames.get(args.ref)??wc;
         const center=await this.getElementCenter(wc,snapshot,args.ref,signal);
         x=center.x;y=center.y;
       }
       if(!Number.isFinite(x)||!Number.isFinite(y))throw new Error('请提供有效的坐标 (x, y) 或元素 ref');
+      if(action==='click'||action==='dblclick'){
+        await this.authorizeCritical('鼠标操作 ('+action+')',t,wc,refRunner,hasRef?{ref:args.ref}:{point:{x:Number(x),y:Number(y)}},currentURL,revision,authorize,signal);
+      }
       await dispatchMouse(wc,{action,x:Number(x),y:Number(y)},signal);
       return {action,x:Number(x),y:Number(y)};
     }
@@ -580,7 +666,7 @@ export class BrowserTools {
       const snapshot=this.snapshots.get(t.id);
       if(!snapshot||snapshot.revision!==revision||typeof args?.ref!=='string'||!args.ref.startsWith(snapshot.prefix+'-'))throw new Error('元素引用已失效，请重新读取网页');
       if(!Array.isArray(args?.paths)||args.paths.length<1||args.paths.length>20)throw new Error('paths 必须为包含 1 到 20 个本地绝对路径的数组');
-      const resolvedPaths:string[]=[];
+      const resolvedPaths:Array<{path:string;size:number}>=[];
       for(const raw of args.paths){
         if(typeof raw!=='string'||!raw.trim())throw new Error('文件路径不能为空');
         const trimmed=raw.trim();
@@ -588,14 +674,20 @@ export class BrowserTools {
         const real=await realpath(path.resolve(trimmed)).catch(()=>{throw new Error(`文件不存在或不可访问: ${trimmed}`);});
         const st=await stat(real).catch(()=>{throw new Error(`文件不存在或不可访问: ${real}`);});
         if(!st.isFile())throw new Error(`目标不是普通文件: ${real}`);
-        resolvedPaths.push(real);
+        resolvedPaths.push({path:real,size:st.size});
       }
-      for(const filePath of resolvedPaths){
-        await authorize('file:'+filePath,`上传文件至 ${currentURL}\n${filePath}`);
+      const targetOrigin=new URL(currentURL).origin;
+      const pageTitle=wc.getTitle?.()||t.title||currentURL;
+      for(const fileItem of resolvedPaths){
+        const kb=fileItem.size>=1024*1024?`${(fileItem.size/(1024*1024)).toFixed(2)} MiB`:fileItem.size>=1024?`${(fileItem.size/1024).toFixed(1)} KiB`:`${fileItem.size} B`;
+        await authorize('file:'+fileItem.path,`[关键上传确认] 目标站点: ${targetOrigin}\n页面: ${pageTitle}\n文件: ${path.basename(fileItem.path)} (${kb})\n路径: ${fileItem.path}`,{critical:true});
       }
+      signal.throwIfAborted();
+      if(t.revision!==revision||wc.getURL()!==currentURL)throw new Error('页面已变化，原确认已失效，请重新读取网页');
       const runner=snapshot.frames.get(args.ref)??wc;
-      await setFileInputFiles(wc,runner,args.ref,resolvedPaths,signal);
-      return {uploaded:resolvedPaths.length,ref:args.ref,paths:resolvedPaths};
+      const filePaths=resolvedPaths.map(item=>item.path);
+      await setFileInputFiles(wc,runner,args.ref,filePaths,signal);
+      return {uploaded:filePaths.length,ref:args.ref,paths:filePaths};
     }
     if(name==='browser_scroll'){
       const direction=args.direction??'down';
@@ -619,6 +711,9 @@ export class BrowserTools {
     const snapshot=this.snapshots.get(t.id);
     if(!snapshot||snapshot.revision!==revision||typeof args.ref!=='string'||!args.ref.startsWith(snapshot.prefix+'-'))throw new Error('元素引用已失效，请重新读取网页');
     const runner=snapshot.frames.get(args.ref)??wc;
+    if(name==='browser_click'){
+      await this.authorizeCritical('点击控件',t,wc,runner,{ref:args.ref},currentURL,revision,authorize,signal);
+    }
     if(name==='browser_select_option'){
       const hasValue=typeof args.value==='string';
       const hasLabel=typeof args.label==='string'&&args.label.trim().length>0;

@@ -99,9 +99,9 @@ export function createTurnView(root){
     const elapsed=formatWorkTime(timing?.elapsedMs??turn.run?.timing?.elapsedMs??0);
     const toolCount=turn.toolCount??0;
     const toolText=toolCount>0?` · ${toolCount} 次工具`:'';
-    const suffix={waiting_permission:'等待授权',cancelled:'已停止',failed:'失败',interrupted:'已中断'}[status];
+    const suffix={waiting_permission:'等待授权',waiting_user:'等待确认',cancelled:'已停止',failed:'失败',interrupted:'已中断'}[status];
     if(live){
-      const head=turn.phaseText||(status==='waiting_permission'?'等待授权':'Working');
+      const head=turn.phaseText||(status==='waiting_permission'?'等待授权':status==='waiting_user'?'等待确认':'Working');
       turn.label.textContent=`${head} · ${elapsed}${toolText}${suffix&&head!==suffix?` · ${suffix}`:''}`;
     }else{
       turn.label.textContent=`Worked for ${elapsed}${toolText}${suffix?` · ${suffix}`:''}`;
@@ -163,7 +163,7 @@ export function createTurnView(root){
         turn.toolCount=items.reduce((sum,entry)=>sum+(entry.message.tool_calls?.length??0),0);
         turn.details.hidden=!live&&!hasProcess;
         turn.details.dataset.live=String(live);
-        turn.details.dataset.status=live?(run?.status==='waiting_permission'?'waiting_permission':'running'):(turn.run?.status??'completed');
+        turn.details.dataset.status=live?(run?.status==='waiting_permission'||run?.status==='waiting_user'?run.status:'running'):(turn.run?.status??'completed');
         if(!turn.userToggled)setDetailsOpen(turn,false);
         reconcile(turn.process,items.map(entry=>entry.node));
         reconcile(turn.answer,final?[final.body]:[]);

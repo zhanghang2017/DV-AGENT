@@ -6,10 +6,12 @@ import {FILE_NAMES,decodeFiles,validateData,emptyData,migrateImageToolLimit,type
 export type {Data} from './data-validation.js';
 export const clone=<T>(value:T):T=>structuredClone(value);
 export const now=()=>Date.now();
-export const activeStatuses=['pending','running','waiting_permission'];
+export const activeStatuses=['pending','running','waiting_permission','waiting_user'];
 export interface Credentials {encrypt(value:string):Promise<string>;decrypt(value:string):Promise<string>}
 export function repair(data:Data){
   for(const run of data.runs)if(activeStatuses.includes(run.status)){
+    delete run.pendingInteraction;
+    delete run.handoffQueued;
     Object.assign(run,{status:'interrupted',error:'上次运行中断，已发出的操作结果未知',updated:now()});
     for(const request of run.modelRequests??[])if(request.invocationStatus==='running')Object.assign(request,{invocationStatus:'interrupted',resultState:'unknown'});
     const messages=data.chats.find(chat=>chat.id===run.chatId)?.messages??[];

@@ -222,11 +222,12 @@ class ExecutionLedger:
     def repeat_notice(self, identity, args, failed):
         return self.record_call_outcome(identity, args, failed)["repeat_warning"]
 
-    def record_tool_streak(self, identity):
-        if identity == self.last_tool_identity:
+    def record_tool_streak(self, identity, args=None):
+        streak_key = self._call_key(identity, args) if identity == "workspace_exec" and args is not None else identity
+        if streak_key == self.last_tool_identity:
             self.tool_streak += 1
         else:
-            self.last_tool_identity = identity
+            self.last_tool_identity = streak_key
             self.tool_streak = 1
         return self.tool_streak in (6, 12)
 

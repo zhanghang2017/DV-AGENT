@@ -66,13 +66,13 @@ function check(full=false){const result=get(full?'PRAGMA integrity_check':'PRAGM
 function recover(args?:{runId?:string}){transaction(()=>{
   const data=emptyData();
   if(typeof args?.runId==='string'&&args.runId){
-    const target=parse(get("SELECT body FROM runs WHERE id=? AND status IN ('pending','running','waiting_permission')",args.runId));
+    const target=parse(get("SELECT body FROM runs WHERE id=? AND status IN ('pending','running','waiting_permission','waiting_user')",args.runId));
     if(!target)return;
     data.runs=[target];
     const targetChat=target.chatId?chat(target.chatId):null;
     if(targetChat)data.chats=[targetChat];
   }else{
-    data.runs=all("SELECT body FROM runs WHERE status IN ('pending','running','waiting_permission')").map(parse);
+    data.runs=all("SELECT body FROM runs WHERE status IN ('pending','running','waiting_permission','waiting_user')").map(parse);
     const ids=new Set<string>(data.runs.map(value=>value.chatId));
     for(const row of all("SELECT DISTINCT chat_id FROM messages WHERE json_type(body,'$.tool_calls')='array' UNION SELECT DISTINCT chat_id FROM traces WHERE json_extract(body,'$.status')='执行中'"))ids.add(row.chat_id);
     data.chats=[...ids].map(id=>chat(id)).filter(Boolean);
@@ -410,7 +410,7 @@ const methods:Record<string,(args:any)=>any>={
   chat:args=>{if(typeof args.id!=='string'||!args.id||args.id.length>100)throw new Error('无效对话 ID');return chat(args.id);},
   run:args=>{if(typeof args.id!=='string'||!args.id||args.id.length>100)throw new Error('无效任务 ID');return parse(get('SELECT body FROM runs WHERE id=?',args.id));},
   latestExecution:args=>{if(typeof args.chatId!=='string'||!args.chatId)return null;return parse(get('SELECT body FROM runs WHERE chat_id=? ORDER BY created DESC,rowid DESC LIMIT 1',args.chatId));},
-  previousTaskState:args=>{if(typeof args.chatId!=='string'||!args.chatId)return null;const value=parse(get("SELECT body FROM runs WHERE chat_id=? AND json_type(body,'$.taskState')='object' AND (json_extract(body,'$.taskState.goal')<>'' OR json_extract(body,'$.taskState.currentStep')<>'' OR json_array_length(body,'$.taskState.completed')>0 OR json_array_length(body,'$.taskState.pending')>0 OR json_array_length(body,'$.taskState.blockers')>0) ORDER BY created DESC,rowid DESC LIMIT 1",args.chatId));return value?{runId:value.runId,updated:value.updated,state:value.taskState}:null;},
+  previousTaskState:args=>{if(typeof args.chatId!=='string'||!args.chatId)return null;const value=parse(get("SELECT body FROM runs WHERE chat_id=? AND json_type(body,'$.taskState')='object' AND (json_extract(body,'$.taskState.goal')<>'' OR json_extract(body,'$.taskState.currentStep')<>'' OR json_array_length(body,'$.taskState.completed')>0 OR json_array_length(body,'$.taskState.pending')>0 OR json_array_length(body,'$.taskState.blockers')>0) ORDER BY created DESC,rowid DESC LIMIT 1",args.chatId));const lastInterrupted=parse(get("SELECT body FROM runs WHERE chat_id=? AND status IN ('interrupted','failed','cancelled') ORDER BY created DESC,rowid DESC LIMIT 1",args.chatId));let uncertainActions:any[]=[];if(lastInterrupted?.runId){const traces=all('SELECT body FROM traces WHERE chat_id=? ORDER BY position DESC LIMIT 200',args.chatId).map(parse);uncertainActions=traces.filter((t:any)=>t&&t.runId===lastInterrupted.runId&&(t.resultState==='unknown'||['running','timeout','interrupted'].includes(t.invocationStatus)||['超时、结果未知','已中断'].includes(t.status))).slice(0,5).reverse().map((t:any)=>({id:t.id,name:t.name,detail:t.detail??'',status:t.invocationStatus??t.status}));}if(!value&&!uncertainActions.length)return null;return {runId:value?.runId??lastInterrupted?.runId,updated:value?.updated??lastInterrupted?.updated,state:value?.taskState??null,uncertainActions};},
   chatPage:args=>{if(typeof args.id!=='string'||!args.id||args.id.length>100)throw new Error('无效对话 ID');const value=parse(get('SELECT body FROM conversations WHERE id=?',args.id));if(!value)return null;const messages=pageRows('messages',args.id,args.messageBefore);return {...value,messages,traces:pageRows('traces',args.id,args.traceBefore),linkedTraces:linkedTraces(args.id,messages.items),turnRuns:all("SELECT body FROM runs WHERE chat_id=? AND id IN (SELECT value FROM json_each(?))",args.id,JSON.stringify([...new Set(messages.items.map(m=>m.runId).filter(Boolean))])).map(row=>{const r=parse(row);return {runId:r.runId,chatId:r.chatId,status:r.status,timing:r.timing,answerMessageIndex:r.answerMessageIndex,artifacts:r.artifacts};})};},
   newChat:args=>transaction(()=>{saveChat(args);setMeta('activeChat',args.id);return args.id;}),
   compactChat:args=>transaction(()=>{

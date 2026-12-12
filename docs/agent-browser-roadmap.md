@@ -1,6 +1,6 @@
 # DV-AGENT 演进规划：个人 AI 浏览器 × WorkBuddy 级桌面智能体
 
-> 2026-12-11 更新：Phase 1 执行内核兜底（`stop_gate`、State-Injected Todo、DSML Rescue Parser）及 Phase 3 剩余能力（受控产物工作区与 `artifact://` 预览、Artifact 成果交付卡片、PDF/Word/Excel/PPT 文档读写 `doc_read`/`doc_write`、`workspace_exec` 受控执行）已实现并通过前后端单元回归。人工接管、独立页面 worker、ToolSearch 与长期记忆保持后续 Phase 4 阶段。详见 [架构审查与执行内核](execution-kernel.md)。下方 Phase 列表保留目标分组，不代表每项仍未开始。
+> 2026-12-12 更新：**Phase 1、Phase 2、Phase 3 核心能力已全部落地并完成前后端回归**（含多 Profile 本地身份隔离、无痕窗口、`safeStorage` 密码保存/自动填充、Omnibox 双路召回与去重、无头 `web_search`/`web_fetch` 逐跳授权、`workTabId` 后台页隔离、`tabContext` 最小化与实时同步、增量 Todo/子任务面板、默认折叠执行头、`workspace_exec`、`doc_read`/`doc_write`、`artifact://` 与 CSV/TSV/Markdown 有界富预览、交付物过滤）。当前进入 **Phase 4（人机接管、显式多页协同、结构化提取、分屏工作区、ToolSearch 与长期记忆）**。详见 [架构审查与执行内核](execution-kernel.md) 与 [架构与工程原则](architecture-principles.md)。
 
 ## 1. 目标定位
 
@@ -24,77 +24,96 @@ flowchart TB
 
 ## 2. 现有底座 vs 目标差距总览
 
-| 能力域 | DV-AGENT 0.4.0 现状 | 差距（需要新增） |
+| 能力域 | DV-AGENT 0.4.0 现状（2026-12-12） | 差距（Phase 4 待新增） |
 |---|---|---|
-| **网页感知与交互** | 已有 iframe/Shadow DOM、等待、弹窗记录、真实输入/拖拽/上传与标注截图 | 持续验证复杂页面兼容性；人工接管与恢复 |
-| **日常浏览器壳** | 多标签页、Bing 搜索、下载、沙盒、历史、书签、地址栏联想、页内查找与右键菜单 | 多搜索引擎、多 Profile 与日常体验完善 |
-| **本地执行与交付** | 内置 Filesystem MCP（仅文件读写） | **受控本地 Shell/脚本执行**、**PDF/Word/Excel/PPT 解析与生成**、对话内 **Artifact 成果交付卡片** |
-| **任务规划与模式** | Ask/Plan/Craft、实时 Todo、MCP 分类、运行时权限检查、结构化 Craft 验收与任务页面归属 | 中断接续和 **Human Takeover（人工接管）** |
-| **扩展与上下文效率** | 全量工具直传模型；`parallel_tasks` 固定只读；自动摘要计入配额 | **ToolSearch（工具延迟加载）**、独立页面的 **Deep Research**、**长期记忆系统**、操作录制转 `SKILL.md` |
+| **网页感知与交互** | 已有 `browser_wait`、iframe/Shadow DOM、弹窗记录、CDP 拟真输入/拖拽/上传、SoM 标注截图、`web_search`/`web_fetch` 无头逐跳授权、后台 `workTabId` 隔离与 `tabContext` 最小化实时同步 | **结构化网页提取原语**（`browser_extract_tables`/`links` 减少手写 `browser_eval`）；**Human Takeover（人工接管与断点恢复）** |
+| **日常浏览器壳** | 多标签页、多搜索引擎、下载管理、历史/书签/密码管理、Omnibox 双路召回与去重、`Ctrl+F`、右键菜单、缩放、多 Profile 本地身份隔离与无痕窗口 | 云端账号体系与 Sync Adapter 同步抽象 |
+| **本地执行与交付** | 内置 Filesystem MCP、`workspace_exec` 受控执行、`doc_read`/`doc_write`（PDF/Word/Excel/PPT）、`artifact://` 与 CSV/TSV/MD 有界富预览、交付物过滤与成果卡片 | **Artifact 独立分屏工作区**（边看预览边局部微调、多版本对比） |
+| **任务规划与模式** | Ask/Plan/Craft、Plan 拒绝带反馈修订、实时 Todo/子任务面板（增量复用防闪烁）、默认折叠执行头、MCP 分类、运行时权限检查、结构化 Craft 验收 | **统一 `waiting_user` 人机协同**（`browser_handoff` 网页接管 + `ask_user` 结构化选项确认）、**显式 `@标签页` 多页引用** |
+| **扩展与上下文效率** | 全量工具直传模型；`parallel_tasks` 支持无头/只读并发调研；`/compact` 摘要压缩 | **ToolSearch（工具延迟加载）**、独立后台页面级 **Deep Research & 专家团队**、**三层记忆系统**、操作录制转 `SKILL.md` |
 
 ---
 
 ## 3. 分阶段实施路线图
 
-### Phase 1：网页感知与稳定性跃升（P0 - 个人浏览器 & 智能体共同底座）
+### Phase 1：网页感知与稳定性跃升（P0 - 已落地）
 
-解决当前 `src/desktop/browser-tools.ts`“读不到 `iframe`、等不到异步加载、弹窗卡死、复杂表单点不动”的问题：
+> 状态图例：**`默认已启用`**（默认路径即可使用） · **`已有实现但需配置`**（代码已实现，需特定配置或调用参数激活） · **`待实现`**
 
-1. **新增 `browser_wait` 等待原语**（`src/desktop/browser-tools.ts`）
+1. **`[默认已启用]` `browser_wait` 等待原语**（实现：[browser-tools.ts](file:///d:/DV-AGENT/src/desktop/browser-tools.ts)）
    - 支持等待 `selector`（`visible` / `hidden`）、`text` 出现、`urlIncludes` 跳转、或受限延时 `ms`，并响应 `AbortSignal` 随时中断。
-2. **`iframe` 与 Shadow DOM 穿透读取**（`src/desktop/browser-tools.ts`、`src/desktop/tabs.ts`）
-   - 遍历 `wc.mainFrame.frames` 采集同源/跨域子 Frame 的可交互元素，为 `ref` 绑定 `frameId`。
-   - 递归穿透 `element.shadowRoot`，并补充返回 `disabled`、`checked`、`selected`、`expanded`、`rect`、`inViewport` 与 `<select>` 候选项。
-   - 新增 `browser_select_option`；扩展 `browser_scroll` 支持按 `ref` 在内部滚动容器中滚动及横向滚动。
-3. **JS 弹窗拦截与安全边界**
-   - 拦截 `alert` / `confirm` / `prompt`，防止阻塞渲染进程，将弹窗内容结构化记录并返回给 Agent。
-   - 在 `packages/ai/dv_agent/runtime.py` 对 `browser_read` / `browser_eval` 内容包裹随机 `nonce` 边界标记，强化 Prompt Injection 防护。
+2. **`[默认已启用]` `iframe` 与 Shadow DOM 穿透读取**（实现：[browser-tools.ts](file:///d:/DV-AGENT/src/desktop/browser-tools.ts)、[tabs.ts](file:///d:/DV-AGENT/src/desktop/tabs.ts)）
+   - 遍历 `wc.mainFrame.frames` 采集子 Frame 可交互元素，为 `ref` 绑定 `frameId`；递归穿透 `shadowRoot`，新增 `browser_select_option` 并扩展 `browser_scroll`。
+3. **`[默认已启用]` JS 弹窗拦截、安全边界与无头检索**（实现：[browser-tools.ts](file:///d:/DV-AGENT/src/desktop/browser-tools.ts)、[web-tools.ts](file:///d:/DV-AGENT/src/desktop/web-tools.ts)、[runtime.py](file:///d:/DV-AGENT/packages/ai/dv_agent/runtime.py)；验收：[web-and-tab-isolation.test.mjs](file:///d:/DV-AGENT/tests/web-and-tab-isolation.test.mjs)）
+   - 拦截 `alert` / `confirm` / `prompt` 避免阻塞渲染进程；`browser_read` / `browser_eval` / `web_search` / `web_fetch` 包裹随机 `nonce` 边界标记；`web_search` / `web_fetch` 支持逐跳授权（15s 总超时、最多 5 跳），`tabContext` 收窄为当前目标 `id` + HTTP(S) `origin` 并实时同步。
 
 ---
 
-### Phase 2：日常个人 AI 浏览器体验完善（P1 - 浏览器壳与 CDP 拟真交互）
+### Phase 2：日常个人 AI 浏览器体验完善（P1 - 已落地）
 
-1. **现代浏览器基础功能**（`src/desktop/`、`src/ui/`）
-   - **历史记录与书签**：在 `node:sqlite` 新增 `browser_history` 与 `bookmarks` 表；地址栏右侧增加收藏按钮，侧栏/弹窗支持历史检索与清理。
-   - **Omnibox 地址栏智能联想**：输入时匹配历史记录、书签与已打开标签页。
-   - **高频页面操作**：`Ctrl+F` 页内查找（`webContents.findInPage`）、右键上下文菜单（新标签打开、复制、检查元素 DevTools）、页面缩放、多搜索引擎配置。
-   - **多 Profile 身份隔离**：支持切换不同的 `persist:browser-<id>` 分区，实现工作/个人/多账号并行登录。
-2. **CDP 级拟真交互与视觉增强**（`src/desktop/browser-tools.ts`、`browser-screenshot.ts`）
-   - 基于 `webContents.debugger` 新增 `browser_hover`、`browser_mouse`（坐标点击/双击/右键）、`browser_drag`、组合键（`Ctrl+A`/`Ctrl+V` 等）及原生 `<input type="file">` 上传（`DOM.setFileInputFiles`）。
-   - `browser_screenshot` 增加 `annotate: true`（Set-of-Mark 编号标注截图），操作后自动附带 URL 变化与 Console/Network 错误摘要。
-
----
-
-### Phase 3：WorkBuddy 级智能体内核与工作台（P1 - 从“问答”到“交付”）
-
-1. **Ask / Plan / Craft 三模式 + 统一 Plan-and-Execute 状态机 + 可视化 Todo 面板**（`packages/ai/dv_agent/state_machine.py`、`runtime.py`、`src/ui/`）
-   - **Ask 模式**：入口直通 `qa_node`，仅允许已确认的只读工具，快速解答与页面总结；当前 `browser_search` 会创建并切换任务目标，不在只读工具集中。
-   - **Plan 模式**：经过 `planner_node` → `await_confirm`（等待用户点击“开始执行”）→ `executor_node`，`replanner_node` 仅在异常时被动唤醒，关闭多轮视觉微调。
-   - **Craft 模式**：开启 `planner_node`（自动推进，简单问答可直通）→ `executor_node` + 主动 `replanner_node`（支持 3 次重试退化熔断）+ `visual_verify_node`（网页变更后视觉核对）+ `finalize_node`（预留 `artifact_landing` 扩展口子，待 Phase 3B 接入 `.md` 报告落盘或固化为 `SKILL.md`）。
-2. **受控本地 Shell 与脚本执行工具（`workspace_exec`）**
-   - 在授权确认与超时/Job Object 约束下，允许在工作目录运行 Python/Node/PowerShell 脚本（如批量处理数据、运行自动化脚本、Git 操作），与现有 Filesystem MCP 形成闭环。
-3. **多格式文档读写、受控产物预览与成果交付卡片（Artifacts）**
-   - **统一产物工作区与读写原语**：先落地受控产物目录（`<profile>/artifacts/<chatId>/`）的文本/网页产物写入与读取（`.html` / `.css` / `.js` / `.md` / `.json`），再在同一工具契约下集成 PDF、Word（`.docx`）、Excel（`.xlsx`）、PPT（`.pptx`）解析与生成能力，替代借用 `browser_eval` 向外部空白页注入大段 HTML/CSS 的临时做法。
-   - **受控本地预览通道**：通过 Electron 自定义特权协议（如 `artifact://`）或仅映射受控产物目录的本地预览端点，供 `browser_open` / `browser_navigate` 直接打开生成的 HTML 页面进行渲染与 `browser_screenshot` 视觉核对。
-   - **成果交付卡片（接通 `artifact_landing`）**：接通状态机预留的 `artifact_hook` 与 `run["artifacts"]`，当 Agent 生成报告、网页、表格、演示文稿或脚本时，在聊天界面渲染独立的 **成果交付卡片**（支持内置浏览器预览、系统默认打开、在资源管理器定位）。
+1. **`[默认已启用]` 现代浏览器基础功能**（实现：[storage-worker.ts](file:///d:/DV-AGENT/src/desktop/storage-worker.ts)、[omnibox-ranker.ts](file:///d:/DV-AGENT/src/desktop/omnibox-ranker.ts)、[tabs.ts](file:///d:/DV-AGENT/src/desktop/tabs.ts)；验收：[profiles-and-search.test.mjs](file:///d:/DV-AGENT/tests/profiles-and-search.test.mjs)、[omnibox-ranker.test.mjs](file:///d:/DV-AGENT/tests/omnibox-ranker.test.mjs)、[tabs-shortcut.test.mjs](file:///d:/DV-AGENT/tests/tabs-shortcut.test.mjs)）
+   - **历史、书签、下载与密码管理**：SQLite 持久化存储，支持 `safeStorage` 加密凭据、Omnibox 双路召回与匹配度排序、URL 归一化去重、`Ctrl+F`、右键菜单与页面缩放。
+   - **多 Profile 身份隔离与无痕窗口**：本地多 Profile 隔离（`persist:browser-<id>`）及纯内存无痕窗口，支持引导创建、重命名与级联删除。
+   - **`[已有实现但需配置]` 多搜索引擎**：可在设置页切换默认搜索引擎（[search-url.ts](file:///d:/DV-AGENT/src/desktop/search-url.ts)）。
+2. **`[默认已启用]` CDP 级拟真交互与视觉增强**（实现：[browser-tools.ts](file:///d:/DV-AGENT/src/desktop/browser-tools.ts)、[browser-screenshot.ts](file:///d:/DV-AGENT/src/desktop/browser-screenshot.ts)）
+   - 基于 `webContents.debugger` 提供 `browser_hover`、`browser_mouse`、`browser_drag`、组合键及原生 `<input type="file">` 上传（`DOM.setFileInputFiles`）。
+   - **`[已有实现但需配置]` Set-of-Mark 标注截图**：`browser_screenshot` 传入 `annotate: true` 时启用编号标注截图。
 
 ---
 
-### Phase 4：规模化协作、记忆与人机协同（P2）
+### Phase 3：WorkBuddy 级智能体内核与工作台（P1 - 已落地）
 
-1. **ToolSearch（工具延迟加载）**（`packages/ai/dv_agent/runtime.py`）
-   - 当启用多个 MCP 服务导致工具总数过多时，默认仅暴露核心工具 + `tool_search` 元工具，按需检索并激活外部工具定义，降低上下文占用与误选率。
-2. **Deep Research 与专家团队模式（Expert Teams）**
-   - 升级 `parallel_tasks`：支持分配隔离的只读标签页或抓取上下文并发调研多个网页，自动生成带引用来源的研究报告；支持预设专家角色（如研报分析、代码/前端助手、运营数据整理）。
-3. **三层记忆系统与 Skill 沉淀**
-   - 短期对话上下文（已有 + `/compact`）+ 任务工作区状态（Todo/Notes）+ 长期记忆（`memories` SQLite 表：用户偏好、常用网站操作规范，支持用户查看与删除）。
-   - 支持将浏览器操作流程一键录制/总结为 `SKILL.md`。
-4. **Human Takeover（人机接管）与断点续跑**
-   - 遇到验证码、扫码登录、2FA 时暂停计时并高亮提示用户手动完成，完成后一键继续原任务；支持从安全检查点恢复中断任务。
+1. **`[默认已启用]` Ask / Plan / Craft 三模式 + 统一执行内核 + 任务/子任务面板**（实现：[state_machine.py](file:///d:/DV-AGENT/packages/ai/dv_agent/state_machine.py)、[runtime.py](file:///d:/DV-AGENT/packages/ai/dv_agent/runtime.py)、[task-panels.js](file:///d:/DV-AGENT/src/ui/task-panels.js)、[turn-view.js](file:///d:/DV-AGENT/src/ui/turn-view.js)；验收：[execution-kernel.md](file:///d:/DV-AGENT/docs/execution-kernel.md)、[test_modes.py](file:///d:/DV-AGENT/packages/ai/tests/test_modes.py)）
+   - **Ask 模式**：入口直通 `qa_node`，仅放行只读、导航与控制工具（`browser_search` 已纳入只读无头/隔离检索，不抢占前台用户页）。
+   - **Plan 模式**：经过 `planner_node` → `await_confirm`（支持拒绝并带反馈修订）→ `executor_node`，`replanner_node` 仅在异常时被动唤醒。
+   - **Craft 模式**：默认入口为 `craft_node`（[state_machine.py#L48-L57](file:///d:/DV-AGENT/packages/ai/dv_agent/state_machine.py#L48-L57)），对齐 Codex 在执行节点中由模型自行调用只读/截图核实结果，配合 `stop_gate`（`_todo_completion_gate`）、DSML Rescue Parser 与 `artifact_landing=True` 收尾；**`[已有实现但需配置]`** 独立 `visual_verify_node` 默认关闭（`visual_verify=False`，[execution-kernel.md#L34](file:///d:/DV-AGENT/docs/execution-kernel.md#L34)），仅在显式开启 `visual_verify=True` 时走 `verification_submit` 独立验收路径。
+   - **前端工作台**：Todo 与 Subagent 面板采用 keyed 增量 DOM 复用防闪烁，工具与思考过程默认收起并在头部实时展示执行状态。
+2. **`[已有实现但需配置]` 受控本地 Shell 与脚本执行工具（`workspace_exec`）**（实现：[workspace-exec.ts](file:///d:/DV-AGENT/src/desktop/workspace-exec.ts)、[runtime.py](file:///d:/DV-AGENT/packages/ai/dv_agent/runtime.py)；验收：[test_runtime_optimizations.py](file:///d:/DV-AGENT/packages/ai/tests/test_runtime_optimizations.py)）
+   - 在授权确认（或 `full_access` 配置）与超时/进程树回收约束下，允许在受控工作目录执行命令或脚本。
+3. **`[默认已启用]` 多格式文档读写、受控产物预览与成果交付卡片（Artifacts）**（实现：[artifacts.ts](file:///d:/DV-AGENT/src/desktop/artifacts.ts)、[artifact-preview.ts](file:///d:/DV-AGENT/src/desktop/artifact-preview.ts)、[application.ts](file:///d:/DV-AGENT/src/desktop/application.ts)；验收：[artifact-actions-and-preview.test.mjs](file:///d:/DV-AGENT/tests/artifact-actions-and-preview.test.mjs)、[test_phase3_tools.py](file:///d:/DV-AGENT/packages/ai/tests/test_phase3_tools.py)）
+   - 提供 `artifact_write`/`read`/`list` 与 `doc_read`/`doc_write`（PDF/Word/Excel/PPT），自动过滤 `.scratch/` 与辅助脚本，并在对话底部渲染成果交付卡片（支持 `artifact://` 与 CSV/TSV/Markdown 有界富预览、系统打开与资源管理器定位）。
 
 ---
 
-## 4. 关联架构文档
+### Phase 4：规模化协作、记忆与人机协同（P2 - `[待实现]`）
 
+按产品价值与架构依赖分批推进：
+
+1. **`[默认已启用]` Phase 4A：统一「人机协同交互（`waiting_user`）」与安全恢复机制（P0 - 最优先）**（实现：[runtime.py](file:///d:/DV-AGENT/packages/ai/dv_agent/runtime.py)、[host.ts](file:///d:/DV-AGENT/src/desktop/host.ts)、[browser-tools.ts](file:///d:/DV-AGENT/src/desktop/browser-tools.ts)、[app.js](file:///d:/DV-AGENT/src/ui/app.js)；验收：[test_phase4a_interactions.py](file:///d:/DV-AGENT/packages/ai/tests/test_phase4a_interactions.py)、[phase4a-confirmation-and-recovery.test.mjs](file:///d:/DV-AGENT/tests/phase4a-confirmation-and-recovery.test.mjs)）
+   - **任务授权与关键动作确认**：在现有工具分类与逐工具授权基础上，明确任务可访问的 Profile、站点与数据边界；对发送消息、提交表单、上传文件等关键副作用动作，确认界面必须展示**实际收件人、目标站点与将提交的数据**；页面跳转、目标或内容变化后，**原确认自动失效**（参考 [Chrome Auto Browse](https://support.google.com/chrome/answer/16821166?hl=en)、[Comet Enterprise](https://www.perplexity.ai/comet)）。
+   - **网页人工接管（`browser_handoff`）与双向隔离**：除 Agent 遇到登录墙/验证码/2FA 主动请求接管外，支持**用户主动接管**与**随时取消**；接管期间用户的凭据/敏感输入**与模型上下文严格隔离**（不记录、不回传给模型）；恢复前重新核对当前账号、页面状态与待执行动作。
+   - **中断/重启恢复与防重复提交**：基于现有检查点与 `interrupted` / `timeout` 状态，明确重启或断线后对「结果未知操作」的核查规则——例如提交后断线，恢复时必须**先查询提交结果再决定后续动作**，避免重复提交（参考 [ChatGPT agent](https://openai.com/index/introducing-chatgpt-agent/)）。
+   - **结构化选项确认（`ask_user`）**：遇到输出形式或关键口径歧义（如数据分析结果需要对话内 Markdown 总结、Excel/CSV 表格、Word/PDF 报告还是 HTML 可视化看板）时，通过素雅单选/多选卡片让用户一键确认，避免未经询问默认耗时生成重度产物（默认未指定格式时优先对话内直接呈现结论）。
+   - **契约打磨**：`todo_update` 按 `id` 更新状态时自动继承已有 `title`，消除无意义报错重试。
+2. **`[待实现]` Phase 4B：显式 `@标签页` 多页协同与结构化网页提取原语（P1）**
+   - **显式 `@标签页` 引用与授权失效**：在默认只传 1 个目标页 `origin` 的隐私基线之上，支持通过 `@` 显式挂载多个已打开标签页进行跨页对比或填表；UI 明确展示**当前有哪些页面被共享并支持用户随时移除**；**页面发生跳转、关闭或切换 Profile 时，对应共享授权自动失效**（参考 [Dia 标签页上下文](https://www.diabrowser.com/changelog/windows/1-2-0)）。
+   - **结构化提取原语**（`src/desktop/browser-tools.ts`）：新增 `browser_extract_tables`、`browser_extract_links` 等通用只读提取工具，减少模型反复手写脆弱的 `browser_eval` JS 脚本。
+3. **`[待实现]` Phase 4C：Artifact 独立分屏工作区与 ToolSearch（工具延迟加载）**
+   - **Artifact 分屏工作区**：对标 Claude Artifacts / ChatGPT Canvas，支持在专用分屏面板中边看报告/表格预览边针对当前产物多轮局部微调与版本对比。
+   - **ToolSearch（工具延迟加载）**（`packages/ai/dv_agent/runtime.py`）：多 MCP 服务启用时默认仅暴露核心工具 + `tool_search` 元工具，按需检索并激活外部工具定义，降低上下文占用与误选率。
+4. **`[待实现]` Phase 4D：可核查 Deep Research、统一子智能体底座与数据生命周期（P1）**
+   - **可核查 Deep Research**：补充**来源范围限定、可调整的研究计划、实时运行进度，以及主要结论对应的原始证据引用**；先验收一条“来源选择 → 引用核查”端到端流程（参考 [ChatGPT Deep Research](https://help.openai.com/en/articles/10500283-deep-research-in-chatgpt)）。
+   - **统一子智能体执行底座（`SubagentRunner`）与业务智能体导入**（对标 Claude Code Subagents / OpenAI Agents SDK，详见 [multi-subagent-architecture.md](file:///d:/DV-AGENT/docs/multi-subagent-architecture.md)）：
+     - **正交边界**：`todo_update`（进度/状态）与 Subagent（隔离执行）保持正交不合并；无需独立上下文或专属权限的业务流程优先使用 `Skill`。
+     - **统一底座双入口**：将现有 `parallel_tasks` 抽象为共享 `SubagentRunner`（隔离 `worker_chat`/`worker_run`、预算熔断、后台独立只读标签页 `tabIsolation`、前端 `#worker-panel` 实时观测），同时支撑**临时并发调研（`parallel_tasks`）**与**具名/导入业务子智能体（`invoke_subagent` + `Agent Profile`）**；子智能体权限严格受限于当前会话 Profile 与工具白名单，不可越权绕过父级授权。
+   - **三层记忆、任务审计与云端同步边界**：长期记忆（`memories` 表）与同步体系需明确**写入来源、用户关闭与删除入口、无痕模式不落盘约束，以及可跨设备同步的数据范围**；将已退役产品 [ChatGPT Atlas](https://help.openai.com/en/articles/20001371-chatgpt-atlas-retirement) 作为安全边界与数据迁移的历史反面/经验案例。
+
+---
+
+## 4. 跨工具数据边界、任务审计与端到端评测门槛（P0 / P1 基线）
+
+1. **`[P0]` 跨工具数据边界**（参考 [OpenAI Agent 提示注入设计](https://openai.com/index/designing-agents-to-resist-prompt-injection/)）
+   - DV-AGENT 同时具备读取登录网页、操作本地文件、调用 MCP 与执行 Shell 的能力。除现有 `nonce` 标记内容边界外，运行时权限检查必须明确**数据从哪里读 → 能发到哪里 → 由哪个运行时检查**，覆盖**模型读取、跨站传输、文件上传与长期记忆写入**四条高风险通道，防止间接提示注入导致跨边界数据外泄或记忆污染。
+2. **`[P0]` 端到端任务评测与发布门槛**（现有单测/构建/桌面 smoke 基线见 [execution-kernel.md](file:///d:/DV-AGENT/docs/execution-kernel.md#L50)）
+   - 为各阶段定义真实用户场景与量化通过条件。首批建立 **4 条核心端到端评测流程**：① 跨页调研、② 登录接管、③ 提交后断线恢复、④ 网页数据交付为表格。
+   - 度量指标：**任务完成率、人工介入次数、端到端耗时、Token/调用成本**；并将**越权读取、重复提交**设为阻断发布的硬红线。
+3. **`[P1]` 面向用户的任务审计记录**（参考 [Comet 审计能力](https://www.perplexity.ai/comet)）
+   - 在 Todo 进度之外提供可读的任务记录，清晰回答：**使用了哪个 Profile 身份、访问了哪些站点、用户批准了什么动作、哪些操作已确认生效、哪些操作结果未知**。
+
+---
+
+## 5. 关联架构文档
+
+- **架构与工程原则（Benchmark-First 与机制优先）**：详见 [architecture-principles.md](file:///d:/DV-AGENT/docs/architecture-principles.md)
 - **Harness 运行时架构（四层熔断、自适应上下文与并发隔离）**：详见 [harness-architecture.md](file:///d:/DV-AGENT/docs/harness-architecture.md)
 - **多子智能体（Multi-Subagent）与任务分发规划**：详见 [multi-subagent-architecture.md](file:///d:/DV-AGENT/docs/multi-subagent-architecture.md)

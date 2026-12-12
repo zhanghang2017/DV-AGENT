@@ -20,12 +20,18 @@ const toolScopeServer=(scope:string)=>{
   try{return JSON.parse(scope.slice(9))[0];}catch{return undefined;}
 };
 
+const sanitizeHandoffUrl=(raw:string)=>{
+  try{const u=new URL(raw);if(u.protocol==='http:'||u.protocol==='https:')return u.origin+u.pathname;}catch{}
+  return '';
+};
+
 interface ActiveRun {
   runId:string;
   chatId:string;
   target:{tabId:string};
   workTabId?:string;
   agentTabs:Set<string>;
+  handoffPending?:boolean;
   controller:AbortController;
   effectTicket?:EffectTicket;
 }
@@ -37,6 +43,7 @@ interface PendingPermission {
   chatId:string;
   scope:string;
   detail:string;
+  critical?:boolean;
   resolve:(choice:string)=>void;
 }
 
@@ -54,7 +61,7 @@ export class DesktopHost {
   ownerOf(tabId:string):ActiveRun|undefined{const owner=this.owners.get(tabId);return owner?this.actives.get(owner):undefined;}
   get permission():PendingPermission|undefined{return this.permissions[0];}
   permissionFor(tabId?:string,chatId?:string):PendingPermission|undefined{return this.permissions.find(p=>(chatId&&p.chatId===chatId)||(tabId&&p.tabId===tabId));}
-  pendingPermissions(){return this.permissions.map(({id,runId,tabId,chatId,scope,detail})=>({id,runId,tabId,chatId,scope,detail}));}
+  pendingPermissions(){return this.permissions.map(({id,runId,tabId,chatId,scope,detail,critical})=>({id,runId,tabId,chatId,scope,detail,critical:Boolean(critical)}));}
   register(args:any){
     if(typeof args.runId!=='string'||typeof args.chatId!=='string'||typeof args.tabId!=='string')throw new Error('无效任务注册');
     if(this.actives.has(args.runId))throw new Error('任务已注册');
@@ -137,23 +144,24 @@ export class DesktopHost {
     if(!['once','session','deny'].includes(choice))throw new Error('无效授权');
     perm.resolve(choice);return true;
   }
-  grantPending(){for(const p of [...this.permissions])p.resolve('once');}
-  private async authorize(runId:string,scope:string,detail:string){
+  grantPending(){for(const p of [...this.permissions])if(!p.critical)p.resolve('once');}
+  private async authorize(runId:string,scope:string,detail:string,options?:{critical?:boolean}){
     const active=this.get(runId),signal=active.controller.signal;signal.throwIfAborted();
-    if(this.isFullAccess())return true;
-    if(this.grants.get(active.chatId)?.has(scope))return true;
+    const critical=Boolean(options?.critical);
+    if(!critical&&this.isFullAccess())return true;
+    if(!critical&&this.grants.get(active.chatId)?.has(scope))return true;
     if(this.permissions.some(p=>p.runId===runId))throw new Error('已有待确认操作');
     this.waiting(runId,true);
     const id=randomUUID();
     try{
       const choice=await new Promise<string>(resolve=>{
         const abort=()=>resolve('deny');signal.addEventListener('abort',abort,{once:true});
-        this.permissions.push({id,runId,tabId:active.target.tabId,chatId:active.chatId,scope,detail,resolve:value=>{signal.removeEventListener('abort',abort);resolve(value);}});
+        this.permissions.push({id,runId,tabId:active.target.tabId,chatId:active.chatId,scope,detail,critical,resolve:value=>{signal.removeEventListener('abort',abort);resolve(value);}});
         this.changed();
       });
       signal.throwIfAborted();
       if(choice==='deny')throw new Error('用户拒绝此次操作');
-      if(choice==='session'){if(!this.grants.has(active.chatId))this.grants.set(active.chatId,new Set());this.grants.get(active.chatId)!.add(scope);}
+      if(choice==='session'&&!critical){if(!this.grants.has(active.chatId))this.grants.set(active.chatId,new Set());this.grants.get(active.chatId)!.add(scope);}
       return true;
     }finally{
       this.permissions=this.permissions.filter(p=>p.id!==id);
@@ -172,6 +180,27 @@ export class DesktopHost {
     if(method==='run.cancel')return this.cancel(args.runId);
     if(method==='run.end')return this.finish(args.runId);
     const active=this.get(args.runId);active.controller.signal.throwIfAborted();
+    if(method==='browser.activate'||method==='browser.handoff_state'||method==='run.handoff.pending'){
+      const preferredId=active.workTabId&&this.tabs.items.some(t=>t.id===active.workTabId)?active.workTabId:active.target.tabId;
+      const tab=this.tabs.items.find(t=>t.id===preferredId)??this.tabs.items.find(t=>t.id===this.tabs.active);
+      if(method==='run.handoff.pending'){active.handoffPending=true;this.changed();}
+      if(!tab)return {tabId:'',currentUrl:'',currentOrigin:'',title:'',revision:0};
+      if(method==='browser.activate'||method==='run.handoff.pending'){
+        if(args?.handoff)active.handoffPending=true;
+        this.tabs.select(tab.id);
+        active.target.tabId=tab.id;
+        this.changed();
+      }
+      if(method==='browser.handoff_state'){
+        active.handoffPending=false;
+        this.tools.clearTabSnapshots(tab.id);
+        this.changed();
+      }
+      const rawUrl=tab.view?.webContents?.getURL?.()||tab.url||'';
+      let currentOrigin='';
+      try{const u=new URL(rawUrl);if(u.protocol==='http:'||u.protocol==='https:')currentOrigin=u.origin;}catch{}
+      return {tabId:tab.id,currentUrl:sanitizeHandoffUrl(rawUrl),currentOrigin,title:tab.title||'',revision:tab.revision};
+    }
     if(method==='image.resolve'){
       if(!this.images||!Array.isArray(args.attachmentIds)||args.attachmentIds.length>5)throw new Error('无效图片请求');
       return Promise.all(args.attachmentIds.map((id:string)=>this.images!.image(active.chatId,id)));
@@ -222,6 +251,7 @@ export class DesktopHost {
       });
     }
     if(method==='browser.run'){
+      if(active.handoffPending)throw Object.assign(new Error('用户已发起网页接管，已阻止新的浏览器操作'),{code:'HANDOFF_PENDING'});
       if(typeof args.name!=='string'||!args.args||typeof args.args!=='object'||Array.isArray(args.args))throw new Error('无效网页工具参数');
       if(args.name==='readImage'){
         if(!this.images)throw new Error('图片功能未配置');
@@ -243,7 +273,7 @@ export class DesktopHost {
         active.controller.signal.throwIfAborted();
         const destination=args.name==='browser_select'?args.args.tabId:active.target.tabId;
         this.claimTab(active.runId,destination);
-        return this.withTabLock(destination,()=>this.tools.run(args.name,args.args,active.target,(scope,detail)=>this.authorize(args.runId,scope,detail).then(()=>{}),active.controller.signal,{
+        return this.withTabLock(destination,()=>this.tools.run(args.name,args.args,active.target,(scope,detail,options)=>this.authorize(args.runId,scope,detail,options).then(()=>{}),active.controller.signal,{
           claimTab:id=>this.claimTab(active.runId,id),
           workTabId:active.workTabId,
           setWorkTab:id=>{active.workTabId=id;active.agentTabs.add(id);},

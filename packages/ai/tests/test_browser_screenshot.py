@@ -15,7 +15,7 @@ class BrowserScreenshotTests(unittest.IsolatedAsyncioTestCase):
                 async def complete(model, key, messages, tools, delta):
                     requests.append(messages)
                     if len(requests) == 1:
-                        self.assertIn('browser_screenshot', messages[0]['content'])
+                        self.assertIn('browser_screenshot', [t['function']['name'] for t in tools])
                         return {'role': 'assistant', 'content': '', 'tool_calls': [{
                             'id': 'capture', 'type': 'function', 'function': {
                                 'name': 'browser_screenshot', 'arguments': '{}'}}]}

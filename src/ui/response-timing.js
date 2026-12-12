@@ -1,4 +1,4 @@
-const activeStatuses=['pending','running','waiting_permission'];
+const activeStatuses=['pending','running','waiting_permission','waiting_user'];
 export function formatResponseTime(elapsedMs,live=false){
   const tenths=Math.max(0,live?Math.floor(elapsedMs/1000)*10:Math.round(elapsedMs/100));
   const minutes=Math.floor(tenths/600),seconds=(tenths%600)/10;
@@ -7,7 +7,7 @@ export function formatResponseTime(elapsedMs,live=false){
 }
 export function responseTimingLabel(timing,live=false){
   if(!timing||!Number.isFinite(timing.elapsedMs)||timing.elapsedMs<0)return '';
-  const suffix={waiting_permission:'等待授权',cancelled:'已停止',failed:'失败',interrupted:'已中断'}[timing.status];
+  const suffix={waiting_permission:'等待授权',waiting_user:'等待确认',cancelled:'已停止',failed:'失败',interrupted:'已中断'}[timing.status];
   return `回答用时 ${formatResponseTime(timing.elapsedMs,live)}${suffix?` · ${suffix}`:''}`;
 }
 

@@ -3,7 +3,7 @@ import {icon} from './icons.js';
 
 const MODES=[
   {id:'approval',label:'Approval',icon:'shield',description:'执行网页或工具操作前先请求审批'},
-  {id:'full_access',label:'Full access',icon:'shieldAlert',description:'无需审批，直接执行所有网页与工具操作'}
+  {id:'full_access',label:'Full access',icon:'shieldAlert',description:'免除常规操作审批；跨站上传文件及关键提交动作仍需最终确认'}
 ];
 
 export function createApprovalPicker({button,menu,select}){

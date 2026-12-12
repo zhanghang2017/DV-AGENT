@@ -19,15 +19,16 @@ worker 当前显式使用 `mode=ask`，不继承父级技能工作流，只获�
 
 ## 2. 目标架构
 
-在 Phase 3 的 Todo 拆解与工具底座之上，将 `parallel_tasks` 升级为支持 **独立标签页隔离 + 角色/模型路由 + 实时子任务看板** 的多子智能体分发引擎：
+在 Phase 3 的 Todo 拆解与工具底座之上，保持 **`Todo`（状态进度）与 `Subagent`（执行隔离）正交分离**，将 `parallel_tasks` 抽象为统一的 **`SubagentRunner`** 执行底座（参考 Claude Code Subagents / OpenAI Agents SDK），同时支撑**无状态并发调研**与**具名/导入业务子智能体**（无需上下文/权限隔离的业务流程仍优先用 `Skill`）：
 
 ```mermaid
 flowchart TD
-    Main["主控 Agent (Coordinator / Plan-Craft)"] -->|"dispatch_subagents / parallel_tasks"| Router["TaskRuntime 子任务调度器"]
-    Router -->|"Worker 1 (role: researcher, tabIsolation: true)"| Tab1["独立后台标签页 A + AgentExecutor"]
-    Router -->|"Worker 2 (role: researcher, tabIsolation: true)"| Tab2["独立后台标签页 B + AgentExecutor"]
-    Router -->|"Worker 3 (role: analyst, modelId: fast)"| W3["无头分析 Worker + workspace_exec"]
-    Tab1 & Tab2 & W3 -->|"subagent.event (started/tool/finished)"| UI["前端执行面板：子任务并行看板"]
+    Main["主控 Agent (Coordinator / Plan-Craft)"] -->|"parallel_tasks (临时并发)"| Runner["SubagentRunner 统一执行底座"]
+    Main -->|"invoke_subagent (具名/导入 Profile)"| Runner
+    Runner -->|"Worker 1 (role: researcher, tabIsolation: true)"| Tab1["独立后台标签页 A + AgentExecutor"]
+    Runner -->|"Worker 2 (role: researcher, tabIsolation: true)"| Tab2["独立后台标签页 B + AgentExecutor"]
+    Runner -->|"Specialist (Agent Profile: domain-expert)"| W3["隔离上下文 + 白名单工具/MCP + 专属模型"]
+    Tab1 & Tab2 & W3 -->|"workers 状态同步"| UI["前端 #worker-panel 子任务看板"]
     Tab1 & Tab2 & W3 -->|"结构化结果汇总"| Main
 ```
 
@@ -35,8 +36,9 @@ flowchart TD
 
 ## 3. 待办任务清单
 
-### 任务一：Python 后端子智能体调度与事件流（`packages/ai/dv_agent/runtime.py`）
-- [ ] **扩展分发 Schema（向后兼容 `parallel_tasks`）**：每个子任务支持可选字段 `role`（角色名）、`modelId`（异构模型 ID）、`toolProfile`（`readonly` / `browser_research` / `workspace`）、`tabIsolation`（布尔值，是否申请独立后台标签页）。
+### 任务一：Python 后端统一执行底座与事件流（`packages/ai/dv_agent/runtime.py`）
+- [ ] **抽取统一 `SubagentRunner` 与 `Agent Profile` 模型**：同时服务 `parallel_tasks`（向后兼容）与具名/导入智能体入口 `invoke_subagent(agentId, prompt, ...)`；`Agent Profile` 支持 `{ id, name, description, systemPrompt, modelId?, toolProfile / allowedTools, mcpServers?, tabIsolation?, maxRequests? }`，且子智能体权限严格受限于父级 Profile 与工具分类白名单。
+- [ ] **扩展并发任务可选参数**：每个子任务支持可选字段 `role`（角色名）、`modelId`（异构模型 ID）、`toolProfile`（`readonly` / `browser_research` / `workspace`）、`tabIsolation`（布尔值，是否申请独立后台标签页）。
 - [ ] **异构模型解析**：若指定 `modelId`，从 `parent_rt.config.settings["models"]` 解析对应模型与解密后的凭据构造 `worker_ctx`，未指定时回退父模型。
 - [ ] **独立标签页生命周期**：`tabIsolation=True` 时，worker 启动前调用 `host("tab.createIsolated", {"runId": worker_run_id})`，在 `finally` 中调用 `host("tab.closeIsolated", {"runId": worker_run_id})` 确保异常退出也回收标签页。
 - [ ] **实时事件透传**：将 `worker_rt.event` 替换为事件转发器，向前端推送 `subagent.event`（含 `workerId`、`role`、`type`、`payload`），同时保持 `checkpoint` 为 `noop` 不污染主会话消息表。

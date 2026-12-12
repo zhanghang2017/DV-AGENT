@@ -447,6 +447,132 @@ class RuntimeOptimizationsTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("https://www.baidu.com/", observed_tab_contexts[1])
         self.assertNotIn("新标签页", observed_tab_contexts[1])
 
+    async def test_last_error_clears_after_subsequent_tool_success_in_craft_mode(self):
+        registry = ToolRegistry()
+        calls = 0
+
+        async def ws_exec(_args):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                return {"ok": False, "exitCode": 1, "timedOut": True, "stdout": "", "stderr": ""}
+            return {"ok": True, "exitCode": 0, "timedOut": False, "stdout": "ok", "stderr": ""}
+
+        registry.register(
+            {"type": "function", "function": {"name": "workspace_exec", "parameters": {"type": "object", "properties": {"command": {"type": "string"}}}}},
+            ws_exec,
+            classification="side_effect",
+        )
+        registry.register(
+            {"type": "function", "function": {"name": "todo_update", "parameters": {"type": "object", "properties": {"todos": {"type": "array"}}}}},
+            lambda args: asyncio.sleep(0, result={"ok": True, "count": len(args.get("todos") or [])}),
+            classification="control",
+        )
+
+        rounds = 0
+
+        async def complete(model, key, messages, tools, delta, **kwargs):
+            nonlocal rounds
+            rounds += 1
+            if rounds == 1:
+                return {"role": "assistant", "content": "", "tool_calls": [{"id": "c1", "function": {"name": "workspace_exec", "arguments": '{"command": "sleep 120"}'}}]}
+            if rounds == 2:
+                return {"role": "assistant", "content": "", "tool_calls": [{"id": "c2", "function": {"name": "workspace_exec", "arguments": '{"command": "echo ok"}'}}]}
+            return {"role": "assistant", "content": "已完成核验并输出汇总。"}
+
+        async def noop(*_, **__):
+            pass
+
+        rt = SimpleNamespace(
+            config=SimpleNamespace(settings={"skills": [], "executionLimits": {"maxModelRequests": 8}}),
+            model=SimpleNamespace(complete=complete),
+            checkpoint=noop,
+            event=noop,
+        )
+        run = {"runId": "r-clear-err", "tabId": "t1", "mode": "craft", "todos": [{"id": "t1", "title": "未完成步骤", "status": "pending"}]}
+        chat = {"id": "c-clear-err", "messages": [{"role": "user", "content": "开始"}], "traces": []}
+        await AgentExecutor().execute(RunContext(run, chat, {}, "", registry, rt))
+        self.assertNotEqual(run.get("outcomeReason"), "workspace_exec 执行超时")
+        self.assertIn("仍有未完成的任务步骤", run.get("outcomeReason", ""))
+
+    def test_workspace_exec_different_commands_do_not_trigger_tool_streak_soft_land(self):
+        from dv_agent.execution import ExecutionLedger
+
+        ledger = ExecutionLedger({"runId": "r-streak", "metrics": {}}, {})
+        for i in range(16):
+            ledger.record_tool_streak("workspace_exec", {"command": f"echo step-{i}"})
+        self.assertIsNone(ledger.should_soft_land())
+
+        for _ in range(14):
+            ledger.record_tool_streak("workspace_exec", {"command": "echo same"})
+        self.assertIsNotNone(ledger.should_soft_land())
+
+    async def test_final_reply_skips_node_prompt_and_retries_stripped_dsml_stub(self):
+        registry = ToolRegistry()
+
+        async def ro_tool(_args):
+            return {"ok": True}
+
+        registry.register(
+            {"type": "function", "function": {"name": "ro_tool", "parameters": {"type": "object", "properties": {}}}},
+            ro_tool,
+            classification="readonly",
+        )
+
+        seen_prompts = []
+        rounds = 0
+
+        async def complete(model, key, messages, tools, delta, **kwargs):
+            nonlocal rounds
+            rounds += 1
+            seen_prompts.append((tools, [m.get("content", "") for m in messages if m.get("role") == "user"]))
+            if rounds <= 14:
+                return {"role": "assistant", "content": "", "tool_calls": [{"id": f"c{rounds}", "function": {"name": "ro_tool", "arguments": "{}"}}]}
+            if rounds == 15:
+                return {"role": "assistant", "content": "先写报告主体。<｜DSML｜function_calls><｜DSML｜invoke name=\"workspace_exec\"></｜DSML｜invoke></｜DSML｜function_calls>", "tool_calls": []}
+            return {"role": "assistant", "content": "## 完整分析报告\n\n这里是直接输出的正文内容，包含所有已验证的数据与结论。", "tool_calls": []}
+
+        async def noop(*_, **__):
+            pass
+
+        rt = SimpleNamespace(
+            config=SimpleNamespace(settings={"skills": [], "executionLimits": {"maxModelRequests": 20}}),
+            model=SimpleNamespace(complete=complete),
+            checkpoint=noop,
+            event=noop,
+        )
+        run = {"runId": "r-soft-land", "tabId": "t1", "mode": "craft"}
+        chat = {"id": "c-soft-land", "messages": [{"role": "user", "content": "请调研并写报告"}], "traces": []}
+        await AgentExecutor().execute(RunContext(run, chat, {}, "", registry, rt))
+
+        self.assertEqual(rounds, 16)
+        self.assertEqual(seen_prompts[14][0], [])
+        self.assertFalse(any("[当前节点：Craft 自主执行]" in str(c) for c in seen_prompts[14][1]))
+        self.assertIn("## 完整分析报告", chat["messages"][-1]["content"])
+
+    async def test_system_prompt_includes_host_shell(self):
+        import platform
+        registry = ToolRegistry()
+        seen_system = []
+
+        async def complete(model, key, messages, tools, delta, **kwargs):
+            seen_system.append(messages[0]["content"])
+            return {"role": "assistant", "content": "ok"}
+
+        async def noop(*_, **__):
+            pass
+
+        rt = SimpleNamespace(
+            config=SimpleNamespace(settings={"skills": []}),
+            model=SimpleNamespace(complete=complete),
+            checkpoint=noop,
+            event=noop,
+        )
+        chat = {"id": "c-env", "messages": [{"role": "user", "content": "hi"}], "traces": []}
+        await AgentExecutor().execute(RunContext({"runId": "r-env", "tabId": "t1", "mode": "ask"}, chat, {}, "", registry, rt))
+        expected_shell = "Windows PowerShell" if platform.system() == "Windows" else "POSIX sh/bash"
+        self.assertIn(expected_shell, seen_system[0])
+
 
 if __name__ == "__main__":
     unittest.main()

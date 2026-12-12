@@ -401,18 +401,47 @@ function render(){
   renderTodoPanel();
   renderDownloads();
   $('task-status').textContent=busy?`执行中 · ${state.tabs.find(t=>t.id===activeRun.tabId)?.title??'目标标签'}`:'以当前标签页为任务起点';
+  const handoffBtn=$('user-handoff-btn');
+  if(handoffBtn){
+    const canHandoff=busy&&activeRun.status!=='waiting_user'&&activeRun.status!=='waiting_permission';
+    handoffBtn.hidden=!canHandoff;
+    handoffBtn.disabled=Boolean(activeRun?.handoffQueued);
+    handoffBtn.textContent=activeRun?.handoffQueued?'将在当前步后接管':'主动接管';
+  }
   const rawPerm=state.permission;
   const permission=rawPerm&&(rawPerm.chatId?rawPerm.chatId===chatId:rawPerm.tabId===state.active)?rawPerm:null;
   $('permission').hidden=!permission;
+  const permTitle=$('permission').querySelector('strong');
+  if(permTitle)permTitle.textContent=permission?.critical?'请确认关键外部操作':'允许助手执行此操作？';
+  const permSessionBtn=$('permission').querySelector('[data-permit="session"]');
+  if(permSessionBtn)permSessionBtn.hidden=Boolean(permission?.critical);
   const permTabTitle=permission?.tabId&&permission.tabId!==state.active?state.tabs.find(t=>t.id===permission.tabId)?.title:'';
   $('permission-detail').textContent=permission?(permTabTitle?`[来自后台标签页: ${permTabTitle}]\n${permission.detail??''}`:(permission.detail??'')):'';
+  renderInteractionCard(permission?null:activeRun);
 }
 messageBox.innerHTML=`<div class="welcome"><div class="welcome-icon">${icon('sparkle')}</div><h2>你好，今天想探索什么？</h2><p>我可以和你聊聊，也可以阅读网页、<br>查找信息，或帮你完成页面上的操作。</p><button class="suggestion" data-prompt="总结当前网页的主要内容">总结当前网页<span>${icon('external')}</span></button><button class="suggestion" data-prompt="告诉我你能帮我做什么">看看你能做什么<span>${icon('external')}</span></button><button class="suggestion" data-configure>连接模型，开始对话<span>${icon('plus')}</span></button></div>
   <button data-messages-more hidden>加载更早消息</button><button data-traces-more hidden>加载更早执行记录</button>
   <div class="message-list"></div>`;
 const welcome=messageBox.querySelector('.welcome'),messageList=messageBox.querySelector('.message-list');
 const moreMessages=messageBox.querySelector('[data-messages-more]');
-let renderedChatId;
+let renderedChatId,renderedInteractionId='';
+function renderInteractionCard(activeRun){
+  const card=$('interaction-card');
+  if(!card)return;
+  const interaction=activeRun?.status==='waiting_user'?activeRun.pendingInteraction:null;
+  if(!interaction){card.hidden=true;card.innerHTML='';renderedInteractionId='';return;}
+  card.hidden=false;
+  if(renderedInteractionId===interaction.id)return;
+  renderedInteractionId=interaction.id;
+  if(interaction.kind==='ask_user'){
+    const type=interaction.multiSelect?'checkbox':'radio';
+    const optionsHtml=(interaction.options??[]).map((opt,idx)=>`<label class="interaction-opt"><input type="${type}" name="ask-user-opt" value="${esc(opt.id)}" ${!interaction.multiSelect&&idx===0?'checked':''}><span><span>${esc(opt.label)}</span>${opt.description?`<span class="interaction-opt-desc">${esc(opt.description)}</span>`:''}</span></label>`).join('');
+    card.innerHTML=`<strong>需要你的确认</strong><div class="interaction-sub">${esc(interaction.question??'')}</div><div class="interaction-options">${optionsHtml}</div>${interaction.allowCustom!==false?'<input class="interaction-custom" type="text" maxlength="500" placeholder="可选：补充说明或自定义要求">':''}<div class="interaction-actions"><button type="button" data-interaction-stop="${esc(interaction.id)}">取消任务</button><button type="button" data-interaction-skip="${esc(interaction.id)}">跳过此步</button><button type="button" class="primary" data-interaction-submit="${esc(interaction.id)}">确认选择</button></div>`;
+    return;
+  }
+  const siteText=interaction.origin||interaction.url||'当前目标网页';
+  card.innerHTML=`<strong>${interaction.userInitiated?'你已接管网页操作':'需要你接管网页操作'}</strong><div class="interaction-sub">${esc(interaction.reason??'请先在网页中完成人工操作后继续')}</div><pre>目标站点: ${esc(siteText)}${interaction.expectedState?`\n预期状态: ${esc(interaction.expectedState)}`:''}</pre><div class="interaction-note">接管期间你的密码与验证码不会被记录；恢复后旧页面元素引用将失效，AI 会重新核对页面状态。</div><div class="interaction-actions"><button type="button" data-interaction-stop="${esc(interaction.id)}">取消任务</button>${!interaction.userInitiated?`<button type="button" data-interaction-skip="${esc(interaction.id)}">跳过此步</button>`:''}<button type="button" class="primary" data-handoff-resume="${esc(interaction.id)}">已完成，继续执行</button></div>`;
+}
 const messageNodes=new Map();
 const turnView=createTurnView(messageList);
 const responseTimer=createResponseTimer({onTick:renderResponseTimings});
@@ -535,6 +564,7 @@ function renderMessages(){
     const runningTraces=traces.filter(trace=>trace.runId===run.runId&&(trace.status==='执行中'||trace.invocationStatus==='running'));
     if(composer.phase()==='stopping')phase='正在停止';
     else if(state.permission||run.status==='waiting_permission')phase='等待授权';
+    else if(run.status==='waiting_user')phase='等待确认';
     else if(runningTraces.length===1)phase=`正在执行 ${runningTraces[0].name}`;
     else if(runningTraces.length>1)phase=`正在执行 ${runningTraces[0].name} 等 ${runningTraces.length} 个工具`;
     else if(streamPhase==='thinking')phase='模型思考中';
@@ -1305,7 +1335,33 @@ document.addEventListener('click',async e=>{const b=e.target.closest('button');i
   if(d.workerToggle){const {run}=currentPanelRun();const id=run?.runId;if(id){if(workerExpandedRuns.has(id))workerExpandedRuns.delete(id);else workerExpandedRuns.add(id);renderWorkerPanel(run);}}
   if(d.planApprove){b.disabled=true;try{await call('run.plan.confirm',{runId:d.planApprove,approved:true});await refresh();}catch{}finally{b.disabled=false;}}
   if(d.planReject){b.disabled=true;try{await call('run.plan.confirm',{runId:d.planReject,approved:false,feedback:'用户取消了该执行计划'});await refresh();}catch{}finally{b.disabled=false;}}
+  if(d.interactionSubmit){
+    const run=runningChat();const card=$('interaction-card');
+    if(run&&card){
+      b.disabled=true;
+      const selectedIds=[...card.querySelectorAll('input[name="ask-user-opt"]:checked')].map(el=>el.value);
+      const customText=card.querySelector('.interaction-custom')?.value??'';
+      try{await call('run.interaction.respond',{runId:run.runId,interactionId:d.interactionSubmit,response:{selectedIds,customText}});await refresh();}catch{}finally{b.disabled=false;}
+    }
+  }
+  if(d.handoffResume){
+    const run=runningChat();
+    if(run){b.disabled=true;try{await call('run.interaction.respond',{runId:run.runId,interactionId:d.handoffResume,response:{resumed:true}});await refresh();}catch{}finally{b.disabled=false;}}
+  }
+  if(d.interactionSkip){
+    const run=runningChat();
+    if(run){b.disabled=true;try{await call('run.interaction.respond',{runId:run.runId,interactionId:d.interactionSkip,response:{cancelled:true,skipStep:true}});await refresh();}catch{}finally{b.disabled=false;}}
+  }
+  if(d.interactionStop){
+    const run=runningChat();
+    if(run){b.disabled=true;try{await call('chat.stop',{runId:run.runId});await refresh();}catch{}finally{b.disabled=false;}}
+  }
 });
+if($('user-handoff-btn'))$('user-handoff-btn').onclick=async()=>{
+  const run=runningChat();if(!run)return;
+  $('user-handoff-btn').disabled=true;
+  try{await call('run.handoff.start',{runId:run.runId});await refresh();}catch{}
+};
 // Markdown links are rendered as anchors; keep their navigation inside the browser.
 document.addEventListener('click',e=>{const link=e.target.closest('a');if(link){e.preventDefault();if(/^https?:/.test(link.href))act('navigate',{url:link.href});}});
 $('chat-new').onclick=async()=>{try{showChat(await call('chat.new'));modelChoice=state.settings.selectedModel;if(!$('history').hidden)showHistory(false);await refresh();}catch{}};

@@ -119,10 +119,14 @@ class PlanExecuteStateMachine:
                     run.pop("outcomeReason", None)
                     await self._sync_artifacts()
                 else:
-                    if self._has_unfinished_todos():
-                        run["outcomeReason"] = craft_result.get("error") or "存在未完成或失败的任务步骤，任务未全部完成"
+                    if craft_result.get("failed"):
+                        run["outcomeReason"] = craft_result.get("error") or (
+                            "存在未完成或失败的任务步骤，任务未全部完成" if self._has_unfinished_todos() else "任务尚未完成"
+                        )
+                    elif self._has_unfinished_todos():
+                        run["outcomeReason"] = "存在未完成或失败的任务步骤，任务未全部完成"
                     else:
-                        run["outcomeReason"] = craft_result.get("error") or "任务尚未完成"
+                        run["outcomeReason"] = "任务尚未完成"
                     await self._sync_artifacts()
                 await self._set_node("end")
                 return
@@ -215,7 +219,6 @@ class PlanExecuteStateMachine:
             "若同时存在多个独立的只读调研目标（如解析外部大文档/设计结构与查询当前页面布局状态），优先使用 parallel_tasks 隔离上下文并发执行并只回收结构化摘要；"
             "简单问答或单步操作可直接完成；对于多步骤复杂任务（预计需要 3 步及以上操作，如多页面抓取分析、跨模块修改或生成长报告），"
             "请先调用 todo_update 建立实时任务清单（或调用 plan_submit 提交结构化计划），并在推进过程中同步更新步骤状态；"
-            "若需生成完整 HTML 页面、报告或代码文件，请优先调用 artifact_write 写入产物并用 browser_open(previewUrl) 打开预览核实，避免通过 browser_eval 向无关网页注入大段代码；"
             "若对网页或工作区进行了实际修改，请在当前回合自行调用只读/截图工具核实结果后再回答。"
         )
         return await self.run_react_loop(

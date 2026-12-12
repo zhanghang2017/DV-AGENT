@@ -5,7 +5,7 @@ import json
 READONLY_BROWSER = {"browser_tabs", "browser_read", "browser_search", "browser_wait", "browser_screenshot", "readImage", "web_search", "web_fetch"}
 NAVIGATION_BROWSER = {"browser_open", "browser_navigate"}
 READONLY_INTERNAL = {"skill_read", "tool_result_read", "task_state_read", "parallel_tasks", "artifact_read", "artifact_list", "doc_read"}
-CONTROL_TOOLS = {"task_state_update", "todo_update", "plan_submit", "verification_submit"}
+CONTROL_TOOLS = {"task_state_update", "todo_update", "plan_submit", "verification_submit", "ask_user", "browser_handoff"}
 BUILTIN_SIDE_EFFECT = {"artifact_write", "doc_write", "workspace_exec"}
 FILESYSTEM_READONLY = {
     "read_file", "read_text_file", "read_media_file", "read_multiple_files",

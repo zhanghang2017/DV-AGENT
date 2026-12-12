@@ -154,5 +154,5 @@ export function validateData(data:Data){
     }
     for(const trace of chat.traces)if(!object(trace)||!text(trace.id)||!text(trace.status))fail();
   }
-  for(const run of data.runs)if(!['pending','running','waiting_permission','succeeded','failed','cancelled','interrupted'].includes(run.status))fail();
+  for(const run of data.runs)if(!['pending','running','waiting_permission','waiting_user','succeeded','failed','cancelled','interrupted'].includes(run.status))fail();
 }

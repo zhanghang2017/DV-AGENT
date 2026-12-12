@@ -119,6 +119,18 @@ class Application:
         if method == "run.plan.confirm":
             await self.runtime.confirm_plan(bool(args.get("approved")), str(args.get("feedback") or ""), run_id=args.get("runId"))
             return True
+        if method == "run.interaction.respond":
+            await self.runtime.respond_interaction(
+                str(args.get("interactionId") or ""),
+                args.get("response") if isinstance(args.get("response"), dict) else {},
+                run_id=args.get("runId"),
+            )
+            return True
+        if method == "run.handoff.start":
+            return await self.runtime.start_handoff(
+                str(args.get("reason") or "用户主动接管网页操作"),
+                run_id=args.get("runId"),
+            )
         if method == "model.test":
             model = next((m for m in self.config.settings["models"] if m["id"] == args.get("id")), None)
             if not model:

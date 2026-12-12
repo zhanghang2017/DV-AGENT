@@ -606,13 +606,42 @@ body.side main {
   background: #fcfdfd;
 }
 
+.task-status-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 0 3px 7px;
+}
+
 .task-status {
   font-size: 10px;
   color: #8f9c94;
-  padding: 0 3px 7px;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+  min-width: 0;
+}
+
+.task-handoff-btn {
+  flex-shrink: 0;
+  padding: 2px 8px;
+  font-size: 10px;
+  border-radius: 6px;
+  border: 1px solid #d5ded8;
+  background: #fff;
+  color: #36534d;
+  cursor: pointer;
+}
+
+.task-handoff-btn:hover:not(:disabled) {
+  background: #f3f7f5;
+  border-color: #9eb5af;
+}
+
+.task-handoff-btn:disabled {
+  opacity: 0.55;
+  cursor: default;
 }
 
 .composer {
@@ -681,6 +710,71 @@ body.side main {
 .permission button {
   padding: 6px 8px;
   font-size: 11px;
+}
+
+.interaction-card {
+  background: #fafcfa;
+  border-color: #d5ded8;
+}
+
+.interaction-card .interaction-sub {
+  margin: 4px 0 8px;
+  font-size: 11px;
+  color: #5b6961;
+  line-height: 1.5;
+}
+
+.interaction-card .interaction-options {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  margin: 8px 0;
+}
+
+.interaction-card .interaction-opt {
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+  padding: 7px 9px;
+  border: 1px solid #dfe6e1;
+  border-radius: 8px;
+  background: #fff;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.interaction-card .interaction-opt:hover {
+  border-color: #9eb5af;
+}
+
+.interaction-card .interaction-opt-desc {
+  display: block;
+  font-size: 10px;
+  color: #7b8880;
+  margin-top: 2px;
+}
+
+.interaction-card .interaction-custom {
+  width: 100%;
+  box-sizing: border-box;
+  margin-top: 6px;
+  padding: 6px 8px;
+  border: 1px solid #d5ded8;
+  border-radius: 7px;
+  font-size: 12px;
+  background: #fff;
+}
+
+.interaction-card .interaction-note {
+  font-size: 10px;
+  color: #6b7a71;
+  margin: 6px 0 8px;
+}
+
+.interaction-card .interaction-actions {
+  display: flex;
+  gap: 6px;
+  margin-top: 8px;
 }
 
 .primary {
