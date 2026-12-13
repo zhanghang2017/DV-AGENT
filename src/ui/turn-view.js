@@ -227,8 +227,7 @@ export function createTurnView(root){
             ??[...items].reverse().find(entry=>entry.message.content&&!entry.message.tool_calls?.length);
         // Restore a former answer before moving the new answer outside the process.
         for(const entry of items){
-          if(entry!==final&&entry.body?.parentNode!==entry.node)entry.node.insertBefore(entry.body,entry.footer.previousSibling??entry.footer);
-          entry.footer.hidden=true;
+          if(entry!==final&&entry.body.parentNode!==entry.node)entry.process.restoreBody();
           entry.node.hidden=entry===final&&!entry.message.reasoning&&!entry.message.tool_calls?.length;
         }
         const hasProcess=items.some(entry=>entry!==final||!!entry.message.reasoning||!!entry.message.tool_calls?.length);

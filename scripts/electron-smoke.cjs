@@ -1,6 +1,7 @@
 const {app,BrowserWindow,ipcMain,shell,clipboard,ClipboardItem,nativeImage}=require('electron');
 const {createServer}=require('node:http');
 const fs=require('node:fs/promises');
+const {mkdirSync,writeFileSync}=require('node:fs');
 const path=require('node:path');
 const assert=require('node:assert/strict');
 const {execFile}=require('node:child_process');
@@ -88,19 +89,21 @@ server=createServer(async(req,res)=>{
   }
   res.setHeader('Content-Type','text/html; charset=utf-8');res.end('<title>Browser fixture</title><style>body{font:18px Segoe UI;padding:80px;color:#345d50;background:#f6faf8}input,button{font:inherit;padding:12px;border:1px solid #bacfc3;border-radius:8px;background:white}button{background:#387b62;color:white}</style><h1>Browser automation fixture</h1><p>Read, type, click. A real page controlled by the assistant.</p><input aria-label="Name"><button onclick="document.querySelector(\'output\').textContent=\'Hello \'+document.querySelector(\'input\').value">Greet</button><p><output></output></p>');
 });
-server.listen(0,'127.0.0.1',async()=>{
-  base='http://127.0.0.1:'+server.address().port;
+const listening=new Promise(resolve=>server.listen(0,'127.0.0.1',()=>{
+  base='http://127.0.0.1:'+server.address().port;resolve();
+}));
+{
   const conversations=Array.from({length:61},(_,i)=>({id:'history-'+String(i).padStart(3,'0'),title:'History '+i,modelId:'',updated:i,messages:i===0?Array.from({length:205},(_,j)=>({role:'user',content:'history-message-'+j})):[],traces:i===0?Array.from({length:205},(_,j)=>({id:'trace-'+j,status:'done',name:'history-tool-'+j,detail:''})):[]}));
   const today=new Date();today.setHours(0,0,0,0);const yesterday=new Date(today);yesterday.setDate(yesterday.getDate()-1);
   if(process.argv.includes('--compact'))conversations[1].messages=[{role:'user',content:'compact old request'},{role:'assistant',content:'compact old answer'},{role:'user',content:'compact latest request'}];
   conversations[60].title='你现在什么模型';conversations[60].updated=today.getTime();
   conversations[59].title='我的key为什么无法使用';conversations[59].updated=yesterday.getTime();
   const skillDirectory=path.join(app.getPath('userData'),'fixture-skill');
-  await fs.mkdir(skillDirectory,{recursive:true});
-  await fs.writeFile(path.join(skillDirectory,'SKILL.md'),'# Fixture skill');
+  mkdirSync(skillDirectory,{recursive:true});
+  writeFileSync(path.join(skillDirectory,'SKILL.md'),'# Fixture skill');
   const skills=[{id:'fixture-skill',name:'Fixture skill',description:'Confirmation test',directory:skillDirectory,enabled:false}];
-  await fs.writeFile(path.join(app.getPath('userData'),'browser-v2.json'),JSON.stringify({conversations,settings:{skills}}));
-  await fs.writeFile(path.join(app.getPath('userData'),'models.json'),'[]');
+  writeFileSync(path.join(app.getPath('userData'),'browser-v2.json'),JSON.stringify({conversations,settings:{skills}}));
+  writeFileSync(path.join(app.getPath('userData'),'models.json'),'[]');
   const register=ipcMain.handle.bind(ipcMain);
   ipcMain.handle=(channel,handler)=>{
     if(channel!=='app:invoke')return register(channel,handler);
@@ -125,8 +128,9 @@ server.listen(0,'127.0.0.1',async()=>{
     return run.call(this,name,...args);
   };
   require('../dist/desktop/main.js');
-});
+}
 app.whenReady().then(async()=>{
+  await listening;
   await waitFor(()=>BrowserWindow.getAllWindows().length>0);const win=BrowserWindow.getAllWindows()[0];
   const evaluate=code=>win.webContents.executeJavaScript(code).catch(error=>{console.error('Renderer evaluation failed:',code);throw error;});
   win.webContents.on('console-message',event=>{if(event.level==='error')console.error('Renderer:',event.message);});
@@ -140,6 +144,143 @@ app.whenReady().then(async()=>{
   const phaseText=()=>evaluate('(()=>{const summaries=[...document.querySelectorAll(".work-step > summary span")];const live=summaries.find(node=>node.textContent.startsWith("Working for"));return live?.title??"";})()');
   await waitFor(async()=>{const s=await invoke('state');if(s.backend.status==='failed')throw new Error(s.backend.message);return s.backend.status==='ready';});
   assert.equal(await evaluate('typeof require'),'undefined');
+  const historyOverlay=owner=>owner.contentView.children.find(view=>view.getVisible()&&view.webContents?.getURL().includes('/history-confirmation.html'));
+  const openHistoryOverlay=async owner=>{
+    await waitFor(async()=>Boolean(await historyOverlay(owner)?.webContents.executeJavaScript('document.getElementById("history-delete").open')));
+    return historyOverlay(owner);
+  };
+  if(process.argv.includes('--history-confirmation')){
+    const invokeIn=(window,method,args={})=>window.webContents.executeJavaScript(`window.agentBrowser.invoke(${JSON.stringify(method)},${JSON.stringify(args)})`);
+    const clickIn=(contents,selector)=>contents.executeJavaScript(`document.querySelector(${JSON.stringify(selector)}).click()`);
+    const openHistory=async(window,id)=>{
+      await clickIn(window.webContents,'#chat-history');
+      await waitFor(()=>window.webContents.executeJavaScript(`!!document.querySelector('[data-history-menu="${id}"]')`));
+    };
+    const askDelete=async(window,id)=>{
+      await clickIn(window.webContents,`[data-history-menu="${id}"]`);
+      await clickIn(window.webContents,`[data-delete-chat="${id}"]`);
+    };
+    const clickDialogButton=(contents,selector)=>contents.executeJavaScript('(()=>{'+
+      'const button=document.querySelector('+JSON.stringify(selector)+');'+
+      'const rect=button.getBoundingClientRect();'+
+      'const hit=document.elementFromPoint(rect.x+rect.width/2,rect.y+rect.height/2);'+
+      'if(!hit||!button.contains(hit))throw new Error("Confirmation button is obscured");'+
+      'button.click();})()');
+
+    win.show();
+    win.focus();
+    const firstProfile=await invoke('profile.create',{name:'First fixture'});
+    const first=await invoke('chat.new');
+    const second=await invoke('chat.new');
+    await invoke('navigate',{url:base});
+    await invoke('side',{open:true});
+    await waitFor(()=>win.contentView.children.some(view=>view.getVisible()&&view.webContents?.getURL()===base+'/'));
+    const originalTab=(await invoke('state')).active;
+    await openHistory(win,first);
+    await askDelete(win,first);
+    const overlay=await openHistoryOverlay(win);
+    assert.equal(win.contentView.children.at(-1),overlay);
+    await assert.rejects(overlay.webContents.executeJavaScript("window.agentBrowser.invoke('chat.list')"),/Untrusted caller/);
+    assert.equal(await overlay.webContents.executeJavaScript('document.activeElement.id'),'history-delete-cancel');
+    win.setContentSize(1100,700);
+    await waitFor(()=>overlay.getBounds().width===win.getContentSize()[0]);
+    await invoke('tab.new',{url:base+'/#another'});
+    await waitFor(()=>win.contentView.children.some(view=>view.getVisible()&&view.webContents?.getURL().endsWith('#another')));
+    assert.equal(win.contentView.children.at(-1),overlay);
+    await invoke('tab.select',{id:originalTab});
+    await waitFor(()=>evaluate('document.getElementById("history").checkVisibility()'));
+    let escapeHandled=false;
+    overlay.webContents.emit('before-input-event',{preventDefault:()=>{escapeHandled=true;}},{type:'keyDown',key:'Escape'});
+    assert.equal(escapeHandled,true);
+    await waitFor(()=>!historyOverlay(win));
+    assert.ok(await invoke('chat.get',{id:first}));
+    await waitFor(()=>evaluate(`document.activeElement.dataset.historyMenu==='${first}'`));
+    await invoke('side',{open:true});
+    await askDelete(win,first);
+    const next=await openHistoryOverlay(win);
+    assert.equal(await next.webContents.executeJavaScript('document.getElementById("history-delete").getBoundingClientRect().left>0'),true);
+    await clickDialogButton(next.webContents,'#history-delete-confirm');
+    await waitFor(async()=>!(await invoke('chat.get',{id:first})));
+    await waitFor(()=>evaluate('document.activeElement.id==="history-search"'));
+
+    await click('#history-batch');
+    await click('#history-select-all');
+    await click('#history-delete-selected');
+    await openHistoryOverlay(win);
+    const secondProfile=await invoke('profile.create',{name:'Second fixture'});
+    await waitFor(()=>!historyOverlay(win));
+    assert.ok(await invoke('chat.get',{id:second}));
+    const other=await invoke('chat.new');
+    await invoke('profile.select',{id:firstProfile.id});
+    await invoke('side',{open:true});
+    await openHistory(win,second);
+    await click('#history-batch');
+    await evaluate('(()=>{const input=document.getElementById("history-search");input.value="no match in fixture";input.dispatchEvent(new Event("input"));})()');
+    await waitFor(()=>evaluate('!document.querySelector("[data-toggle-chat]")&&!document.getElementById("history-delete-all").disabled'));
+    await click('#history-delete-all');
+    await clickDialogButton((await openHistoryOverlay(win)).webContents,'#history-delete-confirm');
+    await waitFor(async()=>!(await invoke('chat.get',{id:second})));
+    await invoke('profile.select',{id:secondProfile.id});
+    assert.ok(await invoke('chat.get',{id:other}));
+
+    await invoke('ai.float',{open:true});
+    await waitFor(()=>BrowserWindow.getAllWindows().some(window=>window.webContents.getURL().includes('mode=ai-float')));
+    const float=BrowserWindow.getAllWindows().find(window=>window.webContents.getURL().includes('mode=ai-float'));
+    float.setContentSize(340,460);
+    await openHistory(float,other);
+    await askDelete(float,other);
+    await waitFor(()=>float.webContents.executeJavaScript('document.getElementById("history-delete").open'));
+    assert.ok(await float.webContents.executeJavaScript('Array.from(document.querySelectorAll("#history-delete button")).every(button=>{const r=button.getBoundingClientRect();return r.left>=0&&r.right<=innerWidth&&r.top>=0&&r.bottom<=innerHeight})'));
+    await clickDialogButton(float.webContents,'#history-delete-cancel');
+    await waitFor(()=>float.webContents.executeJavaScript('!document.getElementById("history-delete").open'));
+    assert.ok(await invoke('chat.get',{id:other}));
+    float.close();
+
+    const openIncognito=async()=>{
+      const existing=new Set(BrowserWindow.getAllWindows());
+      await invoke('window.newIncognito');
+      const find=()=>BrowserWindow.getAllWindows().find(window=>!existing.has(window)&&window.webContents.getURL().includes('incognito=1'));
+      await waitFor(find);
+      const window=find();
+      await waitFor(()=>invokeIn(window,'state').then(state=>state.incognito).catch(()=>false));
+      return window;
+    };
+    const incognito=await openIncognito();
+    const memory=await invokeIn(incognito,'chat.new');
+    const retained=await invokeIn(incognito,'chat.new');
+    const privateSibling=await openIncognito();
+    assert.deepEqual((await invokeIn(privateSibling,'chat.list')).items,[]);
+    const siblingChat=await invokeIn(privateSibling,'chat.new');
+    assert.deepEqual((await invokeIn(incognito,'chat.list')).items.map(chat=>chat.id).sort(),[memory,retained].sort());
+    assert.equal(await invoke('chat.get',{id:memory}),null);
+    assert.equal(await invoke('chat.get',{id:siblingChat}),null);
+
+    incognito.show();
+    incognito.focus();
+    await invokeIn(incognito,'navigate',{url:base});
+    await invokeIn(incognito,'side',{open:true});
+    await openHistory(incognito,memory);
+    await askDelete(incognito,memory);
+    await clickDialogButton((await openHistoryOverlay(incognito)).webContents,'#history-delete-cancel');
+    await waitFor(()=>!historyOverlay(incognito));
+    assert.ok(await invokeIn(incognito,'chat.get',{id:memory}));
+    await askDelete(incognito,memory);
+    await clickDialogButton((await openHistoryOverlay(incognito)).webContents,'#history-delete-confirm');
+    await waitFor(async()=>!(await invokeIn(incognito,'chat.get',{id:memory})));
+    assert.ok(await invokeIn(incognito,'chat.get',{id:retained}));
+
+    incognito.close();
+    await waitFor(()=>incognito.isDestroyed());
+    const reopened=await openIncognito();
+    assert.deepEqual((await invokeIn(reopened,'chat.list')).items,[]);
+    assert.ok(await invokeIn(privateSibling,'chat.get',{id:siblingChat}));
+    assert.equal(await invoke('chat.get',{id:retained}),null);
+    assert.ok(await invoke('chat.get',{id:other}));
+    reopened.close();
+    privateSibling.close();
+    console.log('History confirmation smoke passed.');
+    clearTimeout(deadline);server.closeAllConnections();server.close();app.quit();return;
+  }
   if(process.argv.includes('--timeline')){
     win.setContentSize(1280,900);
     await invoke('model.save',{value:{name:'Timeline fixture',baseURL:base+'/v1',model:'fixture',key:'fixture-secret-do-not-store-plain'}});
@@ -183,7 +324,7 @@ app.whenReady().then(async()=>{
     assert.equal(page.linkedTraces.length,2);
     await click('.work-step > summary');
     assert.equal(await evaluate('document.querySelector(".work-content").checkVisibility()'),false);
-    assert.equal(await evaluate('document.querySelectorAll(".response-timing:not([hidden])").length'),0);
+    assert.equal(await evaluate('document.querySelectorAll(".response-timing").length'),0);
     await waitFor(()=>evaluate('document.getElementById("send").dataset.phase==="empty"'));
     await screenshot('artifacts/assistant-timeline.png');
     win.webContents.reload();
@@ -802,11 +943,11 @@ app.whenReady().then(async()=>{
   await evaluate(`document.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true}))`);
   assert.equal(await evaluate('document.querySelector(".history-menu[role=menu]")===null'),true);
   await evaluate(`document.querySelector('[data-history-menu="history-058"]').click();document.querySelector('[data-delete-chat="history-058"]').click()`);
-  assert.equal(await evaluate('document.getElementById("history-delete").open'),true);
-  await evaluate(`document.getElementById('history-delete-cancel').click()`);
-  await waitFor(()=>evaluate('!document.getElementById("history-delete").open'));
+  await (await openHistoryOverlay(win)).webContents.executeJavaScript('document.getElementById("history-delete-cancel").click()');
+  await waitFor(()=>!historyOverlay(win));
   assert.ok(await invoke('chat.get',{id:'history-058'}));
-  await evaluate(`document.querySelector('[data-history-menu="history-058"]').click();document.querySelector('[data-delete-chat="history-058"]').click();document.getElementById('history-delete-confirm').click()`);
+  await evaluate(`document.querySelector('[data-history-menu="history-058"]').click();document.querySelector('[data-delete-chat="history-058"]').click()`);
+  await (await openHistoryOverlay(win)).webContents.executeJavaScript('document.getElementById("history-delete-confirm").click()');
   await waitFor(async()=>!(await invoke('chat.get',{id:'history-058'})));
   await waitFor(()=>evaluate('!!document.querySelector("[data-history-more]")'));
   await evaluate('document.querySelector("[data-history-more]").click()');

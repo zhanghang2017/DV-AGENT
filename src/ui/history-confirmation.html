@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="zh-CN" class="history-confirmation-overlay">
+<head>
+  <meta charset="utf-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'none'; object-src 'none'; base-uri 'none'">
+  <title>确认删除历史对话</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <dialog id="history-delete" class="confirmation-dialog" aria-labelledby="history-delete-title" aria-describedby="history-delete-text">
+    <form method="dialog">
+      <h3 id="history-delete-title"></h3>
+      <p id="history-delete-text"></p>
+      <div>
+        <button value="cancel" id="history-delete-cancel" autofocus>取消</button>
+        <button value="delete" id="history-delete-confirm" class="danger">删除</button>
+      </div>
+    </form>
+  </dialog>
+  <script type="module" src="history-confirmation.js"></script>
+</body>
+</html>

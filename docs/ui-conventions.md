@@ -9,6 +9,11 @@
   3. 菜单容器使用 `<div class="ui-picker-menu" role="menu" hidden>`，选项使用 `<button type="button" role="menuitemradio" aria-checked="false" tabindex="-1" data-value="...">`，内部包含 `<span class="source-label">...</span>` 与 `<span class="source-check"></span>`。
   4. 动态渲染列表（如重渲染列表项）调用 `bindDropdown()` 时，应传入 `AbortSignal`（`{signal}`）并在重渲染前中止旧控制器，防止全局 `document` 监听泄漏；若仅更新菜单内选项 DOM，调用返回的 `refresh()` 同步选项列表。
 
+## 跨网页视图的确认框
+
+- 停靠侧栏的历史删除确认使用覆盖整个窗口的 `WebContentsView`，与网页视图的绘制顺序由主进程管理。AI 浮窗内使用同主题的 HTML 对话框。
+- 删除确认默认聚焦「取消」。用户取消后恢复触发项的焦点，触发项已移除时聚焦历史搜索框。
+
 ## 任务面板与流式输出规范
 
 - **任务卡片（[task-panels.js](../src/ui/task-panels.js)）**

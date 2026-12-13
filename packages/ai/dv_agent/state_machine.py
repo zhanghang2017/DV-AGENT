@@ -320,20 +320,12 @@ class PlanExecuteStateMachine:
             stop_gate=self._craft_completion_gate,
         )
 
+    def _planning_tool_allowed(self, name: str, original_name: str) -> bool:
+        return self._is_non_mutating_tool(name, original_name) and name not in ("todo_update", "verification_submit")
+
     async def _planner_node(self) -> dict:
         await self._set_node("planner_node")
         run = self.context.run
-        if not self.policy.require_plan_confirm:
-            prompt = "\n[当前节点：Craft 规划/直通阶段] 请先使用只读与浏览检索工具了解现状；对于需要多步骤执行的任务，必须先调用 plan_submit 提交结构化步骤以自动批准并进入分步执行与验收；仅在简单单轮问答时可直接回答结束。"
-            tool_filter = lambda name, orig: self._is_non_mutating_tool(name, orig) and name not in ("todo_update", "verification_submit")
-            return await self.run_react_loop(
-                self.context,
-                node_prompt=prompt,
-                tool_filter=tool_filter,
-                stop_on_tools={"plan_submit"},
-            )
-
-        tool_filter = lambda name, orig: self._is_non_mutating_tool(name, orig) and name not in ("todo_update", "verification_submit")
         max_revisions = 5
         result = {}
         for rev in range(max_revisions + 1):
@@ -349,7 +341,7 @@ class PlanExecuteStateMachine:
             result = await self.run_react_loop(
                 self.context,
                 node_prompt=prompt,
-                tool_filter=tool_filter,
+                tool_filter=self._planning_tool_allowed,
                 stop_on_tools={"plan_submit"},
                 stop_gate=self._plan_completion_gate,
                 max_rounds=6,
@@ -438,7 +430,7 @@ class PlanExecuteStateMachine:
         await self.run_react_loop(
             self.context,
             node_prompt=prompt,
-            tool_filter=lambda name, orig: self._is_non_mutating_tool(name, orig) and name not in ("todo_update", "verification_submit"),
+            tool_filter=self._planning_tool_allowed,
             stop_on_tools={"plan_submit"},
         )
         return (run.get("plan") or {}).get("status") == "approved"

@@ -24,7 +24,7 @@ if(isAiFloat){document.body.classList.add('ai-float');document.title='AI 助手'
 const toolsView=createToolsView($('section-tools'));
 let currentChat=null,chatItems=[],historyCursor=null,historyExpanded=false;
 let historyQuery='',historyRevision=0,historyRequest=0,historyTimer,historyMenu='',historyLoading=false,historyLoadingMode='',lastHistoryHTML='';
-let historyBatchMode=false,historySelected=new Set();
+let historyBatchMode=false,historySelected=new Set(),historyDeletePending=false;
 const pinIcon=icon('pin');
 function formatDayLabel(ts){
   const date=new Date(ts||0),today=new Date();today.setHours(0,0,0,0);
@@ -48,7 +48,8 @@ function renderHistory(){
   $('history-select-all').checked=selectable.length>0&&selectable.every(c=>historySelected.has(c.id));
   $('history-selected-count').textContent=`已选 ${historySelected.size} 项`;
   $('history-delete-selected').disabled=!historySelected.size;
-  $('history-delete-all').disabled=!sorted.length||runningIds.size>0;
+  $('history-delete-all').disabled=(!sorted.length&&!(historyBatchMode&&historyQuery))||historyLoading||runningIds.size>0;
+  $('history-delete-all').textContent=state?.incognito?'清空此无痕窗口的历史对话':'清空当前身份的历史对话';
   let group='';
   let html=sorted.map(c=>{
     const next=historyGroup(c),heading=next!==group?`<h3 class="history-group">${esc(next)}</h3>`:'';group=next;
@@ -293,6 +294,7 @@ async function refresh(){
         if(revision===windowRevision)windowMaximized=!!nextState.window?.maximized;
         else nextState.window={maximized:windowMaximized};
         // History rendering also runs when its request finishes.
+        const historyProfileChanged=state&&state.profile?.id!==nextState.profile?.id;
         state??=nextState;
         if(nextState.active&&nextState.active!==currentTabId){
           if(currentTabId)tabDrafts.set(currentTabId,$('prompt').value);
@@ -304,7 +306,11 @@ async function refresh(){
         }else if(!chatId&&nextState.activeTabChatId){
           showChat(nextState.activeTabChatId);
         }
-        await loadHistory();
+        if(historyProfileChanged){
+          clearTimeout(historyTimer);
+          historySelected.clear();historyBatchMode=false;historyQuery='';$('history-search').value='';
+          await resetHistory();
+        }else await loadHistory();
         let requestedChat=chatId,selection=selectionRevision,detail=requestedChat?await api.invoke('chat.get',{id:requestedChat}):null;
         if(selection!==selectionRevision){refreshAgain=true;continue;}
         if(!detail&&requestedChat&&requestedChat!==nextState.activeTabChatId){
@@ -506,6 +512,10 @@ function renderMessages(){
     }
     const {node}=entry;
     entry.message=message;
+    if(message.role==='assistant'&&!entry.process){
+      entry.body=document.createElement('div');entry.body.className='message-body';
+      entry.process=createMessageProcess(node,entry.body);
+    }
     const attachmentKey=JSON.stringify(message.attachments??[]);
     if(entry.role!==message.role||entry.content!==message.content||entry.attachmentKey!==attachmentKey){
       entry.attachmentKey=attachmentKey;
@@ -516,22 +526,9 @@ function renderMessages(){
         node.textContent=message.content;
         if(message.attachments?.length)chatImages.renderMessage(node,message.attachments,chatId);
       }
-      else{
-        if(!entry.body){
-          entry.body=document.createElement('div');entry.body.className='message-body';
-          entry.footer=document.createElement('div');entry.footer.className='response-timing';entry.footer.hidden=true;
-          entry.process=createMessageProcess(node,entry.body,entry.footer);
-        }
-        entry.body.innerHTML=markdown(message.content??'');
-      }
+      else entry.body.innerHTML=markdown(message.content??'');
     }
     if(message.role==='assistant'){
-      // Reasoning-only messages may arrive before the first content token.
-      if(!entry.process){
-        entry.body=document.createElement('div');entry.body.className='message-body';
-        entry.footer=document.createElement('div');entry.footer.className='response-timing';entry.footer.hidden=true;
-        entry.process=createMessageProcess(node,entry.body,entry.footer);
-      }
       const thinking=run?.runId===message.runId&&!!run&&message.reasoningStatus==='thinking'&&!message.content&&!message.tool_calls?.length;
       entry.process.render(message,traceById,{thinking,pending:!!run&&position>=run.messageStartIndex,results:toolResults});
     }
@@ -1311,7 +1308,17 @@ document.addEventListener('click',async e=>{const b=e.target.closest('button');i
   if(d.toggleChat){if(historySelected.has(d.toggleChat))historySelected.delete(d.toggleChat);else historySelected.add(d.toggleChat);renderHistory();}
   if(d.historyMenu){historyMenu=historyMenu===d.historyMenu?'':d.historyMenu;renderHistory();const row=[...document.querySelectorAll('[data-history-menu]')].find(b=>b.dataset.historyMenu===d.historyMenu);(row?.closest('.history-item').querySelector('[role="menuitem"]')??row)?.focus();}
   if(d.pinChat){try{await call('chat.pin',{id:d.pinChat,pinned:d.pinned==='true'});await resetHistory();}catch{}}
-  if(d.deleteChat){const id=d.deleteChat;historyMenu='';renderHistory();confirmHistoryDelete('删除对话？','这将删除该对话及其执行记录，无法恢复。',async()=>{await call('chat.remove',{id});if(chatId===id)showChat('');await resetHistory();await refresh();});}
+  if(d.deleteChat){
+    const id=d.deleteChat;
+    historyMenu='';renderHistory();
+    const trigger=()=>[...$('history-list').querySelectorAll('[data-history-menu]')].find(button=>button.dataset.historyMenu===id);
+    void confirmHistoryDelete('删除对话？','这将删除该对话及其执行记录，无法恢复。',trigger,async expectedProfileId=>{
+      await call('chat.remove',{id,expectedProfileId});
+      if(chatId===id)showChat('');
+      await resetHistory();await refresh();
+    });
+    return;
+  }
   if('historyMore' in d&&historyLoadingMode!=='more'&&historyCursor){try{await loadHistory('more');}catch{}}
   if('messagesMore' in d&&currentChat){const id=chatId,selection=selectionRevision,page=await call('chat.get',{id,messageBefore:currentChat.messages.nextCursor});if(selection===selectionRevision&&currentChat?.id===id&&page){currentChat.messages={items:[...page.messages.items,...currentChat.messages.items].filter((v,i,a)=>a.findIndex(n=>n._position===v._position)===i),nextCursor:page.messages.nextCursor};currentChat.turnRuns=[...(page.turnRuns??[]),...(currentChat.turnRuns??[])].filter((r,i,a)=>a.findIndex(x=>x.runId===r.runId)===i);currentChat.linkedTraces=mergeLinkedTraces(currentChat.linkedTraces,page.linkedTraces);scheduleMessages();}}
   if(d.prompt){$('prompt').value=d.prompt;$('prompt').focus();renderComposer();}if('configure'in d)openSettings();
@@ -1382,12 +1389,33 @@ document.addEventListener('click',e=>{const link=e.target.closest('a');if(link){
 $('chat-new').onclick=async()=>{try{showChat(await call('chat.new'));modelChoice=state.settings.selectedModel;if(!$('history').hidden)showHistory(false);await refresh();}catch{}};
 $('chat-history').onclick=()=>{showHistory(true);void resetHistory().catch(()=>{});};
 $('history-back').onclick=()=>showHistory(false);
-function confirmHistoryDelete(title,text,onConfirm){
+async function confirmHistoryDelete(title,detail,trigger,onConfirm){
+  if(historyDeletePending)return;
+  historyDeletePending=true;
+  const expectedProfileId=state.profile?.id??'';
   const dialog=$('history-delete');
-  if(dialog.open)return;
-  $('history-delete-title').textContent=title;$('history-delete-text').textContent=text;
-  dialog.returnValue='';dialog.showModal();
-  dialog.addEventListener('close',async()=>{if(dialog.returnValue!=='delete')return;try{await onConfirm();}catch{}},{once:true});
+  try{
+    let confirmed;
+    if(isAiFloat){
+      $('history-delete-title').textContent=title;$('history-delete-text').textContent=detail;
+      dialog.returnValue='cancel';
+      dialog.showModal();
+      await new Promise(resolve=>dialog.addEventListener('close',resolve,{once:true}));
+      confirmed=dialog.returnValue==='delete';
+    }else{
+      confirmed=await call('history.confirm.delete',{title,detail,expectedProfileId});
+    }
+    if(confirmed&&(state.profile?.id??'')===expectedProfileId)await onConfirm(expectedProfileId);
+  }catch{
+    // call() reports application errors.
+  }finally{
+    historyDeletePending=false;
+    if($('history').checkVisibility()){
+      const button=typeof trigger==='function'?trigger():trigger;
+      const target=button?.isConnected&&!button.disabled&&button.checkVisibility()?button:$('history-search');
+      target.focus({preventScroll:true});
+    }
+  }
 }
 $('history-batch').onclick=()=>{historyBatchMode=true;historyMenu='';historySelected.clear();renderHistory();};
 $('history-batch-cancel').onclick=()=>{historyBatchMode=false;historySelected.clear();renderHistory();};
@@ -1406,17 +1434,18 @@ $('history-list').onchange=e=>{
 $('history-delete-selected').onclick=()=>{
   const ids=[...historySelected];
   if(!ids.length)return;
-  confirmHistoryDelete(`删除选中的 ${ids.length} 条对话？`,'这将删除所选对话及其执行记录，无法恢复。',async()=>{
-    await call('chat.removeMany',{ids});
+  void confirmHistoryDelete(`删除选中的 ${ids.length} 条对话？`,'这将删除所选对话及其执行记录，无法恢复。',$('history-delete-selected'),async expectedProfileId=>{
+    const removed=await call('chat.removeMany',{ids,expectedProfileId});
     if(ids.includes(chatId))showChat('');
-    historySelected.clear();historyBatchMode=false;await resetHistory();await refresh();toast(`已删除 ${ids.length} 条对话`);
+    historySelected.clear();historyBatchMode=false;await resetHistory();await refresh();toast(`已删除 ${removed} 条对话`);
   });
 };
 $('history-delete-all').onclick=()=>{
-  if(!chatItems.length)return;
-  confirmHistoryDelete('清空全部历史对话？','这将删除所有历史对话及其执行记录，无法恢复。',async()=>{
-    await call('chat.removeMany',{all:true});
-    showChat('');historySelected.clear();historyBatchMode=false;await resetHistory();await refresh();toast('已清空全部历史对话');
+  if($('history-delete-all').disabled)return;
+  const scope=state.incognito?'此无痕窗口':'当前身份';
+  void confirmHistoryDelete(`清空${scope}的历史对话？`,`这将删除${scope}的所有历史对话及其执行记录，无法恢复。`,$('history-delete-all'),async expectedProfileId=>{
+    await call('chat.removeMany',{all:true,expectedProfileId});
+    showChat('');historySelected.clear();historyBatchMode=false;await resetHistory();await refresh();toast(`已清空${scope}的历史对话`);
   });
 };
 $('history-search').oninput=()=>{clearTimeout(historyTimer);historyQuery=$('history-search').value.trim();historyRevision++;historyExpanded=false;historyCursor=null;chatItems=[];historyMenu='';historyLoading=true;renderHistory();historyTimer=setTimeout(()=>void resetHistory().catch(()=>{}),200);};
@@ -1436,6 +1465,11 @@ $('prompt').onkeydown=e=>{
 };
 $('stop').onclick=async()=>{try{await composer.stop();}catch{}};
 api.onEvent(event=>{
+  if(event.type==='history-confirmation-cancel'){
+    const dialog=$('history-delete');
+    if(dialog.open)dialog.close('cancel');
+    return;
+  }
   if(event.type==='window-state'){
     windowRevision++;windowMaximized=!!event.maximized;
     if(state)state.window={maximized:windowMaximized};

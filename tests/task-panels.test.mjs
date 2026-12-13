@@ -175,9 +175,10 @@ test('a turn shows inline subtask cards only while a batch is in progress', () =
   assert.equal(nextBatch.firstElementChild.children.length,1);
   assert.equal(nextBatch.firstElementChild.firstElementChild.dataset.workerKey,'new');
   const answer = {role:'assistant',runId:'r1',_position:2,content:'已检查来源'};
-  const node = doc.createElement('div'),body = doc.createElement('div'),footer = doc.createElement('div');
-  node.append(body,footer);
-  entries.set(answer._position,{message:answer,node,body,footer});
+  const node = doc.createElement('div'),body = doc.createElement('div');
+  node.append(body);
+  const process={restoreBody:()=>node.append(body)};
+  entries.set(answer._position,{message:answer,node,body,process});
   const completed = {...live,status:'succeeded',answerMessageIndex:2};
   view.render([...messages,answer],entries,[completed],null);
   assert.equal(root.contains(nextBatch),false);

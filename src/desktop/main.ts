@@ -1,3 +1,4 @@
+import {HistoryConfirmation} from './history-confirmation.js';
 import {app,BrowserWindow,Menu,WebContentsView,ipcMain,session,dialog,safeStorage,shell,clipboard,protocol,net} from 'electron';
 import {ChatImages} from './chat-images.js';
 import {ToolResults} from './tool-results.js';
@@ -6,7 +7,6 @@ import {PREVIEW_MAX_BYTES,readBoundedUtf8,renderCsvPreviewHTML,renderMarkdownPre
 import {pathToFileURL} from 'node:url';
 import {decodeChatImage} from './image-codec.js';
 import path from 'node:path';
-import {randomUUID} from 'node:crypto';
 import {mkdirSync,existsSync,readFileSync,constants as fsConstants} from 'node:fs';
 import {access,copyFile,mkdir,rm} from 'node:fs/promises';
 import {Repository} from './repository.js';
@@ -93,10 +93,8 @@ app.whenReady().then(async()=>{
   let profiles:any[]=await repository.call('profileList').catch(()=>[]);
   let currentProfile:any=await repository.call('activeProfile').catch(()=>null);
   if(!currentProfile&&profiles.length){currentProfile=await repository.call('profileSelect',{id:profiles[0].id}).catch(()=>profiles[0]);}
-  let isIncognito=false;
-  let incognitoPartition=`incognito-${randomUUID()}`;
   let needsProfileOnboarding=profiles.length===0;
-  const activePartition=()=>isIncognito?incognitoPartition:(currentProfile?.partitionName||'persist:browser');
+  const activePartition=()=>currentProfile?.partitionName||'persist:browser';
   const prefs=await repository.call('browserPrefs').catch(()=>({searchEngine:'bing',customSearchUrl:'',passwordSavePrompt:true,passwordAutoFill:true,downloadDir:'',downloadAskSave:false}));
   configureSearchEngine(prefs?.searchEngine||'bing',prefs?.customSearchUrl||'');
   const autofillAndDownloadPrefs={
@@ -126,6 +124,7 @@ app.whenReady().then(async()=>{
   const imagePreviewView=createOverlay();
   const dragShieldView=createOverlay();
   const passwordPromptView=createOverlay();
+  const historyConfirmation=new HistoryConfirmation(win,path.join(__dirname,'panel-preload.js'),path.join(__dirname,'../ui/history-confirmation.html'));
   let downloadsOpen=false,downloadsAnchorRight=0,downloadsHeight=140,imagePreviewOpen=false,omniboxOpen=false,omniboxHold=false,lastOmniboxQuery='',sideDragActive=false;
   let findOverlayOpen=false,bookmarkOpen=false,bookmarkAnchorRight=0,browserMenuOpen=false,browserMenuRightInset=18,passwordPromptOpen=false;
   let contextMenuOpen=false;
@@ -134,7 +133,7 @@ app.whenReady().then(async()=>{
   let aiFloatWin:BrowserWindow|undefined,aiFloatPinned=true,aiFloatBounds={width:480,height:720};
   const bookmarkedUrls=new Set<string>();
   const syncBookmarkedUrls=async()=>{
-    if(isIncognito||!currentProfile){bookmarkedUrls.clear();return;}
+    if(!currentProfile){bookmarkedUrls.clear();return;}
     const res=await repository.call('bookmarkList',{profileId:currentProfile.id}).catch(()=>({items:[]}));
     bookmarkedUrls.clear();
     for(const item of res?.items??[])if(typeof item.url==='string')bookmarkedUrls.add(item.url);
@@ -147,6 +146,7 @@ app.whenReady().then(async()=>{
     findView.setBounds({x,y:94,width,height:58});
   };
   const setFindOverlayOpen=(open:boolean)=>{
+    if(open&&historyConfirmation.open)return;
     findOverlayOpen=!!open;
     tabs?.setFindOpen(findOverlayOpen);
     if(findOverlayOpen){setOmniboxOpen(false);setBookmarkOpen(false);setBrowserMenuOpen(false);win.contentView.addChildView(findView);positionFind();findView.setVisible(true);findView.webContents.focus();findView.webContents.send('app:event',{type:'find-focus'});}
@@ -159,6 +159,7 @@ app.whenReady().then(async()=>{
     bookmarkView.setBounds({x,y:84,width,height:340});
   };
   const setBookmarkOpen=(open:boolean,anchorRight?:number)=>{
+    if(open&&historyConfirmation.open)return;
     if(typeof anchorRight==='number'&&Number.isFinite(anchorRight))bookmarkAnchorRight=anchorRight;
     bookmarkOpen=!!open;
     if(bookmarkOpen){win.contentView.addChildView(bookmarkView);positionBookmark();bookmarkView.setVisible(true);bookmarkView.webContents.focus();}
@@ -172,6 +173,7 @@ app.whenReady().then(async()=>{
     passwordPromptView.setBounds({x:w-width,y,width,height:Math.min(h-y,270)});
   };
   const setPasswordPromptOpen=(open:boolean)=>{
+    if(open&&historyConfirmation.open)return;
     passwordPromptOpen=!!open;
     if(passwordPromptOpen){setDownloadsOpen(false);setOmniboxOpen(false);setBookmarkOpen(false);setBrowserMenuOpen(false);win.contentView.addChildView(passwordPromptView);positionPasswordPrompt();passwordPromptView.setVisible(true);}
     else passwordPromptView.setVisible(false);
@@ -191,6 +193,7 @@ app.whenReady().then(async()=>{
     });
   };
   const setBrowserMenuOpen=(open:boolean,anchorRight?:number)=>{
+    if(open&&historyConfirmation.open)return;
     if(typeof anchorRight==='number'&&Number.isFinite(anchorRight)){
       browserMenuRightInset=win.getContentSize()[0]-Math.round(anchorRight)+4;
     }
@@ -199,10 +202,12 @@ app.whenReady().then(async()=>{
     else browserMenuView.setVisible(false);
   };
   const setContextMenuOpen=(open:boolean)=>{
+    if(open&&historyConfirmation.open)return;
     contextMenuOpen=!!open;
     if(!contextMenuOpen){contextMenuState=null;contextMenuView.setVisible(false);}
   };
   const openContextMenu=(tabId:string,params:Electron.ContextMenuParams)=>{
+    if(historyConfirmation.open)return;
     if(win.isDestroyed()||contextMenuView.webContents.isDestroyed())return;
     const tab=tabs.items.find(t=>t.id===tabId);
     if(!tab||tab.view.webContents.isDestroyed())return;
@@ -275,7 +280,7 @@ app.whenReady().then(async()=>{
   const refreshOmnibox=async(query:string)=>{
     lastOmniboxQuery=query;
     const direct=buildOmniboxDirectSuggestion(query);
-    const res=isIncognito||!currentProfile?{searchHistory:[],bookmarks:[],history:[]}:await repository.call('omniboxSuggest',{profileId:currentProfile.id,query});
+    const res=!currentProfile?{searchHistory:[],bookmarks:[],history:[]}:await repository.call('omniboxSuggest',{profileId:currentProfile.id,query});
     const items=rankOmniboxSuggestions({query,direct,openTabs:tabs.state(),searchHistory:res.searchHistory??[],bookmarks:res.bookmarks??[],history:res.history??[],maxItems:8});
     if(!items.length){setOmniboxOpen(false);return;}
     omniboxBounds.height=Math.min(380,items.length*40+44);
@@ -283,6 +288,7 @@ app.whenReady().then(async()=>{
     setOmniboxOpen(true);
   };
   const setOmniboxOpen=(open:boolean)=>{
+    if(open&&historyConfirmation.open)return;
     omniboxOpen=!!open;
     if(omniboxOpen){win.contentView.addChildView(omniboxView);positionOmnibox();omniboxView.setVisible(true);}
     else{omniboxHold=false;omniboxView.setVisible(false);}
@@ -311,6 +317,7 @@ app.whenReady().then(async()=>{
     if(!win.webContents.isDestroyed())win.webContents.send('app:event',{type:'side-resize-end',width:tabs.effectiveSideWidth()||tabs.sideWidth,save});
   };
   const setImagePreviewOpen=(open:boolean)=>{
+    if(open&&historyConfirmation.open)return;
     imagePreviewOpen=!!open;
     if(imagePreviewOpen){win.contentView.addChildView(imagePreviewView);positionImagePreview();imagePreviewView.setVisible(true);imagePreviewView.webContents.focus();}
     else{imagePreviewView.setVisible(false);if(!imagePreviewView.webContents.isDestroyed())imagePreviewView.webContents.send('app:event',{type:'image-preview-clear'});}
@@ -323,6 +330,7 @@ app.whenReady().then(async()=>{
     downloadsView.setBounds({x,y:84,width,height});
   };
   const setDownloadsOpen=(open:boolean,anchorRight?:number)=>{
+    if(open&&historyConfirmation.open)return;
     if(typeof anchorRight==='number'&&Number.isFinite(anchorRight))downloadsAnchorRight=anchorRight;
     downloadsOpen=!!open;
     if(downloadsOpen){win.contentView.addChildView(downloadsView);positionDownloads();downloadsView.setVisible(true);}
@@ -337,9 +345,19 @@ app.whenReady().then(async()=>{
   };
   const emitWindow=()=>emit({type:'window-state',maximized:win.isMaximized()});
   win.on('maximize',emitWindow);win.on('unmaximize',emitWindow);win.on('restore',emitWindow);
-  const incognitoHandlers=new Map<Electron.WebContents,(method:string,args:any)=>Promise<any>>();
+  let profileChanging=false;
+  async function changeProfile<T>(change:()=>Promise<T>):Promise<T>{
+    if(profileChanging)throw new Error('正在切换身份，请稍后重试');
+    if(service.busy)throw new Error('请先停止正在执行的 AI 任务');
+    profileChanging=true;
+    historyConfirmation.cancel();
+    if(aiFloatWin&&!aiFloatWin.isDestroyed())aiFloatWin.webContents.send('app:event',{type:'history-confirmation-cancel'});
+    try{return await change();}
+    finally{profileChanging=false;}
+  }
+  const incognitoHandlers=new Map<Electron.WebContents,(method:string,args:any,frame:Electron.WebFrameMain|null)=>Promise<any>>();
   const openIncognitoWindow=()=>{void createIncognitoWindow({repository,uiRoot:path.join(__dirname,'../ui'),preloadPath:path.join(__dirname,'panel-preload.js'),onNewIncognito:openIncognitoWindow,registerHandler:(wc,h)=>incognitoHandlers.set(wc,h),unregisterHandler:wc=>incognitoHandlers.delete(wc)}).catch(()=>{});};
-  tabs=new Tabs(win,tabStore,()=>{tabs.layout();if(findOverlayOpen)positionFind();emit();},id=>{
+  tabs=new Tabs(win,tabStore,()=>{tabs.layout();historyConfirmation.keepFocus();if(findOverlayOpen)positionFind();emit();},id=>{
     passwords.clearPending(id);
     host?.forget(id);
     const run=host?.activeRuns.find(a=>a.target.tabId===id);
@@ -353,9 +371,10 @@ app.whenReady().then(async()=>{
     if(contextMenuOpen)win.contentView.addChildView(contextMenuView);
     if(imagePreviewOpen)win.contentView.addChildView(imagePreviewView);
     if(passwordPromptOpen)win.contentView.addChildView(passwordPromptView);
+    historyConfirmation.raise();
   },()=>{if(downloadsOpen)setDownloadsOpen(false);if(omniboxOpen)setOmniboxOpen(false);if(bookmarkOpen)setBookmarkOpen(false);if(browserMenuOpen)setBrowserMenuOpen(false);if(contextMenuOpen)setContextMenuOpen(false);},(url,title,tabId)=>{
-    if(!isIncognito&&currentProfile)void repository.call('historyRecord',{profileId:currentProfile.id,url,title}).catch(()=>{});
-    if(tabId&&!isIncognito&&currentProfile){
+    if(currentProfile)void repository.call('historyRecord',{profileId:currentProfile.id,url,title}).catch(()=>{});
+    if(tabId&&currentProfile){
       const pending=passwords.peekPending(tabId);
       if(pending&&pending.profileId===currentProfile.id&&url&&url!==pending.submittedUrl){
         passwords.takePending(tabId);
@@ -370,7 +389,7 @@ app.whenReady().then(async()=>{
   },event=>{
     if(event.type==='find-open'){setFindOverlayOpen(true);}
     else if(event.type==='find-result'&&!findView.webContents.isDestroyed()){findView.webContents.send('app:event',event);}
-  },openContextMenu,()=>{const p=activePartition();ensurePartition(p);return p;},query=>{if(!isIncognito&&currentProfile)void repository.call('searchHistoryRecord',{profileId:currentProfile.id,query,engineId:currentSearchEngine().engine}).catch(()=>{});},openIncognitoWindow);
+  },openContextMenu,()=>{const p=activePartition();ensurePartition(p);return p;},query=>{if(currentProfile)void repository.call('searchHistoryRecord',{profileId:currentProfile.id,query,engineId:currentSearchEngine().engine}).catch(()=>{});},openIncognitoWindow);
   tabs.selectionChanged=()=>{void host?.clearImages();if(findOverlayOpen)setFindOverlayOpen(false);if(contextMenuOpen)setContextMenuOpen(false);emit();};
   host=new DesktopHost(tabs,()=>emit(),(runId,waiting)=>{if(backend?.status==='ready')void backend.request('run.permission',{runId,waiting}).catch(()=>{});},
     id=>!!repository.publicSettings().mcp.some((config:any)=>config.id===id&&config.enabled),{
@@ -392,7 +411,7 @@ app.whenReady().then(async()=>{
     await copyFile(file,choice.filePath);
     return true;
   });
-  service.setProfileContext(currentProfile?.id??'',isIncognito);
+  service.setProfileContext(currentProfile?.id??'');
   const builtinTools=[
     ...browserTools.map(t=>({name:t.function.name,description:t.function.description,sourceType:'builtin',sourceLabel:t.function.name==='readImage'?'内置 · 图片':'内置 · 浏览器'})),
     {name:'skill_read',description:'按需读取已启用技能的 SKILL.md 或目录内文本资源',sourceType:'builtin',sourceLabel:'内置 · 技能'},
@@ -424,7 +443,7 @@ app.whenReady().then(async()=>{
       downloads:downloads.list(),downloadsOpen,
       permission:perm?{id:perm.id,runId:perm.runId,tabId:perm.tabId,chatId:perm.chatId,scope:perm.scope,detail:perm.detail}:null,
       pendingPermissions:host.pendingPermissions(),
-      profile:currentProfile,profiles,incognito:isIncognito,needsProfileOnboarding,browserPrefs:{...currentSearchEngine(),...autofillAndDownloadPrefs,defaultDownloadDir:app.getPath('downloads')},
+      profile:currentProfile,profiles,incognito:false,needsProfileOnboarding,browserPrefs:{...currentSearchEngine(),...autofillAndDownloadPrefs,defaultDownloadDir:app.getPath('downloads')},
       backend:{status:backend.status,message:service.message}};
   };
   let knownDownloadIds=new Set<string>();
@@ -451,21 +470,21 @@ app.whenReady().then(async()=>{
     try{const u=new URL(frameUrl);return (u.protocol==='http:'||u.protocol==='https:')&&u.origin===rawOrigin;}catch{return false;}
   };
   ipcMain.on('page:login-submit',(event,payload)=>{
-    if(quitting||isIncognito||!currentProfile||!autofillAndDownloadPrefs.passwordSavePrompt)return;
+    if(quitting||!currentProfile||!autofillAndDownloadPrefs.passwordSavePrompt)return;
     if(!frameMatchesOrigin(event.senderFrame?.url,payload?.origin))return;
     const tab=tabs.items.find(t=>t.view.webContents===event.sender);
     if(!tab)return;
     void passwords.stageSubmission(tab.id,currentProfile.id,payload??{}).catch(()=>{});
   });
   ipcMain.handle('page:login-candidates',async(event,payload)=>{
-    if(quitting||isIncognito||!currentProfile||!autofillAndDownloadPrefs.passwordAutoFill)return {items:[],neverSave:false};
+    if(quitting||!currentProfile||!autofillAndDownloadPrefs.passwordAutoFill)return {items:[],neverSave:false};
     if(!frameMatchesOrigin(event.senderFrame?.url,payload?.origin))return {items:[],neverSave:false};
     const tab=tabs.items.find(t=>t.view.webContents===event.sender);
     if(!tab)return {items:[],neverSave:false};
     return passwords.candidates(currentProfile.id,payload?.origin);
   });
   ipcMain.handle('page:login-fill',async(event,payload)=>{
-    if(quitting||isIncognito||!currentProfile)return null;
+    if(quitting||!currentProfile)return null;
     if(!frameMatchesOrigin(event.senderFrame?.url,payload?.origin))return null;
     const tab=tabs.items.find(t=>t.view.webContents===event.sender);
     if(!tab)return null;
@@ -477,8 +496,12 @@ app.whenReady().then(async()=>{
     if(quitting)return;
     const incognitoHandler=incognitoHandlers.get(event.sender);
     if(incognitoHandler){
+      if(event.senderFrame!==event.sender.mainFrame)throw new Error('Untrusted caller');
       if(!args||typeof args!=='object'||Array.isArray(args))throw new Error('无效参数');
-      return incognitoHandler(method,args);
+      return incognitoHandler(method,args,event.senderFrame);
+    }
+    if(event.sender===historyConfirmation.view.webContents){
+      return historyConfirmation.handleInvoke(event.sender,event.senderFrame,method,args);
     }
     const isMain=event.sender===win.webContents&&event.senderFrame===win.webContents.mainFrame;
     const isAiFloat=!!aiFloatWin&&!aiFloatWin.isDestroyed()&&event.sender===aiFloatWin.webContents&&event.senderFrame===aiFloatWin.webContents.mainFrame;
@@ -499,6 +522,13 @@ app.whenReady().then(async()=>{
     if(dev?.updating&&['chat.send','run.start','backend.restart'].includes(method))throw new Error('开发代码正在更新，请稍后重试');
     switch(method){
       case 'state':return snapshot();
+      case 'history.confirm.delete':{
+        if(!isMain||profileChanging||args.expectedProfileId!==(currentProfile?.id??''))return false;
+        stopSideDrag();
+        setDownloadsOpen(false);setOmniboxOpen(false);setFindOverlayOpen(false);setBookmarkOpen(false);
+        setContextMenuOpen(false);setBrowserMenuOpen(false);setImagePreviewOpen(false);setPasswordPromptOpen(false);
+        return historyConfirmation.ask(args);
+      }
       case 'tab.new':return tabs.create(typeof args?.url==='string'&&args.url?address(args.url):'');
       case 'tab.select':return tabs.select(getId(args.id));
       case 'tab.close':return tabs.close(getId(args.id));
@@ -529,23 +559,23 @@ app.whenReady().then(async()=>{
         return factor;
       }
       case 'devtools.toggle':setBrowserMenuOpen(false);tabs.toggleDevTools();return;
-      case 'history.list':return isIncognito||!currentProfile?{items:[]}:repository.call('historyList',{...args,profileId:currentProfile.id});
-      case 'history.remove':return isIncognito||!currentProfile?true:repository.call('historyRemove',{...args,profileId:currentProfile.id});
-      case 'history.clear':return isIncognito||!currentProfile?true:repository.call('historyClear',{profileId:currentProfile.id});
-      case 'searchHistory.list':return isIncognito||!currentProfile?{items:[]}:repository.call('searchHistoryList',{...args,profileId:currentProfile.id});
-      case 'searchHistory.remove':return isIncognito||!currentProfile?true:repository.call('searchHistoryRemove',{...args,profileId:currentProfile.id});
-      case 'searchHistory.clear':return isIncognito||!currentProfile?true:repository.call('searchHistoryClear',{profileId:currentProfile.id});
-      case 'bookmark.list':return isIncognito||!currentProfile?{folders:[],items:[]}:repository.call('bookmarkList',{...args,profileId:currentProfile.id});
-      case 'bookmark.save':{if(isIncognito||!currentProfile)throw new Error('无痕模式不支持保存书签');const res=await repository.call('bookmarkSave',{...args,profileId:currentProfile.id});await syncBookmarkedUrls();emit();return res;}
-      case 'bookmark.toggle':{if(isIncognito||!currentProfile)throw new Error('无痕模式不支持保存书签');const res=await repository.call('bookmarkToggle',{...args,profileId:currentProfile.id});await syncBookmarkedUrls();emit();return res;}
-      case 'bookmark.remove':{if(isIncognito||!currentProfile)return false;const res=await repository.call('bookmarkRemove',{...args,profileId:currentProfile.id});await syncBookmarkedUrls();emit();return res;}
-      case 'bookmark.move':{if(isIncognito||!currentProfile)return false;const res=await repository.call('bookmarkMove',{...args,profileId:currentProfile.id});emit();return res;}
-      case 'bookmark.folder.create':{if(isIncognito||!currentProfile)throw new Error('无痕模式不支持新建文件夹');const res=await repository.call('bookmarkFolderCreate',{...args,profileId:currentProfile.id});emit();return res;}
-      case 'bookmark.folder.rename':{if(isIncognito||!currentProfile)return false;const res=await repository.call('bookmarkFolderRename',{...args,profileId:currentProfile.id});emit();return res;}
-      case 'bookmark.folder.remove':{if(isIncognito||!currentProfile)return false;const res=await repository.call('bookmarkFolderRemove',{...args,profileId:currentProfile.id});await syncBookmarkedUrls();emit();return res;}
+      case 'history.list':return !currentProfile?{items:[]}:repository.call('historyList',{...args,profileId:currentProfile.id});
+      case 'history.remove':return !currentProfile?true:repository.call('historyRemove',{...args,profileId:currentProfile.id});
+      case 'history.clear':return !currentProfile?true:repository.call('historyClear',{profileId:currentProfile.id});
+      case 'searchHistory.list':return !currentProfile?{items:[]}:repository.call('searchHistoryList',{...args,profileId:currentProfile.id});
+      case 'searchHistory.remove':return !currentProfile?true:repository.call('searchHistoryRemove',{...args,profileId:currentProfile.id});
+      case 'searchHistory.clear':return !currentProfile?true:repository.call('searchHistoryClear',{profileId:currentProfile.id});
+      case 'bookmark.list':return !currentProfile?{folders:[],items:[]}:repository.call('bookmarkList',{...args,profileId:currentProfile.id});
+      case 'bookmark.save':{if(!currentProfile)throw new Error('无痕模式不支持保存书签');const res=await repository.call('bookmarkSave',{...args,profileId:currentProfile.id});await syncBookmarkedUrls();emit();return res;}
+      case 'bookmark.toggle':{if(!currentProfile)throw new Error('无痕模式不支持保存书签');const res=await repository.call('bookmarkToggle',{...args,profileId:currentProfile.id});await syncBookmarkedUrls();emit();return res;}
+      case 'bookmark.remove':{if(!currentProfile)return false;const res=await repository.call('bookmarkRemove',{...args,profileId:currentProfile.id});await syncBookmarkedUrls();emit();return res;}
+      case 'bookmark.move':{if(!currentProfile)return false;const res=await repository.call('bookmarkMove',{...args,profileId:currentProfile.id});emit();return res;}
+      case 'bookmark.folder.create':{if(!currentProfile)throw new Error('无痕模式不支持新建文件夹');const res=await repository.call('bookmarkFolderCreate',{...args,profileId:currentProfile.id});emit();return res;}
+      case 'bookmark.folder.rename':{if(!currentProfile)return false;const res=await repository.call('bookmarkFolderRename',{...args,profileId:currentProfile.id});emit();return res;}
+      case 'bookmark.folder.remove':{if(!currentProfile)return false;const res=await repository.call('bookmarkFolderRemove',{...args,profileId:currentProfile.id});await syncBookmarkedUrls();emit();return res;}
       case 'bookmark.popover':{
         if(!args.open){setBookmarkOpen(false);return false;}
-        if(isIncognito||!currentProfile)return false;
+        if(!currentProfile)return false;
         const active=tabs.items.find(t=>t.id===tabs.active);
         if(!active?.url||isInternalUrl(active.url))return false;
         setDownloadsOpen(false);setOmniboxOpen(false);setBrowserMenuOpen(false);
@@ -557,45 +587,39 @@ app.whenReady().then(async()=>{
         return true;
       }
       case 'profile.list':return profiles;
-      case 'profile.create':{
-        if(service.busy)throw new Error('请先停止正在执行的 AI 任务');
-        if(isIncognito)await service.clearIncognito();
-        else if(currentProfile)await tabStore.save();
+      case 'profile.create':return changeProfile(async()=>{
+        if(currentProfile)await tabStore.save();
         const created=await repository.call('profileCreate',args);
         profiles=await repository.call('profileList');
-        currentProfile=created;isIncognito=false;needsProfileOnboarding=false;
-        tabStore.incognito=false;await tabStore.load(created.id);
-        service.setProfileContext(created.id,false);
+        currentProfile=created;needsProfileOnboarding=false;
+        await tabStore.load(created.id);
+        service.setProfileContext(created.id);
         await syncBookmarkedUrls();
         tabs.resetForProfile();emit();
         return created;
-      }
+      });
       case 'profile.update':{
         const updated=await repository.call('profileUpdate',args);
         profiles=await repository.call('profileList');
         if(currentProfile?.id===updated.id)currentProfile=updated;
         emit();return updated;
       }
-      case 'profile.select':{
-        if(service.busy)throw new Error('请先停止正在执行的 AI 任务');
-        if(isIncognito)await service.clearIncognito();
-        else if(currentProfile)await tabStore.save();
+      case 'profile.select':return changeProfile(async()=>{
+        if(currentProfile)await tabStore.save();
         const selected=await repository.call('profileSelect',{id:getId(args.id)});
         profiles=await repository.call('profileList');
-        currentProfile=selected;isIncognito=false;needsProfileOnboarding=false;
-        tabStore.incognito=false;await tabStore.load(selected.id);
-        service.setProfileContext(selected.id,false);
+        currentProfile=selected;needsProfileOnboarding=false;
+        await tabStore.load(selected.id);
+        service.setProfileContext(selected.id);
         await syncBookmarkedUrls();
         tabs.resetForProfile();emit();
         return selected;
-      }
-      case 'window.newIncognito':
-      case 'profile.enterIncognito':{
+      });
+      case 'window.newIncognito':{
         openIncognitoWindow();
         return true;
       }
-      case 'profile.delete':{
-        if(service.busy)throw new Error('请先停止正在执行的 AI 任务');
+      case 'profile.delete':return changeProfile(async()=>{
         const targetId=getId(args.id);
         const res=await repository.call('profileDelete',{id:targetId});
         const partFolder=String(res.partitionName||'').replace(/^persist:/,'');
@@ -606,11 +630,9 @@ app.whenReady().then(async()=>{
         }
         profiles=await repository.call('profileList');
         currentProfile=res.nextActiveProfileId?profiles.find(p=>p.id===res.nextActiveProfileId)??profiles[0]??null:null;
-        isIncognito=false;
         needsProfileOnboarding=!currentProfile;
-        tabStore.incognito=false;
-        if(currentProfile){await tabStore.load(currentProfile.id);service.setProfileContext(currentProfile.id,false);}
-        else{tabStore.tabs={urls:[],items:[],active:0};tabStore.profileId='';service.setProfileContext('',false);}
+        if(currentProfile){await tabStore.load(currentProfile.id);service.setProfileContext(currentProfile.id);}
+        else{tabStore.tabs={urls:[],items:[],active:0};tabStore.profileId='';service.setProfileContext('');}
         await syncBookmarkedUrls();
         tabs.resetForProfile();emit();
         if(partFolder){
@@ -620,7 +642,7 @@ app.whenReady().then(async()=>{
           await rm(path.join(profile,'Partitions',partFolder),{recursive:true,force:true}).catch(()=>{});
         }
         return res;
-      }
+      });
       case 'browser.prefs.setSearchEngine':{
         const saved=await repository.call('searchEngineSet',args);
         configureSearchEngine(saved.engine,saved.customUrl);
@@ -678,7 +700,7 @@ app.whenReady().then(async()=>{
         const nowTs=Date.now();
         const offsets:Record<string,number>={hour:3600e3,day:86400e3,week:7*86400e3,month:28*86400e3,all:nowTs};
         const since=range==='all'?0:Math.max(0,nowTs-(offsets[range]??nowTs));
-        if(!isIncognito&&currentProfile){
+        if(currentProfile){
           await repository.call('clearBrowserData',{profileId:currentProfile.id,since,history:!!args.history,searchHistory:!!args.searchHistory,passwords:!!args.passwords});
         }
         const sess=session.fromPartition(partition);
@@ -745,7 +767,7 @@ app.whenReady().then(async()=>{
         await refreshOmnibox(query);return;
       }
       case 'omnibox.remove':{
-        if(!isIncognito&&currentProfile&&typeof args.id==='string'&&args.id&&args.id.length<=100){
+        if(currentProfile&&typeof args.id==='string'&&args.id&&args.id.length<=100){
           const method=args.kind==='search'?'searchHistoryRemove':'historyRemove';
           await repository.call(method,{id:args.id,profileId:currentProfile.id});
           await refreshOmnibox(lastOmniboxQuery);
@@ -772,6 +794,7 @@ app.whenReady().then(async()=>{
       }
       case 'side':tabs.side=!!args.open;tabs.layout();if(findOverlayOpen)positionFind();emit();return;
       case 'side.resize.start':{
+        if(historyConfirmation.open)return false;
         if(!tabs.side||win.isDestroyed())return tabs.sideWidth;
         const [w]=win.getContentSize();
         const startWidth=tabs.effectiveSideWidth(w)||tabs.sideWidth;
@@ -921,22 +944,22 @@ app.whenReady().then(async()=>{
       return res;
     }
     if(method==='chat.remove'||method==='chat.removeMany'){
-      const result=await service.request(method,args,30000);
-      const removedAll=method==='chat.removeMany'&&args?.all===true;
-      const removedIds=new Set(method==='chat.remove'?[args?.id]:(Array.isArray(args?.ids)?args.ids:[]));
+      if(profileChanging||!currentProfile)throw new Error('当前身份不可用，请重新确认');
+      const single=method==='chat.remove';
+      const removedIds=new Set(await service.deleteChats(args,single));
       let touched=false;
       for(const tab of tabs.items){
-        if(tab.chatId&&(removedAll||removedIds.has(tab.chatId))){tab.chatId='';touched=true;}
+        if(tab.chatId&&removedIds.has(tab.chatId)){tab.chatId='';touched=true;}
       }
       if(touched){tabs.persist();emit();}
-      return result;
+      return single?true:removedIds.size;
     }
     if(aiMethods.has(method))return service.request(method,args,method==='mcp.test'?45000:30000);
     throw new Error('未知应用操作');
   });
   ensurePartition(activePartition());
   win.webContents.setWindowOpenHandler(()=>({action:'deny'}));win.webContents.on('will-navigate',event=>event.preventDefault());
-  win.webContents.on('before-input-event',(event,input)=>{if(tabs.shortcut(input))event.preventDefault();});win.on('resize',()=>{tabs.layout();if(downloadsOpen)positionDownloads();if(findOverlayOpen)positionFind();if(bookmarkOpen)positionBookmark();if(passwordPromptOpen)positionPasswordPrompt();if(browserMenuOpen)positionBrowserMenu();if(contextMenuOpen)setContextMenuOpen(false);if(imagePreviewOpen)positionImagePreview();if(sideDragActive)positionDragShield();});
+  win.webContents.on('before-input-event',(event,input)=>{if(historyConfirmation.open||tabs.shortcut(input))event.preventDefault();});win.on('resize',()=>{tabs.layout();if(downloadsOpen)positionDownloads();if(findOverlayOpen)positionFind();if(bookmarkOpen)positionBookmark();if(passwordPromptOpen)positionPasswordPrompt();if(browserMenuOpen)positionBrowserMenu();if(contextMenuOpen)setContextMenuOpen(false);if(imagePreviewOpen)positionImagePreview();if(sideDragActive)positionDragShield();});
   win.on('blur',()=>{if(downloadsOpen)setDownloadsOpen(false);if(omniboxOpen)setOmniboxOpen(false);if(contextMenuOpen)setContextMenuOpen(false);if(sideDragActive)stopSideDrag(undefined,true);});
   win.on('closed',()=>{host.reset();tabs.destroy();if(aiFloatWin&&!aiFloatWin.isDestroyed())aiFloatWin.close();for(const v of [downloadsView,omniboxView,findView,bookmarkView,passwordPromptView,browserMenuView,contextMenuView,imagePreviewView,dragShieldView])if(!v.webContents.isDestroyed())v.webContents.close();});
   const restored={items:tabStore.tabs.items?.length?tabStore.tabs.items:tabStore.tabs.urls.map(url=>({url,chatId:'',sideOpen:false})),active:tabStore.tabs.active};
@@ -962,5 +985,5 @@ app.whenReady().then(async()=>{
   }
   void service.start().catch(()=>{}).finally(()=>dev?.ready());
 }).catch(error=>{dialog.showErrorBox('DV-AGENT 启动失败',String(error.message));app.exit(1);});
-app.on('before-quit',event=>{if(!quitting&&(backend||repository)){event.preventDefault();quitting=true;host?.reset();void (async()=>{if(service){if(service.incognito)await service.clearIncognito();await service.stop();}if(tabStore)await tabStore.save();if(repository)await repository.close();})().catch(error=>dialog.showErrorBox('Data save failed',error.message)).finally(()=>app.quit());}});
+app.on('before-quit',event=>{if(!quitting&&(backend||repository)){event.preventDefault();quitting=true;host?.reset();void (async()=>{if(service)await service.stop();if(tabStore)await tabStore.save();if(repository)await repository.close();})().catch(error=>dialog.showErrorBox('Data save failed',error.message)).finally(()=>app.quit());}});
 app.on('window-all-closed',()=>app.quit());

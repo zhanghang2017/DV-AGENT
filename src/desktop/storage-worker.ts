@@ -146,6 +146,30 @@ function validHttpUrl(value:unknown){
   return url.href;
 }
 
+function removeConversations(args:any){
+  const scope=profileIdOf(args);
+  const owner="coalesce(json_extract(body,'$.profileId'),'')";
+  let ids:string[];
+  if(args.all===true){
+    ids=all(`SELECT id FROM conversations WHERE ${owner}=?`,scope).map(row=>row.id);
+  }else{
+    const requested=Array.isArray(args.ids)?[...new Set(args.ids)]:[];
+    if(!requested.length||requested.length>500||requested.some(id=>typeof id!=='string'||!id||id.length>100))throw new Error('无效对话 ID 列表');
+    const matches=all(`SELECT id,${owner} AS profileId FROM conversations WHERE id IN (SELECT value FROM json_each(?))`,JSON.stringify(requested));
+    if(matches.some(row=>row.profileId!==scope))throw new Error('不能删除其他身份的对话');
+    ids=matches.map(row=>row.id);
+  }
+  for(const id of ids){
+    run('DELETE FROM runs WHERE chat_id=?',id);
+    run('DELETE FROM conversations WHERE id=?',id);
+    run("UPDATE browser_tabs SET chat_id='' WHERE profile_id=? AND chat_id=?",scope,id);
+  }
+  if(ids.includes(meta('activeChat',''))){
+    setMeta('activeChat',get(`SELECT id FROM conversations WHERE ${owner}=? ORDER BY updated DESC,id DESC LIMIT 1`,scope)?.id??'');
+  }
+  return ids;
+}
+
 const methods:Record<string,(args:any)=>any>={
   open(){const version=get('PRAGMA user_version').user_version;if(version>5)throw new Error('数据库版本高于当前程序支持版本');
     if(version===0){if(all("SELECT name FROM sqlite_master WHERE type='table'").length)throw new Error('数据库结构无法识别');transaction(()=>{db.exec(`
@@ -421,15 +445,7 @@ const methods:Record<string,(args:any)=>any>={
     Object.assign(value,{compact:args.compact,context:args.context});
     run('UPDATE conversations SET body=? WHERE id=?',JSON.stringify(value),args.id);return true;
   }),
-  removeChat:args=>transaction(()=>{if(typeof args.id!=='string'||!args.id||args.id.length>100)throw new Error('无效对话 ID');run('DELETE FROM runs WHERE chat_id=?',args.id);run('DELETE FROM conversations WHERE id=?',args.id);if(meta('activeChat','')===args.id)setMeta('activeChat',get('SELECT id FROM conversations ORDER BY updated DESC,id DESC LIMIT 1')?.id??'');}),
-  removeChats:args=>transaction(()=>{
-    if(args.all===true){const deleted=all('SELECT id FROM conversations').map((r:any)=>r.id);run('DELETE FROM runs');run('DELETE FROM conversations');setMeta('activeChat','');return deleted;}
-    const ids=Array.isArray(args.ids)?[...new Set(args.ids)]:[];
-    if(!ids.length||ids.length>500||ids.some((id:any)=>typeof id!=='string'||!id||id.length>100))throw new Error('无效对话 ID 列表');
-    for(const id of ids){run('DELETE FROM runs WHERE chat_id=?',id);run('DELETE FROM conversations WHERE id=?',id);}
-    if(ids.includes(meta('activeChat','')))setMeta('activeChat',get('SELECT id FROM conversations ORDER BY updated DESC,id DESC LIMIT 1')?.id??'');
-    return ids;
-  }),
+  removeChats:args=>transaction(()=>removeConversations(args)),
   start:args=>transaction(()=>{const value=chat(args.chatId);if(!value)throw new Error('对话不存在');value.modelId=args.modelId;value.updated=Date.now();if(args.sourceUrl&&!value.sourceUrl){value.sourceUrl=args.sourceUrl;value.sourceTitle=args.sourceTitle??'';value.sourceOrigin=args.sourceOrigin??'';}if(!value.messages.length)value.title=args.text.trim().slice(0,30)||'图片对话';value.messages.push({role:'user',runId:args.run.runId,content:args.text,...(args.attachments?.length?{attachments:args.attachments}:{})});saveChat(value);saveRun(args.run);setMeta('selectedModel',args.modelId);return value;}),
   checkpoint:args=>transaction(()=>{const previous=parse(get('SELECT body FROM runs WHERE id=?',args.runId));if(!previous||previous.chatId!==args.chat.id)throw new Error('任务已失效');if(previous.checkpoint===args.sequence)return;if(previous.checkpoint+1!==args.sequence)throw new Error('检查点乱序');saveChat(args.chat);saveRun({...args.run,checkpoint:args.sequence});}),
   stream:args=>transaction(()=>{const row=get('SELECT body FROM messages WHERE chat_id=? AND position=?',args.chatId,args.messageIndex),value=parse(row);if(value&&value.role!=='assistant')throw new Error('无效流式消息位置');if(!row){const count=get('SELECT count(*) AS n FROM messages WHERE chat_id=?',args.chatId).n;if(args.messageIndex!==count)throw new Error('无效流式消息位置');}run('INSERT INTO messages VALUES (?,?,?,?) ON CONFLICT(chat_id,position) DO UPDATE SET body=excluded.body',randomUUID(),args.chatId,args.messageIndex,JSON.stringify({...value,role:'assistant',runId:args.runId,content:args.content,...(Number.isFinite(args.reasoningElapsedMs)?{reasoningElapsedMs:args.reasoningElapsedMs}:{}),...(typeof args.reasoning==='string'?{reasoning:args.reasoning}:{}),...(args.reasoningStatus?{reasoningStatus:args.reasoningStatus}:{})}));}),

@@ -1,3 +1,4 @@
+import {HistoryConfirmation} from './history-confirmation.js';
 import { BrowserWindow, Menu, WebContentsView, clipboard, session, type WebContents } from 'electron';
 import { randomUUID } from 'node:crypto';
 import path from 'node:path';
@@ -12,7 +13,7 @@ export interface IncognitoWindowDeps {
   uiRoot: string;
   preloadPath: string;
   onNewIncognito: () => void;
-  registerHandler: (wc: WebContents, handler: (method: string, args: any) => Promise<any>) => void;
+  registerHandler: (wc: WebContents, handler: (method: string, args: any, frame: Electron.WebFrameMain|null) => Promise<any>) => void;
   unregisterHandler: (wc: WebContents) => void;
 }
 
@@ -56,6 +57,7 @@ export async function createIncognitoWindow(deps: IncognitoWindowDeps): Promise<
   const findView = createOverlay();
   const browserMenuView = createOverlay();
   const contextMenuView = createOverlay();
+  const historyConfirmation=new HistoryConfirmation(win,deps.preloadPath,path.join(deps.uiRoot,'history-confirmation.html'));
 
   let omniboxOpen = false;
   let omniboxHold = false;
@@ -89,6 +91,7 @@ export async function createIncognitoWindow(deps: IncognitoWindowDeps): Promise<
     findView.setBounds({ x: Math.max(8, w - sideW - width - 16), y: 94, width, height: 58 });
   };
   const setFindOverlayOpen = (open: boolean) => {
+    if(open&&historyConfirmation.open)return;
     findOverlayOpen = !!open;
     tabs?.setFindOpen(findOverlayOpen);
     if (findOverlayOpen) {
@@ -104,6 +107,7 @@ export async function createIncognitoWindow(deps: IncognitoWindowDeps): Promise<
     }
   };
   const setOmniboxOpen = (open: boolean) => {
+    if(open&&historyConfirmation.open)return;
     omniboxOpen = !!open;
     if (omniboxOpen) {
       win.contentView.addChildView(omniboxView);
@@ -131,6 +135,7 @@ export async function createIncognitoWindow(deps: IncognitoWindowDeps): Promise<
     });
   };
   const setBrowserMenuOpen = (open: boolean, anchorRight?: number) => {
+    if(open&&historyConfirmation.open)return;
     if (typeof anchorRight === 'number' && Number.isFinite(anchorRight)) browserMenuAnchorRight = anchorRight;
     browserMenuOpen = !!open;
     if (browserMenuOpen) {
@@ -143,6 +148,7 @@ export async function createIncognitoWindow(deps: IncognitoWindowDeps): Promise<
     }
   };
   const setContextMenuOpen = (open: boolean, bounds?: { x: number; y: number; width: number; height: number }) => {
+    if(open&&historyConfirmation.open)return;
     contextMenuOpen = !!open;
     if (contextMenuOpen && bounds) {
       win.contentView.addChildView(contextMenuView);
@@ -160,6 +166,7 @@ export async function createIncognitoWindow(deps: IncognitoWindowDeps): Promise<
     tabStore,
     () => {
       tabs.layout();
+      historyConfirmation.keepFocus();
       if (findOverlayOpen) positionFind();
       emit();
     },
@@ -170,6 +177,7 @@ export async function createIncognitoWindow(deps: IncognitoWindowDeps): Promise<
       if (findOverlayOpen) win.contentView.addChildView(findView);
       if (browserMenuOpen) win.contentView.addChildView(browserMenuView);
       if (contextMenuOpen) win.contentView.addChildView(contextMenuView);
+      historyConfirmation.raise();
     },
     () => {
       if (omniboxOpen) setOmniboxOpen(false);
@@ -182,6 +190,7 @@ export async function createIncognitoWindow(deps: IncognitoWindowDeps): Promise<
       else if (event.type === 'find-result' && !findView.webContents.isDestroyed()) findView.webContents.send('app:event', event);
     },
     (tabId, params) => {
+      if(historyConfirmation.open)return;
       setOmniboxOpen(false);
       setBrowserMenuOpen(false);
       const selected = String(params.selectionText ?? '').trim();
@@ -388,6 +397,16 @@ export async function createIncognitoWindow(deps: IncognitoWindowDeps): Promise<
       }
       case 'chat.get': return chats.get(args.id) ?? null;
       case 'chat.select': activeChatId = String(args.id ?? ''); emit(); return true;
+      case 'chat.remove':
+      case 'chat.removeMany': {
+        const ids=method==='chat.remove'?[args.id]:args.all===true?[...chats.keys()]:Array.isArray(args.ids)?args.ids:[];
+        const deleted=new Set<string>();
+        for(const id of ids)if(typeof id==='string'&&chats.delete(id))deleted.add(id);
+        if(deleted.has(activeChatId))activeChatId=[...chats.keys()][0]??'';
+        for(const tab of tabs.items)if(tab.chatId&&deleted.has(tab.chatId))tab.chatId='';
+        emit();
+        return method==='chat.remove'?true:deleted.size;
+      }
       default: return null;
     }
   };
@@ -399,11 +418,22 @@ export async function createIncognitoWindow(deps: IncognitoWindowDeps): Promise<
     browserMenuView.webContents,
     contextMenuView.webContents,
   ];
-  for (const wc of ownedWebContents) deps.registerHandler(wc, handleInvoke);
+  for (const wc of ownedWebContents) deps.registerHandler(wc, async (method,args)=>{
+    if((method==='chat.remove'||method==='chat.removeMany')&&wc!==win.webContents)throw new Error('Untrusted caller');
+    if(method==='history.confirm.delete'){
+      if(wc!==win.webContents)return false;
+      setOmniboxOpen(false);setFindOverlayOpen(false);setBrowserMenuOpen(false);setContextMenuOpen(false);
+      return historyConfirmation.ask(args);
+    }
+    return handleInvoke(method,args);
+  });
+  const confirmationContents=historyConfirmation.view.webContents;
+  deps.registerHandler(confirmationContents,async(method,args,frame)=>
+    historyConfirmation.handleInvoke(confirmationContents,frame,method,args));
 
   win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
   win.webContents.on('will-navigate', (e) => e.preventDefault());
-  win.webContents.on('before-input-event', (e, input) => { if (tabs.shortcut(input)) e.preventDefault(); });
+  win.webContents.on('before-input-event', (e, input) => { if (historyConfirmation.open || tabs.shortcut(input)) e.preventDefault(); });
   win.on('resize', () => {
     tabs.layout();
     if (findOverlayOpen) positionFind();
@@ -415,6 +445,7 @@ export async function createIncognitoWindow(deps: IncognitoWindowDeps): Promise<
     if (contextMenuOpen) setContextMenuOpen(false);
   });
   win.on('closed', () => {
+    deps.unregisterHandler(confirmationContents);
     for (const wc of ownedWebContents) deps.unregisterHandler(wc);
     chats.clear();
     tabs.destroy();

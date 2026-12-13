@@ -1,16 +1,4 @@
 const activeStatuses=['pending','running','waiting_permission','waiting_user'];
-export function formatResponseTime(elapsedMs,live=false){
-  const tenths=Math.max(0,live?Math.floor(elapsedMs/1000)*10:Math.round(elapsedMs/100));
-  const minutes=Math.floor(tenths/600),seconds=(tenths%600)/10;
-  const value=live?String(seconds):seconds.toFixed(1);
-  return `${minutes?`${minutes} 分 `:''}${value} 秒`;
-}
-export function responseTimingLabel(timing,live=false){
-  if(!timing||!Number.isFinite(timing.elapsedMs)||timing.elapsedMs<0)return '';
-  const suffix={waiting_permission:'等待授权',waiting_user:'等待确认',cancelled:'已停止',failed:'失败',interrupted:'已中断'}[timing.status];
-  return `回答用时 ${formatResponseTime(timing.elapsedMs,live)}${suffix?` · ${suffix}`:''}`;
-}
-
 // Anchor interpolation to the renderer's monotonic clock, never Date.now().
 export function createResponseTimer({onTick,now=()=>performance.now(),start=setInterval,stop=clearInterval}){
   let sample=null,anchor=0,key='',interval=null;

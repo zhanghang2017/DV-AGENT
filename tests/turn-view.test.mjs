@@ -28,6 +28,10 @@ function createMockElement(tag){
       for(const fn of listeners.get('toggle')??[])fn({type:'toggle',target:this});
     },
     append(...nodes){for(const n of nodes)this.insertBefore(n,null);},
+    replaceChildren(...nodes){
+      while(this.firstChild)this.removeChild(this.firstChild);
+      this.append(...nodes);
+    },
     insertBefore(node,ref){
       if(node.parentNode)node.parentNode.removeChild(node);
       node.parentNode=this;
@@ -54,13 +58,13 @@ function createMockElement(tag){
 globalThis.document={createElement:tag=>createMockElement(tag)};
 
 const {createTurnView}=await import('../src/ui/turn-view.js');
+const {createMessageProcess}=await import('../src/ui/message-process.js');
 
 function makeEntry(message){
   const node=createMockElement('div');
   const body=createMockElement('div');
-  const footer=createMockElement('div');
-  node.append(body,footer);
-  return {message,node,body,footer};
+  const process=createMessageProcess(node,body);
+  return {message,node,body,process};
 }
 
 test('createTurnView stays collapsed during live run, shows live phase + elapsed + tool count, and respects manual toggle',()=>{
@@ -171,4 +175,22 @@ test('the active reply shows a single output indicator while streaming the answe
   assert.equal(indicator.hidden,false);
   render(null);
   assert.equal(indicator.hidden,true);
+});
+
+test('the previous streamed answer returns between reasoning and tools when a new answer becomes final',()=>{
+  const root=createMockElement('div');
+  const view=createTurnView(root);
+  const run={runId:'r',status:'running'};
+  const first={_position:0,role:'assistant',runId:'r',content:'Interim answer'};
+  const last={_position:1,role:'assistant',runId:'r',content:'Final answer'};
+  const previous=makeEntry(first);
+  const [reasoning,,tools]=previous.node.children;
+  const entries=new Map([[0,previous]]);
+  view.render([first],entries,[],run);
+  assert.equal(previous.body.parentNode.className,'turn-answer message assistant');
+
+  entries.set(1,makeEntry(last));
+  view.render([first,last],entries,[{runId:'r',status:'completed',answerMessageIndex:1}],null);
+  assert.deepEqual(previous.node.children,[reasoning,previous.body,tools]);
+  assert.equal(entries.get(1).body.parentNode.className,'turn-answer message assistant');
 });

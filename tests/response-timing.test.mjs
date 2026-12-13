@@ -1,18 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {createResponseTimer,responseTimingLabel,formatResponseTime} from '../src/ui/response-timing.js';
-
-test('duration formatting carries rounded seconds and preserves terminal states',()=>{
-  assert.equal(formatResponseTime(0),'0.0 秒');
-  assert.equal(formatResponseTime(12345),'12.3 秒');
-  assert.equal(formatResponseTime(59999),'1 分 0.0 秒');
-  assert.equal(formatResponseTime(72345),'1 分 12.3 秒');
-  assert.equal(formatResponseTime(12345,true),'12 秒');
-  assert.equal(responseTimingLabel(undefined),'');
-  assert.equal(responseTimingLabel({elapsedMs:Infinity}),'');
-  for(const [status,label] of [['waiting_permission','等待授权'],['cancelled','已停止'],['failed','失败'],['interrupted','已中断']])
-    assert.equal(responseTimingLabel({elapsedMs:12345,status}),`回答用时 12.3 秒 · ${label}`);
-});
+import {createResponseTimer} from '../src/ui/response-timing.js';
 
 test('live display uses monotonic samples, freezes permissions and cleans intervals across chats',()=>{
   let now=0,intervals=0,stops=0,tick;

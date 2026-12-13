@@ -4,7 +4,6 @@ import {mkdtemp,rm,writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import path from 'node:path';
 import {Repository} from '../dist/desktop/repository.js';
-import {DesktopApplication} from '../dist/desktop/application.js';
 import {configureSearchEngine,searchURL} from '../dist/desktop/search-url.js';
 
 const credentials={encrypt:async v=>Buffer.from('test:'+v).toString('base64'),decrypt:async v=>Buffer.from(v,'base64').toString().slice(5)};
@@ -59,18 +58,6 @@ test('profiles lifecycle isolates data and cascades delete while preserving mode
 
   await r.call('clearBrowserData',{profileId:p2.id,since:0,history:true,searchHistory:true});
   assert.equal((await r.call('historyList',{profileId:p2.id})).items.length,0);
-});
-
-test('incognito AI conversations stay strictly in memory without touching SQLite',async t=>{
-  const r=await openRepo(t);
-  const app=new DesktopApplication(r,{status:'ready',state:{},request:async()=>({runId:'r1'}),stop:async()=>{}},()=>{},()=>{});
-  app.setProfileContext('',true);
-  const incId=await app.request('chat.new',{});
-  assert.ok(incId);
-  assert.equal((await app.request('chat.list',{})).items.length,1);
-  assert.equal(await r.call('chat',{id:incId}),null);
-  await app.clearIncognito();
-  assert.equal((await app.request('chat.list',{})).items.length,0);
 });
 
 test('multi-search-engine configuration formats URLs',()=>{

@@ -365,7 +365,7 @@ test('v1 upgrade preserves history; pins survive checkpoints and restart and cas
   await assert.rejects(r.call('pin',{id:'c',pinned:'true'}),/参数/);
   await assert.rejects(r.call('pin',{id:'missing',pinned:true}),/不存在/);
   await r.call('pin',{id:'c',pinned:false});assert.equal((await r.listChats()).items[0].pinned,false);
-  await r.call('pin',{id:'c',pinned:true});await r.call('removeChat',{id:'c'});
+  await r.call('pin',{id:'c',pinned:true});await r.call('removeChats',{ids:['c']});
   assert.equal(sql(directory,db=>db.prepare('SELECT count(*) AS n FROM conversation_pins').get().n),0);
 });
 
@@ -442,7 +442,7 @@ test('checkpoint is atomic, idempotent and rejects stale sequence; deletes casca
   const {directory,open}=await fixture(t,seed()),r=await open();const run={runId:'r',chatId:'c',modelId:'m',status:'pending',checkpoint:0};const value=await r.startRun({chatId:'c',modelId:'m',text:'go',run}),args={runId:'r',sequence:1,run:{...run,status:'running'},chat:{...value,title:'changed'}};
   sql(directory,db=>db.exec("CREATE TRIGGER fail_run BEFORE UPDATE ON runs BEGIN SELECT RAISE(ABORT,'disk failure'); END"));await assert.rejects(r.checkpoint(args),/disk failure/);assert.equal((await r.chat('c')).title,'History');assert.equal((await r.run('r')).checkpoint,0);
   sql(directory,db=>db.exec('DROP TRIGGER fail_run'));await r.checkpoint(args);await r.checkpoint({...args,chat:{...args.chat,title:'duplicate'}});assert.equal((await r.chat('c')).title,'changed');await assert.rejects(r.checkpoint({...args,sequence:3}),/乱序/);
-  await r.call('removeChat',{id:'c'});assert.equal(await r.chat('c'),null);assert.equal(await r.run('r'),null);assert.equal(sql(directory,db=>db.prepare('SELECT count(*) AS n FROM messages').get().n),0);
+  await r.call('removeChats',{ids:['c']});assert.equal(await r.chat('c'),null);assert.equal(await r.run('r'),null);assert.equal(sql(directory,db=>db.prepare('SELECT count(*) AS n FROM messages').get().n),0);
 });
 
 test('restart repairs interrupted tools without replaying operations and preserves partial stream',async t=>{
@@ -746,6 +746,36 @@ test('chat.removeMany deletes selected chats or all chats, cleans ToolResults, a
   await assert.rejects(toolResults.read(c3,s3.ref),/不存在/);
   assert.equal((await service.request('chat.list',{})).items.length,0);
   assert.equal(await repository.call('selection'),'');
+});
+
+test('history deletion uses the service identity and rejects mixed-identity batches atomically',async t=>{
+  const {directory,open}=await fixture(t),repository=await open();
+  const {ToolResults}=await import('../dist/desktop/tool-results.js');
+  const toolResults=new ToolResults(path.join(directory,'tool-results'));
+  const service=new DesktopApplication(repository,{status:'ready',state:{},request:async()=>true},()=>{},()=>{},()=>{},undefined,undefined,toolResults);
+  const a=await repository.call('profileCreate',{name:'First fixture'});
+  const b=await repository.call('profileCreate',{name:'Second fixture'});
+  service.setProfileContext(a.id);
+  const a1=await service.request('chat.new',{});
+  const a2=await service.request('chat.new',{});
+  await repository.call('saveTabs',{profileId:a.id,items:[{url:'',chatId:a1},{url:'',chatId:a2}],active:0});
+  service.setProfileContext(b.id);
+  const b1=await service.request('chat.new',{});
+  const retained=await toolResults.save(b1,'fixture','retained');
+  service.setProfileContext(a.id);
+
+  await assert.rejects(service.request('chat.remove',{id:b1}),/其他身份/);
+  await assert.rejects(service.request('chat.removeMany',{ids:[a1,b1]}),/其他身份/);
+  await assert.rejects(service.request('chat.removeMany',{all:true,expectedProfileId:b.id}),/身份已切换/);
+  assert.ok(await repository.chat(a1));
+  assert.equal(await service.request('chat.remove',{id:a1}),true);
+  assert.ok(await repository.chat(a2));
+  assert.equal(await service.request('chat.removeMany',{all:true,profileId:b.id}),1);
+  assert.equal(await repository.chat(a2),null);
+  assert.ok(await repository.chat(b1));
+  assert.equal(await repository.call('selection'),b1);
+  assert.equal((await toolResults.read(b1,retained.ref)).content,'retained');
+  assert.deepEqual((await repository.call('tabItems',{profileId:a.id})).items.map(tab=>tab.chatId),['','']);
 });
 
 test('SQLite v3 browser history, bookmarks, and omnibox suggestions persist and validate URLs',async t=>{
