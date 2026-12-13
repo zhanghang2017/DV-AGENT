@@ -149,6 +149,44 @@ class RuntimeOptimizationsTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(seen_efforts, ["low"])
         self.assertEqual(parent_ctx.model["reasoningEffort"], "medium")
 
+    async def test_parallel_tasks_publish_bounded_activity_from_each_worker(self):
+        registry = ToolRegistry()
+
+        async def read(_):
+            return {"ok": True}
+
+        registry.register({"type": "function", "function": {"name": "read_example"}}, read, classification="readonly")
+
+        async def complete(config, key, messages, tools, delta, *, on_phase):
+            prompt = next(message["content"] for message in messages if message["role"] == "user")
+            calls = sum(message["role"] == "tool" for message in messages)
+            if prompt == "long" and calls < 3:
+                await on_phase("tool_calls")
+                return {"tool_calls": [{"id": f"read-{calls}", "type": "function",
+                                        "function": {"name": "read_example", "arguments": "{}"}}]}
+            await delta("summary")
+            return {"content": "summary"}
+
+        snapshots = []
+        parent_run = {"runId": "parent", "tabId": "t"}
+
+        async def checkpoint():
+            snapshots.extend(item["recentActivity"] for item in parent_run["workers"])
+
+        rt = SimpleNamespace(config=SimpleNamespace(settings={"skills": []}), model=SimpleNamespace(complete=complete), checkpoint=checkpoint)
+        ctx = RunContext(parent_run, {"id": "chat", "messages": [], "traces": []}, {"model": "example"}, "", registry, rt)
+        await _run_parallel_tasks(ctx, {"tasks": [{"id": "one", "prompt": "long"}, {"id": "two", "prompt": "short"}]})
+        first, second = parent_run["workers"]
+        activity = first["recentActivity"]
+        self.assertEqual(len(activity), 5, first)
+        self.assertEqual(activity[-1]["kind"], "model")
+        self.assertTrue(all(row["status"] == "succeeded" for row in activity))
+        self.assertTrue(all(row["kind"] == "model" for row in second["recentActivity"]))
+        self.assertTrue(any(row["status"] == "running" and row["id"] == "read-2"
+                            for snapshot in snapshots for row in snapshot))
+        self.assertTrue(all(set(row) == {"id", "kind", "label", "status", "durationMs"}
+                            for snapshot in snapshots for row in snapshot))
+
     def test_resolve_step_model_config_routes_reasoning_effort(self):
         base = {"model": "m1", "reasoningEffort": "medium"}
         self.assertEqual(
@@ -441,7 +479,7 @@ class RuntimeOptimizationsTest(unittest.IsolatedAsyncioTestCase):
         })
         session = rt.runs["live-tab-1"]
         await session.task
-        self.assertEqual(session.running["status"], "succeeded")
+        self.assertEqual(session.running["status"], "succeeded", json.dumps({k: session.running.get(k) for k in ("status", "outcomeReason", "error", "plan", "graphNode")}, ensure_ascii=False))
         self.assertEqual(len(observed_tab_contexts), 2)
         self.assertIn("新标签页", observed_tab_contexts[0])
         self.assertIn("https://www.baidu.com/", observed_tab_contexts[1])
@@ -572,6 +610,586 @@ class RuntimeOptimizationsTest(unittest.IsolatedAsyncioTestCase):
         await AgentExecutor().execute(RunContext({"runId": "r-env", "tabId": "t1", "mode": "ask"}, chat, {}, "", registry, rt))
         expected_shell = "Windows PowerShell" if platform.system() == "Windows" else "POSIX sh/bash"
         self.assertIn(expected_shell, seen_system[0])
+
+    async def test_open_task_clarification_gate_and_notes_normalization(self):
+        from dv_agent.runtime import TaskRuntime
+        from dv_agent.tool_policy import builtin_classification
+
+        self.assertEqual(builtin_classification("artifact_edit"), "side_effect")
+
+        class GateModel:
+            def __init__(self):
+                self.turns = 0
+                self.tool_results = []
+                self.turn_tool_names = []
+                self.saw_todo_since = False
+
+            async def complete(self, model, key, messages, tools, delta, **kwargs):
+                self.turn_tool_names.append({t["function"]["name"] for t in tools})
+                if any("toolCallsSinceLastUpdate" in str(m.get("content") or "") for m in messages):
+                    self.saw_todo_since = True
+                if self.turns > 0:
+                    for msg in reversed(messages):
+                        if msg.get("role") == "tool":
+                            self.tool_results.append(msg.get("content"))
+                            break
+                idx = self.turns
+                self.turns += 1
+                if idx == 0:
+                    return {
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [
+                            {
+                                "id": "call_todo_ok",
+                                "type": "function",
+                                "function": {
+                                    "name": "todo_update",
+                                    "arguments": json.dumps({
+                                        "todos": [
+                                            {"id": "1", "title": "确认需求", "status": "in_progress"},
+                                            {"id": "2", "title": "收集资料", "status": "pending"},
+                                            {"id": "3", "title": "输出报告", "status": "pending"},
+                                        ]
+                                    }, ensure_ascii=False),
+                                },
+                            },
+                            {
+                                "id": "call_deliverable_ok",
+                                "type": "function",
+                                "function": {
+                                    "name": "task_state_update",
+                                    "arguments": json.dumps({
+                                        "deliverables": [{"id": "d1", "requirement": "报告", "extension": ".md", "required": False}],
+                                    }, ensure_ascii=False),
+                                },
+                            },
+                        ],
+                    }
+                if idx == 1:
+                    return {
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [{
+                            "id": "call_ask",
+                            "type": "function",
+                            "function": {
+                                "name": "ask_user",
+                                "arguments": json.dumps({
+                                    "question": "希望以什么形式交付分析结果？",
+                                    "options": [
+                                        {"id": "chat", "label": "对话内直接总结"},
+                                        {"id": "md", "label": "Markdown 报告"},
+                                    ],
+                                }, ensure_ascii=False),
+                            },
+                        }],
+                    }
+                if idx == 2:
+                    return {
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [
+                            {
+                                "id": "call_todo_done",
+                                "type": "function",
+                                "function": {
+                                    "name": "todo_update",
+                                    "arguments": json.dumps({
+                                        "todos": [
+                                            {"id": "1", "title": "确认需求", "status": "done", "result": "用户选择对话总结"},
+                                            {"id": "2", "title": "收集资料", "status": "done", "result": "已完成"},
+                                            {"id": "3", "title": "输出报告", "status": "done", "result": "已完成"},
+                                        ]
+                                    }, ensure_ascii=False),
+                                },
+                            },
+                            {
+                                "id": "call_notes_flat",
+                                "type": "function",
+                                "function": {
+                                    "name": "task_state_update",
+                                    "arguments": json.dumps({
+                                        "goal": "调研趋势",
+                                        "currentStep": "已完成",
+                                        "completed": ["已确认交付形式"],
+                                        "pending": [],
+                                        "blockers": [],
+                                        "references": [],
+                                    }, ensure_ascii=False),
+                                },
+                            },
+                        ],
+                    }
+                return {"role": "assistant", "content": "已完成确认与记录", "tool_calls": []}
+
+        async def host(method, args, timeout=0):
+            if method == "interaction.wait":
+                return {"selected": ["chat"], "cancelled": False}
+            if method == "run.checkpoint":
+                return {"sequence": args["sequence"]}
+            return None
+
+        async def noop(*_, **__):
+            pass
+
+        cfg = SimpleNamespace(settings={"models": [{"id": "m1", "model": "m1", "maxContextTokens": 32000}], "skills": [], "mcp": [], "executionLimits": {}}, secret=lambda _k: asyncio.sleep(0, result=""))
+        mcp = SimpleNamespace(tools=lambda: [])
+        model = GateModel()
+        rt = TaskRuntime(cfg, model, mcp, host, noop, noop, [], {})
+        await rt.start({
+            "run": {"runId": "r-gate-1", "kind": "agent", "mode": "craft", "tabId": "t1", "chatId": "c-gate", "modelId": "m1"},
+            "chat": {"id": "c-gate", "messages": [{"role": "user", "content": "帮我调研一下近期主流前端框架的趋势并整理成分析结果"}], "traces": [], "context": {"tokens": 0, "limit": 32000}},
+            "model": {"id": "m1", "model": "m1", "maxContextTokens": 32000},
+            "config": {"skills": [], "mcp": []},
+        })
+        session = rt.runs["r-gate-1"]
+        for _ in range(40):
+            if session.interaction_event is not None:
+                break
+            await asyncio.sleep(0.01)
+        self.assertIsNotNone(session.interaction_event)
+        pending = session.running.get("pendingInteraction") or {}
+        await rt.respond_interaction(pending.get("id", ""), {"selectedIds": ["chat"], "customText": ""}, run_id="r-gate-1")
+        await session.task
+        self.assertEqual(session.running["status"], "succeeded", json.dumps({k: session.running.get(k) for k in ("status", "outcomeReason", "error", "plan", "graphNode")}, ensure_ascii=False))
+        self.assertIn("todo_update", model.turn_tool_names[0])
+        self.assertIn("parallel_tasks", model.turn_tool_names[0])
+        self.assertIn("artifact_write", model.turn_tool_names[0])
+        self.assertIn("doc_write", model.turn_tool_names[0])
+        self.assertTrue(model.saw_todo_since)
+        self.assertIn("deliverables", model.tool_results[0])
+        self.assertEqual(session.running["askUserCount"], 1)
+        self.assertEqual(session.running["taskState"]["goal"], "调研趋势")
+
+    def test_parallel_quota_and_post_artifact_convergence_window(self):
+        from dv_agent.execution import ExecutionLedger
+        run = {"runId": "r-conv", "mode": "craft"}
+        ledger = ExecutionLedger(run, {"executionLimits": {"maxActiveMs": 0, "maxModelRequests": 0}})
+        self.assertIsNone(ledger.check_parallel_quota())
+        ledger.record_parallel_call()
+        ledger.record_parallel_call()
+        self.assertIsNone(ledger.check_parallel_quota())
+        ledger.record_parallel_call()
+        self.assertIsNotNone(ledger.check_parallel_quota())
+
+        # Post-artifact convergence window triggers soft landing after window rounds
+        run2 = {"runId": "r-conv2", "mode": "craft"}
+        ledger2 = ExecutionLedger(run2, {"executionLimits": {"maxActiveMs": 0, "maxModelRequests": 0}})
+        run2["metrics"]["modelRequests"] = 5
+        ledger2.mark_artifact_written()
+        self.assertIsNone(ledger2.should_soft_land())
+        run2["metrics"]["modelRequests"] = 8
+        self.assertIsNone(ledger2.should_soft_land())
+        run2["metrics"]["modelRequests"] = 9
+        self.assertIn("收敛窗口", ledger2.should_soft_land())
+
+        # Default safety cap applies to unlimited main runs (maxModelRequests=0 -> 45 requests)
+        run3 = {"runId": "r-safety", "mode": "craft"}
+        ledger3 = ExecutionLedger(run3, {"executionLimits": {"maxActiveMs": 0, "maxModelRequests": 0}})
+        run3["metrics"]["modelRequests"] = 43
+        self.assertIsNone(ledger3.should_soft_land())
+        run3["metrics"]["modelRequests"] = 44
+        self.assertIn("模型请求配额", ledger3.should_soft_land())
+
+        # Scratch churn increments before formal artifact creation and stops after mark_artifact_written
+        for _ in range(14):
+            ledger3.record_scratch_activity("workspace_exec", {"command": "echo 1"})
+        self.assertEqual(ledger3.scratch_churn, 14)
+        ledger3.mark_artifact_written()
+        ledger3.record_scratch_activity("artifact_write", {"name": ".scratch/tmp.py"})
+        self.assertEqual(ledger3.scratch_churn, 14)
+
+    async def test_plan_revision_loop_and_craft_trailing_todo_convergence(self):
+        from dv_agent.runtime import TaskRuntime
+
+        class PlanReviseModel:
+            def __init__(self):
+                self.turns = 0
+                self.seen_prompts = []
+
+            async def complete(self, model, key, messages, tools, delta, **kwargs):
+                self.seen_prompts.append("".join(str(m.get("content", "")) for m in messages if m.get("role") in ("user", "tool")))
+                idx = self.turns
+                self.turns += 1
+                if idx == 0:
+                    return {
+                        "role": "assistant", "content": "",
+                        "tool_calls": [{
+                            "id": "call_p1", "type": "function",
+                            "function": {"name": "plan_submit", "arguments": json.dumps({
+                                "summary": "生成报告",
+                                "steps": [{"id": "1", "title": "写Word报告"}],
+                                "deliverables": [{"id": "d1", "requirement": "报告", "required": True, "extension": ".docx"}],
+                            }, ensure_ascii=False)},
+                        }],
+                    }
+                if idx == 1:
+                    return {
+                        "role": "assistant", "content": "",
+                        "tool_calls": [{
+                            "id": "call_p2", "type": "function",
+                            "function": {"name": "plan_submit", "arguments": json.dumps({
+                                "summary": "直接输出分析结论",
+                                "steps": [{"id": "1", "title": "直接输出"}],
+                            }, ensure_ascii=False)},
+                        }],
+                    }
+                if idx == 2:
+                    return {
+                        "role": "assistant", "content": "",
+                        "tool_calls": [{
+                            "id": "call_t1", "type": "function",
+                            "function": {"name": "todo_update", "arguments": json.dumps({
+                                "todos": [{"id": "1", "title": "直接输出", "status": "done", "result": "已完成"}]
+                            }, ensure_ascii=False)},
+                        }],
+                    }
+                if idx == 3:
+                    return {
+                        "role": "assistant", "content": "",
+                        "tool_calls": [{
+                            "id": "call_v1", "type": "function",
+                            "function": {"name": "verification_submit", "arguments": json.dumps({
+                                "passed": True, "summary": "已按修改意见直接输出", "references": []
+                            }, ensure_ascii=False)},
+                        }],
+                    }
+                return {"role": "assistant", "content": "这是最终直接输出的分析结论。"}
+
+        async def host(method, args=None, **_kwargs):
+            if method == "run.checkpoint":
+                return {"sequence": args["sequence"]}
+            return None
+
+        async def noop(*_, **__):
+            pass
+
+        cfg = SimpleNamespace(settings={"models": [{"id": "m1", "model": "m1", "maxContextTokens": 32000}], "skills": [], "mcp": [], "executionLimits": {}}, secret=lambda _k: asyncio.sleep(0, result=""))
+        mcp = SimpleNamespace(tools=lambda: [])
+        model = PlanReviseModel()
+        rt = TaskRuntime(cfg, model, mcp, host, noop, noop, [], {})
+        await rt.start({
+            "run": {"runId": "r-plan-rev", "kind": "agent", "mode": "plan", "tabId": "t1", "chatId": "c-plan-rev", "modelId": "m1"},
+            "chat": {"id": "c-plan-rev", "messages": [{"role": "user", "content": "帮我调研"}], "traces": [], "context": {"tokens": 0, "limit": 32000}},
+            "model": {"id": "m1", "model": "m1", "maxContextTokens": 32000},
+            "config": {"skills": [], "mcp": []},
+        })
+        session = rt.runs["r-plan-rev"]
+        for _ in range(40):
+            if session.plan_event is not None:
+                break
+            await asyncio.sleep(0.01)
+        self.assertIsNotNone(session.plan_event)
+        await rt.confirm_plan(False, "不要生成docx，直接输出分析结果", run_id="r-plan-rev")
+        for _ in range(80):
+            if len(model.seen_prompts) >= 2 and session.plan_event is not None and (session.running.get("plan") or {}).get("status") == "pending":
+                break
+            await asyncio.sleep(0.01)
+        self.assertIsNotNone(session.plan_event)
+        await rt.confirm_plan(True, "", run_id="r-plan-rev")
+        await session.task
+        self.assertEqual(session.running["status"], "succeeded", json.dumps({k: session.running.get(k) for k in ("status", "outcomeReason", "error", "plan", "graphNode")}, ensure_ascii=False))
+        self.assertTrue(any("不要生成docx" in p for p in model.seen_prompts), repr(model.seen_prompts))
+
+        # Craft mode: trailing single in_progress todo converges to completed when answer is delivered
+        async def host_craft(method, args=None, **_kwargs):
+            if method == "run.checkpoint":
+                return {"sequence": args["sequence"]}
+            if method == "artifact.write":
+                return {"id": "a1", "name": args["name"], "path": "/tmp/" + args["name"], "previewUrl": "artifact://chat/" + args["name"], "mimeType": "text/markdown", "sizeBytes": 100, "updatedAt": 1}
+            return None
+
+        class CraftTrailModel:
+            def __init__(self):
+                self.turns = 0
+
+            async def complete(self, model, key, messages, tools, delta, **kwargs):
+                idx = self.turns
+                self.turns += 1
+                if idx == 0:
+                    return {
+                        "role": "assistant", "content": "",
+                        "tool_calls": [{
+                            "id": "call_tu", "type": "function",
+                            "function": {"name": "todo_update", "arguments": json.dumps({
+                                "todos": [
+                                    {"id": "1", "title": "检索", "status": "done", "result": "ok"},
+                                    {"id": "2", "title": "输出", "status": "in_progress"},
+                                ]
+                            }, ensure_ascii=False)},
+                        }],
+                    }
+                if idx == 1:
+                    return {
+                        "role": "assistant", "content": "",
+                        "tool_calls": [{
+                            "id": "call_aw", "type": "function",
+                            "function": {"name": "artifact_write", "arguments": json.dumps({
+                                "name": "report.md", "content": "# Report\nok"
+                            }, ensure_ascii=False)},
+                        }],
+                    }
+                return {"role": "assistant", "content": "## 调研结论\n已完成分析。"}
+
+        rt2 = TaskRuntime(cfg, CraftTrailModel(), mcp, host_craft, noop, noop, [], {})
+        await rt2.start({
+            "run": {"runId": "r-craft-trail", "kind": "agent", "mode": "craft", "tabId": "t1", "chatId": "c-craft-trail", "modelId": "m1"},
+            "chat": {"id": "c-craft-trail", "messages": [{"role": "user", "content": "查看 https://example.com 并总结"}], "traces": [], "context": {"tokens": 0, "limit": 32000}},
+            "model": {"id": "m1", "model": "m1", "maxContextTokens": 32000},
+            "config": {"skills": [], "mcp": []},
+        })
+        session2 = rt2.runs["r-craft-trail"]
+        await session2.task
+        self.assertEqual(session2.running["status"], "succeeded", repr(session2.running))
+        self.assertEqual(session2.running["todos"][1]["status"], "done")
+
+    async def test_plan_gate_and_craft_soft_landing_and_parallel_errors(self):
+        from dv_agent.runtime import TaskRuntime
+        from dv_agent.execution import ExecutionLedger
+
+        cfg = SimpleNamespace(settings={"models": [{"id": "m1", "model": "m1", "maxContextTokens": 32000}], "skills": [], "mcp": [], "executionLimits": {"maxActiveMs": 0, "maxModelRequests": 0}}, secret=lambda _k: asyncio.sleep(0, result=""))
+        mcp = SimpleNamespace(tools=lambda: [])
+
+        async def noop(*_args, **_kwargs):
+            return None
+
+        # 1. Plan mode: _plan_completion_gate intercepts direct answer after tool calls and forces plan_submit
+        async def host_plan(method, args=None, **_kwargs):
+            if method == "run.checkpoint":
+                return {"sequence": args["sequence"]}
+            if method == "web.search":
+                return {"query": args.get("query"), "results": [{"title": "Example", "url": "https://example.com", "snippet": "ok"}]}
+            return None
+
+        class PlanSkipAttemptModel:
+            def __init__(self):
+                self.turns = 0
+                self.seen_user_feedback = []
+
+            async def complete(self, model, key, messages, tools, delta, **kwargs):
+                for m in messages:
+                    if m.get("role") == "user" and "禁止跳过计划确认" in str(m.get("content") or ""):
+                        self.seen_user_feedback.append(str(m["content"]))
+                idx = self.turns
+                self.turns += 1
+                if idx == 0:
+                    return {
+                        "role": "assistant", "content": "",
+                        "tool_calls": [{"id": "call_ws", "type": "function", "function": {"name": "web_search", "arguments": json.dumps({"query": "test"})}}],
+                    }
+                if idx == 1:
+                    return {"role": "assistant", "content": "## 直接输出的调研报告\n不应该跳过计划确认。"}
+                if idx == 2:
+                    return {
+                        "role": "assistant", "content": "",
+                        "tool_calls": [{"id": "call_ps", "type": "function", "function": {"name": "plan_submit", "arguments": json.dumps({"summary": "调研计划", "steps": ["步骤1"]}, ensure_ascii=False)}}],
+                    }
+                if idx == 3:
+                    return {
+                        "role": "assistant", "content": "",
+                        "tool_calls": [{"id": "call_tu_step1", "type": "function", "function": {"name": "todo_update", "arguments": json.dumps({"todos": [{"id": "1", "title": "步骤1", "status": "done", "result": "ok"}]}, ensure_ascii=False)}}],
+                    }
+                return {"role": "assistant", "content": "已完成。"}
+
+        plan_model = PlanSkipAttemptModel()
+        rt1 = TaskRuntime(cfg, plan_model, mcp, host_plan, noop, noop, [], {})
+        await rt1.start({
+            "run": {"runId": "r-plan-gate", "kind": "agent", "mode": "plan", "tabId": "t1", "chatId": "c-plan-gate", "modelId": "m1"},
+            "chat": {"id": "c-plan-gate", "messages": [{"role": "user", "content": "帮我调研前端框架趋势"}], "traces": [], "context": {"tokens": 0, "limit": 32000}},
+            "model": {"id": "m1", "model": "m1", "maxContextTokens": 32000},
+            "config": {"skills": [], "mcp": []},
+        })
+        s1 = rt1.runs["r-plan-gate"]
+        for _ in range(60):
+            if s1.plan_event is not None:
+                break
+            await asyncio.sleep(0.01)
+        self.assertIsNotNone(s1.plan_event)
+        self.assertTrue(any("禁止跳过计划确认" in fb for fb in plan_model.seen_user_feedback))
+        await rt1.confirm_plan(True, "", run_id="r-plan-gate")
+        await s1.task
+        self.assertEqual(s1.running["status"], "succeeded")
+
+        # 2. Craft mode: soft-landing with chat-only answer reconciles in_progress/pending todos to completed
+        cfg_short = SimpleNamespace(settings={"models": [{"id": "m1", "model": "m1", "maxContextTokens": 32000}], "skills": [], "mcp": [], "executionLimits": {"maxActiveMs": 0, "maxModelRequests": 3}}, secret=lambda _k: asyncio.sleep(0, result=""))
+
+        class CraftSoftLandModel:
+            def __init__(self):
+                self.turns = 0
+
+            async def complete(self, model, key, messages, tools, delta, **kwargs):
+                idx = self.turns
+                self.turns += 1
+                if idx == 0:
+                    return {
+                        "role": "assistant", "content": "",
+                        "tool_calls": [{
+                            "id": "call_tu", "type": "function",
+                            "function": {"name": "todo_update", "arguments": json.dumps({
+                                "todos": [
+                                    {"id": "1", "title": "确认口径", "status": "done", "result": "ok"},
+                                    {"id": "2", "title": "抓取数据", "status": "in_progress"},
+                                    {"id": "3", "title": "整理结论", "status": "pending"},
+                                ]
+                            }, ensure_ascii=False)},
+                        }],
+                    }
+                if idx == 1:
+                    return {
+                        "role": "assistant", "content": "",
+                        "tool_calls": [{"id": "call_ws2", "type": "function", "function": {"name": "task_state_read", "arguments": "{}"}}],
+                    }
+                return {"role": "assistant", "content": "## 调研结论\n已基于当前数据在对话中输出完整分析。"}
+
+        rt2 = TaskRuntime(cfg_short, CraftSoftLandModel(), mcp, host_plan, noop, noop, [], {})
+        await rt2.start({
+            "run": {"runId": "r-craft-soft", "kind": "agent", "mode": "craft", "tabId": "t1", "chatId": "c-craft-soft", "modelId": "m1"},
+            "chat": {"id": "c-craft-soft", "messages": [{"role": "user", "content": "调研 https://example.com 并在对话中给出结论"}], "traces": [], "context": {"tokens": 0, "limit": 32000}},
+            "model": {"id": "m1", "model": "m1", "maxContextTokens": 32000},
+            "config": {"skills": [], "mcp": []},
+        })
+        s2 = rt2.runs["r-craft-soft"]
+        await s2.task
+        self.assertEqual(s2.running["status"], "succeeded", repr(s2.running))
+        self.assertTrue(s2.running.get("settled"))
+        self.assertEqual([t["status"] for t in s2.running["todos"]], ["done", "done", "skipped"])
+
+        # 3. parallel_tasks surfaces BudgetExceeded / exception details instead of swallowing them
+        from dv_agent.runtime import _run_parallel_tasks, RunContext, ToolRegistry
+        from dv_agent.errors import BudgetExceeded
+
+        class FailingWorkerModel:
+            async def complete(self, *args, **kwargs):
+                raise RuntimeError("upstream socket closed")
+
+        class BudgetWorkerModel:
+            async def complete(self, *args, **kwargs):
+                raise BudgetExceeded("子任务超时 120s")
+
+        for model_cls, expected in [(FailingWorkerModel, "RuntimeError: upstream socket closed"), (BudgetWorkerModel, "子任务超时 120s")]:
+            rt_p = SimpleNamespace(
+                config=cfg,
+                model=model_cls(),
+                checkpoint=noop,
+                event=noop,
+                host=host_plan,
+                execution=ExecutionLedger({"runId": "parent-1"}, {"executionLimits": {"maxActiveMs": 0, "maxModelRequests": 0}}),
+            )
+            ctx_p = RunContext(
+                {"runId": "parent-1", "tabId": "t1"},
+                {"id": "c-p", "messages": [], "traces": [], "context": {"tokens": 0, "limit": 32000}},
+                {"id": "m1", "model": "m1", "maxContextTokens": 32000},
+                "k",
+                ToolRegistry(),
+                rt_p,
+            )
+            res = await _run_parallel_tasks(ctx_p, {"tasks": [{"id": "t1", "prompt": "do work"}]})
+            self.assertFalse(res["results"][0]["ok"])
+            self.assertIn(expected, res["results"][0]["error"])
+
+        # 4. Claude SDK alignment: maxActiveMs=0 does not inject 480s wall-clock soft-land; BUDGET_LOW blocks near-limit fan-out; worker 1-shot synthesis recovers partial findings
+        ledger_no_wall = ExecutionLedger({"runId": "r-no-wall", "metrics": {"modelRequests": 5}}, {"executionLimits": {"maxActiveMs": 0, "maxModelRequests": 0}})
+        ledger_no_wall.active_ms = lambda: 600_000
+        self.assertIsNone(ledger_no_wall.should_soft_land())
+
+        ledger_low = ExecutionLedger({"runId": "r-low", "metrics": {"modelRequests": 42}}, {"executionLimits": {"maxActiveMs": 0, "maxModelRequests": 0}})
+        rt_low = SimpleNamespace(config=cfg, model=BudgetWorkerModel(), checkpoint=noop, event=noop, host=host_plan, execution=ledger_low)
+        ctx_low = RunContext({"runId": "r-low", "tabId": "t1", "metrics": {"modelRequests": 42}}, {"id": "c-low", "messages": [], "traces": [], "context": {"tokens": 0, "limit": 32000}}, {"id": "m1", "model": "m1", "maxContextTokens": 32000}, "k", ToolRegistry(), rt_low)
+        with self.assertRaises(AppError) as err_low:
+            await _run_parallel_tasks(ctx_low, {"tasks": [{"id": "t1", "prompt": "do work"}]})
+        self.assertEqual(err_low.exception.code, "BUDGET_LOW")
+
+        class SynthWorkerModel:
+            def __init__(self):
+                self.calls = 0
+
+            async def complete(self, model, key, messages, tools, delta, **kwargs):
+                self.calls += 1
+                if self.calls == 1:
+                    return {"role": "assistant", "content": "", "tool_calls": [{"id": "c_tr", "type": "function", "function": {"name": "task_state_read", "arguments": "{}"}}]}
+                if not tools:
+                    return {"role": "assistant", "content": "已基于已收集数据汇总阶段结论。"}
+                raise BudgetExceeded("有效执行时限已用尽")
+
+        reg_w = ToolRegistry()
+        async def fake_read(_args):
+            return {"goal": "done-data"}
+        reg_w.register({"type": "function", "function": {"name": "task_state_read", "parameters": {"type": "object"}}}, fake_read, classification="readonly")
+        rt_synth = SimpleNamespace(config=cfg, model=SynthWorkerModel(), checkpoint=noop, event=noop, host=host_plan, execution=ExecutionLedger({"runId": "r-synth"}, {"executionLimits": {"maxActiveMs": 0, "maxModelRequests": 0}}))
+        # Temporarily remove task_state_read from _WORKER_EXCLUDED_TOOLS? Instead register a custom readonly tool
+        reg_w2 = ToolRegistry()
+        async def fake_fetch(_args):
+            return {"data": "React 19.3.1"}
+        reg_w2.register({"type": "function", "function": {"name": "web_fetch", "parameters": {"type": "object"}}}, fake_fetch, classification="readonly")
+
+        class SynthWorkerModel2:
+            def __init__(self):
+                self.calls = 0
+
+            async def complete(self, model, key, messages, tools, delta, **kwargs):
+                self.calls += 1
+                if self.calls == 1:
+                    return {"role": "assistant", "content": "", "tool_calls": [{"id": "c_wf", "type": "function", "function": {"name": "web_fetch", "arguments": "{}"}}]}
+                if not tools:
+                    return {"role": "assistant", "content": "已基于已收集数据汇总阶段结论：React 19.3.1。"}
+                raise BudgetExceeded("有效执行时限已用尽")
+
+        rt_synth2 = SimpleNamespace(config=cfg, model=SynthWorkerModel2(), checkpoint=noop, event=noop, host=host_plan, execution=ExecutionLedger({"runId": "r-synth"}, {"executionLimits": {"maxActiveMs": 0, "maxModelRequests": 0}}))
+        ctx_synth = RunContext({"runId": "r-synth", "tabId": "t1", "metrics": {"modelRequests": 1}}, {"id": "c-s", "messages": [], "traces": [], "context": {"tokens": 0, "limit": 32000}}, {"id": "m1", "model": "m1", "maxContextTokens": 32000}, "k", reg_w2, rt_synth2)
+        res_synth = await _run_parallel_tasks(ctx_synth, {"tasks": [{"id": "t1", "prompt": "fetch"}]})
+        self.assertTrue(res_synth["results"][0]["ok"], repr(res_synth))
+        self.assertTrue(res_synth["results"][0].get("partial"))
+        self.assertIn("React 19.3.1", res_synth["results"][0]["output"])
+
+        # 5. Tool error on turn 1 does not poison final text completion on turn 2 (last_failed reset / Claude SDK alignment)
+        reg_err_recover = ToolRegistry()
+        async def failing_fetch(_args):
+            return {"error": "HTTP 403 Forbidden"}
+        reg_err_recover.register({"type": "function", "function": {"name": "web_fetch", "parameters": {"type": "object"}}}, failing_fetch, classification="readonly")
+
+        class RecoverAfterToolErrorModel:
+            def __init__(self):
+                self.calls = 0
+
+            async def complete(self, model, key, messages, tools, delta, **kwargs):
+                self.calls += 1
+                if self.calls == 1:
+                    return {"role": "assistant", "content": "", "tool_calls": [{"id": "c_err", "type": "function", "function": {"name": "web_fetch", "arguments": "{}"}}]}
+                return {"role": "assistant", "content": "目标站点返回 403，已说明数据缺口并完成整理。"}
+
+        run_rec = {"runId": "r-rec", "tabId": "t1", "metrics": {"modelRequests": 1}}
+        rt_rec = SimpleNamespace(config=cfg, model=RecoverAfterToolErrorModel(), checkpoint=noop, event=noop, host=host_plan, execution=ExecutionLedger(run_rec, {"executionLimits": {"maxActiveMs": 0, "maxModelRequests": 0}}))
+        ctx_rec = RunContext(run_rec, {"id": "c-rec", "messages": [], "traces": [], "context": {"tokens": 0, "limit": 32000}}, {"id": "m1", "model": "m1", "maxContextTokens": 32000}, "k", reg_err_recover, rt_rec)
+        res_rec = await _run_parallel_tasks(ctx_rec, {"tasks": [{"id": "market", "prompt": "check 2025 survey"}]})
+        self.assertTrue(res_rec["results"][0]["ok"], repr(res_rec))
+        self.assertIn("403", res_rec["results"][0]["output"])
+        self.assertEqual(run_rec["workers"][0]["status"], "succeeded")
+
+        # 6. Non-BudgetExceeded incomplete worker still triggers graceful fallback synthesis
+        class IncompleteThenSynthModel:
+            def __init__(self):
+                self.calls = 0
+
+            async def complete(self, model, key, messages, tools, delta, **kwargs):
+                self.calls += 1
+                if self.calls == 1:
+                    return {"role": "assistant", "content": "", "tool_calls": [{"id": "c_ok", "type": "function", "function": {"name": "web_fetch", "arguments": "{}"}}]}
+                if not tools:
+                    return {"role": "assistant", "content": "降级汇总：React 19.3.1 稳定发布。"}
+                return {"role": "assistant", "content": "", "tool_calls": [{"id": "c_ok2", "type": "function", "function": {"name": "web_fetch", "arguments": "{}"}}]}
+
+        run_inc = {"runId": "r-inc", "tabId": "t1", "metrics": {"modelRequests": 1}}
+        cfg_inc = SimpleNamespace(settings={
+            "skills": [],
+            "safety": {"autoApprove": True, "autoApproveLevels": ["readonly", "navigation"]},
+            "executionLimits": {"maxActiveMs": 0, "maxModelRequests": 0, "workerMaxModelRequests": 2},
+        })
+        rt_inc = SimpleNamespace(config=cfg_inc, model=IncompleteThenSynthModel(), checkpoint=noop, event=noop, host=host_plan, execution=ExecutionLedger(run_inc, {"executionLimits": {"maxActiveMs": 0, "maxModelRequests": 0}}))
+        ctx_inc = RunContext(run_inc, {"id": "c-inc", "messages": [], "traces": [], "context": {"tokens": 0, "limit": 32000}}, {"id": "m1", "model": "m1", "maxContextTokens": 32000}, "k", reg_w2, rt_inc)
+        res_inc = await _run_parallel_tasks(ctx_inc, {"tasks": [{"id": "market2", "prompt": "fetch"}]})
+        self.assertTrue(res_inc["results"][0]["ok"], repr(res_inc))
+        self.assertIn("React 19.3.1", res_inc["results"][0]["output"])
 
 
 if __name__ == "__main__":

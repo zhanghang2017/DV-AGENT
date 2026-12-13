@@ -92,7 +92,7 @@ export class DesktopApplication {
         if(item)Object.assign(item,fields);
         else msgs.push({role:'assistant',...fields,_id:`stream:${stream.runId}:${stream.messageIndex}`,_position:stream.messageIndex});
       }
-      return {...c,messages:{items:msgs,nextCursor:null},traces:{items:traces,nextCursor:null},linkedTraces:[],turnRuns:[...this.incognitoRuns.values()].filter(r=>r.chatId===c.id).map(r=>({runId:r.runId,chatId:r.chatId,status:r.status,timing:r.timing,answerMessageIndex:r.answerMessageIndex,artifacts:r.artifacts,deliverySummary:r.deliverySummary})),...(stream?.chatId===c.id&&args.messageBefore===undefined?{streaming:{runId:stream.runId,messageIndex:stream.messageIndex,...(stream.phase?{phase:stream.phase}:{})}}:{})};
+      return {...c,messages:{items:msgs,nextCursor:null},traces:{items:traces,nextCursor:null},linkedTraces:[],turnRuns:[...this.incognitoRuns.values()].filter(r=>r.chatId===c.id).map(r=>({runId:r.runId,chatId:r.chatId,status:r.status,timing:r.timing,answerMessageIndex:r.answerMessageIndex,artifacts:r.artifacts,deliverySummary:r.deliverySummary})),...(stream?.chatId===c.id&&args.messageBefore===undefined?{streaming:{runId:stream.runId,messageIndex:stream.messageIndex,...(stream.phase?{phase:stream.phase}:{}),...(stream.modelRequestId?{modelRequestId:stream.modelRequestId}:{})}}:{})};
     }
     const value=await this.repository.call('chatPage',args),stream=value?this.streams.get(value.id):undefined;
     if(value){
@@ -104,7 +104,7 @@ export class DesktopApplication {
       const fields={runId:stream.runId,content:stream.content,...(Number.isFinite(stream.reasoningElapsedMs)?{reasoningElapsedMs:stream.reasoningElapsedMs}:{}),...(typeof stream.reasoning==='string'?{reasoning:stream.reasoning}:{}),...(stream.reasoningStatus?{reasoningStatus:stream.reasoningStatus}:{})};
       if(item)Object.assign(item,fields);
       else value.messages.items.push({role:'assistant',...fields,_id:`stream:${stream.runId}:${stream.messageIndex}`,_position:stream.messageIndex});
-      value.streaming={runId:stream.runId,messageIndex:stream.messageIndex,...(stream.phase?{phase:stream.phase}:{})};
+      value.streaming={runId:stream.runId,messageIndex:stream.messageIndex,...(stream.phase?{phase:stream.phase}:{}),...(stream.modelRequestId?{modelRequestId:stream.modelRequestId}:{})};
     }
     return value;
   }

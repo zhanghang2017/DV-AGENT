@@ -278,3 +278,142 @@ test('handoff drains the active call, rejects queued calls, and never falls back
   await assert.rejects(host.execute('browser.handoff_state', { runId: 'r1', tabId: 'task' }), { code: 'HANDOFF_TAB_UNAVAILABLE' });
   assert.deepEqual(tabs.selectedIds, ['task']);
 });
+
+test('captureScreenshot supports hidden fullPage and falls back to CDP when capturePage throws UnknownVizError', async () => {
+  const { captureScreenshot } = await import('../dist/desktop/browser-screenshot.js');
+  const os = await import('node:os');
+  const { mkdtemp, rm } = await import('node:fs/promises');
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'dv-shot-'));
+  const tinyPngBase64 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=';
+  try {
+    let detached = 0;
+    let attached = false;
+    const cdpCalls = [];
+    const mockPage = {
+      isDevToolsOpened: () => false,
+      debugger: {
+        isAttached: () => attached,
+        attach: () => { attached = true; },
+        detach: () => { attached = false; detached++; },
+        sendCommand: async (method, params) => {
+          cdpCalls.push({ method, params });
+          if (method === 'Page.getLayoutMetrics') {
+            return { cssContentSize: { x: 0, y: 0, width: 800, height: 1200 } };
+          }
+          if (method === 'Page.captureScreenshot') {
+            return { data: tinyPngBase64 };
+          }
+          return {};
+        },
+      },
+      executeJavaScriptInIsolatedWorld: async (_world, scripts) => {
+        const code = scripts[0].code;
+        if (code.includes('querySelector')) {
+          return { viewport: { x: 10, y: 20, width: 200, height: 100 }, page: { x: 10, y: 520, width: 200, height: 100 } };
+        }
+        return 'hidden';
+      },
+      capturePage: async () => {
+        throw new Error('UnknownVizError');
+      },
+    };
+    const resSelector = await captureScreenshot({
+      page: mockPage,
+      directory: dir,
+      fullPage: false,
+      selector: '#c2',
+      url: 'https://example.com',
+      signal: new AbortController().signal,
+      checkPage: () => {},
+    });
+    assert.equal(resSelector.selector, '#c2');
+    assert.equal(detached, 1);
+    assert.ok(cdpCalls.some(c => c.method === 'Page.captureScreenshot' && c.params.clip.y === 520));
+
+    cdpCalls.length = 0;
+    const resFull = await captureScreenshot({
+      page: mockPage,
+      directory: dir,
+      fullPage: true,
+      url: 'https://example.com',
+      signal: new AbortController().signal,
+      checkPage: () => {},
+    });
+    assert.equal(resFull.fullPage, true);
+    assert.equal(detached, 2);
+    assert.ok(cdpCalls.some(c => c.method === 'Page.captureScreenshot' && c.params.captureBeyondViewport === true));
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('hidden worker tab stays off visible tab strip until handoff and closes on run finish', async () => {
+  const closedIds = [];
+  const items = [];
+  const makeWc = (initialUrl = '') => {
+    let cur = initialUrl;
+    return {
+      isDestroyed: () => false,
+      isLoading: () => false,
+      getURL: () => cur,
+      getTitle: () => cur || 'New Tab',
+      loadURL: async (u) => { cur = u; },
+      navigationHistory: { canGoBack: () => false, canGoForward: () => false },
+    };
+  };
+  const userTab = { id: 't-user', url: 'dv://newtab', title: '新标签页', revision: 1, hidden: false, view: { webContents: makeWc('dv://newtab') } };
+  items.push(userTab);
+  const tabs = {
+    items,
+    active: 't-user',
+    state: () => items.filter(t => !t.hidden).map(t => ({ id: t.id, url: t.url, title: t.title })),
+    get: (id = tabs.active) => {
+      const found = items.find(t => t.id === id);
+      if (!found) throw new Error('目标标签已关闭');
+      return found;
+    },
+    create: (_url = '', options = {}) => {
+      const id = `t-work-${items.length}`;
+      items.push({ id, url: '', title: '新标签页', revision: 1, hidden: Boolean(options.hidden), view: { webContents: makeWc('') } });
+      return id;
+    },
+    reveal: (id) => {
+      const t = tabs.get(id);
+      t.hidden = false;
+      tabs.active = id;
+    },
+    select: (id) => {
+      const t = tabs.get(id);
+      t.hidden = false;
+      tabs.active = id;
+    },
+    navigate: async (id, value) => {
+      const t = tabs.get(id);
+      t.url = value;
+      await t.view.webContents.loadURL(value);
+    },
+    close: (id) => {
+      closedIds.push(id);
+      const idx = items.findIndex(t => t.id === id);
+      if (idx >= 0) items.splice(idx, 1);
+    },
+  };
+
+  const host = new DesktopHost(tabs, () => {}, () => {}, () => false, undefined, undefined, () => true);
+  host.register({ runId: 'r-hidden', chatId: 'c-hidden', tabId: 't-user' });
+  await host.execute('browser.run', { runId: 'r-hidden', name: 'browser_search', args: { query: 'frontend' } });
+  const activeRun = host.activeRuns.find(r => r.runId === 'r-hidden');
+  assert.equal(tabs.state().length, 1);
+  assert.equal(activeRun.browserVisibleActive, undefined);
+
+  const handoffInfo = await host.execute('run.handoff.pending', { runId: 'r-hidden' });
+  assert.equal(handoffInfo.tabId, 't-work-1');
+  assert.equal(tabs.state().length, 2);
+  assert.equal(activeRun.browserVisibleActive, true);
+
+  // Create another hidden tab and verify finish() closes hidden tabs
+  const hidden2 = tabs.create('', { activate: false, hidden: true });
+  activeRun.agentTabs.add(hidden2);
+  host.finish('r-hidden');
+  assert.ok(closedIds.includes(hidden2));
+});

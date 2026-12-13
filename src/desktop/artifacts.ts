@@ -6,6 +6,27 @@ export const MAX_ARTIFACT_BYTES=10*1024*1024;
 const DEFAULT_READ_LIMIT=8000;
 const MAX_READ_LIMIT=24000;
 
+function closestLineHint(original:string,target:string):string{
+  const firstLine=target.split(/\r?\n/).find(l=>l.trim().length>0)?.trim()??'';
+  if(firstLine.length<4)return '';
+  const needle=firstLine.slice(0,120);
+  const grams=new Set<string>();
+  for(let i=0;i<=needle.length-4;i++)grams.add(needle.slice(i,i+4));
+  if(!grams.size)return '';
+  const lines=original.split(/\r?\n/);
+  let bestLine=-1,bestScore=0,bestText='';
+  for(let i=0;i<lines.length&&i<5000;i++){
+    const line=lines[i];
+    if(line.trim().length<4)continue;
+    let hits=0;
+    for(const g of grams)if(line.includes(g))hits++;
+    const score=hits/grams.size;
+    if(score>bestScore){bestScore=score;bestLine=i+1;bestText=line.trim();}
+  }
+  if(bestLine===-1||bestScore<0.25)return '';
+  return `（最接近第 ${bestLine} 行：${bestText.slice(0,160)}）`;
+}
+
 const MIME_TYPES:Record<string,string>={
   '.html':'text/html; charset=utf-8',
   '.htm':'text/html; charset=utf-8',
@@ -172,6 +193,60 @@ export class ArtifactsStore{
     return runId?{...meta,name:relative}:meta;
   }
 
+  async edit(chatId:string,filename:unknown,edits:unknown,runId?:string):Promise<ArtifactMeta&{replacements:number;previews:string[]}>{
+    if(!Array.isArray(edits)||edits.length===0||edits.length>50){
+      throw new Error('edits 必须为包含 1 到 50 项的非空数组');
+    }
+    const relative=normalizeArtifactName(filename);
+    if(isRunDirectory(relative.split('/')[0]))throw new Error('内部产物目录不可写');
+    const targetName=runId?this.draftName(runId,relative):relative;
+    const realTarget=await this.resolveExisting(chatId,targetName);
+    const st=await stat(realTarget);
+    if(st.size>MAX_ARTIFACT_BYTES)throw new Error('产物文件超过 10 MiB 大小上限');
+    const original=await readFile(realTarget,'utf8');
+    const located:Array<{start:number;end:number;replacement:string}>=[];
+    for(let idx=0;idx<edits.length;idx++){
+      const item=edits[idx];
+      const prefix=`第 ${idx+1} 项 edit `;
+      if(!item||typeof item!=='object'||Array.isArray(item)){
+        throw new Error(`${prefix}必须为包含 target 和 replacement 的对象`);
+      }
+      const {target,replacement}=item as {target?:unknown;replacement?:unknown};
+      if(typeof target!=='string'||target.length===0||typeof replacement!=='string'){
+        throw new Error(`${prefix}需要非空字符串 target 和字符串 replacement`);
+      }
+      if(target===replacement){
+        throw new Error(`${prefix}replacement 与 target 完全相同，无需重复替换`);
+      }
+      const first=original.indexOf(target);
+      if(first===-1){
+        const hint=closestLineHint(original,target);
+        throw new Error(`${prefix}未在产物中找到目标文本片段：${target.slice(0,80)}${hint}`);
+      }
+      if(original.indexOf(target,first+1)!==-1){
+        throw new Error(`${prefix}目标文本片段匹配多处，请补充更多上下文使其唯一：${target.slice(0,80)}`);
+      }
+      located.push({start:first,end:first+target.length,replacement});
+    }
+    located.sort((a,b)=>a.start-b.start);
+    for(let i=1;i<located.length;i++){
+      if(located[i].start<located[i-1].end)throw new Error('多个 edit 的目标区间存在重叠');
+    }
+    let updated='',cursor=0;
+    const updatedRanges:Array<{start:number;end:number}>=[];
+    for(const span of located){
+      updated+=original.slice(cursor,span.start);
+      const newStart=updated.length;
+      updated+=span.replacement;
+      updatedRanges.push({start:newStart,end:updated.length});
+      cursor=span.end;
+    }
+    updated+=original.slice(cursor);
+    const previews=updatedRanges.map(r=>updated.slice(Math.max(0,r.start-40),Math.min(updated.length,r.end+40)));
+    const meta=await this.write(chatId,relative,updated,'utf8',runId);
+    return {...meta,replacements:located.length,previews};
+  }
+
   draftName(runId:string,filename:unknown){
     return `${RUN_DRAFTS}/${runKey(runId)}/${normalizeArtifactName(filename)}`;
   }
@@ -285,8 +360,9 @@ export class ArtifactsStore{
     return {name,path:target,previewUrl:this.previewUrl(chatId,name),mimeType:artifactMimeType(name),sizeBytes:st.size,offset,limit,hasMore:nextOffset!==null,nextOffset,content:slice};
   }
 
-  async list(chatId:string,options:{includeInternal?:boolean;runId?:string}={}):Promise<ArtifactMeta[]>{
+  async list(chatId:string,options:{includeInternal?:boolean;deliverablesOnly?:boolean;runId?:string}={}):Promise<ArtifactMeta[]>{
     const includeInternal=options.includeInternal!==false;
+    const deliverablesOnly=options.deliverablesOnly===true||!includeInternal;
     const chatDir=this.folder(chatId);
     const dir=options.runId?this.resolvePath(chatId,`${RUN_DRAFTS}/${runKey(options.runId)}`).target:chatDir;
     let realDir:string;
@@ -317,7 +393,7 @@ export class ArtifactsStore{
     };
     await walk(dir,'');
     const sorted=out.sort((a,b)=>b.updatedAt-a.updatedAt);
-    if(!includeInternal){
+    if(deliverablesOnly){
       const deliverables=sorted.filter(item=>!isHelperScript(item.name));
       if(deliverables.length)return deliverables;
     }

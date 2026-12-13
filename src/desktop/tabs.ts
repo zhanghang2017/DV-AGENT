@@ -149,7 +149,7 @@ export function buildTabContext(
   return [{id:String(target.id??''),origin:sanitizeOrigin(target.url),active:true}];
 }
 
-export interface Tab {id:string;view:WebContentsView;title:string;url:string;favicon:string;revision:number;error:string;chatId?:string;sideOpen?:boolean}
+export interface Tab {id:string;view:WebContentsView;title:string;url:string;favicon:string;revision:number;error:string;chatId?:string;sideOpen?:boolean;hidden?:boolean}
 export class Tabs {
   items:Tab[]=[];active='';settings=false;findOpen=false;sideWidth=DEFAULT_SIDE_WIDTH;
   private faviconCache=new Map<string,string>();
@@ -161,18 +161,19 @@ export class Tabs {
     const w=typeof contentWidth==='number'?contentWidth:(this.win.isDestroyed?.()?0:this.win.getContentSize()[0]);
     return clampSideWidth(this.sideWidth,w);
   }
-  state(){return this.items.map(t=>({id:t.id,title:t.title,url:t.url,favicon:t.favicon,error:t.error,chatId:t.chatId??'',sideOpen:!!t.sideOpen,loading:t.view.webContents.isLoading(),back:t.view.webContents.navigationHistory.canGoBack(),forward:t.view.webContents.navigationHistory.canGoForward()}));}
+  state(){return this.items.filter(t=>!t.hidden).map(t=>({id:t.id,title:t.title,url:t.url,favicon:t.favicon,error:t.error,chatId:t.chatId??'',sideOpen:!!t.sideOpen,loading:t.view.webContents.isLoading(),back:t.view.webContents.navigationHistory.canGoBack(),forward:t.view.webContents.navigationHistory.canGoForward()}));}
   get(id=this.active){const t=this.items.find(t=>t.id===id);if(!t)throw new Error('目标标签已关闭');return t;}
-  create(url='',options?:{afterId?:string;chatId?:string;sideOpen?:boolean;activate?:boolean}) {
+  create(url='',options?:{afterId?:string;chatId?:string;sideOpen?:boolean;activate?:boolean;hidden?:boolean}) {
     const partition=this.getPartition();
     const view=new WebContentsView({webPreferences:{partition,preload:path.join(__dirname,'page-preload.js'),contextIsolation:true,nodeIntegration:false,sandbox:true}});
-    const t:Tab={id:randomUUID(),view,title:'新标签页',url:'',favicon:'',revision:0,error:'',chatId:options?.chatId??'',sideOpen:!!options?.sideOpen};
+    const isHidden=Boolean(options?.hidden);
+    const t:Tab={id:randomUUID(),view,title:'新标签页',url:'',favicon:'',revision:0,error:'',chatId:options?.chatId??'',sideOpen:!!options?.sideOpen,...(isHidden?{hidden:true}:{})};
     const afterIndex=options?.afterId?this.items.findIndex(item=>item.id===options.afterId):-1;
     if(afterIndex>=0)this.items.splice(afterIndex+1,0,t);else this.items.push(t);
     this.win.contentView.addChildView(view);view.setBackgroundColor('#ffffff');this.onViewCreated();
     const wc=view.webContents;
     let recordedRevision=-1;
-    const recordVisit=()=>{if(t.url&&/^https?:/.test(t.url)&&recordedRevision!==t.revision){recordedRevision=t.revision;this.onVisit(t.url,t.title||t.url,t.id);}};
+    const recordVisit=()=>{if(!t.hidden&&t.url&&/^https?:/.test(t.url)&&recordedRevision!==t.revision){recordedRevision=t.revision;this.onVisit(t.url,t.title||t.url,t.id);}};
     wc.on('focus',()=>this.onViewFocus());
     wc.on('page-title-updated',(_e,title)=>{t.title=title;recordVisit();this.emit();});
     wc.on('did-start-navigation',(_e,navUrl,_inPlace,main)=>{
@@ -208,19 +209,21 @@ export class Tabs {
     wc.on('will-redirect',(event,href)=>{try{httpOnly(href);}catch{event.preventDefault();}});
     wc.setWindowOpenHandler(({url})=>{try{const href=httpOnly(url);setImmediate(()=>this.create(href));}catch{}return {action:'deny'};});
     wc.on('before-input-event',(event,input)=>{if(this.shortcut(input)){event.preventDefault();}});
-    if(options?.activate!==false)this.select(t.id);
+    if(!t.hidden&&options?.activate!==false)this.select(t.id);
+    else if(t.hidden){this.layout();}
     else{this.layout();this.persist();this.emit();}
     if(url)void this.navigate(t.id,url).catch(()=>{});return t.id;
   }
   selectionChanged?:()=>void;
-  select(id:string){this.get(id);if(this.active!==id)this.selectionChanged?.();this.active=id;this.settings=false;this.layout();this.persist();this.emit();}
+  reveal(id:string){const t=this.get(id);if(t.hidden){t.hidden=false;}this.select(id);}
+  select(id:string){const t=this.get(id);if(t.hidden)t.hidden=false;if(this.active!==id)this.selectionChanged?.();this.active=id;this.settings=false;this.layout();this.persist();this.emit();}
   async navigate(id:string,value:string){
     const t=this.get(id);
     if(isSearchInput(value))this.onSearch(value.trim());
     const href=address(value);t.url=href;t.error='';
     if(isInternalUrl(href)){t.title=INTERNAL_PAGES[href];t.favicon='';this.layout();this.persist();this.emit();return;}
     this.layout();this.emit();
-    try{await t.view.webContents.loadURL(href);}catch(error:any){if(error.code!=='ERR_ABORTED'){t.error='页面加载失败，请检查地址及网络';this.emit();throw new Error(t.error);}}
+    try{await t.view.webContents.loadURL(href);}catch(error:any){if(error.code!=='ERR_ABORTED'){const detail=(t.error&&t.error!=='页面加载失败，请检查地址及网络')?t.error:(error?.code?`页面加载失败 (${error.code})${error.message?` ${error.message}`:''}`:'页面加载失败，请检查地址及网络');t.error=detail;this.emit();throw new Error(detail);}}
   }
   /** Opens or focuses a Chrome-style internal browser tab (settings, bookmarks, history). */
   openInternal(url:string){
@@ -246,7 +249,7 @@ export class Tabs {
     if(!wc.isDestroyed())wc.reloadIgnoringCache();
   }
   action(action:string){const wc=this.get().view.webContents;if(action==='back'&&wc.navigationHistory.canGoBack())wc.navigationHistory.goBack();if(action==='forward'&&wc.navigationHistory.canGoForward())wc.navigationHistory.goForward();if(action==='reload')this.reload();if(action==='reload-clear-cache')void this.reloadClearCache();if(action==='stop')wc.stop();}
-  close(id:string){const t=this.get(id);const wasActive=this.active===id;this.closed(id);this.items.splice(this.items.indexOf(t),1);this.win.contentView.removeChildView(t.view);t.view.webContents.close();if(wasActive){this.selectionChanged?.();this.active=this.items[Math.max(0,this.items.length-1)]?.id??'';}if(!this.items.length)this.create();else{this.layout();this.persist();this.emit();}}
+  close(id:string){const t=this.get(id);const wasActive=this.active===id;this.closed(id);this.items.splice(this.items.indexOf(t),1);this.win.contentView.removeChildView(t.view);t.view.webContents.close();const visible=this.items.filter(item=>!item.hidden);if(wasActive){this.selectionChanged?.();this.active=visible[Math.max(0,visible.length-1)]?.id??'';}if(!visible.length)this.create();else if(!t.hidden||wasActive){this.layout();this.persist();this.emit();}}
   private closeMany(targets:Tab[],keepId:string){
     if(!targets.length)return;
     const closing=new Set(targets.map(t=>t.id));
@@ -259,7 +262,7 @@ export class Tabs {
   closeOthers(id:string){const keep=this.get(id);this.closeMany(this.items.filter(t=>t.id!==keep.id),keep.id);}
   /** Closes all tabs to the right of the specified tab. */
   closeRight(id:string){const keep=this.get(id);const index=this.items.indexOf(keep);this.closeMany(this.items.slice(index+1),keep.id);}
-  layout(){if(this.win.isDestroyed?.())return;const [w,h]=this.win.getContentSize();const sideW=this.effectiveSideWidth(w);const gap=this.side?SASH_WIDTH:0;for(const t of this.items){t.view.setBounds({x:0,y:88,width:Math.max(0,w-sideW-gap),height:Math.max(0,h-88)});t.view.setVisible(t.id===this.active&&!!t.url&&!isInternalUrl(t.url)&&!t.error);}}
+  layout(){if(this.win.isDestroyed?.())return;const [w,h]=this.win.getContentSize();const sideW=this.effectiveSideWidth(w);const gap=this.side?SASH_WIDTH:0;for(const t of this.items){if(t.hidden){t.view.setBounds({x:0,y:88,width:Math.max(800,w-sideW-gap),height:Math.max(600,h-88)});t.view.setVisible(false);continue;}t.view.setBounds({x:0,y:88,width:Math.max(0,w-sideW-gap),height:Math.max(0,h-88)});t.view.setVisible(t.id===this.active&&!!t.url&&!isInternalUrl(t.url)&&!t.error);}}
   setFindOpen(open:boolean){
     this.findOpen=!!open;
     if(!this.findOpen){const tab=this.items.find(t=>t.id===this.active);if(tab&&!tab.view.webContents.isDestroyed())tab.view.webContents.stopFindInPage('clearSelection');}
@@ -282,7 +285,7 @@ export class Tabs {
     this.win.webContents.send('app:event',{type:'zoom',factor:next});
     return next;
   }
-  persist(){this.store.tabs={urls:this.items.map(t=>t.url),items:this.items.map(t=>({url:t.url,chatId:t.chatId??'',sideOpen:!!t.sideOpen})),active:this.items.findIndex(t=>t.id===this.active)};void this.store.save().catch(error=>this.saveError(error));}
+  persist(){const visible=this.items.filter(t=>!t.hidden);this.store.tabs={urls:visible.map(t=>t.url),items:visible.map(t=>({url:t.url,chatId:t.chatId??'',sideOpen:!!t.sideOpen})),active:visible.findIndex(t=>t.id===this.active)};void this.store.save().catch(error=>this.saveError(error));}
   /** Toggles DevTools for the visible webpage tab, falling back to the browser shell UI. */
   toggleDevTools(){
     const tab=this.items.find(t=>t.id===this.active);

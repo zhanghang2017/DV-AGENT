@@ -165,3 +165,55 @@ test('renderCsvPreviewHTML enforces 64-col, 20000-cell, HTML byte limits and pre
     await rm(tmpBase, { recursive: true, force: true });
   }
 });
+
+test('ArtifactsStore.edit performs atomic multi-span replacements and DesktopHost artifact.list hides .scratch by default', async () => {
+  const dir = path.join(tmpBase, 'edit-and-list');
+  await mkdir(dir, { recursive: true });
+  try {
+    const store = new ArtifactsStore(dir);
+    await store.write('chat-1', 'report.md', '# Title\nAlpha: 1\nBeta: 2\n');
+    await store.write('chat-1', '.scratch/patch.py', 'print("helper")');
+
+    const edited = await store.edit('chat-1', 'report.md', [
+      { target: 'Alpha: 1', replacement: 'Alpha: 10' },
+      { target: 'Beta: 2', replacement: 'Beta: 20' },
+    ]);
+    assert.equal(edited.replacements, 2);
+    assert.equal(edited.previews.length, 2);
+    assert.ok(edited.previews[0].includes('Alpha: 10'));
+    const readBack = await store.read('chat-1', 'report.md');
+    assert.equal(readBack.content, '# Title\nAlpha: 10\nBeta: 20\n');
+
+    await assert.rejects(store.edit('chat-1', 'report.md', [{ target: 'Alpha: 10', replacement: 'Alpha: 10' }]), /第 1 项 edit.*相同/);
+    await assert.rejects(store.edit('chat-1', 'report.md', [{ target: 'Missing', replacement: 'x' }]), /第 1 项 edit 未在产物中找到/);
+    await assert.rejects(store.edit('chat-1', 'report.md', [
+      { target: 'Alpha: 10', replacement: 'A' },
+      { target: 'Beta: 999', replacement: 'B' },
+    ]), /第 2 项 edit 未在产物中找到.*最接近第 3 行：Beta: 20/);
+    await assert.rejects(store.edit('chat-1', 'report.md', [
+      { target: 'Alpha: 10', replacement: 'A' },
+      { target: '10', replacement: 'B' },
+    ]), /重叠/);
+
+    const { DesktopHost } = await import('../dist/desktop/host.js');
+    const host = new DesktopHost({ get: () => null }, () => {}, () => {}, () => false, undefined, undefined, undefined, undefined, undefined, undefined, store);
+    host.register({ runId: 'r-list', chatId: 'chat-1', tabId: 't1' });
+    const listed = await host.execute('artifact.list', { runId: 'r-list' });
+    assert.deepEqual(listed.map(x => x.name), ['report.md']);
+    const listedWithInternal = await host.execute('artifact.list', { runId: 'r-list', includeInternal: true });
+    assert.deepEqual(listedWithInternal.map(x => x.name).sort(), ['.scratch/patch.py', 'report.md']);
+
+    const { runWorkspaceCommand } = await import('../dist/desktop/workspace-exec.js');
+    const execRes = await runWorkspaceCommand({
+      command: 'Write-Output "中文输出测试：正常"',
+      cwd: store.folder('chat-1'),
+      artifactDir: store.folder('chat-1'),
+      authorize: async () => {},
+      signal: new AbortController().signal,
+    });
+    assert.equal(execRes.ok, true);
+    assert.match(execRes.stdout, /中文输出测试：正常/);
+  } finally {
+    await rm(tmpBase, { recursive: true, force: true });
+  }
+});

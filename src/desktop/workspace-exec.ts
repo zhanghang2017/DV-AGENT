@@ -28,6 +28,7 @@ export async function resolveWorkspaceCwd(
 ):Promise<string>{
   await mkdir(artifactDir,{recursive:true});
   const realArtifact=await realpath(artifactDir);
+  await mkdir(path.join(realArtifact,'.scratch'),{recursive:true});
   const allowedRoots=[realArtifact];
   if(filesystemDir){
     try{
@@ -75,8 +76,11 @@ export async function runWorkspaceCommand(options:{
   options.signal.throwIfAborted();
 
   return new Promise<{ok:boolean;exitCode:number|null;timedOut:boolean;cwd:string;stdout:string;stderr:string}>((resolve,reject)=>{
+    const psCommand=process.platform==='win32'
+      ?`$OutputEncoding = [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false);\n${command}`
+      :command;
     const child=process.platform==='win32'
-      ?spawn('powershell.exe',['-NoProfile','-NonInteractive','-Command',command],{cwd,windowsHide:true,stdio:['ignore','pipe','pipe']})
+      ?spawn('powershell.exe',['-NoProfile','-NonInteractive','-Command',psCommand],{cwd,windowsHide:true,stdio:['ignore','pipe','pipe']})
       :spawn('/bin/sh',['-lc',command],{cwd,detached:true,stdio:['ignore','pipe','pipe']});
 
     let stdout='',stderr='',stdoutTruncated=false,stderrTruncated=false,timedOut=false,settled=false;
@@ -104,6 +108,12 @@ export async function runWorkspaceCommand(options:{
     const timer=setTimeout(()=>{
       timedOut=true;
       killProcessTree(child.pid);
+      setTimeout(()=>{
+        if(settled)return;
+        settled=true;
+        cleanup();
+        resolve({ok:false,exitCode:null,timedOut:true,cwd,stdout,stderr:(stderr?stderr+'\n':'')+'命令执行超时，已强制终止'});
+      },1500).unref();
     },timeoutMs);
 
     child.on('error',err=>{

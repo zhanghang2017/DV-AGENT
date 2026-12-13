@@ -12,6 +12,8 @@ from .errors import AppError, BudgetExceeded
 from .compact import estimate_messages_tokens, estimate_text_tokens
 
 DEFAULT_LIMITS = {"maxActiveMs": 0, "maxModelRequests": 0}
+DEFAULT_SAFETY_MAX_REQUESTS = 45
+DEFAULT_SAFETY_MAX_ACTIVE_MS = 0
 DEFAULT_TOOL_CLEAR = {"toolClearTriggerTokens": 72000, "toolClearKeepRecent": 4, "toolClearMinTokens": 16000}
 NOTE_FIELDS = {"goal", "currentStep", "completed", "pending", "blockers", "references"}
 
@@ -123,6 +125,11 @@ class ExecutionLedger:
         self.last_tool_identity = None
         self.tool_streak = 0
         self.watermark_notified = False
+        self.parallel_calls = 0
+        self.post_artifact_request_base = None
+        self.post_artifact_window = 4
+        self.max_parallel_calls = 3
+        self.scratch_churn = 0
         self.last_prompt_tokens = 0
         self.last_message_count = 0
 
@@ -231,15 +238,52 @@ class ExecutionLedger:
             self.tool_streak = 1
         return self.tool_streak in (6, 12)
 
+    def mark_artifact_written(self):
+        if self.post_artifact_request_base is None:
+            self.post_artifact_request_base = self.run["metrics"]["modelRequests"]
+
+    def check_parallel_quota(self):
+        limit = 2 if self.post_artifact_request_base is not None else self.max_parallel_calls
+        if self.parallel_calls >= limit:
+            return (
+                f"当前任务并发子任务扇出次数已达上限（{limit} 轮），"
+                "请基于已有调研结果直接整理、局部修订并收敛交付，避免继续重复并发调研。"
+            )
+        return None
+
+    def record_parallel_call(self):
+        self.parallel_calls += 1
+
+    def record_scratch_activity(self, tool_name: str, args=None):
+        if self.post_artifact_request_base is not None:
+            return
+        if tool_name == "workspace_exec":
+            self.scratch_churn += 1
+        elif tool_name in ("artifact_write", "artifact_edit") and isinstance(args, dict):
+            name = str(args.get("name") or "").lstrip("/")
+            if name.startswith(".scratch/"):
+                self.scratch_churn += 1
+
     def should_soft_land(self):
         max_reqs = self.limits["maxModelRequests"]
         max_ms = self.limits["maxActiveMs"]
-        if max_reqs > 1 and self.run["metrics"]["modelRequests"] >= max_reqs - 1:
+        is_worker = bool(self.run.get("parentRunId"))
+        effective_max_reqs = max_reqs if (max_reqs > 0 or is_worker) else DEFAULT_SAFETY_MAX_REQUESTS
+        effective_max_ms = max_ms if max_ms > 0 else 0
+        if effective_max_reqs > 1 and self.run["metrics"]["modelRequests"] >= effective_max_reqs - 1:
             return "模型请求配额即将用尽，请基于已有结果向用户完整总结当前进度与后续建议。"
-        if max_ms and self.active_ms() >= int(max_ms * 0.95):
-            return "有效执行时间即将到达上限，请基于已有结果向用户完整总结当前进度与后续建议。"
+        if effective_max_ms:
+            reserve = min(45_000, max(15_000, int(effective_max_ms * 0.35)))
+            if self.active_ms() >= max(10_000, effective_max_ms - reserve):
+                return "有效执行时间即将到达上限，请基于已有结果向用户完整总结当前进度与后续建议。"
         if self.tool_streak >= 14:
             return "同一工具连续调用轮次过多且可能处于停滞状态，请立即汇总已验证信息并结束本轮。"
+        if (
+            self.post_artifact_request_base is not None
+            and not self.run.get("parentRunId")
+            and self.run["metrics"]["modelRequests"] - self.post_artifact_request_base >= self.post_artifact_window
+        ):
+            return "正式交付产物已生成且写后复核/微调轮次已达收敛窗口上限，请立即完成最终总结并结束本轮。"
         return None
 
     def update_token_anchor(self, prompt_tokens: int, message_count: int):

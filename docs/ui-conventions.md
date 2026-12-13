@@ -11,9 +11,9 @@
 
 ## 任务面板与流式输出规范
 
-- **Todo 与 Worker 面板（[task-panels.js](file:///d:/DV-AGENT/src/ui/task-panels.js)）**：
-  - 仅在存在 `todos` 或 `plan.status === 'pending'` 时渲染完整的 `.todo-panel` 卡片（`任务清单` / `待确认执行计划`）。
-  - 仅有活跃节点状态（`graphNode`）而无任务清单时，使用 `data-status-only="true"` 的轻量单行动画提示（`.todo-status-line`），不得复用任务清单卡片外框或“当前状态”标题。
-  - 并发子任务面板（`#worker-panel`）默认折叠于输入框上方，点击可展开查看各子任务状态、耗时与输出摘要。
-- **流式增量 DOM 复用**：`renderTodoPanel()` 与 `renderWorkerPanel()` 必须通过 `patchTodoPanel()` / `patchWorkerPanel()` 进行 keyed 增量 DOM 复用，仅在状态变化时更新 `.status-icon-slot` 内图标，避免重建带有 `.is-spinning` CSS 动画的 SVG 节点；图标槽位使用固定尺寸与 `overflow: hidden; contain: layout size style` 隔离旋转包围盒，防止滚动条闪烁。
-- **工作过程折叠（[turn-view.js](file:///d:/DV-AGENT/src/ui/turn-view.js)）**：流式运行期间与完成后默认保持过程折叠（`open = false`），仅在摘要行实时展示当前阶段/正在执行的工具、耗时与工具计数（如 `正在执行 web_search · 12s · 1 次工具`），完成后收口为 `Worked for ... ›`（保留用户手动 `toggle` 优先级）；无工具与思考过程的纯单轮问答隐藏折叠块。
+- **任务卡片（[task-panels.js](../src/ui/task-panels.js)）**
+  - 任务清单在对话底部、输入区上方显示，任务标题单行省略，悬停可查看全文。清单默认展开，列表随内容增高，主任务结束后隐藏。待确认计划在清单内提供反馈和确认操作，仅有 `graphNode` 时显示阶段状态。
+  - 子任务卡片直接显示在对应回复的工作过程与正文之间。展开单张卡片可查看描述、最近 5 条执行活动与结果摘要或错误。当前批次还有排队或运行中的子任务时展示卡片，整批结束或主任务停止时隐藏。
+- **流式增量 DOM 复用**。使用 `patchTodoPanel()` 和 `patchWorkerPanel()` 按任务 ID 复用节点，仅在状态变化时更新图标。图标槽位使用固定尺寸和 `overflow: hidden; contain: layout size style`，避免旋转动画造成滚动条闪烁。
+- **输出指示**。当前回复生成正文时，在正文与产物之间显示居中的三点动画。转入等待、工具调用或结束时隐藏。系统启用减少动态效果时使用静态圆点。
+- **主流程进度**。运行期间显示当前阶段、整轮耗时与工具计数，例如 `正在搜索网页 · 本轮 12s · 1 次工具`。下方最多显示 3 条最近结束的工具活动，连续同类成功调用合并计数，失败和超时单独显示。点击「完整过程」查看已有详情。实时摘要在结束后隐藏，过程的展开状态尊重用户操作。

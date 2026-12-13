@@ -29,6 +29,7 @@ interface ActiveRun {
   handoffPending?:boolean;
   handoffTab?:ReturnType<Tabs['get']>;
   handedOffTabs?:Set<string>;
+  browserVisibleActive?:boolean;
   controller:AbortController;
   effectTicket?:EffectTicket;
 }
@@ -89,7 +90,8 @@ export class DesktopHost {
     if(!Array.isArray(raw))return undefined;
     return buildTabContext(raw,activeTabId);
   }
-  private get(runId:string){const found=this.actives.get(runId);if(!found)throw new Error('任务已失效');return found;}
+  private resolveRootRunId(runId:string){const idx=runId.indexOf(':worker:');return idx>=0?runId.slice(0,idx):runId;}
+  private get(runId:string){const found=this.actives.get(runId)??this.actives.get(this.resolveRootRunId(runId));if(!found)throw new Error('任务已失效');return found;}
   private async withTabLock<T>(tabId:string,fn:()=>Promise<T>):Promise<T>{
     const prev=this.tabLocks.get(tabId);
     let release!:()=>void;
@@ -103,15 +105,22 @@ export class DesktopHost {
   cancel(runId:string){
     const active=this.get(runId);
     active.controller.abort();
-    for(const p of [...this.permissions])if(p.runId===runId)p.resolve('deny');
+    const prefix=runId+':worker:';
+    for(const p of [...this.permissions])if(p.runId===runId||p.runId.startsWith(prefix))p.resolve('deny');
     return true;
   }
   finish(runId:string){
-    if(this.actives.has(runId)){
+    const active=this.actives.get(runId);
+    if(active){
       this.cancel(runId);
       this.actives.delete(runId);
+      for(const tabId of active.agentTabs){
+        const tab=(this.tabs.items as any[])?.find?.(t=>t.id===tabId);
+        if(tab?.hidden){try{this.tabs.close(tabId);}catch{}}
+      }
       for(const [tabId,owner] of this.owners)if(owner===runId)this.owners.delete(tabId);
-      this.permissions=this.permissions.filter(p=>p.runId!==runId);
+      const prefix=runId+':worker:';
+      this.permissions=this.permissions.filter(p=>p.runId!==runId&&!p.runId.startsWith(prefix));
       this.changed();
     }
     return true;
@@ -193,9 +202,11 @@ export class DesktopHost {
           throw Object.assign(new Error('接管标签页已关闭或已不属于当前任务'),{code:'HANDOFF_TAB_UNAVAILABLE'});
         }
         if(!resume&&!active.handoffTab){
-          this.tabs.select(tab.id);
+          if(typeof (this.tabs as any).reveal==='function')this.tabs.reveal(tab.id);
+          else{if('hidden' in tab)tab.hidden=false;this.tabs.select(tab.id);}
           active.target.tabId=tab.id;
           active.handoffTab=tab;
+          active.browserVisibleActive=true;
           (active.handedOffTabs??=new Set()).add(tab.id);
           this.changed();
         }
@@ -246,13 +257,21 @@ export class DesktopHost {
       if(!this.artifacts)throw new Error('产物工作区未配置');
       return this.artifacts.write(active.chatId,args.name,args.content,args.encoding==='base64'?'base64':'utf8',args.scoped===true?active.runId:undefined);
     }
+    if(method==='artifact.edit'){
+      if(!this.artifacts)throw new Error('产物工作区未配置');
+      return this.artifacts.edit(active.chatId,args.name,args.edits,args.scoped===true?active.runId:undefined);
+    }
     if(method==='artifact.read'){
       if(!this.artifacts)throw new Error('产物工作区未配置');
-      return this.artifacts.read(active.chatId,args.scoped===true?this.artifacts.draftName(active.runId,args.name):args.name,{offset:args.offset,limit:args.limit});
+      if(args.scoped===true){
+        try{return await this.artifacts.read(active.chatId,this.artifacts.draftName(active.runId,args.name),{offset:args.offset,limit:args.limit});}
+        catch(err:any){if(err?.code==='ENOENT'||String(err?.message||'').includes('不存在'))return this.artifacts.read(active.chatId,args.name,{offset:args.offset,limit:args.limit});throw err;}
+      }
+      return this.artifacts.read(active.chatId,args.name,{offset:args.offset,limit:args.limit});
     }
     if(method==='artifact.list'){
       if(!this.artifacts)throw new Error('产物工作区未配置');
-      return this.artifacts.list(active.chatId,{includeInternal:args?.deliverablesOnly!==true,runId:args.scoped===true?active.runId:undefined});
+      return this.artifacts.list(active.chatId,{includeInternal:args?.includeInternal===true,deliverablesOnly:args?.deliverablesOnly===true,runId:args.scoped===true?active.runId:undefined});
     }
     if(method==='doc.resolve'){
       if(typeof args.artifactName==='string'&&args.artifactName.trim()){
@@ -318,6 +337,13 @@ export class DesktopHost {
             },
           });
         });
+        if(args.name!=='browser_tabs'){
+          const curTab=(this.tabs.items as any[])?.find?.(t=>t.id===active.target.tabId);
+          const curUrl=curTab?.view?.webContents?.getURL?.()||curTab?.url||'';
+          if(curTab&&!curTab.hidden&&/^(?:https?|artifact):/.test(curUrl)){
+            active.browserVisibleActive=true;
+          }
+        }
         this.changed();
         const tabContext=this.liveTabContext(active.target.tabId);
         return {result,tabId:active.target.tabId,...(tabContext?{tabContext}:{})};

@@ -105,6 +105,46 @@ function unwrapBingRedirect(rawUrl: string): string {
   return rawUrl;
 }
 
+export function parseDuckDuckGoResults(html: string, limit = MAX_SEARCH_RESULTS): WebSearchResultItem[] {
+  const items: WebSearchResultItem[] = [];
+  const seen = new Set<string>();
+  const blocks = html.split(/<div\b[^>]*class="[^"]*\bresult\b[^"]*"[^>]*>/i).slice(1);
+  for (const block of blocks) {
+    const linkMatch = block.match(/<a\b[^>]*class="[^"]*\bresult__a\b[^"]*"[^>]*href="([^"]+)"[^>]*>([\s\S]*?)<\/a>/i);
+    if (!linkMatch) continue;
+    const url = unwrapBingRedirect(decodeHtmlEntities(linkMatch[1]).trim());
+    if (!/^https?:\/\//i.test(url) || seen.has(url)) continue;
+    const title = stripHtmlTags(linkMatch[2]);
+    if (!title) continue;
+    const snippetMatch = block.match(/<a\b[^>]*class="[^"]*\bresult__snippet\b[^"]*"[^>]*>([\s\S]*?)<\/a>/i)
+      || block.match(/<div\b[^>]*class="[^"]*\bresult__snippet\b[^"]*"[^>]*>([\s\S]*?)<\/div>/i);
+    seen.add(url);
+    items.push({ title, url, snippet: snippetMatch ? stripHtmlTags(snippetMatch[1]) : '' });
+    if (items.length >= limit) break;
+  }
+  return items;
+}
+
+export function parseBaiduSearchResults(html: string, limit = MAX_SEARCH_RESULTS): WebSearchResultItem[] {
+  const items: WebSearchResultItem[] = [];
+  const seen = new Set<string>();
+  const blocks = html.split(/<div\b[^>]*class="[^"]*\bc-container\b[^"]*"[^>]*>/i).slice(1);
+  for (const block of blocks) {
+    const linkMatch = block.match(/<h3[^>]*>[\s\S]*?<a\b[^>]*href="([^"]+)"[^>]*>([\s\S]*?)<\/a>/i);
+    if (!linkMatch) continue;
+    const url = decodeHtmlEntities(linkMatch[1]).trim();
+    if (!/^https?:\/\//i.test(url) || seen.has(url)) continue;
+    const title = stripHtmlTags(linkMatch[2]);
+    if (!title) continue;
+    const snippetMatch = block.match(/<span\b[^>]*class="[^"]*\bcontent-right_[^"]*"[^>]*>([\s\S]*?)<\/span>/i)
+      || block.match(/<div\b[^>]*class="[^"]*\bc-abstract\b[^"]*"[^>]*>([\s\S]*?)<\/div>/i);
+    seen.add(url);
+    items.push({ title, url, snippet: snippetMatch ? stripHtmlTags(snippetMatch[1]) : '' });
+    if (items.length >= limit) break;
+  }
+  return items;
+}
+
 export function parseBingSearchResults(html: string, limit = MAX_SEARCH_RESULTS): WebSearchResultItem[] {
   const items: WebSearchResultItem[] = [];
   const seen = new Set<string>();
@@ -301,8 +341,25 @@ export async function runWebSearch(
   try {
     signal.throwIfAborted();
 
+    if (!response.ok) {
+      return {
+        query,
+        engine,
+        searchUrl: finalUrl,
+        results: [],
+        httpStatus: response.status,
+        note: `搜索引擎返回 HTTP ${response.status}（可能触发限流或反爬拦截），如需继续可改用 browser_search 或直接抓取目标官网。`,
+      } as WebSearchResponse & { httpStatus: number };
+    }
     const html = await bounded(readBoundedText(response, MAX_FETCH_BYTES, reqSignal), signal);
-    let results = parseBingSearchResults(html, MAX_SEARCH_RESULTS);
+    let results = engine === 'baidu'
+      ? parseBaiduSearchResults(html, MAX_SEARCH_RESULTS)
+      : engine === 'duckduckgo'
+        ? parseDuckDuckGoResults(html, MAX_SEARCH_RESULTS)
+        : parseBingSearchResults(html, MAX_SEARCH_RESULTS);
+    if (!results.length && engine !== 'bing') {
+      results = parseBingSearchResults(html, MAX_SEARCH_RESULTS);
+    }
     if (!results.length) {
       results = parseGenericSearchLinks(html, finalUrl, MAX_SEARCH_RESULTS);
     }

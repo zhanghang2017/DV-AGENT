@@ -27,7 +27,7 @@ from .compact import DEFAULT_CONTEXT_WINDOW, clear_tool_results, compact_history
 from .skill_workflow import SkillDefinition, load_skill, matches_skill, resolved_workflow_call, skill_excludes_request, workflow_call, workflow_targets
 
 
-MAX_TOOL_ROUNDS = 100
+MAX_TOOL_ROUNDS = 45
 TOOL_LIMIT_NOTICE = "本轮工具调用已达到上限，请发送新消息继续。"
 
 
@@ -42,7 +42,13 @@ def _safe_browser_url(raw: str) -> str:
 
 
 def _browser_url_key(url: str) -> str:
-    return sha256(url.encode()).hexdigest() if _safe_browser_url(url) else ""
+    if not _safe_browser_url(url):
+        return ""
+    try:
+        normalized = urlsplit(url)._replace(fragment="").geturl()
+    except (ValueError, TypeError):
+        normalized = url
+    return sha256(normalized.encode()).hexdigest()
 
 
 def _browser_block_reason(run: dict) -> str:
@@ -382,6 +388,83 @@ def _build_worker_registry(source_registry: ToolRegistry) -> ToolRegistry:
     return worker_registry
 
 
+async def _noop_async(*_args, **_kwargs):
+    return None
+
+
+def _extract_worker_partial_findings(worker_chat: dict) -> str:
+    snippets: list[str] = []
+    total = 0
+    for msg in worker_chat.get("messages") or []:
+        if msg.get("role") == "tool" and isinstance(msg.get("content"), str) and msg["content"].strip():
+            text = msg["content"].strip()[:400]
+            if '"error"' in text[:80]:
+                continue
+            if total + len(text) > 1500:
+                break
+            snippets.append(text)
+            total += len(text)
+    return "\n---\n".join(snippets)
+
+
+async def _synthesize_worker_timeout(model_client, model_cfg: dict, api_key: str, worker_chat: dict) -> str:
+    tool_msgs = [m for m in (worker_chat.get("messages") or []) if m.get("role") == "tool" and str(m.get("content") or "").strip()]
+    if not tool_msgs:
+        return ""
+    synth_messages = [
+        *worker_chat.get("messages", []),
+        {
+            "role": "user",
+            "content": "当前子任务已达到执行预算上限，请立即仅基于上述已收集到的工具返回结果，输出精简、客观的结构化结论（明确标注未完成部分，禁止编造数据或调用任何工具）。",
+        },
+    ]
+    try:
+        async with asyncio.timeout(15):
+            async def _noop_delta(*_a, **_kw):
+                return None
+            resp = await model_client.complete(model_cfg, api_key, synth_messages, [], _noop_delta)
+            return str((resp or {}).get("content") or "").strip()
+    except Exception:
+        return ""
+
+
+async def _fallback_incomplete_worker(
+    *,
+    parent_rt,
+    worker_model: dict,
+    api_key: str,
+    worker_chat: dict,
+    item_id: str,
+    entry: dict,
+    started_mono: float,
+    sync_parent,
+    reason: str,
+    activity_on_synth: str,
+    activity_on_fail: str,
+    existing_answer: str = "",
+) -> dict:
+    """Converge an incomplete or budget-capped worker into partial output before failing."""
+    synth = existing_answer.strip() if existing_answer and existing_answer.strip() else ""
+    if not synth:
+        synth = await _synthesize_worker_timeout(parent_rt.model, worker_model, api_key, worker_chat)
+    entry["finishedAt"] = now()
+    entry["durationMs"] = int((time.monotonic() - started_mono) * 1000)
+    if synth:
+        entry["status"] = "succeeded"
+        entry["activity"] = activity_on_synth
+        entry["outputPreview"] = " ".join(synth.split())[:160]
+        await sync_parent(force=True)
+        return {"id": item_id, "ok": True, "partial": True, "output": synth}
+    partial_raw = _extract_worker_partial_findings(worker_chat)
+    entry["status"] = "failed"
+    entry["activity"] = activity_on_fail
+    entry["error"] = reason
+    if partial_raw:
+        entry["outputPreview"] = " ".join(partial_raw.split())[:160]
+    await sync_parent(force=True)
+    return {"id": item_id, "ok": False, "error": reason, **({"partial": True, "partialOutput": partial_raw} if partial_raw else {})}
+
+
 async def _run_parallel_tasks(parent_context: RunContext, args: dict) -> dict:
     """Execute independent read-only/planning subtasks concurrently with bounded concurrency."""
     if not isinstance(args, dict) or not isinstance(args.get("tasks"), list) or not (1 <= len(args["tasks"]) <= 20):
@@ -401,12 +484,25 @@ async def _run_parallel_tasks(parent_context: RunContext, args: dict) -> dict:
     if system_hint is not None and not isinstance(system_hint, str):
         raise AppError("systemHint 必须为字符串", "INVALID_ARGUMENT")
 
-    worker_registry = _build_worker_registry(parent_context.tools)
     parent_rt = parent_context.runtime
     parent_settings = copy.deepcopy(getattr(getattr(parent_rt, "config", None), "settings", None) or {})
     limits = dict(parent_settings.get("executionLimits") or {})
-    limits["maxModelRequests"] = min(int(limits.get("maxModelRequests") or 14), 14)
-    limits["maxActiveMs"] = min(int(limits.get("maxActiveMs") or 240000), 240000)
+    limits["maxModelRequests"] = min(int(limits.get("maxModelRequests") or 8), 8)
+    parent_ledger = getattr(parent_rt, "execution", None)
+    if parent_ledger is not None:
+        parent_max_reqs = int(getattr(parent_ledger, "limits", {}).get("maxModelRequests") or 0) or 45
+        parent_used_reqs = int((parent_context.run.get("metrics") or {}).get("modelRequests") or 0)
+        if parent_ledger.watermark_notified or (parent_max_reqs - parent_used_reqs) <= 3:
+            raise AppError("当前主任务已进入收尾阶段或剩余请求轮数不足，请直接基于现有数据收敛总结，不要再派生并发子任务。", "BUDGET_LOW")
+    explicit_parent_ms = int(getattr(parent_ledger, "limits", {}).get("maxActiveMs") or 0) if parent_ledger is not None else 0
+    configured_worker_ms = int(limits.get("maxActiveMs") or 0)
+    if explicit_parent_ms > 0:
+        parent_remaining = int(explicit_parent_ms - parent_ledger.active_ms())
+        if parent_remaining < 60_000:
+            raise AppError(f"当前主任务剩余时间预算不足（约 {max(0, parent_remaining) // 1000} 秒），请直接基于现有数据收敛总结。", "BUDGET_LOW")
+        limits["maxActiveMs"] = min(configured_worker_ms, parent_remaining) if configured_worker_ms > 0 else parent_remaining
+    else:
+        limits["maxActiveMs"] = configured_worker_ms if configured_worker_ms > 0 else 0
     parent_settings["executionLimits"] = limits
 
     parent_checkpoint = getattr(parent_rt, "checkpoint", None)
@@ -426,11 +522,13 @@ async def _run_parallel_tasks(parent_context: RunContext, args: dict) -> dict:
         {
             "id": item["id"],
             "prompt": item["prompt"],
+            "model": parent_context.model.get("model", ""),
             "status": "queued",
             "activity": "等待调度",
             "startedAt": None,
             "finishedAt": None,
             "durationMs": None,
+            "recentActivity": [],
             "error": "",
             "outputPreview": "",
         }
@@ -467,25 +565,52 @@ async def _run_parallel_tasks(parent_context: RunContext, args: dict) -> dict:
                 "taskState": empty_notes(),
             }
 
-            async def worker_checkpoint():
-                traces = worker_chat.get("traces") or []
-                active_trace = next((t for t in reversed(traces) if t.get("status") == "执行中"), None)
-                next_activity = f"调用工具: {active_trace['name']}" if active_trace and active_trace.get("name") else entry["activity"]
-                changed = next_activity != entry["activity"]
+            request_phase = ("", "")
+            phase_labels = {"thinking": "思考中", "generating": "生成回复", "tool_calls": "准备工具调用"}
+
+            def update_worker_activity():
+                positions = {call["id"]: index for index, message in enumerate(worker_chat["messages"])
+                             for call in message.get("tool_calls") or []}
+                records = [(request, "model", request.get("messageIndex", 0))
+                           for request in worker_run.get("modelRequests", [])]
+                records.extend((trace, "tool", positions.get(trace["id"], len(worker_chat["messages"])))
+                               for trace in worker_chat["traces"] if trace.get("source") != "system_preload")
+                records.sort(key=lambda item: (item[0].get("startedAt") or item[0].get("endedAt") or 0,
+                                               item[2], item[1] == "tool"))
+                activity = []
+                for record, kind, _ in records[-5:]:
+                    status = record.get("invocationStatus") or ("running" if record.get("status") == "执行中" else "cancelled")
+                    if kind == "tool":
+                        label = record["name"]
+                    elif status == "running":
+                        label = phase_labels.get(request_phase[1], "等待模型响应") if request_phase[0] == record["id"] else "等待模型响应"
+                    else:
+                        label = "模型请求"
+                    activity.append({
+                        "id": record["id"], "kind": kind, "label": label, "status": status,
+                        "durationMs": record.get("durationMs"),
+                    })
+                current = [item for item in activity if item["status"] == "running"]
+                running = next((item for item in reversed(current) if item["kind"] == "tool"), current[-1] if current else None)
+                next_activity = "执行中"
+                if running:
+                    next_activity = f"调用工具: {running['label']}" if running["kind"] == "tool" else running["label"]
+                changed = activity != entry["recentActivity"] or next_activity != entry["activity"]
+                entry["recentActivity"] = activity
                 entry["activity"] = next_activity
                 entry["durationMs"] = int((time.monotonic() - started_mono) * 1000)
-                await sync_parent(force=changed)
+                return changed
+
+            async def worker_checkpoint():
+                await sync_parent(force=update_worker_activity())
 
             async def worker_event(event_name, **payload):
-                if event_name != "delta":
-                    return
-                phase = payload.get("phase")
-                phase_labels = {"thinking": "思考中", "generating": "生成回复"}
-                if phase in phase_labels:
-                    changed = entry["activity"] != phase_labels[phase]
-                    entry["activity"] = phase_labels[phase]
-                    entry["durationMs"] = int((time.monotonic() - started_mono) * 1000)
-                    await sync_parent(force=changed)
+                nonlocal request_phase
+                if event_name == "delta" and payload.get("phase") in phase_labels:
+                    next_phase = (payload.get("modelRequestId"), payload["phase"])
+                    if request_phase != next_phase:
+                        request_phase = next_phase
+                        await worker_checkpoint()
 
             worker_rt = SimpleNamespace(
                 config=SimpleNamespace(settings=parent_settings),
@@ -497,6 +622,22 @@ async def _run_parallel_tasks(parent_context: RunContext, args: dict) -> dict:
             worker_model = dict(parent_context.model)
             if str(worker_model.get("reasoningEffort") or "").strip().lower() in ("medium", "high", "xhigh"):
                 worker_model["reasoningEffort"] = "low"
+            parent_ledger = getattr(parent_rt, 'execution', None)
+            worker_ledger = ExecutionLedger(worker_run, parent_settings, waiting_source=parent_ledger.waiting_ms if parent_ledger else None)
+            make_tools_fn = getattr(parent_rt, "make_tools", None)
+            worker_session = SimpleNamespace(
+                context=None,
+                checkpoint=worker_checkpoint,
+                execution=worker_ledger,
+                permission=_noop_async,
+                plan_event=None,
+                plan_decision=None,
+                runtime=parent_rt,
+            )
+            if callable(make_tools_fn):
+                worker_registry = _build_worker_registry(make_tools_fn(worker_run, worker_session))
+            else:
+                worker_registry = _build_worker_registry(parent_context.tools)
             worker_ctx = RunContext(
                 worker_run,
                 worker_chat,
@@ -507,20 +648,30 @@ async def _run_parallel_tasks(parent_context: RunContext, args: dict) -> dict:
                 skill=None,
                 user_text=content,
             )
-            parent_ledger = getattr(parent_rt, 'execution', None)
-            worker_ctx.runtime = SimpleNamespace(**vars(worker_rt), execution=ExecutionLedger(worker_run, parent_settings, waiting_source=parent_ledger.waiting_ms if parent_ledger else None))
+            worker_session.context = worker_ctx
+            worker_ctx.runtime = SimpleNamespace(**vars(worker_rt), execution=worker_ledger)
             try:
                 await within_budget(AgentExecutor().execute(worker_ctx), worker_ctx.runtime.execution)
+                update_worker_activity()
                 last = next((m for m in reversed(worker_chat["messages"]) if m.get("role") == "assistant" and m.get("content")), None)
                 entry["finishedAt"] = now()
                 entry["durationMs"] = int((time.monotonic() - started_mono) * 1000)
                 if worker_run.get("executionOutcome") != "completed" or not last or not str(last["content"]).strip():
                     err = worker_run.get("outcomeReason") or "子任务未产生有效结果"
-                    entry["status"] = "failed"
-                    entry["activity"] = "失败"
-                    entry["error"] = err
-                    await sync_parent(force=True)
-                    return {"id": item["id"], "ok": False, "error": err}
+                    return await _fallback_incomplete_worker(
+                        parent_rt=parent_rt,
+                        worker_model=worker_model,
+                        api_key=parent_context.key,
+                        worker_chat=worker_chat,
+                        item_id=item["id"],
+                        entry=entry,
+                        started_mono=started_mono,
+                        sync_parent=sync_parent,
+                        reason=err,
+                        activity_on_synth="部分完成(降级收敛)",
+                        activity_on_fail="失败",
+                        existing_answer=str(last["content"]) if last and last.get("content") else "",
+                    )
                 preview = " ".join(str(last["content"]).split())[:160]
                 entry["status"] = "succeeded"
                 entry["activity"] = "已完成"
@@ -528,14 +679,33 @@ async def _run_parallel_tasks(parent_context: RunContext, args: dict) -> dict:
                 await sync_parent(force=True)
                 return {"id": item["id"], "ok": True, "output": last["content"]}
             except asyncio.CancelledError:
+                update_worker_activity()
                 entry["finishedAt"] = now()
                 entry["durationMs"] = int((time.monotonic() - started_mono) * 1000)
                 entry["status"] = "failed"
                 entry["activity"] = "已取消"
                 entry["error"] = "任务已取消"
                 raise
+            except BudgetExceeded as err:
+                update_worker_activity()
+                msg = str(err).strip() or "子任务达到运行预算上限，未能完成总结"
+                return await _fallback_incomplete_worker(
+                    parent_rt=parent_rt,
+                    worker_model=worker_model,
+                    api_key=parent_context.key,
+                    worker_chat=worker_chat,
+                    item_id=item["id"],
+                    entry=entry,
+                    started_mono=started_mono,
+                    sync_parent=sync_parent,
+                    reason=msg,
+                    activity_on_synth="部分完成(超时收敛)",
+                    activity_on_fail="超时",
+                )
             except Exception as err:
-                msg = str(err) if isinstance(err, AppError) else "子任务执行失败"
+                update_worker_activity()
+                detail = str(err).strip()
+                msg = detail if isinstance(err, AppError) else (f"{type(err).__name__}: {detail}"[:200] if detail else type(err).__name__)
                 entry["finishedAt"] = now()
                 entry["durationMs"] = int((time.monotonic() - started_mono) * 1000)
                 entry["status"] = "failed"
@@ -543,6 +713,12 @@ async def _run_parallel_tasks(parent_context: RunContext, args: dict) -> dict:
                 entry["error"] = msg
                 await sync_parent(force=True)
                 return {"id": item["id"], "ok": False, "error": msg}
+            finally:
+                wm = worker_run.get("metrics") or {}
+                pm = parent_context.run.setdefault("metrics", {})
+                for key in ("modelRequests", "promptTokens", "cachedTokens", "modelMs", "toolMs", "toolCalls"):
+                    if isinstance(wm.get(key), (int, float)):
+                        pm[key] = pm.get(key, 0) + wm[key]
 
     results = await asyncio.gather(*(run_one(item) for item in tasks))
     return {"results": results}
@@ -665,6 +841,7 @@ class AgentExecutor:
             mutated_page = False
             last_failed = False
             last_error = ""
+            policy_blocked = False
             circuit_broken = False
             last_action_sig = None
             same_action_streak = 0
@@ -681,10 +858,7 @@ class AgentExecutor:
                 ledger.check(model=True)
                 budget = resolve_context_budget(context.model, getattr(ledger, "tool_clear_overrides", None))
                 prompt = {**system}
-                if final_reply:
-                    history, compacted = chat["messages"], False
-                else:
-                    history, compacted = await compact_history(chat, prompt, summary_model, context.model, context.key)
+                history, compacted = await compact_history(chat, prompt, summary_model, context.model, context.key)
                 current_tokens = ledger.estimate_with_anchor([prompt, *history])
                 history, cleared = clear_tool_results(
                     chat,
@@ -732,7 +906,8 @@ class AgentExecutor:
                     elapsed = assistant.get("reasoningElapsedMs", 0) + (int((time.monotonic() - reasoning_anchor) * 1000) if reasoning_anchor is not None else 0)
                     await rt.event("delta", runId=run["runId"], taskId=run["runId"], chatId=chat["id"],
                                    content=assistant["content"], reasoning=assistant.get("reasoning", ""),
-                                   reasoningElapsedMs=elapsed, reasoningStatus=assistant.get("reasoningStatus"), messageIndex=message_index, phase=phase)
+                                   reasoningElapsedMs=elapsed, reasoningStatus=assistant.get("reasoningStatus"),
+                                   messageIndex=message_index, modelRequestId=request["id"], phase=phase)
 
                 async def delta(text):
                     nonlocal raw_content
@@ -760,9 +935,19 @@ class AgentExecutor:
                         assistant["reasoningStatus"] = "completed"
                     await emit_delta(phase_name)
 
+                effective_max_reqs = ledger.limits["maxModelRequests"] if ledger.limits.get("maxModelRequests", 0) > 0 else 45
+                used_reqs = int((run.get("metrics") or {}).get("modelRequests") or 0)
+                remaining_reqs = effective_max_reqs - used_reqs
+                explicit_max_ms = int(ledger.limits.get("maxActiveMs") or 0)
+                remaining_ms_low = bool(explicit_max_ms > 0 and (explicit_max_ms - ledger.active_ms()) < 60_000)
+
                 def tool_allowed(definition):
                     name = definition["function"]["name"]
                     if exhausted(name) or workflow:
+                        return False
+                    if name == "parallel_tasks" and not run.get("parentRunId") and (
+                        ledger.watermark_notified or remaining_reqs <= 4 or remaining_ms_low
+                    ):
                         return False
                     if name == "browser_task_resolve" and not run.get("browserBlock"):
                         return False
@@ -770,7 +955,7 @@ class AgentExecutor:
                         return False
                     if final_reply and (
                         not run.get("deliverables")
-                        or name not in {"artifact_write", "artifact_submit", "artifact_read", "artifact_list", "tool_result_read", "todo_update"}
+                        or name not in {"artifact_write", "artifact_edit", "artifact_submit", "artifact_read", "artifact_list", "doc_write", "tool_result_read", "todo_update"}
                     ):
                         return False
                     entry = context.tools.entries.get(name)
@@ -794,6 +979,25 @@ class AgentExecutor:
                     model_messages.append({"role": "user", "content": node_prompt.strip()})
                 if run.get("deliverables"):
                     model_messages.append({"role": "user", "content": "[本轮文件交付状态，仅作数据参考]\n" + json.dumps(deliverables.snapshot(run), ensure_ascii=False)})
+                if (
+                    not final_reply
+                    and not workflow
+                    and not run.get("parentRunId")
+                    and (
+                        used_reqs >= int(effective_max_reqs * 0.60)
+                        or total_tool_rounds >= MAX_TOOL_ROUNDS - 8
+                        or getattr(ledger, "scratch_churn", 0) >= 10
+                        or (explicit_max_ms > 0 and ledger.active_ms() >= int(explicit_max_ms * 0.60))
+                    )
+                    and ledger.post_artifact_request_base is None
+                    and not ledger.watermark_notified
+                ):
+                    ledger.watermark_notified = True
+                    remaining_rounds = max(1, MAX_TOOL_ROUNDS - total_tool_rounds)
+                    model_messages.append({
+                        "role": "user",
+                        "content": f"[执行预算水位] 本轮工具调用已接近上限（剩余约 {remaining_rounds} 轮），且尚未产出正式交付物。请立即停止临时脚本或继续外网抓取，尽快生成最终交付产物（若用户选择直接对话输出，请直接整理现有数据输出结论，并同步更新 todo_update）。",
+                    })
                 if final_reply:
                     notice = (soft_land_reason or "本轮已进入收尾。") + (
                         "\n这是本轮最后一次模型请求。请使用当前可用的工具提交已有成果，并说明缺项。" if tools
@@ -807,9 +1011,15 @@ class AgentExecutor:
                         {"id": t.get("id"), "title": t.get("title"), "status": t.get("status")}
                         for t in run["todos"]
                     ]
+                    total_calls = int((run.get("metrics") or {}).get("toolCalls") or 0)
+                    last_todo_calls = int(run.get("_lastTodoUpdateToolCalls") or 0)
+                    todo_payload = {
+                        "toolCallsSinceLastUpdate": max(0, total_calls - last_todo_calls),
+                        "todos": todo_summary,
+                    }
                     model_messages.append({
                         "role": "user",
-                        "content": "[当前任务清单状态（实时同步，请勿遗漏未完成项）]\n" + json.dumps(todo_summary, ensure_ascii=False),
+                        "content": "[当前任务清单状态（实时同步，请勿遗漏未完成项）]\n" + json.dumps(todo_payload, ensure_ascii=False),
                     })
                 uncertain = (run.get("previousTaskState") or {}).get("uncertainActions")
                 if uncertain and "unresolvedUncertainActions" not in run:
@@ -872,6 +1082,7 @@ class AgentExecutor:
                     raise AppError('上下文已超过配置上限，请先手动压缩上下文或新建对话', 'CONTEXT_LIMIT')
                 ledger.check(model=True)
                 request = ledger.model_record(model_messages, tools)
+                request["messageIndex"] = message_index
                 ledger.begin(request, 'model')
                 try:
                     await rt.checkpoint()
@@ -985,11 +1196,13 @@ class AgentExecutor:
                                 last_failed = True
                                 last_error = nudge_reason or "任务尚未满足结束条件，模型提前中止了工具调用"
                                 return {"mutated_page": mutated_page, "failed": True, "circuit_broken": circuit_broken, "error": last_error, "stop_reason": "stop_gate_rejected"}
-                    return {"mutated_page": mutated_page, "failed": last_failed, "circuit_broken": circuit_broken, "error": last_error, "stop_reason": "completed"}
+                    return {"mutated_page": mutated_page, "failed": policy_blocked, "circuit_broken": circuit_broken, "error": last_error if policy_blocked else "", "stop_reason": "completed"}
                 total_tool_rounds += 1
                 node_rounds += 1
                 stop_tool_hit = False
                 auto_handoff = False
+                last_failed = False
+                last_error = ""
                 only_exhausted = all(exhausted(call["function"]["name"]) for call in response["tool_calls"])
                 for call in response["tool_calls"]:
                     ledger.check()
@@ -1059,6 +1272,8 @@ class AgentExecutor:
                             result = {"id": args.get("id"), "file": args.get("file") or "SKILL.md", "deduplicated": True, "note": "该技能内容已在上文加载且未被清除，请直接参考上文内容，无需重复读取"}
                         else:
                             result = await context.tools.call(tool_name, args)
+                            if hasattr(ledger, "record_scratch_activity"):
+                                ledger.record_scratch_activity(tool_name, args)
                         reported_error = (
                             (getattr(context.tools, 'protocols', {}).get(tool_name) == 'mcp' and isinstance(result, dict) and result.get('isError') is True)
                             or (tool_name == 'workspace_exec' and isinstance(result, dict) and (result.get('ok') is False or result.get('timedOut') is True))
@@ -1138,6 +1353,8 @@ class AgentExecutor:
                         raise
                     except Exception as error:
                         failed = True
+                        if getattr(error, "code", None) == "TOOL_NOT_ALLOWED":
+                            policy_blocked = True
                         outcome = exception_status(error)
                         ledger.finish(trace, outcome, error)
                         detail = str(error) if isinstance(error, AppError) else "工具执行失败，请检查参数；结果未知时请读取核实"
@@ -1147,6 +1364,7 @@ class AgentExecutor:
                     last_failed = failed
                     if not failed:
                         last_error = ""
+                        policy_blocked = False
                     if not failed and stop_on_tools and tool_name in stop_on_tools:
                         if tool_name != "plan_submit" or (isinstance(result, dict) and result.get("approved") is True):
                             stop_tool_hit = True
@@ -1164,7 +1382,10 @@ class AgentExecutor:
                     remaining_tokens = max(2000, budget["usable_limit"] - ledger.estimate_with_anchor(model_messages))
                     inline_limit = min(24000, max(4000, remaining_tokens * 2))
                     max_chars = min(30000, inline_limit + 6000)
-                    message_content = serialized[:max_chars]
+                    if len(serialized) > max_chars:
+                        message_content = serialized[:max_chars] + f"\n...[内容过长已截断，共 {len(serialized)} 字符]"
+                    else:
+                        message_content = serialized
                     if not failed and len(serialized) > inline_limit and tool_name not in ("skill_read", "tool_result_read", "task_state_read", "task_state_update"):
                         host_fn = getattr(rt, "host", None)
                         if callable(host_fn):
@@ -1179,8 +1400,8 @@ class AgentExecutor:
                                         "preview": serialized[:4000],
                                         "note": f"结果超过 {inline_limit} 字符已外存，如需查看后续片段或按关键词检索请调用 tool_result_read",
                                     }, ensure_ascii=False)
-                            except Exception:
-                                pass
+                            except Exception as save_err:
+                                logger.warning("toolResult.save failed for %s: %s", tool_name, save_err)
                     if not failed and tool_name in ("browser_read", "browser_eval", "web_search", "web_fetch"):
                         message_content = _wrap_untrusted_content(message_content)
                     chat["messages"].append({"role": "tool", "tool_call_id": call["id"], "content": message_content})
@@ -1700,9 +1921,21 @@ class TaskRuntime:
             return {"current": copy.deepcopy(run['taskState']), "previous": copy.deepcopy(run.get('previousTaskState'))}
 
         async def update_notes(args):
-            if not args or set(args) - {"state", "deliverables"}:
+            if not isinstance(args, dict) or not args:
                 raise AppError("请提供任务笔记或交付要求", "INVALID_ARGUMENT")
-            state = validate_notes(args["state"], session.context.chat) if "state" in args else None
+            note_keys = set(empty_notes())
+            allowed_keys = {"state", "deliverables"} | note_keys
+            if set(args) - allowed_keys:
+                raise AppError("存在不支持的字段；请传入 state（含 goal/currentStep/completed/pending/blockers/references）或 deliverables", "INVALID_ARGUMENT")
+            raw_state = args.get("state")
+            if raw_state is None and any(k in args for k in note_keys):
+                raw_state = {k: args[k] for k in empty_notes() if k in args}
+            if raw_state is None and "deliverables" not in args:
+                raise AppError("请提供任务笔记或交付要求", "INVALID_ARGUMENT")
+            if isinstance(raw_state, dict) and raw_state and set(raw_state) <= note_keys:
+                base_notes = run.get("taskState") if isinstance(run.get("taskState"), dict) else empty_notes()
+                raw_state = {**empty_notes(), **base_notes, **raw_state}
+            state = validate_notes(raw_state, session.context.chat) if raw_state is not None else None
             if "deliverables" in args:
                 policy = resolve_mode_policy(run.get("mode"))
                 if not policy.allow_mutating:
@@ -1782,6 +2015,7 @@ class TaskRuntime:
                     updates = {t["id"]: t for t in normalized}
                     normalized = [updates.get(t["id"], t) for t in existing]
             run["todos"] = normalized
+            run["_lastTodoUpdateToolCalls"] = int((run.get("metrics") or {}).get("toolCalls") or 0)
             await session.checkpoint()
             return {"ok": True, "count": len(normalized)}
 
@@ -1816,7 +2050,7 @@ class TaskRuntime:
                 raise AppError("请提供结果摘要和新读取的证据引用", "INVALID_ARGUMENT")
             latest_by_tab = {}
             for trace in session.context.chat["traces"][block["afterTrace"]:]:
-                if trace.get("runId") == run["runId"] and trace.get("invocationStatus") == "succeeded" and trace.get("browserTabId"):
+                if trace.get("runId") == run["runId"] and trace.get("invocationStatus") == "succeeded" and trace.get("browserTabId") and trace.get("browserEvidence"):
                     latest_by_tab[trace["browserTabId"]] = trace
             reads = {trace["id"]: trace["browserEvidence"] for trace in latest_by_tab.values() if trace.get("browserEvidence")}
             target = urlsplit(block["targetUrl"])
@@ -1943,6 +2177,12 @@ class TaskRuntime:
             if isinstance(meta, dict) and "deliverables" not in run:
                 run["artifacts"] = [a for a in run.get("artifacts", []) if a.get("name") != meta.get("name")] + [meta]
                 await session.checkpoint()
+            if isinstance(meta, dict):
+                name = meta.get("name")
+                if isinstance(name, str) and not name.lstrip("/").startswith(".scratch/"):
+                    ledger = getattr(session, "execution", None)
+                    if ledger is not None and hasattr(ledger, "mark_artifact_written"):
+                        ledger.mark_artifact_written()
             return meta
 
         async def submit_artifact(args):
@@ -1975,6 +2215,14 @@ class TaskRuntime:
                 raise AppError("encoding 仅支持 utf8 或 base64", "INVALID_ARGUMENT")
             meta = await self.host("artifact.write", artifact_payload(
                 name=args["name"], content=args["content"], encoding=encoding,
+            ))
+            return await _record_artifact(meta)
+
+        async def edit_artifact(args):
+            if not isinstance(args, dict) or not isinstance(args.get("name"), str) or not isinstance(args.get("edits"), list):
+                raise AppError("artifact_edit 需要 name 字符串与 edits 数组参数", "INVALID_ARGUMENT")
+            meta = await self.host("artifact.edit", artifact_payload(
+                name=args["name"], edits=args["edits"],
             ))
             return await _record_artifact(meta)
 
@@ -2090,6 +2338,28 @@ class TaskRuntime:
             "required": ["name", "content"],
             "additionalProperties": False,
         }
+        artifact_edit_schema = {
+            "type": "object",
+            "properties": {
+                "name": {"type": "string", "description": "已有的相对产物文件名（如 report.md、dashboard.html）"},
+                "edits": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": 50,
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "target": {"type": "string", "description": "原文中精确且唯一匹配的文本片段"},
+                            "replacement": {"type": "string", "description": "替换后的文本"},
+                        },
+                        "required": ["target", "replacement"],
+                        "additionalProperties": False,
+                    },
+                },
+            },
+            "required": ["name", "edits"],
+            "additionalProperties": False,
+        }
         artifact_read_schema = {
             "type": "object",
             "properties": {
@@ -2102,6 +2372,7 @@ class TaskRuntime:
         }
         for name, handler, description, parameters in (
             ('artifact_write', write_artifact, '将最终交付产物（HTML、CSS、JS、Markdown、CSV、JSON 等）写入当前会话受控产物目录并返回 previewUrl；临时修补脚本请放 .scratch/ 子目录', artifact_write_schema),
+            ('artifact_edit', edit_artifact, '对已有文本产物（Markdown/HTML/CSS/JSON/CSV 等）执行精确局部替换，无需全量重写或用脚本修补', artifact_edit_schema),
             ('artifact_submit', submit_artifact, '将本轮产物目录中的文件提交给已登记的交付项，返回宿主核验回执。name 为工具输出文件的相对路径。', {
                 "type": "object", "required": ["id", "name"], "additionalProperties": False,
                 "properties": {"id": {"type": "string"}, "name": {"type": "string"}},
@@ -2110,12 +2381,12 @@ class TaskRuntime:
             ('artifact_list', list_artifacts, '列出当前会话产物目录中已生成的交付文件', {"type": "object", "properties": {}, "additionalProperties": False}),
             ('doc_read', read_doc, '结构化读取 PDF、Word(.docx)、Excel(.xlsx) 或 PPT(.pptx) 文档内容', doc_read_schema),
             ('doc_write', write_doc, '生成结构化 Word(.docx)、Excel(.xlsx)、PPT(.pptx) 或 PDF(.pdf) 文档并写入受控产物目录', doc_write_schema),
-            ('workspace_exec', exec_workspace, '在受控产物工作区或已授权的本地目录运行命令。超时返回结果未知，可根据实际情况核实状态或使用其他方式继续。', workspace_exec_schema),
+            ('workspace_exec', exec_workspace, '在受控产物工作区或已授权的本地目录运行命令（默认工作目录已预创建 .scratch/）；Windows 下批量网络请求优先使用 python/node 并发脚本以免 PowerShell 串行超时。超时返回结果未知，可根据实际情况核实状态或使用其他方式继续。', workspace_exec_schema),
             ('tool_result_read', read_tool_result, '按句柄分段读取或按关键词检索已外存的大型工具返回结果', tool_result_schema),
             ('task_state_read', read_notes, '读取本轮模型任务笔记和同一对话最近一轮已有笔记，仅作数据参考', {"type": "object", "properties": {}, "additionalProperties": False}),
             ('task_state_update', update_notes, '更新本轮任务笔记或登记用户明确要求的文件 deliverables。请在生成文件前声明交付要求；Plan 模式在 plan_submit 中声明。', {"type": "object", "properties": {"state": note_schema, "deliverables": deliverables.SCHEMA}, "additionalProperties": False}),
             ('verification_submit', submit_verification, '提交结构化验收结论；passed=true 时 references 必须填写本轮最后一次副作用操作之后成功的只读工具调用 id（如 call_...）', {"type": "object", "properties": {"passed": {"type": "boolean"}, "summary": {"type": "string"}, "references": {"type": "array", "items": {"type": "string", "description": "成功的只读工具调用 id（如 call_00_...）"}}}, "required": ["passed", "summary", "references"], "additionalProperties": False}),
-            ('todo_update', update_todos, '创建或更新当前任务的实时 Todo 步骤清单与进度，前端将同步展示给用户；按已有 id 更新状态时可省略 title', todo_schema),
+            ('todo_update', update_todos, '创建或实时更新当前任务的 Todo 步骤清单与进度（对齐 TodoWrite 规范：每完成一步应立即标记 done 并推进下一步，同一时间仅保留 1 项 in_progress，勿积攒到最后批量更新）；按已有 id 更新状态时可省略 title', todo_schema),
             ('plan_submit', submit_plan, '在 Plan 或 Craft 模式下使用：提交结构化执行计划（Plan 模式等待用户确认，Craft 模式自动批准并进入分步执行与重规划验收）', plan_schema),
             ('ask_user', lambda args: _handle_ask_user(session, args), '向用户发起结构化单选或多选确认，等待用户选择以解决影响执行的不确定要求', {
                 "type": "object",
@@ -2168,6 +2439,12 @@ class TaskRuntime:
         async def run_parallel(args):
             if not session.context:
                 raise AppError("当前执行上下文不可用", "INVALID_STATE")
+            ledger = getattr(session, "execution", None)
+            if ledger is not None and hasattr(ledger, "check_parallel_quota"):
+                quota_error = ledger.check_parallel_quota()
+                if quota_error:
+                    raise AppError(quota_error, "QUOTA_EXCEEDED")
+                ledger.record_parallel_call()
             return await _run_parallel_tasks(session.context, args)
 
         parallel_schema = {

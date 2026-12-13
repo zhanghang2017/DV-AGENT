@@ -28,73 +28,122 @@ export async function captureScreenshot(options:{page:WebContents;directory:stri
     check();
     if(beforeCapture){await beforeCapture();hookRan=true;check();}
     let png:Buffer,modelPng:Buffer|undefined;
-    if(fullPage){
-      if(page.isDevToolsOpened()||page.debugger.isAttached())throw new Error('整页截图需要空闲的调试连接，请关闭开发者工具后重试');
-      const visibility=await bounded(page.executeJavaScriptInIsolatedWorld(999,[{code:'document.visibilityState'}]),controller.signal);
-      check();
-      if(visibility==='hidden')throw new Error('整页截图需要可见的网页，请先切换到目标标签页并恢复窗口后重试');
+    const captureViaCdp=async(clip:{x:number;y:number;width:number;height:number}|undefined)=>{
+      if(page.isDevToolsOpened()||page.debugger.isAttached()){
+        throw new Error('截图需要空闲的调试连接，请关闭开发者工具后重试');
+      }
       page.debugger.attach('1.3');attached=true;
-      const {cssContentSize}=await bounded(page.debugger.sendCommand('Page.getLayoutMetrics'),controller.signal);
-      check();
-      const width=Math.ceil(cssContentSize.width),height=Math.ceil(cssContentSize.height);
-      checkSize(width,height);
+      let targetClip=clip;
+      if(!targetClip){
+        const {cssContentSize}=await bounded(page.debugger.sendCommand('Page.getLayoutMetrics'),controller.signal);
+        check();
+        targetClip={
+          x:cssContentSize.x,
+          y:cssContentSize.y,
+          width:Math.ceil(cssContentSize.width),
+          height:Math.ceil(cssContentSize.height)
+        };
+      }
+      checkSize(targetClip.width,targetClip.height);
       const result=await bounded(page.debugger.sendCommand('Page.captureScreenshot',{
         format:'png',fromSurface:true,captureBeyondViewport:true,
-        clip:{x:cssContentSize.x,y:cssContentSize.y,width,height,scale:1}
+        clip:{...targetClip,scale:1}
       }),controller.signal);
       check();
       if(typeof result.data!=='string'||result.data.length>Math.ceil(MAX_BYTES/3)*4)throw new Error('PNG 截图超过 10 MiB，请改用可见区域');
-      png=Buffer.from(result.data,'base64');
-      if(Math.max(width,height)>MAX_MODEL_SIDE){
-        const scale=MAX_MODEL_SIDE/Math.max(width,height);
+      const fullBuf=Buffer.from(result.data,'base64');
+      let scaledBuf:Buffer|undefined;
+      if(Math.max(targetClip.width,targetClip.height)>MAX_MODEL_SIDE){
+        const scale=MAX_MODEL_SIDE/Math.max(targetClip.width,targetClip.height);
         const scaled=await bounded(page.debugger.sendCommand('Page.captureScreenshot',{
           format:'png',fromSurface:true,captureBeyondViewport:true,
-          clip:{x:cssContentSize.x,y:cssContentSize.y,width,height,scale}
+          clip:{...targetClip,scale}
         }),controller.signal);
         check();
         if(typeof scaled.data==='string'){
           const candidate=Buffer.from(scaled.data,'base64');
-          if(isPng(candidate))modelPng=candidate;
+          if(isPng(candidate))scaledBuf=candidate;
         }
       }
+      return {fullBuf,scaledBuf};
+    };
+    if(fullPage){
+      const captured=await captureViaCdp(undefined);
+      png=captured.fullBuf;
+      modelPng=captured.scaledBuf;
     }else{
       let clipRect:{x:number;y:number;width:number;height:number}|undefined;
+      let pageClip:{x:number;y:number;width:number;height:number}|undefined;
       if(selector){
-        const rect=await bounded(page.executeJavaScriptInIsolatedWorld(999,[{code:`(() => {
+        const rect=await bounded(page.executeJavaScriptInIsolatedWorld(999,[{code:`(async () => {
           const el = document.querySelector(${JSON.stringify(selector)});
           if (!el) return null;
           el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
+          await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
           const r = el.getBoundingClientRect();
+          if (r.width <= 0 || r.height <= 0) return null;
           const x = Math.max(0, Math.floor(r.left));
           const y = Math.max(0, Math.floor(r.top));
           const right = Math.min(window.innerWidth, Math.ceil(r.right));
           const bottom = Math.min(window.innerHeight, Math.ceil(r.bottom));
           const width = right - x;
           const height = bottom - y;
-          return width > 0 && height > 0 ? { x, y, width, height } : null;
+          const pageRect = {
+            x: Math.max(0, Math.floor(r.left + window.scrollX)),
+            y: Math.max(0, Math.floor(r.top + window.scrollY)),
+            width: Math.ceil(r.width),
+            height: Math.ceil(r.height)
+          };
+          return width > 0 && height > 0
+            ? { viewport: { x, y, width, height }, page: pageRect }
+            : { viewport: null, page: pageRect };
         })()`}]),controller.signal);
         check();
-        if(!rect||typeof rect.width!=='number'||typeof rect.height!=='number'||rect.width<=0||rect.height<=0)
+        if(!rect||!rect.page||typeof rect.page.width!=='number'||typeof rect.page.height!=='number'||rect.page.width<=0||rect.page.height<=0)
           throw new Error('未找到可见的目标元素，请检查 selector 或改用默认可见区域截图');
-        checkSize(rect.width,rect.height);
-        clipRect=rect;
+        pageClip=rect.page;
+        if(rect.viewport&&rect.viewport.width>0&&rect.viewport.height>0){
+          checkSize(rect.viewport.width,rect.viewport.height);
+          clipRect=rect.viewport;
+        }
       }
-      const image=await bounded(page.capturePage(clipRect,{stayHidden:true,stayAwake:true}),controller.signal);
-      check();
-      const size=image.getSize();checkSize(size.width,size.height);
-      png=image.toPNG();
-      const rawW=isPng(png)?png.readUInt32BE(16):size.width;
-      const rawH=isPng(png)?png.readUInt32BE(20):size.height;
-      const maxSide=Math.max(rawW,rawH,size.width,size.height);
-      if(maxSide>MAX_MODEL_SIDE&&typeof (image as any).resize==='function'){
-        const ratio=MAX_MODEL_SIDE/maxSide;
-        const resized=(image as any).resize({
-          width:Math.max(1,Math.round(rawW*ratio)),
-          height:Math.max(1,Math.round(rawH*ratio)),
-          quality:'good'
-        });
-        const candidate=resized?.toPNG?.();
-        if(Buffer.isBuffer(candidate)&&isPng(candidate))modelPng=candidate;
+      try{
+        if(selector&&!clipRect&&pageClip)throw new Error('ELEMENT_OUTSIDE_VIEWPORT');
+        const image=await bounded(page.capturePage(clipRect,{stayHidden:true,stayAwake:true}),controller.signal);
+        check();
+        const size=image.getSize();checkSize(size.width,size.height);
+        png=image.toPNG();
+        const rawW=isPng(png)?png.readUInt32BE(16):size.width;
+        const rawH=isPng(png)?png.readUInt32BE(20):size.height;
+        const maxSide=Math.max(rawW,rawH,size.width,size.height);
+        if(maxSide>MAX_MODEL_SIDE&&typeof (image as any).resize==='function'){
+          const ratio=MAX_MODEL_SIDE/maxSide;
+          const resized=(image as any).resize({
+            width:Math.max(1,Math.round(rawW*ratio)),
+            height:Math.max(1,Math.round(rawH*ratio)),
+            quality:'good'
+          });
+          const candidate=resized?.toPNG?.();
+          if(Buffer.isBuffer(candidate)&&isPng(candidate))modelPng=candidate;
+        }
+      }catch(captureError){
+        if(controller.signal.aborted)throw captureError;
+        if(page.isDevToolsOpened()||page.debugger.isAttached())throw captureError;
+        let fallbackClip=pageClip;
+        if(!fallbackClip){
+          const vp=await bounded(page.executeJavaScriptInIsolatedWorld(999,[{code:`(() => ({
+            x: Math.max(0, Math.floor(window.scrollX)),
+            y: Math.max(0, Math.floor(window.scrollY)),
+            width: Math.max(1, Math.ceil(window.innerWidth)),
+            height: Math.max(1, Math.ceil(window.innerHeight))
+          }))()`}]),controller.signal).catch(()=>undefined);
+          check();
+          if(vp&&typeof vp.width==='number'&&typeof vp.height==='number')fallbackClip=vp;
+        }
+        if(!fallbackClip)throw captureError;
+        const captured=await captureViaCdp(fallbackClip);
+        png=captured.fullBuf;
+        modelPng=captured.scaledBuf;
       }
     }
     check();

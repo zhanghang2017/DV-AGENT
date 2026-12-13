@@ -6,7 +6,7 @@ READONLY_BROWSER = {"browser_tabs", "browser_read", "browser_search", "browser_w
 NAVIGATION_BROWSER = {"browser_open", "browser_navigate"}
 READONLY_INTERNAL = {"skill_read", "tool_result_read", "task_state_read", "parallel_tasks", "artifact_read", "artifact_list", "doc_read"}
 CONTROL_TOOLS = {"task_state_update", "todo_update", "plan_submit", "verification_submit", "ask_user", "browser_handoff", "browser_task_resolve"}
-BUILTIN_SIDE_EFFECT = {"artifact_write", "doc_write", "workspace_exec", "artifact_submit"}
+BUILTIN_SIDE_EFFECT = {"artifact_write", "artifact_edit", "doc_write", "workspace_exec", "artifact_submit"}
 FILESYSTEM_READONLY = {
     "read_file", "read_text_file", "read_media_file", "read_multiple_files",
     "list_directory", "list_directory_with_sizes", "directory_tree", "search_files",

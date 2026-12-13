@@ -400,6 +400,7 @@ app.whenReady().then(async()=>{
     {name:'task_state_read',description:'读取本轮及同一对话此前的模型任务笔记',sourceType:'builtin',sourceLabel:'内置 · 任务'},
     {name:'task_state_update',description:'完整替换本轮模型任务笔记，结论仍需工具验证',sourceType:'builtin',sourceLabel:'内置 · 任务'},
     {name:'artifact_write',description:'将 HTML、CSS、Markdown、JSON 等交付产物写入受控会话产物目录并返回 artifact:// 预览地址',sourceType:'builtin',sourceLabel:'内置 · 产物'},
+    {name:'artifact_edit',description:'对当前会话产物目录中已有的文本产物执行局部精确替换（避免全量重写或脚本修补）',sourceType:'builtin',sourceLabel:'内置 · 产物'},
     {name:'artifact_read',description:'分段读取当前会话产物目录中的文本产物内容',sourceType:'builtin',sourceLabel:'内置 · 产物'},
     {name:'artifact_list',description:'列出当前会话产物目录中已生成的所有交付文件',sourceType:'builtin',sourceLabel:'内置 · 产物'},
     {name:'doc_read',description:'结构化读取 PDF、Word(.docx)、Excel(.xlsx) 或 PPT(.pptx) 文档内容',sourceType:'builtin',sourceLabel:'内置 · 文档'},
@@ -411,7 +412,7 @@ app.whenReady().then(async()=>{
     const hostMap=new Map(host.activeRuns.map(a=>[a.runId,a]));
     const runs=activeRuns.map((r:any)=>{
       const h=hostMap.get(r.runId);
-      return h?{...r,chatId:h.chatId,tabId:h.target.tabId}:r;
+      return h?{...r,chatId:h.chatId,tabId:h.target.tabId,browserVisibleActive:Boolean(h.browserVisibleActive)}:r;
     });
     const activeTab=tabs.items.find(t=>t.id===tabs.active);
     const activeChatId=activeTab?.chatId||undefined;

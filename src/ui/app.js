@@ -14,8 +14,9 @@ import {createCredentialEditor} from './credential-editor.js';
 import {createResponseTimer} from './response-timing.js';
 import {createMessageProcess,mergeLinkedTraces} from './message-process.js';
 import {createTurnView} from './turn-view.js';
+import {currentModelPhase,recentToolActivity,toolOperation,traceStatus} from './activity-view.js';
 import {createChatImages} from './chat-images.js';
-import {patchTodoPanel,patchWorkerPanel} from './task-panels.js';
+import {patchTodoPanel} from './task-panels.js';
 mountIcons();
 const api=window.agentBrowser,$=id=>document.getElementById(id);
 const isAiFloat=new URLSearchParams(location.search).get('mode')==='ai-float';
@@ -36,8 +37,9 @@ function historyGroup(chat){
 }
 function renderHistory(){
   const sorted=[...chatItems].sort((a,b)=>Number(b.pinned)-Number(a.pinned)||(b.updated??0)-(a.updated??0)||(a.id<b.id?1:a.id>b.id?-1:0));
-  const runningId=state?.running?.chatId||'';
-  const selectable=sorted.filter(c=>c.id!==runningId);
+  const activeRuns=state?.runs??(state?.running?[state.running]:[]);
+  const runningIds=new Set(activeRuns.map(r=>r.chatId).filter(Boolean));
+  const selectable=sorted.filter(c=>!runningIds.has(c.id));
   for(const id of [...historySelected])if(!selectable.some(c=>c.id===id))historySelected.delete(id);
   $('history-batch').hidden=historyBatchMode;
   $('history-batch').disabled=!sorted.length;
@@ -46,11 +48,11 @@ function renderHistory(){
   $('history-select-all').checked=selectable.length>0&&selectable.every(c=>historySelected.has(c.id));
   $('history-selected-count').textContent=`已选 ${historySelected.size} 项`;
   $('history-delete-selected').disabled=!historySelected.size;
-  $('history-delete-all').disabled=!sorted.length||!!state?.running;
+  $('history-delete-all').disabled=!sorted.length||runningIds.size>0;
   let group='';
   let html=sorted.map(c=>{
     const next=historyGroup(c),heading=next!==group?`<h3 class="history-group">${esc(next)}</h3>`:'';group=next;
-    const isRunning=runningId===c.id;
+    const isRunning=runningIds.has(c.id);
     if(historyBatchMode){
       const checked=historySelected.has(c.id);
       return `${heading}<div class="history-item ${checked?'selected':''}"><input class="history-check" type="checkbox" data-check-chat="${esc(c.id)}" ${checked?'checked':''} ${isRunning?'disabled title="请先停止任务"':''} aria-label="选择 ${esc(c.title)}"><button class="history-title" data-toggle-chat="${esc(c.id)}" title="${esc(c.title)}" ${isRunning?'disabled':''}>${esc(c.title)}</button></div>`;
@@ -135,7 +137,7 @@ function applySideWidth(width,{sync=false,commit=false,save=false}={}){
 if(!isAiFloat)applySideWidth(sideWidth);
 let compacting=false;
 async function compactContext(){
-  if(compacting||state?.running){const msg='请等待当前任务结束后再压缩';toast(msg);throw new Error(msg);}
+  if(compacting||runningChat()){const msg='请等待当前任务结束后再压缩';toast(msg);throw new Error(msg);}
   if(!chatId){const msg='没有可压缩的对话';toast(msg);throw new Error(msg);}
   compacting=true;renderComposer();
   try{
@@ -149,6 +151,15 @@ const runningChat=()=>{
   const runs=state?.runs??(state?.running?[state.running]:[]);
   return runs.find(run=>run?.chatId===chatId&&!['succeeded','failed','cancelled','interrupted'].includes(run.status))??null;
 };
+const todoPanel=$('todo-panel');
+let todoRunId,todoCollapsed=false;
+function renderTodoPanel(run){
+  if(todoRunId!==run?.runId){
+    todoRunId=run?.runId;
+    todoCollapsed=false;
+  }
+  patchTodoPanel(todoPanel,{run,collapsed:todoCollapsed});
+}
 const isAtBottom=()=>messageBox.scrollHeight-messageBox.scrollTop-messageBox.clientHeight<=2;
 let followBottom=true,lastScrollTop=messageBox.scrollTop,messageFrame=null,selectionRevision=0;
 let streamRun=null,streamRevision=0;
@@ -171,7 +182,9 @@ function scheduleMessages(){
     const anchor=!followBottom?[...messageList.children].find(node=>node.getBoundingClientRect().bottom>messageBox.getBoundingClientRect().top):null;
     const anchorTop=anchor?.getBoundingClientRect().top;
     renderMessages();
-    if(anchor?.isConnected&&!followBottom)messageBox.scrollTop+=anchor.getBoundingClientRect().top-anchorTop;
+    if(anchor?.isConnected&&!followBottom){
+      messageBox.scrollTop+=anchor.getBoundingClientRect().top-anchorTop;
+    }
     if(followBottom&&messageBox.clientHeight&&!isAtBottom())messageBox.scrollTop=messageBox.scrollHeight;
     if(messageBox.clientHeight)lastScrollTop=messageBox.scrollTop;
   });
@@ -224,7 +237,7 @@ const skillPicker=createSkillPicker({
   onVisibilityChange:renderComposer,
 });
 const composer=createComposer({
-  status:()=>({ready:state?.backend?.status==='ready'&&!compacting&&!chatImages.busy(),running:!!state?.running,hasModel:!!modelChoice}),
+  status:()=>({ready:state?.backend?.status==='ready'&&!compacting&&!chatImages.busy(),running:!!runningChat(),hasModel:!!modelChoice}),
   hasAttachments:()=>chatImages.ids().length>0,
   getText:()=>$('prompt').value,setText:text=>{$('prompt').value=text;},
   getFallbackText:()=>selectedSkill?.command??'',
@@ -241,7 +254,7 @@ const composer=createComposer({
     if(selectedSkill===skill&&$('prompt').value===draft)selectedSkill=null;
     await syncComposerState();
   },
-  stop:async()=>{await call('chat.stop',{tabId:state?.active,runId:state?.running?.runId});await syncComposerState();}
+  stop:async()=>{const run=runningChat();await call('chat.stop',{tabId:state?.active,runId:run?.runId});await syncComposerState();}
 });
 const chatImages=createChatImages({input:$('prompt'),call,getChat:()=>chatId,
   ensureChat:async()=>{if(chatId)return chatId;const id=await call('chat.new');showChat(id);await refresh();return id;},
@@ -256,8 +269,8 @@ function renderComposer(){
   if(state){
     approvalPicker.render(state.settings.approvalMode??'approval');
     modePicker.render(execMode);
-    $('chat-mode').disabled=!!state.running||compacting||phase==='submitting';
-    modelPicker.render(state.settings.models,modelChoice,!!state.running||compacting||phase==='submitting'||state.backend?.status!=='ready');
+    $('chat-mode').disabled=!!runningChat()||compacting||phase==='submitting';
+    modelPicker.render(state.settings.models,modelChoice,!!runningChat()||compacting||phase==='submitting'||state.backend?.status!=='ready');
     if(!state.side||state.settingsOpen){modelPicker.close(false);approvalPicker.close(false);modePicker.close(false);}
   }
   renderContextMeter();
@@ -398,12 +411,11 @@ function render(){
   if(skillPicker.isOpen())skillPicker.update();
   const activeRun=runningChat(),busy=!!activeRun;renderComposer();
   modePicker.render(execMode);
-  renderTodoPanel();
   renderDownloads();
   $('task-status').textContent=busy?`执行中 · ${state.tabs.find(t=>t.id===activeRun.tabId)?.title??'目标标签'}`:'以当前标签页为任务起点';
   const handoffBtn=$('user-handoff-btn');
   if(handoffBtn){
-    const canHandoff=busy&&activeRun.status!=='waiting_user'&&activeRun.status!=='waiting_permission';
+    const canHandoff=busy&&Boolean(activeRun.browserVisibleActive)&&activeRun.status!=='waiting_user'&&activeRun.status!=='waiting_permission';
     handoffBtn.hidden=!canHandoff;
     handoffBtn.disabled=Boolean(activeRun?.handoffQueued);
     handoffBtn.textContent=activeRun?.handoffQueued?'将在当前步后接管':'主动接管';
@@ -435,7 +447,7 @@ function renderInteractionCard(activeRun){
   renderedInteractionId=interaction.id;
   if(interaction.kind==='ask_user'){
     const type=interaction.multiSelect?'checkbox':'radio';
-    const optionsHtml=(interaction.options??[]).map((opt,idx)=>`<label class="interaction-opt"><input type="${type}" name="ask-user-opt" value="${esc(opt.id)}" ${!interaction.multiSelect&&idx===0?'checked':''}><span><span>${esc(opt.label)}</span>${opt.description?`<span class="interaction-opt-desc">${esc(opt.description)}</span>`:''}</span></label>`).join('');
+    const optionsHtml=(interaction.options??[]).map(opt=>`<label class="interaction-opt"><input type="${type}" name="ask-user-opt" value="${esc(opt.id)}"><span><span>${esc(opt.label)}</span>${opt.description?`<span class="interaction-opt-desc">${esc(opt.description)}</span>`:''}</span></label>`).join('');
     card.innerHTML=`<strong>需要你的确认</strong><div class="interaction-sub">${esc(interaction.question??'')}</div><div class="interaction-options">${optionsHtml}</div>${interaction.allowCustom!==false?'<input class="interaction-custom" type="text" maxlength="500" placeholder="可选：补充说明或自定义要求">':''}<div class="interaction-actions"><button type="button" data-interaction-stop="${esc(interaction.id)}">取消任务</button><button type="button" data-interaction-skip="${esc(interaction.id)}">跳过此步</button><button type="button" class="primary" data-interaction-submit="${esc(interaction.id)}">确认选择</button></div>`;
     return;
   }
@@ -467,33 +479,13 @@ function visibleMessages(chat){
   if(live&&(live.content||live.reasoning))merged.push({_position:position,role:'assistant',...live});
   return merged;
 }
-const todoCollapsedRuns=new Set(),workerExpandedRuns=new Set();
-function currentPanelRun(){
-  const active=runningChat();
-  const latestTurn=currentChat?.id===chatId?currentChat?.turnRuns?.at(-1):null;
-  return {active,run:active??latestTurn};
-}
-function renderTodoPanel(){
-  const panel=$('todo-panel');
-  if(!panel)return;
-  const {active,run}=currentPanelRun();
-  const runId=run?.runId??'';
-  patchTodoPanel(panel,{run,active,collapsed:!!(runId&&todoCollapsedRuns.has(runId))});
-  renderWorkerPanel(run);
-}
-function renderWorkerPanel(run){
-  const panel=$('worker-panel');
-  if(!panel)return;
-  const runId=run?.runId??'';
-  patchWorkerPanel(panel,{run,expanded:!!(runId&&workerExpandedRuns.has(runId))});
-}
 function renderMessages(){
-  renderTodoPanel();
   const chat=currentChat?.id===chatId?currentChat:null,run=runningChat();
-  const messages=visibleMessages(chat),traces=chat?.traces.items??[],last=messages.at(-1);
-  const traceById=new Map(mergeLinkedTraces(traces,chat?.linkedTraces).map(trace=>[trace.id,trace]));
+  renderTodoPanel(run);
+  const messages=visibleMessages(chat),traces=chat?.traces.items??[];
+  const traceById=new Map(mergeLinkedTraces(chat?.linkedTraces,traces).map(trace=>[trace.id,trace]));
   const toolResults=new Map(messages.filter(message=>message.role==='tool').map(message=>[message.tool_call_id,message.content]));
-  responseTimer.observe(state?.running,chatId);
+  responseTimer.observe(run,chatId);
   if(renderedChatId!==chatId){
     renderedChatId=chatId;
     turnView.reset();
@@ -547,32 +539,28 @@ function renderMessages(){
     visiblePositions.add(position);
   }
   for(const [position,entry] of messageNodes)if(!visiblePositions.has(position)){entry.node.remove();messageNodes.delete(position);}
-  turnView.render(messages,messageNodes,chat?.turnRuns??[],run);
+  const runTraces=run?[...traceById.values()].filter(trace=>trace.runId===run.runId&&trace.source!=='system_preload'):[];
+  turnView.render(messages,messageNodes,chat?.turnRuns??[],run,recentToolActivity(runTraces));
 
-  const rawLast=chat?.messages.items.at(-1);
-  const generating=last?.role==='assistant'&&!last.tool_calls&&(
-    (chat?.streaming?.runId===run?.runId&&chat?.streaming?.messageIndex===last._position)||
-    (streamRun?.runId===run?.runId&&streamRun?.messages.has(last._position))
-  );
-  let streamPhase='';
+  let phase='',streamingAnswer=false;
   if(run){
-    if(streamRun?.runId===run.runId&&streamRun.phaseIndex>=(rawLast?._position??-1))streamPhase=streamRun.phase;
-    else if(chat?.streaming?.runId===run.runId&&chat.streaming.messageIndex>=(rawLast?._position??-1))streamPhase=chat.streaming.phase??'';
-  }
-  let phase='';
-  if(run){
-    const runningTraces=traces.filter(trace=>trace.runId===run.runId&&(trace.status==='执行中'||trace.invocationStatus==='running'));
+    const streamPhase=currentModelPhase(run,chat?.messages.items.at(-1),streamRun,chat?.streaming);
+    const runningTraces=runTraces.filter(trace=>traceStatus(trace)==='running');
+    const taskRunning=run.workers?.some(worker=>worker.status==='running'||worker.status==='queued');
     if(composer.phase()==='stopping')phase='正在停止';
-    else if(state.permission||run.status==='waiting_permission')phase='等待授权';
+    else if(state.permission?.runId===run.runId||run.status==='waiting_permission')phase='等待授权';
     else if(run.status==='waiting_user')phase='等待确认';
-    else if(runningTraces.length===1)phase=`正在执行 ${runningTraces[0].name}`;
-    else if(runningTraces.length>1)phase=`正在执行 ${runningTraces[0].name} 等 ${runningTraces.length} 个工具`;
+    else if(taskRunning)phase='子任务执行中';
+    else if(runningTraces.length===1)phase=toolOperation(runningTraces[0].name).current;
+    else if(runningTraces.length>1)phase=`正在执行 ${runningTraces.length} 次工具调用`;
     else if(streamPhase==='thinking')phase='模型思考中';
-    else if((generating&&last?.content)||streamPhase==='generating')phase='正在生成';
     else if(streamPhase==='tool_calls')phase='正在准备工具调用';
-    else phase='等待模型回复';
+    else if(streamPhase==='generating'){
+      phase='正在生成';
+      streamingAnswer=true;
+    }
   }
-  turnView.phase(phase);
+  turnView.phase(phase,{streamingAnswer});
   renderResponseTimings();
 }
 function renderConfigs(){
@@ -1332,10 +1320,29 @@ document.addEventListener('click',async e=>{const b=e.target.closest('button');i
   if(d.artifactOpen){await call('artifact.open',{chatId:d.artifactChat||chatId,name:d.artifactOpen}).catch(()=>{});return;}
   if(d.artifactReveal){await call('artifact.reveal',{chatId:d.artifactChat||chatId,name:d.artifactReveal}).catch(()=>{});return;}
   if(d.artifactSave){await call('artifact.saveCopy',{chatId:d.artifactChat||chatId,name:d.artifactSave}).catch(()=>{});return;}
-  if(d.todoToggle){const {run}=currentPanelRun();const id=run?.runId;if(id){if(todoCollapsedRuns.has(id))todoCollapsedRuns.delete(id);else todoCollapsedRuns.add(id);renderTodoPanel();}}
-  if(d.workerToggle){const {run}=currentPanelRun();const id=run?.runId;if(id){if(workerExpandedRuns.has(id))workerExpandedRuns.delete(id);else workerExpandedRuns.add(id);renderWorkerPanel(run);}}
-  if(d.planApprove){b.disabled=true;try{await call('run.plan.confirm',{runId:d.planApprove,approved:true});await refresh();}catch{}finally{b.disabled=false;}}
-  if(d.planReject){b.disabled=true;try{await call('run.plan.confirm',{runId:d.planReject,approved:false,feedback:'用户取消了该执行计划'});await refresh();}catch{}finally{b.disabled=false;}}
+  if(d.todoToggle){
+    const run=runningChat();
+    if(run?.runId===todoRunId&&run&&todoPanel.contains(b)){
+      todoCollapsed=!todoCollapsed;
+      renderTodoPanel(run);
+      scheduleMessages();
+    }
+    return;
+  }
+  if(d.planApprove||d.planReject){
+    const runId=d.planApprove||d.planReject;
+    const run=runningChat();
+    const feedbackInput=todoPanel.querySelector('.plan-feedback');
+    if(run?.runId!==runId||todoRunId!==runId||run.plan?.status!=='pending'||!todoPanel.contains(b)||!feedbackInput)return;
+    const actions=b.parentElement;
+    const approved=Boolean(d.planApprove),feedback=feedbackInput.value.trim();
+    for(const button of actions.children)button.disabled=true;
+    try{
+      await call('run.plan.confirm',{runId,approved,...(feedback||!approved?{feedback}:{})});
+      await refresh();
+    }catch{}finally{for(const button of actions.children)button.disabled=false;}
+    return;
+  }
   if(d.interactionSubmit){
     const run=runningChat();const card=$('interaction-card');
     if(run&&card){
@@ -1358,10 +1365,17 @@ document.addEventListener('click',async e=>{const b=e.target.closest('button');i
     if(run){b.disabled=true;try{await call('chat.stop',{runId:run.runId});await refresh();}catch{}finally{b.disabled=false;}}
   }
 });
+todoPanel.addEventListener('input',e=>{
+  const input=e.target.closest('.plan-feedback');
+  if(!input)return;
+  const rejectBtn=input.closest('.todo-panel')?.querySelector('[data-plan-reject]');
+  if(rejectBtn)rejectBtn.textContent=input.value.trim()?'按意见修改':'取消';
+});
 if($('user-handoff-btn'))$('user-handoff-btn').onclick=async()=>{
   const run=runningChat();if(!run)return;
-  $('user-handoff-btn').disabled=true;
-  try{await call('run.handoff.start',{runId:run.runId});await refresh();}catch{}
+  const btn=$('user-handoff-btn');
+  btn.disabled=true;
+  try{await call('run.handoff.start',{runId:run.runId});await refresh();}catch{}finally{btn.disabled=false;}
 };
 // Markdown links are rendered as anchors; keep their navigation inside the browser.
 document.addEventListener('click',e=>{const link=e.target.closest('a');if(link){e.preventDefault();if(/^https?:/.test(link.href))act('navigate',{url:link.href});}});
@@ -1378,8 +1392,8 @@ function confirmHistoryDelete(title,text,onConfirm){
 $('history-batch').onclick=()=>{historyBatchMode=true;historyMenu='';historySelected.clear();renderHistory();};
 $('history-batch-cancel').onclick=()=>{historyBatchMode=false;historySelected.clear();renderHistory();};
 $('history-select-all').onchange=e=>{
-  const runningId=state?.running?.chatId||'';
-  if(e.target.checked){for(const c of chatItems)if(c.id!==runningId)historySelected.add(c.id);}
+  const runningIds=new Set((state?.runs??(state?.running?[state.running]:[])).map(r=>r.chatId).filter(Boolean));
+  if(e.target.checked){for(const c of chatItems)if(!runningIds.has(c.id))historySelected.add(c.id);}
   else historySelected.clear();
   renderHistory();
 };
@@ -1457,8 +1471,12 @@ api.onEvent(event=>{
   }
   else if(event.type==='delta'){
     if(event.chatId!==chatId||(!event.content&&!event.reasoning&&!event.phase))return;
-    if(streamRun?.runId!==event.runId)streamRun={chatId,runId:event.runId,messages:new Map(),phase:'',phaseIndex:-1};
-    if(event.phase){streamRun.phase=event.phase;streamRun.phaseIndex=event.messageIndex;}
+    if(streamRun?.runId!==event.runId)streamRun={chatId,runId:event.runId,messages:new Map()};
+    if(event.phase){
+      streamRun.phase=event.phase;
+      streamRun.messageIndex=event.messageIndex;
+      streamRun.modelRequestId=event.modelRequestId;
+    }
     if(event.content||event.reasoning){
       const first=!streamRun.messages.has(event.messageIndex);
       streamRun.messages.set(event.messageIndex,{runId:event.runId,reasoningElapsedMs:event.reasoningElapsedMs??0,content:event.content??'',...(typeof event.reasoning==='string'?{reasoning:event.reasoning}:{}),...(event.reasoningStatus?{reasoningStatus:event.reasoningStatus}:{})});

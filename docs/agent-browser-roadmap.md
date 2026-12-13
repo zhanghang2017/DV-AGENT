@@ -117,3 +117,41 @@ flowchart TB
 - **架构与工程原则（Benchmark-First 与机制优先）**：详见 [architecture-principles.md](file:///d:/DV-AGENT/docs/architecture-principles.md)
 - **Harness 运行时架构（四层熔断、自适应上下文与并发隔离）**：详见 [harness-architecture.md](file:///d:/DV-AGENT/docs/harness-architecture.md)
 - **多子智能体（Multi-Subagent）与任务分发规划**：详见 [multi-subagent-architecture.md](file:///d:/DV-AGENT/docs/multi-subagent-architecture.md)
+
+---
+
+## 6. 全链路闭环问题清单（P0–P2 代码审查基线，已于 2026-12-13 完成修复与验证）
+
+以下问题基于对 `packages/ai/dv_agent/*.py`、`src/desktop/*.ts`、`src/ui/*.js` 的全链路静态审计整理，已完成全量修复、构建验证（`npm run build`）、单测（`137/137` Python 后端测试 + `15/15` 定向 Node 测试）及真实 AI 端到端测试（Plan 生成/修订/执行与 Craft 对话闭环）。
+
+### P0（关键机制断裂 / 并发状态损坏 / 闭环死锁）
+1. **`[已完成]` `parallel_tasks` 工具闭包串用父 Run 状态与授权锁**（`packages/ai/dv_agent/runtime.py`、`src/desktop/host.ts`）
+   - 为每个 worker 独立调用 `make_tools(worker_run, worker_session)` 生成隔离 `ToolRegistry`，并在 `DesktopHost` 中支持 `:worker:` 子任务映射父任务上下文与独立权限队列。
+2. **`[已完成]` `settled` 与 `_finalize_node` 收尾自相矛盾死锁**（`packages/ai/dv_agent/state_machine.py`）
+   - 在 `_finalize_node` 入口判定：若已满足 `executionOutcome == "completed"` 或 `settled=True` 且已有最终答复，直接同步产物并返回，避免空转或触发二次 `BudgetExceeded`。
+3. **`[已完成]` `browser_task_resolve` URL 指纹不一致与证据被后续导航覆盖**（`packages/ai/dv_agent/runtime.py`、`src/desktop/browser-tools.ts`）
+   - 前后端统一剥离 `#fragment` 后计算 SHA-256 `pageKey`/`targetKey`；`latest_by_tab` 仅收集包含 `browserEvidence` 的成功 `browser_read` trace。
+4. **`[已完成]` UI 多标签并发仍依赖单例 `state.running`**（`src/ui/app.js`）
+   - Composer 状态、Stop 按钮、模式/模型禁用全面改用 `runningChat()`，历史删除保护改用 `state.runs` 全量活跃集合。
+
+### P1（单业务场景假设 / 启发式硬编码 / 状态机与工具契约缺口）
+5. **`[已完成]` Craft 模式正则启发式阻断工具调用**（`packages/ai/dv_agent/runtime.py`）
+   - `_require_open_task_clarification` 接入 `tab_context`（存在活动网页时不再误报目标不明），并取消对 `parallel_tasks` 的正则硬拦截。
+6. **`[已完成]` Plan `_executor_node` 软着陆未收敛与节点生命周期不对称**（`packages/ai/dv_agent/state_machine.py`）
+   - 抽离 `_reconcile_settled_todos`，使 `craft_node` 与 Plan 模式 `_executor_node` 共享一致的软着陆 `in_progress -> done` / `pending -> skipped` 收敛机制。
+7. **`[已完成]` `final_reply` 跳过上下文压缩且写-交两步无法原子闭环**（`packages/ai/dv_agent/runtime.py`）
+   - 移除 `final_reply` 对 `compact_history` 的跳过限制，防止最后一轮追加收尾提示时触发 `CONTEXT_LIMIT`。
+8. **`[已完成]` `web_search` 仅适配 Bing DOM 解析**（`src/desktop/web-tools.ts`）
+   - 新增 DuckDuckGo 与 Baidu 解析器，并对非 2xx 响应显式返回 `httpStatus` 与反爬/限流引导说明。
+9. **`[已完成]` 产物目录按 `runId` 强隔离导致跨轮次只读继承与脚本交付受阻**（`src/desktop/artifacts.ts`、`src/desktop/host.ts`）
+   - `host.ts` 透传 `deliverablesOnly` 至 `ArtifactsStore.list`，且 `artifact.read` 在 `scoped=True` 未命中当前 `runId` 草稿时自动回退读取会话根目录已交付产物。
+10. **`[已完成]` 并行 Worker 配额未并入父任务总账**（`packages/ai/dv_agent/runtime.py`）
+    - `_run_parallel_tasks` 在每个 worker 结束时将其 `modelRequests`、`promptTokens`、`cachedTokens`、`modelMs`、`toolMs`、`toolCalls` 汇总计入父任务 `metrics`。
+
+### P2（边界体验 / 局部校验与 UI 细节缺陷）
+11. **`[已完成]` `task-panels.js` 缺失 `craft_node` 文案、未区分 `skipped` 图标、修订计划未清空旧反馈**（`src/ui/task-panels.js`）
+    - 补齐 `skipped` 状态映射与横线圆圈图标；以 `runId:revision:summary:steps` 复合键重置 `.plan-feedback` 文本框。
+12. **`[已完成]` `ask_user` 单选默认选中首项、`user-handoff-btn` 异常后卡死禁用**（`src/ui/app.js`）
+    - 移除单选默认 `checked` 强绑定；为 `user-handoff-btn` 补充 `try / finally` 恢复 `disabled = false`。
+13. **`[已完成]` `browser-tools.ts` / `workspace-exec.ts` / `toolResult.save` 边界加固**（`src/desktop/browser-tools.ts`、`src/desktop/workspace-exec.ts`、`packages/ai/dv_agent/runtime.py`）
+    - `browser_drag` 接入 `authorizeCritical` 关键动作确认；`workspace-exec.ts` 超时 `killProcessTree` 增加 1.5s 强行收口兜底；`runtime.py` 记录 `toolResult.save` 异常日志并在超长截断时附加长度提示。

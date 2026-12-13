@@ -3,6 +3,7 @@
 from dataclasses import dataclass
 from typing import Awaitable, Callable, Literal
 
+from . import deliverables
 from .errors import AppError
 
 ExecutionMode = Literal["ask", "plan", "craft"]
@@ -81,6 +82,22 @@ class PlanExecuteStateMachine:
         self.context.run["graphNode"] = node
         await self.context.runtime.checkpoint()
 
+    async def _reconcile_settled_todos(self, todos_list: list[dict]) -> bool:
+        """Reconcile remaining in_progress/pending todos when a run gracefully soft-lands."""
+        unfinished = [t for t in todos_list if t.get("status") != "done"]
+        if not unfinished:
+            return True
+        for todo in unfinished:
+            if todo.get("status") == "in_progress":
+                todo["status"] = "done"
+                if not str(todo.get("result") or "").strip():
+                    todo["result"] = "已达到安全运行预算，基于已收集数据完成阶段性汇总并输出结论"
+            elif todo.get("status") == "pending":
+                todo["status"] = "skipped"
+                if not str(todo.get("result") or "").strip():
+                    todo["result"] = "达到安全运行预算，已提前收敛并输出当前结论"
+        await self.context.runtime.checkpoint()
+        return True
     def _is_readonly_tool(self, name: str, original_name: str) -> bool:
         return self.context.tools.classifications.get(name) in {"readonly", "control"}
 
@@ -106,6 +123,31 @@ class PlanExecuteStateMachine:
             plan = run.get("plan") or {}
             if plan.get("status") != "approved":
                 mutated_page = bool(craft_result.get("mutated_page"))
+                deliverable_missing = bool(run.get("deliverables")) and bool(deliverables.summary(run).get("missing"))
+                todos_list = run.get("todos") or []
+                has_failed_todo = any(t.get("status") == "failed" for t in todos_list)
+                unfinished_todos = [t for t in todos_list if t.get("status") != "done"]
+                if (
+                    not craft_result.get("failed")
+                    and self._has_answer()
+                    and not has_failed_todo
+                    and not deliverable_missing
+                    and (
+                        (
+                            not run.get("settled")
+                            and bool(run.get("artifacts") or run.get("deliveryReceipts"))
+                            and any(t.get("status") == "done" for t in todos_list)
+                            and len(unfinished_todos) == 1
+                            and unfinished_todos[0].get("status") == "in_progress"
+                        )
+                        or (bool(run.get("settled")) and bool(unfinished_todos))
+                    )
+                ):
+                    if run.get("settled"):
+                        await self._reconcile_settled_todos(todos_list)
+                    else:
+                        unfinished_todos[0]["status"] = "done"
+                        await self.context.runtime.checkpoint()
                 if mutated_page and self.policy.visual_verify and not craft_result.get("failed"):
                     passed, feedback = await self._verify_node(mutated_page=True)
                     if passed:
@@ -135,7 +177,8 @@ class PlanExecuteStateMachine:
             plan_result = await self._planner_node()
             plan = run.get("plan") or {}
             if plan.get("status") != "approved":
-                if not plan and not plan_result.get("failed") and self._has_answer():
+                tool_calls = int((run.get("metrics") or {}).get("toolCalls") or 0)
+                if not plan and not plan_result.get("failed") and self._has_answer() and tool_calls == 0:
                     run["executionOutcome"] = "completed"
                     run.pop("outcomeReason", None)
                 else:
@@ -159,6 +202,14 @@ class PlanExecuteStateMachine:
                     break
 
             if not exec_outcome.get("completed"):
+                todos_list = run.get("todos") or []
+                has_failed_todo = any(t.get("status") == "failed" for t in todos_list)
+                deliverable_missing = bool(run.get("deliverables")) and bool(deliverables.summary(run).get("missing"))
+                if run.get("settled") and self._has_answer() and not has_failed_todo and not deliverable_missing:
+                    await self._reconcile_settled_todos(todos_list)
+                    run["executionOutcome"] = "completed"
+                    run.pop("outcomeReason", None)
+                    break
                 run["outcomeReason"] = exec_outcome.get("error") or "仍有未完成步骤"
                 break
             if not self.policy.visual_verify:
@@ -192,6 +243,21 @@ class PlanExecuteStateMachine:
         return any(t.get("status") in ("pending", "in_progress", "failed") for t in todos)
 
     @staticmethod
+    def _plan_completion_gate(run: dict, response: dict) -> tuple[bool, str | None]:
+        """Ensure Plan mode submits a structured plan instead of skipping confirmation."""
+        if run.get("plan") or run.get("settled"):
+            return True, None
+        tool_calls = int((run.get("metrics") or {}).get("toolCalls") or 0)
+        content = str((response or {}).get("content") or "").strip()
+        if tool_calls == 0 and len(content) <= 240:
+            return True, None
+        return (
+            False,
+            "当前处于 Plan 模式，禁止跳过计划确认直接输出最终分析或纯文本计划。"
+            "请立即调用 plan_submit 提交结构化执行计划（summary 与 steps）等待用户确认。",
+        )
+
+    @staticmethod
     def _craft_completion_gate(run: dict, response: dict) -> tuple[bool, str | None]:
         ok, reason = PlanExecuteStateMachine._todo_completion_gate(run, response)
         if not ok:
@@ -207,9 +273,22 @@ class PlanExecuteStateMachine:
         return True, None
 
     @staticmethod
-    def _todo_completion_gate(run: dict, _response: dict) -> tuple[bool, str | None]:
-        incomplete = [t for t in (run.get("todos") or []) if t.get("status") in ("pending", "in_progress")]
+    def _todo_completion_gate(run: dict, response: dict) -> tuple[bool, str | None]:
+        todos = run.get("todos") or []
+        incomplete = [t for t in todos if t.get("status") in ("pending", "in_progress")]
         if not incomplete:
+            return True, None
+        has_failed = any(t.get("status") == "failed" for t in todos)
+        deliverable_missing = bool(run.get("deliverables")) and bool(deliverables.summary(run).get("missing"))
+        if (
+            not has_failed
+            and not deliverable_missing
+            and bool(run.get("artifacts") or run.get("deliveryReceipts"))
+            and any(t.get("status") == "done" for t in todos)
+            and len(incomplete) == 1
+            and incomplete[0].get("status") == "in_progress"
+            and str((response or {}).get("content") or "").strip()
+        ):
             return True, None
         titles = "、".join(str(t.get("title") or t.get("id") or "") for t in incomplete[:4])
         suffix = f" 等 {len(incomplete)} 项" if len(incomplete) > 4 else ""
@@ -230,10 +309,7 @@ class PlanExecuteStateMachine:
     async def _craft_node(self) -> dict:
         await self._set_node("craft_node")
         prompt = (
-            "\n[当前节点：Craft 自主执行] 你可以直接使用只读、浏览导航、并发子任务（parallel_tasks）及执行工具完成任务。"
-            "若同时存在多个独立的只读调研目标（如解析外部大文档/设计结构与查询当前页面布局状态），优先使用 parallel_tasks 隔离上下文并发执行并只回收结构化摘要；"
-            "简单问答或单步操作可直接完成；对于多步骤复杂任务（预计需要 3 步及以上操作，如多页面抓取分析、跨模块修改或生成长报告），"
-            "请先调用 todo_update 建立实时任务清单（或调用 plan_submit 提交结构化计划），并在推进过程中同步更新步骤状态；"
+            "\n[当前节点：Craft 自主执行] 你可以直接使用当前开放的工具自主完成任务。"
             "若对网页或工作区进行了实际修改，请在当前回合自行调用只读/截图工具核实结果后再回答。"
         )
         return await self.run_react_loop(
@@ -246,19 +322,42 @@ class PlanExecuteStateMachine:
 
     async def _planner_node(self) -> dict:
         await self._set_node("planner_node")
-        if self.policy.require_plan_confirm:
-            prompt = "\n[当前节点：Plan 规划阶段] 请先使用只读与浏览检索工具了解现状，然后调用 plan_submit 提交清晰的执行计划（summary 与 steps）等待用户确认。"
-            tool_filter = lambda name, orig: self._is_non_mutating_tool(name, orig) and name not in ("todo_update", "verification_submit")
-        else:
+        run = self.context.run
+        if not self.policy.require_plan_confirm:
             prompt = "\n[当前节点：Craft 规划/直通阶段] 请先使用只读与浏览检索工具了解现状；对于需要多步骤执行的任务，必须先调用 plan_submit 提交结构化步骤以自动批准并进入分步执行与验收；仅在简单单轮问答时可直接回答结束。"
             tool_filter = lambda name, orig: self._is_non_mutating_tool(name, orig) and name not in ("todo_update", "verification_submit")
+            return await self.run_react_loop(
+                self.context,
+                node_prompt=prompt,
+                tool_filter=tool_filter,
+                stop_on_tools={"plan_submit"},
+            )
 
-        return await self.run_react_loop(
-            self.context,
-            node_prompt=prompt,
-            tool_filter=tool_filter,
-            stop_on_tools={"plan_submit"},
-        )
+        tool_filter = lambda name, orig: self._is_non_mutating_tool(name, orig) and name not in ("todo_update", "verification_submit")
+        max_revisions = 5
+        result = {}
+        for rev in range(max_revisions + 1):
+            plan = run.get("plan") or {}
+            feedback = str(plan.get("feedback") or "").strip() if plan.get("status") == "rejected" else ""
+            if rev == 0:
+                prompt = "\n[当前节点：Plan 规划阶段] 请先使用只读与浏览检索工具了解现状，然后调用 plan_submit 提交清晰的执行计划（summary 与 steps）等待用户确认。"
+            else:
+                prompt = (
+                    f"\n[当前节点：Plan 修订阶段（第 {rev} 次）] 用户对上一版执行计划提出了修改意见：{feedback}。"
+                    "请据此调整执行计划（steps 与 deliverables，若用户要求直接对话输出则移除文件交付要求）后重新调用 plan_submit 提交确认。"
+                )
+            result = await self.run_react_loop(
+                self.context,
+                node_prompt=prompt,
+                tool_filter=tool_filter,
+                stop_on_tools={"plan_submit"},
+                stop_gate=self._plan_completion_gate,
+                max_rounds=6,
+            )
+            plan = run.get("plan") or {}
+            if plan.get("status") != "rejected" or not str(plan.get("feedback") or "").strip() or run.get("settled"):
+                break
+        return result
 
     async def _executor_node(self) -> dict:
         await self._set_node("executor_node")
@@ -316,6 +415,8 @@ class PlanExecuteStateMachine:
             step = next((t for t in run.get("todos", []) if t["id"] == original_step["id"]), original_step)
             step["status"] = "failed"
             await self.context.runtime.checkpoint()
+            if run.get("settled"):
+                return {"mutated_page": mutated_page, "needs_replan": False, "error": last_error}
             if self.policy.replan_policy != "off" and run.get("replanCount", 0) < MAX_REPLANS:
                 return {"mutated_page": mutated_page, "needs_replan": True, "error": last_error}
             return {"mutated_page": mutated_page, "needs_replan": False, "error": last_error}
@@ -367,6 +468,10 @@ class PlanExecuteStateMachine:
             await self.artifact_hook(self.context)
 
     async def _finalize_node(self):
+        run = self.context.run
+        if (run.get("executionOutcome") == "completed" or run.get("settled")) and self._has_answer():
+            await self._sync_artifacts()
+            return
         await self._set_node("finalize_node")
         await self.run_react_loop(
             self.context,

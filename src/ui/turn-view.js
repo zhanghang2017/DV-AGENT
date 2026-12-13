@@ -1,3 +1,5 @@
+import {patchWorkerPanel} from './task-panels.js';
+
 export function formatWorkTime(milliseconds=0){
   const seconds=Math.floor(Math.max(0,milliseconds)/1000);
   return `${seconds>=60?`${Math.floor(seconds/60)}m `:''}${seconds%60}s`;
@@ -104,7 +106,44 @@ function reconcile(parent,children){
   while(next){const obsolete=next;next=next.nextSibling;obsolete.remove();}
 }
 
-// A task owns one disclosure. Both live and completed runs stay collapsed by default with live status in the header.
+function patchTurnWorkers(turn,workers){
+  if(workers?.some(worker=>worker.status==='queued'||worker.status==='running')){
+    if(!turn.workers){
+      turn.workers=document.createElement('section');
+      turn.workers.className='worker-panel';
+      turn.workers.setAttribute('aria-label','子任务');
+      turn.node.insertBefore(turn.workers,turn.answer);
+    }
+    patchWorkerPanel(turn.workers,workers);
+  }else if(turn.workers){
+    turn.workers.remove();
+    turn.workers=null;
+  }
+}
+
+function patchTurnActivity(turn,items){
+  if(!items.length){
+    turn.activity?.remove();
+    turn.activity=null;
+    return;
+  }
+  if(!turn.activity){
+    turn.activity=document.createElement('ul');
+    turn.activity.className='turn-activity';
+    turn.activity.setAttribute('aria-label','最近活动');
+    turn.node.insertBefore(turn.activity,turn.details.nextSibling);
+  }
+  const rows=new Map(Array.from(turn.activity.children,row=>[row.dataset.activityId,row]));
+  reconcile(turn.activity,items.map(item=>{
+    const row=rows.get(item.id)??document.createElement('li');
+    row.dataset.activityId=item.id;
+    row.dataset.status=item.status;
+    if(row.textContent!==item.text)row.textContent=item.text;
+    return row;
+  }));
+}
+
+// Detailed work starts collapsed, with live status in its summary.
 export function createTurnView(root){
   const turns=new Map();
   let active=null;
@@ -122,15 +161,15 @@ export function createTurnView(root){
     const suffix=!live&&status==='failed'&&turn.run?.deliverySummary?.published>0&&turn.run?.deliverySummary?.missing?.length?'部分完成':
       {waiting_permission:'等待授权',waiting_user:'等待确认',cancelled:'已停止',failed:'失败',interrupted:'已中断'}[status];
     if(live){
-      const head=turn.phaseText||(status==='waiting_permission'?'等待授权':status==='waiting_user'?'等待确认':'Working');
-      turn.label.textContent=`${head} · ${elapsed}${toolText}${suffix&&head!==suffix?` · ${suffix}`:''}`;
+      const head=turn.phaseText||suffix||'等待模型响应';
+      turn.label.textContent=`${head} · 本轮 ${elapsed}${toolText}`;
     }else{
       turn.label.textContent=`Worked for ${elapsed}${toolText}${suffix?` · ${suffix}`:''}`;
     }
   }
   return {
     reset(){turns.clear();active=null;},
-    render(messages,entries,runs,run){
+    render(messages,entries,runs,run,recentActivity=[]){
       active=run;
       const metadata=new Map(runs.map(value=>[value.runId,value]));
       if(run)metadata.set(run.runId,run);
@@ -139,6 +178,10 @@ export function createTurnView(root){
         const entry=entries.get(message._position);
         if(message.role==='user'){
           if(entry)order.push(entry.node);
+          if(run&&message.runId===run.runId&&!groups.has(run.runId)){
+            groups.set(message.runId,[]);
+            order.push(message.runId);
+          }
         }else if(message.role==='assistant'&&entry){
           if(!message.runId){order.push(entry.node);continue;}
           if(!groups.has(message.runId)){groups.set(message.runId,[]);order.push(message.runId);}
@@ -152,11 +195,16 @@ export function createTurnView(root){
           const node=document.createElement('section');node.className='assistant-turn';node.dataset.runId=id;
           const details=document.createElement('details');details.className='work-step';
           const summary=document.createElement('summary'),text=document.createElement('span');summary.append(text);
+          const expandLabel=document.createElement('span');expandLabel.className='work-expand-label';expandLabel.textContent='完整过程';
+          summary.append(expandLabel);
           const process=document.createElement('div');process.className='work-content';details.append(summary,process);
           const answer=document.createElement('div');answer.className='turn-answer message assistant';
+          const indicator=document.createElement('div');indicator.className='turn-stream-indicator';indicator.hidden=true;
+          indicator.setAttribute('aria-hidden','true');
+          indicator.append(document.createElement('span'),document.createElement('span'),document.createElement('span'));
           const artifactsEl=document.createElement('div');artifactsEl.className='turn-artifacts';artifactsEl.hidden=true;
-          node.append(details,answer,artifactsEl);
-          turn={id,node,details,label:text,process,answer,artifacts:artifactsEl,phaseText:'',lastTiming:null,toolCount:0,userToggled:false,expectedOpen:undefined};
+          node.append(details,answer,indicator,artifactsEl);
+          turn={id,node,details,label:text,expandLabel,process,answer,indicator,artifacts:artifactsEl,phaseText:'',lastTiming:null,toolCount:0,userToggled:false,expectedOpen:undefined};
           details.addEventListener('toggle',()=>{
             if(turn.expectedOpen!==undefined&&details.open===turn.expectedOpen){
               turn.expectedOpen=undefined;
@@ -169,6 +217,9 @@ export function createTurnView(root){
         }
         turn.run=metadata.get(id);
         const live=run?.runId===id;
+        if(!live)turn.indicator.hidden=true;
+        patchTurnWorkers(turn,live?run.workers:null);
+        patchTurnActivity(turn,live?recentActivity:[]);
         const last=items.at(-1),latest=messages.filter(m=>m.runId===id).at(-1);
         const final=live
           ?(latest===last?.message&&!last?.message.tool_calls?.length&&last?.message.content?last:null)
@@ -181,6 +232,7 @@ export function createTurnView(root){
           entry.node.hidden=entry===final&&!entry.message.reasoning&&!entry.message.tool_calls?.length;
         }
         const hasProcess=items.some(entry=>entry!==final||!!entry.message.reasoning||!!entry.message.tool_calls?.length);
+        turn.expandLabel.hidden=!hasProcess;
         turn.toolCount=items.reduce((sum,entry)=>sum+(entry.message.tool_calls?.length??0),0);
         turn.details.hidden=!live&&!hasProcess;
         turn.details.dataset.live=String(live);
@@ -203,11 +255,12 @@ export function createTurnView(root){
       label(turn,timing);
       for(const node of turn.process.querySelectorAll('.reasoning-step[data-status="thinking"]'))node.firstElementChild.firstElementChild.textContent=`Thinking for ${formatWorkTime(Number(node.dataset.elapsedMs)+Math.max(0,performance.now()-Number(node.dataset.sampledAt)))}`;
     }}} ,
-    phase(text){
+    phase(text,{streamingAnswer=false}={}){
       const turn=turns.get(active?.runId);
       if(!turn)return;
       turn.phaseText=text||'';
       turn.label.title=text||'';
+      turn.indicator.hidden=!streamingAnswer;
       label(turn,turn.lastTiming);
     }
   };

@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import {renderTodoPanelHTML, renderWorkerPanelHTML, patchTodoPanel, patchWorkerPanel} from '../src/ui/task-panels.js';
+import {patchTodoPanel,patchWorkerPanel} from '../src/ui/task-panels.js';
+import {createTurnView} from '../src/ui/turn-view.js';
 
 function createPanelMockDoc(){
   const makeEl=(tag)=>{
@@ -11,10 +12,13 @@ function createPanelMockDoc(){
       hidden:false,
       dataset:{},
       children:[],
+      attributes:{},
       scrollTop:0,
       _text:'',
       _innerHTML:'',
       get firstElementChild(){return this.children[0]??null;},
+      get firstChild(){return this.firstElementChild;},
+      get nextSibling(){return this.nextElementSibling;},
       get nextElementSibling(){
         if(!this.parentNode)return null;
         const idx=this.parentNode.children.indexOf(this);
@@ -25,20 +29,25 @@ function createPanelMockDoc(){
       get innerHTML(){return this._innerHTML;},
       set innerHTML(v){
         this._innerHTML=String(v??'');
-        if(this._innerHTML.includes('worker-toggle-main')){
-          const m=makeEl('span'),r=makeEl('span');
-          m.children=[makeEl('span'),makeEl('span'),makeEl('span'),makeEl('span')];
-          r.children=[makeEl('span'),makeEl('span')];
-          this.children=[m,r];
-        }else if(this._innerHTML.includes('worker-item-row')){
-          const row=makeEl('div'),det=makeEl('div');
-          row.children=[makeEl('span'),makeEl('span'),makeEl('span'),makeEl('span')];
-          this.children=[row,det];
+        if(this._innerHTML.includes('worker-card-row')){
+          const card=makeEl('details'),row=makeEl('summary'),body=makeEl('span');
+          const state=makeEl('span'),detail=makeEl('div');
+          body.append(makeEl('span'),makeEl('span'));
+          state.append(makeEl('span'),makeEl('span'),makeEl('span'));
+          state.firstElementChild.append(makeEl('svg'));
+          detail.append(makeEl('div'),makeEl('ol'),makeEl('div'));
+          row.append(makeEl('span'),body,state,makeEl('span'));
+          card.append(row,detail);
+          this.append(card);
         }else if(this._innerHTML.includes('todo-header-main')){
-          const m=makeEl('span'),r=makeEl('span');
-          m.children=[makeEl('span'),makeEl('span'),makeEl('span'),makeEl('span')];
-          r.children=[makeEl('span'),makeEl('span')];
-          this.children=[m,r];
+          const main=makeEl('span'),right=makeEl('span');
+          main.append(makeEl('svg'),makeEl('span'),makeEl('span'),makeEl('span'));
+          right.append(makeEl('span'),makeEl('span'));
+          this.append(main,right);
+        }else if(this._innerHTML.includes('<textarea')){
+          this.append(makeEl('textarea'));
+        }else if(this._innerHTML.includes('<button')){
+          this.append(makeEl('button'),makeEl('button'));
         }else if(this._innerHTML.includes('<svg')){
           const svg=makeEl('svg');
           this.children=[svg];
@@ -46,7 +55,9 @@ function createPanelMockDoc(){
           this.children=[];
         }
       },
-      setAttribute(){},
+      setAttribute(name,value){this.attributes[name]=value;},
+      addEventListener(){},
+      contains(node){return node===this||this.children.some(child=>child.contains(node));},
       append(...nodes){for(const n of nodes)this.insertBefore(n,null);},
       insertBefore(node,ref){
         if(node.parentNode){const i=node.parentNode.children.indexOf(node);if(i>=0)node.parentNode.children.splice(i,1);}
@@ -69,90 +80,6 @@ function createPanelMockDoc(){
   return doc;
 }
 
-test('renderTodoPanelHTML hides when no todos, plan, or node', () => {
-  const res = renderTodoPanelHTML({run: {runId: 'r1'}, active: null, collapsed: false});
-  assert.equal(res.visible, false);
-  assert.equal(res.html, '');
-});
-
-test('renderTodoPanelHTML renders lightweight animated status line when only graphNode is active', () => {
-  const run = {runId: 'r-node', graphNode: 'planner_node'};
-  const res = renderTodoPanelHTML({run, active: run, collapsed: false});
-  assert.equal(res.visible, true);
-  assert.equal(res.statusOnly, true);
-  assert.match(res.html, /todo-status-line/);
-  assert.match(res.html, /is-spinning/);
-  assert.match(res.html, /规划中…/);
-  assert.doesNotMatch(res.html, /当前状态/);
-  assert.doesNotMatch(res.html, /todo-node-badge/);
-});
-
-test('renderTodoPanelHTML renders Codex-style icons and supports collapse', () => {
-  const run = {
-    runId: 'r1',
-    graphNode: 'executor_node',
-    todos: [
-      {id: '1', title: '读取页面', status: 'done'},
-      {id: '2', title: '分析结构', status: 'in_progress'},
-      {id: '3', title: '生成结论', status: 'pending'}
-    ]
-  };
-  const expanded = renderTodoPanelHTML({run, active: run, collapsed: false});
-  assert.equal(expanded.visible, true);
-  assert.equal(expanded.collapsed, false);
-  assert.match(expanded.html, /todo-status-icon/);
-  assert.match(expanded.html, /is-spinning/);
-  assert.match(expanded.html, /1\/3/);
-  assert.match(expanded.html, /分步执行/);
-  assert.doesNotMatch(expanded.html, /todo-badge/);
-
-  const collapsed = renderTodoPanelHTML({run, active: run, collapsed: true});
-  assert.equal(collapsed.visible, true);
-  assert.equal(collapsed.collapsed, true);
-  assert.match(collapsed.html, /分析结构/);
-  assert.doesNotMatch(collapsed.html, /<ul class="todo-list">/);
-});
-
-test('renderTodoPanelHTML keeps pending plan expanded with actions', () => {
-  const run = {
-    runId: 'r2',
-    graphNode: 'await_confirm',
-    plan: {status: 'pending', summary: '先检查再执行'},
-    todos: [{id: '1', title: '检查页面', status: 'pending'}]
-  };
-  const res = renderTodoPanelHTML({run, active: run, collapsed: true});
-  assert.equal(res.collapsed, false);
-  assert.match(res.html, /data-plan-approve="r2"/);
-  assert.match(res.html, /data-plan-reject="r2"/);
-});
-
-test('renderWorkerPanelHTML is collapsed by default and expands to show worker status', () => {
-  const run = {
-    runId: 'r3',
-    workers: [
-      {id: 'w1', prompt: '读取文档 <A>', status: 'running', activity: '调用工具: browser_read', durationMs: 1250},
-      {id: 'w2', prompt: '检索接口', status: 'succeeded', activity: '已完成', durationMs: 840, outputPreview: 'ok'},
-      {id: 'w3', prompt: '核对权限', status: 'failed', activity: '失败', durationMs: 400, error: '超时'}
-    ]
-  };
-  const collapsed = renderWorkerPanelHTML({run, expanded: false});
-  assert.equal(collapsed.visible, true);
-  assert.equal(collapsed.expanded, false);
-  assert.match(collapsed.html, /子任务运行中/);
-  assert.match(collapsed.html, /1 运行 · 1\/3/);
-  assert.match(collapsed.html, /aria-expanded="false"/);
-  assert.doesNotMatch(collapsed.html, /<ul class="worker-list">/);
-
-  const expanded = renderWorkerPanelHTML({run, expanded: true});
-  assert.equal(expanded.visible, true);
-  assert.equal(expanded.expanded, true);
-  assert.match(expanded.html, /aria-expanded="true"/);
-  assert.match(expanded.html, /读取文档 &lt;A&gt;/);
-  assert.match(expanded.html, /调用工具: browser_read · 1\.3s/);
-  assert.match(expanded.html, /超时/);
-  assert.match(expanded.html, /status-icon-slot/);
-});
-
 test('patchWorkerPanel and patchTodoPanel reuse spinning SVG nodes across progress updates', () => {
   const doc = createPanelMockDoc();
   const workerPanel = doc.createElement('div');
@@ -160,35 +87,124 @@ test('patchWorkerPanel and patchTodoPanel reuse spinning SVG nodes across progre
     runId: 'r4',
     workers: [{id: 'w1', prompt: '抓取数据', status: 'running', activity: '请求中', durationMs: 500}]
   };
-  patchWorkerPanel(workerPanel, {run: run1, expanded: true});
+  patchWorkerPanel(workerPanel, run1.workers);
   const list = workerPanel.querySelector(':scope > .worker-list');
-  list.scrollTop = 42;
-  const firstSvg = list.children[0].children[0].children[0].firstElementChild;
+  const card = list.firstElementChild.firstElementChild;
+  card.open = true;
+  const row = card.firstElementChild;
+  const firstSvg = row.children[2].children[0].firstElementChild;
   assert.ok(firstSvg);
 
   const run2 = {
     runId: 'r4',
-    workers: [{id: 'w1', prompt: '抓取数据', status: 'running', activity: '解析中', durationMs: 1200}]
+    workers: [{id: 'w1', prompt: '抓取数据', model: 'example-model', status: 'running', activity: '解析中', durationMs: 1200}]
   };
-  patchWorkerPanel(workerPanel, {run: run2, expanded: true});
-  const secondSvg = list.children[0].children[0].children[0].firstElementChild;
+  patchWorkerPanel(workerPanel, run2.workers);
+  const secondSvg = row.children[2].children[0].firstElementChild;
   assert.equal(secondSvg, firstSvg);
-  assert.equal(list.scrollTop, 42);
-  assert.equal(list.children[0].children[0].children[3].textContent, '解析中 · 1.2s');
+  assert.equal(list.firstElementChild.firstElementChild, card);
+  assert.equal(card.open,true);
+  assert.equal(row.children[1].children[1].textContent, '子智能体 · example-model · 解析中');
+  assert.equal(row.children[2].children[1].textContent, '执行中');
+  assert.equal(row.children[2].children[2].textContent, '1.2s');
+  const activity=Array.from({length:6},(_,i)=>({id:`step-${i}`,kind:'tool',label:'web_fetch',status:i===5?'running':'succeeded'}));
+  patchWorkerPanel(workerPanel,[{...run2.workers[0],recentActivity:activity}]);
+  const activityList=card.children[1].children[1];
+  const current=activityList.children.at(-1);
+  assert.equal(activityList.hidden,false);
+  assert.equal(activityList.children.length,5);
+  assert.equal(row.children[1].children[1].textContent,'子智能体 · example-model · 正在读取网页');
+  activity[5]={...activity[5],status:'timeout',durationMs:2500};
+  patchWorkerPanel(workerPanel,[{...run2.workers[0],recentActivity:activity}]);
+  assert.equal(activityList.children.at(-1),current);
+  assert.equal(current.children[1].textContent,'超时 · 2.5s');
+  assert.equal(card.open,true);
 
   const todoPanel = doc.createElement('div');
   patchTodoPanel(todoPanel, {
     run: {runId: 'r4', graphNode: 'executor_node', todos: [{id: 't1', title: '步骤 1', status: 'in_progress'}]},
-    active: {runId: 'r4'},
     collapsed: false
   });
   const todoList = todoPanel.querySelector(':scope > .todo-list');
   const todoSvg1 = todoList.children[0].children[0].firstElementChild;
   patchTodoPanel(todoPanel, {
     run: {runId: 'r4', graphNode: 'verify_node', todos: [{id: 't1', title: '步骤 1（进行中）', status: 'in_progress'}]},
-    active: {runId: 'r4'},
     collapsed: false
   });
   const todoSvg2 = todoList.children[0].children[0].firstElementChild;
   assert.equal(todoSvg2, todoSvg1);
+  assert.equal(todoList.children[0].children[1].title,'步骤 1（进行中）');
+  patchTodoPanel(todoPanel,{run:null});
+  assert.equal(todoPanel.hidden,true);
+});
+
+test('a turn shows inline subtask cards only while a batch is in progress', () => {
+  const doc = createPanelMockDoc();
+  globalThis.document = doc;
+  const root = doc.createElement('div');
+  const view = createTurnView(root);
+  const messages = [{role:'user',runId:'r1',_position:0},{role:'user',runId:'r2',_position:1}];
+  const entries = new Map(messages.map(message=>[message._position,{node:doc.createElement('div')}]));
+  const run = {runId:'r1',status:'running',graphNode:'executor_node',workers:[
+    {id:'w1',prompt:'排队任务',status:'queued'},
+    {id:'w2',prompt:'正在检查',status:'running'},
+    {id:'w3',prompt:'检查页面 <A>',status:'succeeded',outputPreview:'已找到结果'},
+    {id:'w4',prompt:'核对来源',status:'failed',error:'超时'}
+  ]};
+  view.render(messages,entries,[],run);
+  const turn = root.children[1];
+  const [details,workers] = turn.children;
+  assert.equal(root.children[2],entries.get(1).node);
+  assert.equal(workers.className,'worker-panel');
+  assert.equal(details.className,'work-step');
+  assert.equal(workers.attributes['aria-label'],'子任务');
+  const workerList = workers.firstElementChild;
+  assert.equal(workerList.className,'worker-list');
+  assert.equal(workerList.children.length,4);
+  const live = {...run,todos:[{id:'t1',title:'浏览页面',status:'in_progress'}]};
+  view.render(messages,entries,[],live);
+  assert.equal(turn.children[1],workers);
+  assert.equal(turn.querySelector(':scope > .todo-panel'),null);
+  assert.equal(workerList.children[2].firstElementChild.firstElementChild.children[1].children[0].textContent,'检查页面 <A>');
+  assert.equal(workerList.children[3].firstElementChild.children[1].children[2].textContent,'超时');
+  const settled = live.workers.map(worker=>({...worker,status:worker.status==='failed'?'failed':'succeeded'}));
+  view.render(messages,entries,[],{...live,workers:settled});
+  assert.equal(turn.querySelector(':scope > .worker-panel'),null);
+  view.render(messages,entries,[],{...live,workers:[{id:'new',prompt:'下一批',status:'queued'}]});
+  const nextBatch = turn.querySelector(':scope > .worker-panel');
+  assert.equal(nextBatch.firstElementChild.children.length,1);
+  assert.equal(nextBatch.firstElementChild.firstElementChild.dataset.workerKey,'new');
+  const answer = {role:'assistant',runId:'r1',_position:2,content:'已检查来源'};
+  const node = doc.createElement('div'),body = doc.createElement('div'),footer = doc.createElement('div');
+  node.append(body,footer);
+  entries.set(answer._position,{message:answer,node,body,footer});
+  const completed = {...live,status:'succeeded',answerMessageIndex:2};
+  view.render([...messages,answer],entries,[completed],null);
+  assert.equal(root.contains(nextBatch),false);
+  assert.equal(root.contains(body),true);
+  assert.equal(body.parentNode.className,'turn-answer message assistant');
+  const history = doc.createElement('div');
+  createTurnView(history).render([...messages,answer],entries,[completed],null);
+  const historicalTurn=history.children.find(child=>child.className==='assistant-turn');
+  assert.equal(historicalTurn.querySelector(':scope > .worker-panel'),null);
+});
+
+test('plan confirmation keeps its feedback and actions across live updates', () => {
+  const doc = createPanelMockDoc();
+  const panel = doc.createElement('section');
+  const run = {runId:'r2',plan:{status:'pending',summary:'先检查再执行'},todos:[{id:'1',title:'检查页面'}]};
+  assert.equal(patchTodoPanel(panel,{run,collapsed:true}).collapsed,false);
+  const getFeedback = ()=>panel.querySelector(':scope > .plan-feedback-wrap').firstElementChild;
+  const feedback = getFeedback();
+  feedback.value='补上窄面板验证';
+  patchTodoPanel(panel,{run:{...run,plan:{...run.plan,summary:'已更新计划'}}});
+  assert.equal(getFeedback(),feedback);
+  assert.equal(feedback.value,'补上窄面板验证');
+  const [reject,approve] = panel.querySelector(':scope > .plan-actions').children;
+  assert.equal(reject.textContent,'按意见修改');
+  assert.equal(reject.dataset.planReject,run.runId);
+  assert.equal(approve.dataset.planApprove,run.runId);
+  patchTodoPanel(panel,{run:{...run,plan:{status:'approved'}}});
+  assert.equal(panel.querySelector(':scope > .plan-actions'),null);
+  assert.equal(panel.querySelector(':scope > .plan-feedback-wrap'),null);
 });

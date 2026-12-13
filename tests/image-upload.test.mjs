@@ -34,7 +34,7 @@ test('tool sources include attachments and remove the business upload tool',()=>
   assert.equal(parseImageSource({type:'url',url:'https://images.test/bg.png'}).type,'url');
   assert.equal(parseImageSource({type:'attachment',id:'9507ab4c-394e-4fc9-b06c-a4eda09a9b12'}).type,'attachment');
   for(const value of [null,{type:'file',path:'relative.png'},{type:'attachment',id:'../x'},{type:'attachment',id:'9507ab4c-394e-4fc9-b06c-a4eda09a9b12',chatId:'other'},{type:'url',url:'file:///secret'},{type:'url',url:'https://token@images.test/x'}])assert.throws(()=>parseImageSource(value));
-  assert.ok(browserTools.find(tool=>tool.function.name==='browser_prepare_image'));
+  assert.ok(!browserTools.find(tool=>tool.function.name==='browser_prepare_image'));
   assert.ok(!browserTools.find(tool=>tool.function.name==='browser_upload_image'));
 });
 
@@ -89,22 +89,10 @@ function toolsFixture(){
   const call=(name,args={})=>tools.run(name,args,target,async()=>{},controller.signal);
   return {page,tab,tools,call,controller};
 }
-test('fresh snapshots are mandatory and stale pages cannot receive images',async()=>localFixture(async file=>{
-  const {page,tab,call}=toolsFixture(),args={source:{type:'file',path:file}};
-  await assert.rejects(call('browser_prepare_image',args),/browser_read/);
-  await call('browser_read');const result=await call('browser_prepare_image',args);assert.equal(result.value.ok,true);
-  tab.revision++;await assert.rejects(call('browser_prepare_image',args),/browser_read/);
-  page.emit('did-start-navigation',{},destination,true,true);await new Promise(resolve=>setImmediate(resolve));assert.equal(records(page).length,0);
-}));
-
-test('cancel, tab switch, forget and reset cleanup abort signals and remove references',async()=>localFixture(async file=>{
-  for(const action of ['cancel','select','forget','clear']){
-    const {page,tools,call,controller}=toolsFixture();await call('browser_read');await call('browser_prepare_image',{source:{type:'file',path:file}});
-    const signal=records(page)[0].signal;
-    if(action==='cancel')controller.abort();else if(action==='select')await call('browser_select',{tabId:'other'});else if(action==='forget')tools.forget('t');else await tools.clearImages();
-    await new Promise(resolve=>setImmediate(resolve));assert.equal(signal.aborted,true,action);assert.equal(records(page).length,0,action);
-  }
-}));
+test('browser_prepare_image is no longer registered as a tool',async()=>{
+  const {call}=toolsFixture();
+  await assert.rejects(call('browser_prepare_image',{source:{type:'file',path:'x.png'}}),/未知浏览器工具/);
+});
 
 test('navigation or cancellation during download prevents staging',async()=>{
   for(const abort of [false,true]){
@@ -114,21 +102,6 @@ test('navigation or cancellation during download prevents staging',async()=>{
     assert.equal(records(page).length,0);
   }
 });
-
-test('Host resolves attachment originals using its own chat ID; no guessed paths',async()=>localFixture(async(_file,dir)=>{
-  const images=new ChatImages(path.join(dir,'attachments'),bytes=>({png:bytes,width:1,height:1,modelWidth:1,modelHeight:1}));
-  const meta=await images.save('chat',png,'clipboard');
-  const {page,tab}=toolsFixture();
-  const host=new DesktopHost({get:()=>tab},()=>{},()=>{},()=>false,undefined,undefined,()=>true,undefined,images);
-  const call=(name,args={})=>host.execute('browser.run',{runId:'r',name,args});
-  host.register({runId:'r',chatId:'chat',tabId:'t'});await call('browser_read');
-  const result=(await call('browser_prepare_image',{source:{type:'attachment',id:meta.id}})).result.value;
-  assert.equal(result.ok,true);assert.equal(result.data.filename,'clipboard.png');
-  assert.deepEqual(Buffer.from(await records(page)[0].file.arrayBuffer()),png);
-  host.finish('r');await new Promise(resolve=>setImmediate(resolve));assert.equal(records(page).length,0);
-  host.register({runId:'r',chatId:'other-chat',tabId:'t'});await call('browser_read');
-  assert.equal((await call('browser_prepare_image',{source:{type:'attachment',id:meta.id}})).result.value.error.code,'ATTACHMENT_NOT_FOUND');host.finish('r');
-}));
 
 test('content detection supports existing image formats and rejects HTML pretending to be PNG',()=>{
   for(const [bytes,mime] of [[png,'image/png'],[Buffer.from([255,216,255,1]),'image/jpeg'],[Buffer.from('GIF89a'),'image/gif'],[Buffer.from('RIFF1234WEBP'),'image/webp'],[Buffer.from('<?xml version="1.0"?><svg xmlns="http://www.w3.org/2000/svg"></svg>'),'image/svg+xml']])assert.equal(identifyImage(bytes).mimeType,mime);
@@ -160,33 +133,11 @@ test('stream size is bounded even when no trustworthy content-length is provided
 
 
 
-test('Host reset and task cancellation revoke a prepared File already handed to a caller',async()=>localFixture(async file=>{
-  for(const action of ['reset','cancel']){
-    const {page,tab}=toolsFixture();
-    const host=new DesktopHost({get:()=>tab},()=>{},()=>{},()=>false,undefined,undefined,()=>true);
-    host.register({runId:'r',chatId:'chat',tabId:'t'});
-    const call=(name,args={})=>host.execute('browser.run',{runId:'r',name,args});
-    await call('browser_read');await call('browser_prepare_image',{source:{type:'file',path:file}});
-    const record=records(page)[0];
-    if(action==='reset')host.reset();else host.cancel('r');
-    await new Promise(resolve=>setImmediate(resolve));assert.equal(record.signal.aborted,true);assert.equal(records(page).length,0);
-  }
-}));
-
 test('attachment transfer authorization is required before reading the source',async()=>{
   let reads=0;const page=bridge();
   await assert.rejects(prepareImageInPage(defaults(page,{type:'attachment',id:'9507ab4c-394e-4fc9-b06c-a4eda09a9b12'},{authorize:async()=>{throw new Error('用户拒绝此次操作');},resolveAttachment:async()=>{reads++;return {bytes:png,filename:'image.png',mimeType:'image/png'};}})),/拒绝/);
   assert.equal(reads,0);assert.equal(page.scripts.length,0);
 });
-
-
-test('failed or timed-out browser_eval revokes prepared image signals',async()=>localFixture(async file=>{
-  const {page,call}=toolsFixture();await call('browser_read');await call('browser_prepare_image',{source:{type:'file',path:file}});
-  const record=records(page)[0],execute=page.executeJavaScript;
-  page.executeJavaScript=code=>code.includes('const value=await')?Promise.reject(Object.assign(new Error('tool timed out'),{code:'TOOL_TIMEOUT'})):execute(code);
-  await assert.rejects(call('browser_eval',{script:'return await new Promise(()=>{});'}),error=>error.code==='TOOL_TIMEOUT');
-  assert.equal(record.signal.aborted,true);assert.equal(records(page).length,0);
-}));
 
 
 test('cleanup tolerates a synchronously destroyed page',async()=>localFixture(async file=>{
