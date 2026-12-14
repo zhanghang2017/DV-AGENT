@@ -1,5 +1,7 @@
 import {open} from 'node:fs/promises';
 import {StringDecoder} from 'node:string_decoder';
+import {Marked} from 'marked';
+import sanitizeHtml from 'sanitize-html';
 
 export const PREVIEW_MAX_BYTES=1024*1024;
 export const CSV_MAX_DATA_ROWS=5000;
@@ -179,48 +181,63 @@ if(q&&tb){q.addEventListener('input',()=>{const v=q.value.trim().toLowerCase();f
 </script></body></html>`;
 }
 
-function inlineMd(text:string){
-  let s=escapeHtml(text);
-  s=s.replace(/`([^`]+)`/g,'<code>$1</code>');
-  s=s.replace(/\*\*([^*]+)\*\*/g,'<strong>$1</strong>');
-  s=s.replace(/\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)/g,'<a href="$2" target="_blank" rel="noopener noreferrer">$1</a>');
-  return s;
+// Keep preview configuration isolated from the chat renderer and other callers.
+const previewMarkdown=new Marked({gfm:true,breaks:true,async:false,renderer:{
+  checkbox:({checked})=>`<span aria-label="${checked?'已完成':'未完成'}">${checked?'☑':'☐'}</span> `,
+  image:({text})=>escapeHtml(text),
+}});
+
+function sanitizeMarkdown(html:string):string{
+  return sanitizeHtml(html,{
+    allowedTags:[
+      'p','br','hr','h1','h2','h3','h4','h5','h6','strong','b','em','i','s','del','u',
+      'sub','sup','ul','ol','li','blockquote','pre','code','a','div','span',
+      'table','caption','colgroup','col','thead','tbody','tfoot','tr','th','td','details','summary',
+    ],
+    allowedAttributes:{
+      '*':['id','title','style'],
+      a:['href','target','rel'],span:['aria-label'],ol:['start','reversed'],li:['value'],
+      th:['colspan','rowspan','scope','align'],td:['colspan','rowspan','align'],
+      col:['span'],colgroup:['span'],details:['open'],
+    },
+    allowedStyles:{'*':{
+      'text-align':[/^(?:left|center|right|justify)$/],
+      'font-weight':[/^(?:normal|bold|[1-9]00)$/],
+      'font-style':[/^(?:normal|italic|oblique)$/],
+      'text-decoration':[/^(?:none|underline|line-through)$/],
+    }},
+    allowedSchemes:['http','https'],allowProtocolRelative:false,
+    transformTags:{a:(_tag,attributes)=>{
+      const {href='',title,id,style}=attributes;
+      let safeHref=href.startsWith('#');
+      if(/^https?:\/\//i.test(href)){
+        try{safeHref=['http:','https:'].includes(new URL(href).protocol);}catch{/* Drop invalid URLs. */}
+      }
+      return {tagName:'a',attribs:{
+        ...(title?{title}:{}),...(id?{id}:{}),...(style?{style}:{}),
+        ...(safeHref?{href,...(href.startsWith('#')?{}:{target:'_blank',rel:'noopener noreferrer'})}:{}),
+      }};
+    }},
+  });
 }
 
 export function renderMarkdownPreviewHTML(name:string,raw:string,truncated=false):string{
-  const lines=raw.replace(/\r\n/g,'\n').split('\n');
-  const out:string[]=[];
-  let inCode=false,codeLines:string[]=[],inList=false;
-  const closeList=()=>{if(inList){out.push('</ul>');inList=false;}};
-  for(const line of lines){
-    if(line.trimStart().startsWith('```')){
-      closeList();
-      if(!inCode){inCode=true;codeLines=[];}
-      else{out.push(`<pre><code>${escapeHtml(codeLines.join('\n'))}</code></pre>`);inCode=false;}
-      continue;
-    }
-    if(inCode){codeLines.push(line);continue;}
-    const h=line.match(/^(#{1,6})\s+(.*)$/);
-    if(h){closeList();const lvl=h[1].length;out.push(`<h${lvl}>${inlineMd(h[2])}</h${lvl}>`);continue;}
-    const li=line.match(/^\s*[-*+]\s+(.*)$/);
-    if(li){if(!inList){out.push('<ul>');inList=true;}out.push(`<li>${inlineMd(li[1])}</li>`);continue;}
-    closeList();
-    if(!line.trim()){out.push('');continue;}
-    if(line.startsWith('> ')){out.push(`<blockquote>${inlineMd(line.slice(2))}</blockquote>`);continue;}
-    out.push(`<p>${inlineMd(line)}</p>`);
-  }
-  closeList();
-  if(inCode)out.push(`<pre><code>${escapeHtml(codeLines.join('\n'))}</code></pre>`);
+  const content=sanitizeMarkdown(previewMarkdown.parse(raw.replace(/^\uFEFF/,'')) as string);
   const title=escapeHtml(name);
   const truncBanner=truncated?'<p class="trunc-note">文件超过 1 MiB，仅展示前段内容，完整文件请点击「打开」。</p>':'';
-  return `<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${title}</title><style>
-body{margin:0;padding:28px 24px 48px;font:14px/1.7 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC",sans-serif;color:#1f2937;background:#fafbfa}
-article{max-width:860px;margin:0 auto;padding:28px 32px;background:#fff;border:1px solid #e4e9e6;border-radius:12px}
+  return `<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${title}</title><style>
+*{box-sizing:border-box}body{margin:0;padding:28px 24px 48px;font:14px/1.7 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC",sans-serif;color:#1f2937;background:#fafbfa}
+article{max-width:926px;min-width:0;margin:0 auto;padding:28px 32px;background:#fff;border:1px solid #e4e9e6;border-radius:12px;overflow-wrap:anywhere}
 .trunc-note{margin:0 0 14px;padding:8px 12px;border-radius:6px;background:#f8faf9;border:1px solid #e2e8e4;font-size:12px;color:#64748b}
-h1,h2,h3,h4{color:#17261f;margin:1.3em 0 .5em;line-height:1.35}h1{font-size:22px;margin-top:0;border-bottom:1px solid #edf1ee;padding-bottom:8px}
-p{margin:.6em 0}ul{padding-left:20px}blockquote{margin:10px 0;padding:6px 12px;border-left:3px solid #347e68;background:#f4f8f6;color:#475569}
+h1,h2,h3,h4,h5,h6{color:#17261f;margin:1.3em 0 .5em;line-height:1.35}h1{font-size:22px;margin-top:0;border-bottom:1px solid #edf1ee;padding-bottom:8px}
+p{margin:.6em 0}ul,ol{padding-left:24px}li>p{margin:.3em 0}blockquote{margin:10px 0;padding:6px 12px;border-left:3px solid #347e68;background:#f4f8f6;color:#475569}
+hr{border:0;border-top:1px solid #e4e9e6;margin:24px 0}
+table{display:block;width:max-content;max-width:100%;overflow-x:auto;border-collapse:collapse;margin:16px 0;overflow-wrap:normal}
+th,td{border:1px solid #dce5df;padding:8px 12px;vertical-align:top;min-width:120px}th{background:#f1f5f3;font-weight:600}tbody tr:nth-child(even){background:#f8faf9}
+details{margin:12px 0}summary{cursor:pointer;font-weight:600}
 code{padding:1px 5px;border-radius:4px;background:#f1f5f3;font-family:ui-monospace,Consolas,monospace;font-size:.9em}
 pre{padding:12px 14px;border-radius:8px;background:#f4f7f5;overflow:auto;border:1px solid #e4e9e6}pre code{padding:0;background:transparent}
 a{color:#2a6f5b}
-</style></head><body><article>${truncBanner}${out.join('\n')}</article></body></html>`;
+@media(max-width:600px){body{padding:12px 8px 24px}article{padding:16px 12px}th,td{padding:6px 8px}}
+</style></head><body><article>${truncBanner}${content}</article></body></html>`;
 }

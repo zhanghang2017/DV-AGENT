@@ -7,6 +7,7 @@ import asyncio
 import inspect
 from uuid import uuid4
 
+from . import deliverables
 from .context import now
 from .errors import AppError, BudgetExceeded
 from .compact import estimate_messages_tokens, estimate_text_tokens
@@ -126,8 +127,10 @@ class ExecutionLedger:
         self.tool_streak = 0
         self.watermark_notified = False
         self.parallel_calls = 0
+        self.first_artifact_request_base = None
         self.post_artifact_request_base = None
-        self.post_artifact_window = 4
+        self.post_artifact_window = 5
+        self.post_artifact_max_window = 10
         self.max_parallel_calls = 3
         self.scratch_churn = 0
         self.last_prompt_tokens = 0
@@ -238,9 +241,17 @@ class ExecutionLedger:
             self.tool_streak = 1
         return self.tool_streak in (6, 12)
 
+    def _has_missing_deliverables(self) -> bool:
+        summary = deliverables.summary(self.run)
+        return bool(summary and summary.get("missing"))
+
     def mark_artifact_written(self):
-        if self.post_artifact_request_base is None:
-            self.post_artifact_request_base = self.run["metrics"]["modelRequests"]
+        if self._has_missing_deliverables():
+            return
+        reqs = self.run["metrics"]["modelRequests"]
+        if self.first_artifact_request_base is None:
+            self.first_artifact_request_base = reqs
+        self.post_artifact_request_base = reqs
 
     def check_parallel_quota(self):
         limit = 2 if self.post_artifact_request_base is not None else self.max_parallel_calls
@@ -281,7 +292,14 @@ class ExecutionLedger:
         if (
             self.post_artifact_request_base is not None
             and not self.run.get("parentRunId")
-            and self.run["metrics"]["modelRequests"] - self.post_artifact_request_base >= self.post_artifact_window
+            and not self._has_missing_deliverables()
+            and (
+                self.run["metrics"]["modelRequests"] - self.post_artifact_request_base >= self.post_artifact_window
+                or (
+                    self.first_artifact_request_base is not None
+                    and self.run["metrics"]["modelRequests"] - self.first_artifact_request_base >= self.post_artifact_max_window
+                )
+            )
         ):
             return "正式交付产物已生成且写后复核/微调轮次已达收敛窗口上限，请立即完成最终总结并结束本轮。"
         return None

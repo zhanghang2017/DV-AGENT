@@ -13,6 +13,7 @@ const deadline=setTimeout(()=>{console.error('Desktop smoke timeout');app.exit(1
 let server;
 const waitFor=async(fn)=>{for(let i=0;i<200;i++){if(await fn())return;await new Promise(r=>setTimeout(r,80));}throw new Error('Timed out waiting for desktop');};
 let base,modelRequests=0,streamResponse,holdChatPage,holdBrowserRead,holdModelReply;
+const slashSentModes=[];
 let imageIds=[],failImageSend=false,clipboardBackup;
 const restoreClipboard=async()=>{if(clipboardBackup){const saved=clipboardBackup;clipboardBackup=undefined;if(saved.length)await clipboard.write(saved);else clipboard.clear();}};
 const streamPrompt='验证长回复滚动';
@@ -30,6 +31,13 @@ server=createServer(async(req,res)=>{
   if(req.url==='/v1/chat/completions'){
     assert.equal(req.headers.authorization,'Bearer fixture-secret-do-not-store-plain');
     let body='';for await(const chunk of req)body+=chunk;const data=JSON.parse(body);modelRequests++;
+    if(process.argv.includes('--slash')){
+      res.writeHead(200,{'Content-Type':'text/event-stream'});
+      if(data.messages[0]?.content.includes('上下文压缩助手')){
+        res.end('data: '+JSON.stringify({choices:[{delta:{content:'fixture manual summary'}}]})+'\n\ndata: [DONE]\n\n');
+      }else{res.flushHeaders();streamResponse=res;}
+      return;
+    }
     if(process.argv.includes('--timeline')){
       assert.ok(data.messages.every(message=>!('reasoning' in message)&&!('reasoningStatus' in message)));
       res.writeHead(200,{'Content-Type':'text/event-stream'});res.flushHeaders();streamResponse=res;return;
@@ -95,7 +103,7 @@ const listening=new Promise(resolve=>server.listen(0,'127.0.0.1',()=>{
 {
   const conversations=Array.from({length:61},(_,i)=>({id:'history-'+String(i).padStart(3,'0'),title:'History '+i,modelId:'',updated:i,messages:i===0?Array.from({length:205},(_,j)=>({role:'user',content:'history-message-'+j})):[],traces:i===0?Array.from({length:205},(_,j)=>({id:'trace-'+j,status:'done',name:'history-tool-'+j,detail:''})):[]}));
   const today=new Date();today.setHours(0,0,0,0);const yesterday=new Date(today);yesterday.setDate(yesterday.getDate()-1);
-  if(process.argv.includes('--compact'))conversations[1].messages=[{role:'user',content:'compact old request'},{role:'assistant',content:'compact old answer'},{role:'user',content:'compact latest request'}];
+  if(process.argv.includes('--compact')||process.argv.includes('--slash'))conversations[1].messages=[{role:'user',content:'compact old request'},{role:'assistant',content:'compact old answer'},{role:'user',content:'compact latest request'}];
   conversations[60].title='你现在什么模型';conversations[60].updated=today.getTime();
   conversations[59].title='我的key为什么无法使用';conversations[59].updated=yesterday.getTime();
   const skillDirectory=path.join(app.getPath('userData'),'fixture-skill');
@@ -108,6 +116,7 @@ const listening=new Promise(resolve=>server.listen(0,'127.0.0.1',()=>{
   ipcMain.handle=(channel,handler)=>{
     if(channel!=='app:invoke')return register(channel,handler);
     return register(channel,async(event,method,args)=>{
+      if(process.argv.includes('--slash')&&method==='chat.send')slashSentModes.push(args.mode);
       if(method==='chat.send'&&failImageSend){failImageSend=false;throw new Error('fixture send failure');}
       const hold=method==='chat.get'&&holdChatPage?.id===args.id?holdChatPage:null;
       if(hold)holdChatPage=null;
@@ -144,6 +153,78 @@ app.whenReady().then(async()=>{
   const phaseText=()=>evaluate('(()=>{const summaries=[...document.querySelectorAll(".work-step > summary span")];const live=summaries.find(node=>node.textContent.startsWith("Working for"));return live?.title??"";})()');
   await waitFor(async()=>{const s=await invoke('state');if(s.backend.status==='failed')throw new Error(s.backend.message);return s.backend.status==='ready';});
   assert.equal(await evaluate('typeof require'),'undefined');
+  if(process.argv.includes('--slash')){
+    await invoke('profile.create',{name:'Slash fixture'});
+    await waitFor(()=>evaluate('!document.getElementById("profile-onboarding").open'));
+    await invoke('model.save',{value:{name:'Slash fixture',baseURL:base+'/v1',model:'fixture',contextWindow:4096,key:'fixture-secret-do-not-store-plain'}});
+    await invoke('navigate',{url:base+'/fixture'});
+    await invoke('side',{open:true});await invoke('chat.select',{id:'history-001'});
+    win.webContents.reload();
+    await waitFor(()=>evaluate('document.getElementById("messages")?.textContent.includes("compact latest request")&&!document.getElementById("prompt").disabled').catch(()=>false));
+    assert.equal(await evaluate('document.getElementById("chat-mode").hidden'),true);
+    assert.equal(await evaluate('!!document.getElementById("mode-menu")'),false);
+    await typeDraft('/');
+    assert.deepEqual(await evaluate('[...document.querySelectorAll(".slash-category")].map(el=>el.textContent)'),['技能','指令','Mode']);
+    assert.equal(await evaluate('document.querySelectorAll("#skill-options [role=option]").length'),5);
+    assert.notEqual(await evaluate('document.getElementById("context-percent").textContent'),'0%');
+    const compactLayout=()=>evaluate(`(()=>{
+      const rows=[...document.querySelectorAll('#skill-options [role=option]')];
+      const compact=rows.find(row=>row.dataset.kind==='command');
+      const percent=document.getElementById('context-percent').textContent;
+      return {singleLine:rows.every(row=>{const title=row.querySelector('.skill-option-title').getBoundingClientRect(),detail=row.querySelector('.skill-option-detail').getBoundingClientRect();return row.getBoundingClientRect().height===30&&Math.abs(title.top-detail.top)<2;}),
+        noCommands:rows.every(row=>!row.textContent.includes('/')),noBadges:!document.querySelector('#skill-options .badge'),
+        current:rows.filter(row=>row.querySelector('.skill-option-check svg')).length,
+        percentMatches:compact.textContent.includes('已用 '+percent),
+        fits:document.getElementById('skill-popup').getBoundingClientRect().right<=innerWidth&&rows.every(row=>row.scrollWidth<=row.clientWidth),
+        tooltip:!!rows[0].title};
+    })()`);
+    assert.deepEqual(await compactLayout(),{singleLine:true,noCommands:true,noBadges:true,current:1,percentMatches:true,fits:true,tooltip:true});
+    await screenshot('artifacts/slash-menu.png');
+    await invoke('side.resize',{width:340,commit:true});
+    await evaluate('document.documentElement.style.setProperty("--ai-panel-width","340px");new Promise(resolve=>requestAnimationFrame(resolve))');
+    assert.deepEqual(await compactLayout(),{singleLine:true,noCommands:true,noBadges:true,current:1,percentMatches:true,fits:true,tooltip:true});
+    await screenshot('artifacts/slash-menu-narrow.png');
+    await invoke('side.resize',{width:480,commit:true});
+    await evaluate('document.documentElement.style.setProperty("--ai-panel-width","480px")');
+    await typeDraft('/plan');await keyDraft('Enter');
+    assert.equal(await evaluate('document.getElementById("chat-mode").dataset.execMode'),'plan');
+    assert.equal(await evaluate('document.getElementById("chat-mode").hidden'),false);
+    assert.equal(modelRequests,0);
+    await typeDraft('保留我的草稿');await click('#chat-mode');
+    assert.equal(await evaluate('document.querySelectorAll("#skill-options [role=option]").length'),3);
+    await screenshot('artifacts/slash-modes.png');
+    await keyDraft('Enter');
+    assert.equal(await evaluate('document.getElementById("prompt").value'),'保留我的草稿');
+    assert.equal(await evaluate('document.getElementById("chat-mode").dataset.execMode'),'ask');
+    await click('#chat-mode');await keyDraft('ArrowUp');await keyDraft('Tab');
+    assert.equal(await evaluate('document.getElementById("chat-mode").hidden'),true);
+    assert.equal(await evaluate('document.getElementById("prompt").value'),'保留我的草稿');
+    await typeDraft('/fig');await keyDraft('Tab');
+    await typeDraft('/plan');await keyDraft('Enter');
+    assert.equal(await evaluate('document.getElementById("selected-skill-name").textContent'),'/figma');
+    await click('#remove-selected-skill');
+    win.webContents.reload();
+    await waitFor(()=>evaluate('document.getElementById("chat-mode")?.dataset.execMode==="plan"&&!document.getElementById("chat-mode").hidden').catch(()=>false));
+    await typeDraft('/ask');await keyDraft('Escape');await keyDraft('Enter');
+    assert.equal(await evaluate('document.getElementById("chat-mode").dataset.execMode'),'ask');
+    assert.equal(modelRequests,0);
+    await typeDraft('Verify mode request');await keyDraft('Enter');await waitFor(()=>!!streamResponse);
+    assert.deepEqual(slashSentModes,['ask']);
+    await typeDraft('/mode');
+    assert.equal(await evaluate('document.querySelectorAll("#skill-options [aria-disabled=true]").length'),3);
+    await keyDraft('Enter');assert.deepEqual(slashSentModes,['ask']);
+    await keyDraft('Escape');
+    streamResponse.end('data: '+JSON.stringify({choices:[{delta:{content:'Mode checked'}}]})+'\n\ndata: [DONE]\n\n');
+    await waitFor(async()=>!(await invoke('state')).running);
+    await typeDraft('/craft');await keyDraft('Enter');
+    assert.equal(await evaluate('document.getElementById("chat-mode").hidden'),true);
+    await typeDraft('/comp');await keyDraft('Tab');
+    await waitFor(async()=>(await invoke('chat.get',{id:'history-001'})).compact?.summary==='fixture manual summary');
+    assert.deepEqual(slashSentModes,['ask']);
+    assert.equal(modelRequests,2);
+    console.log('Slash menu smoke passed: categories, keyboard, modes, draft/skill preservation, reload, busy guard, chat mode and compact execution.');
+    clearTimeout(deadline);server.closeAllConnections();server.close();app.quit();return;
+  }
   const historyOverlay=owner=>owner.contentView.children.find(view=>view.getVisible()&&view.webContents?.getURL().includes('/history-confirmation.html'));
   const openHistoryOverlay=async owner=>{
     await waitFor(async()=>Boolean(await historyOverlay(owner)?.webContents.executeJavaScript('document.getElementById("history-delete").open')));
@@ -731,7 +812,7 @@ app.whenReady().then(async()=>{
   const skillOptions=()=>evaluate('Array.from(document.querySelectorAll("#skill-options [role=option]"), option=>option.textContent)');
   await typeDraft('/');
   assert.equal(await evaluate('document.getElementById("skill-popup").hidden'),false);
-  assert.equal((await skillOptions()).length,1);
+  assert.equal((await skillOptions()).length,5);
   await keyDraft('Enter',{isComposing:true});
   assert.equal(await keyDraft('Tab',{isComposing:true}),true);
   assert.equal(await evaluate('document.getElementById("prompt").value'),'/');

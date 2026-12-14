@@ -299,6 +299,12 @@ test('browser_eval executes JavaScript in main world with origin authorization a
   host.answer(host.permission.id,'once');
   await assert.rejects(errPending,/boom/);
 
+  const callCountBeforeSyntax=calls.length;
+  const syntaxPending=host.execute('browser.run',{runId:'eval-run',name:'browser_eval',args:{script:'const x = (; return x;'}});
+  host.answer(host.permission.id,'once');
+  await assert.rejects(syntaxPending,/SyntaxError/);
+  assert.equal(calls.length,callCountBeforeSyntax);
+
   const stalePending=host.execute('browser.run',{runId:'eval-run',name:'browser_eval',args:{script:'1+1'}});
   tab.revision=2;
   host.answer(host.permission.id,'once');

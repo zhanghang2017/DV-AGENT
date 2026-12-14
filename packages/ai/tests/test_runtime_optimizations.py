@@ -779,9 +779,9 @@ class RuntimeOptimizationsTest(unittest.IsolatedAsyncioTestCase):
         run2["metrics"]["modelRequests"] = 5
         ledger2.mark_artifact_written()
         self.assertIsNone(ledger2.should_soft_land())
-        run2["metrics"]["modelRequests"] = 8
-        self.assertIsNone(ledger2.should_soft_land())
         run2["metrics"]["modelRequests"] = 9
+        self.assertIsNone(ledger2.should_soft_land())
+        run2["metrics"]["modelRequests"] = 10
         self.assertIn("收敛窗口", ledger2.should_soft_land())
 
         # Default safety cap applies to unlimited main runs (maxModelRequests=0 -> 45 requests)
@@ -799,6 +799,97 @@ class RuntimeOptimizationsTest(unittest.IsolatedAsyncioTestCase):
         ledger3.mark_artifact_written()
         ledger3.record_scratch_activity("artifact_write", {"name": ".scratch/tmp.py"})
         self.assertEqual(ledger3.scratch_churn, 14)
+
+        # Multi-deliverable run: post_artifact_window must not fire while required deliverables are missing
+        run_multi = {
+            "runId": "r-multi",
+            "mode": "craft",
+            "deliverables": [
+                {"id": "d1", "requirement": "file1", "required": True},
+                {"id": "d2", "requirement": "file2", "required": True},
+            ],
+            "deliveryReceipts": {},
+        }
+        ledger_multi = ExecutionLedger(run_multi, {"executionLimits": {"maxActiveMs": 0, "maxModelRequests": 0}})
+        run_multi["metrics"]["modelRequests"] = 10
+        ledger_multi.mark_artifact_written()
+        self.assertIsNone(ledger_multi.post_artifact_request_base)
+        run_multi["metrics"]["modelRequests"] = 15
+        self.assertIsNone(ledger_multi.should_soft_land())
+        run_multi["deliveryReceipts"]["d1"] = {"id": "a1"}
+        ledger_multi.mark_artifact_written()
+        self.assertIsNone(ledger_multi.post_artifact_request_base)
+        run_multi["deliveryReceipts"]["d2"] = {"id": "a2"}
+        ledger_multi.mark_artifact_written()
+        self.assertEqual(ledger_multi.post_artifact_request_base, 15)
+        run_multi["metrics"]["modelRequests"] = 19
+        self.assertIsNone(ledger_multi.should_soft_land())
+        run_multi["metrics"]["modelRequests"] = 20
+        self.assertIn("收敛窗口", ledger_multi.should_soft_land())
+
+        # Refreshing artifact_write extends post_artifact_request_base up to post_artifact_max_window (10)
+        run_two = {"runId": "r-two", "mode": "craft"}
+        ledger_two = ExecutionLedger(run_two, {"executionLimits": {"maxActiveMs": 0, "maxModelRequests": 0}})
+        run_two["metrics"]["modelRequests"] = 10
+        ledger_two.mark_artifact_written()
+        run_two["metrics"]["modelRequests"] = 13
+        ledger_two.mark_artifact_written()
+        self.assertEqual(ledger_two.first_artifact_request_base, 10)
+        self.assertEqual(ledger_two.post_artifact_request_base, 13)
+        run_two["metrics"]["modelRequests"] = 17
+        self.assertIsNone(ledger_two.should_soft_land())
+        run_two["metrics"]["modelRequests"] = 18
+        self.assertIn("收敛窗口", ledger_two.should_soft_land())
+
+        run_cap = {"runId": "r-cap", "mode": "craft"}
+        ledger_cap = ExecutionLedger(run_cap, {"executionLimits": {"maxActiveMs": 0, "maxModelRequests": 0}})
+        run_cap["metrics"]["modelRequests"] = 10
+        ledger_cap.mark_artifact_written()
+        run_cap["metrics"]["modelRequests"] = 14
+        ledger_cap.mark_artifact_written()
+        run_cap["metrics"]["modelRequests"] = 18
+        ledger_cap.mark_artifact_written()
+        run_cap["metrics"]["modelRequests"] = 20
+        self.assertIn("收敛窗口", ledger_cap.should_soft_land())
+
+    async def test_reconcile_settled_todos_uses_settle_reason(self):
+        from types import SimpleNamespace
+        from dv_agent.state_machine import PlanExecuteStateMachine
+
+        class FakeRuntime:
+            async def checkpoint(self):
+                return None
+
+        async def noop_loop(_ctx):
+            return {}
+
+        run = {
+            "runId": "r-settle",
+            "mode": "craft",
+            "settleReason": "正式交付产物已生成且写后复核/微调轮次已达收敛窗口上限，请立即完成最终总结并结束本轮。",
+            "todos": [
+                {"id": "t1", "title": "写报告", "status": "in_progress", "result": ""},
+                {"id": "t2", "title": "核验", "status": "pending", "result": ""},
+            ],
+        }
+        ctx = SimpleNamespace(run=run, chat={"messages": [], "traces": []}, runtime=FakeRuntime(), tools=None)
+        sm = PlanExecuteStateMachine(ctx, noop_loop)
+        await sm._reconcile_settled_todos(run["todos"])
+        self.assertEqual(run["todos"][0]["status"], "done")
+        self.assertNotIn("安全运行预算", run["todos"][0]["result"])
+        self.assertEqual(run["todos"][1]["status"], "skipped")
+        self.assertNotIn("安全运行预算", run["todos"][1]["result"])
+
+        run_budget = {
+            "runId": "r-budget",
+            "mode": "craft",
+            "settleReason": "模型请求配额即将用尽，请基于已有结果向用户完整总结当前进度与后续建议。",
+            "todos": [{"id": "t1", "title": "抓取", "status": "in_progress", "result": ""}],
+        }
+        ctx_b = SimpleNamespace(run=run_budget, chat={"messages": [], "traces": []}, runtime=FakeRuntime(), tools=None)
+        sm_b = PlanExecuteStateMachine(ctx_b, noop_loop)
+        await sm_b._reconcile_settled_todos(run_budget["todos"])
+        self.assertIn("安全运行预算", run_budget["todos"][0]["result"])
 
     async def test_plan_revision_loop_and_craft_trailing_todo_convergence(self):
         from dv_agent.runtime import TaskRuntime

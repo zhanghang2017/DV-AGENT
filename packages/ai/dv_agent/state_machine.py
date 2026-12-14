@@ -87,15 +87,27 @@ class PlanExecuteStateMachine:
         unfinished = [t for t in todos_list if t.get("status") != "done"]
         if not unfinished:
             return True
+        reason = str(self.context.run.get("settleReason") or "")
+        budget_hit = ("配额" in reason) or ("时间" in reason)
+        in_progress_msg = (
+            "已达到安全运行预算，基于已收集数据完成阶段性汇总并输出结论"
+            if budget_hit
+            else "正式交付产物已生成，已自动收敛并输出当前结论"
+        )
+        pending_msg = (
+            "达到安全运行预算，已提前收敛并输出当前结论"
+            if budget_hit
+            else "已提前收敛并输出当前结论"
+        )
         for todo in unfinished:
             if todo.get("status") == "in_progress":
                 todo["status"] = "done"
                 if not str(todo.get("result") or "").strip():
-                    todo["result"] = "已达到安全运行预算，基于已收集数据完成阶段性汇总并输出结论"
+                    todo["result"] = in_progress_msg
             elif todo.get("status") == "pending":
                 todo["status"] = "skipped"
                 if not str(todo.get("result") or "").strip():
-                    todo["result"] = "达到安全运行预算，已提前收敛并输出当前结论"
+                    todo["result"] = pending_msg
         await self.context.runtime.checkpoint()
         return True
     def _is_readonly_tool(self, name: str, original_name: str) -> bool:

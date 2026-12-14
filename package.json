@@ -28,6 +28,7 @@
     "@modelcontextprotocol/sdk": "^1.32.2",
     "@modelcontextprotocol/server-filesystem": "2.4.1",
     "@types/node": "^22.0.0",
+    "@types/sanitize-html": "^2.16.2",
     "electron": "45.5.0",
     "electron-builder": "26.18.0",
     "esbuild": "0.27.0",
@@ -68,6 +69,7 @@
   },
   "dependencies": {
     "dompurify": "^3.5.0",
-    "marked": "^18.3.0"
+    "marked": "^18.3.0",
+    "sanitize-html": "^2.18.2"
   }
 }

@@ -620,12 +620,22 @@ export class BrowserTools {
     if(name==='browser_eval'){
       const script=args.script.trim();
       let body=script;
-      try{new Function(`return async()=>{return (${script});}`);body=`return (${script});`;}catch{}
-      const wrapped=`(async()=>{try{const value=await(async()=>{${body}})();if(value===undefined)return {ok:true,value:null};try{return {ok:true,value:JSON.parse(JSON.stringify(value))};}catch{return {ok:true,value:String(value)};}}catch(err){return {ok:false,error:err&&err.message?String(err.message):String(err)};}})()`;
+      let isExpr=false;
+      try{new Function(`return async()=>{return (${script});}`);body=`return (${script});`;isExpr=true;}catch{}
+      const useScopedEval=!isExpr&&!/\breturn\b/.test(script)&&!/\bawait\b/.test(script);
+      if(!isExpr&&!useScopedEval){
+        try{new Function(`return async()=>{${body}}`);}catch(err){
+          const msg=err instanceof Error?`${err.name}: ${err.message}`:String(err);
+          await this.clearImages(t.id);
+          throw new Error(`页面脚本语法错误（${msg}），请修正后重试`);
+        }
+      }
+      const execExpr=useScopedEval?`(()=>eval(${JSON.stringify(script)}))()`:`await(async()=>{${body}})()`;
+      const wrapped=`(async()=>{try{const value=${execExpr};if(value===undefined)return {ok:true,value:null,undefinedResult:true};try{return {ok:true,value:JSON.parse(JSON.stringify(value))};}catch{return {ok:true,value:String(value)};}}catch(err){return {ok:false,error:err&&err.message?String(err.message):String(err)};}})()`;
       try{
-        const outcome=await bounded(wc.executeJavaScript(wrapped,true),signal) as {ok:boolean;value?:unknown;error?:string};
+        const outcome=await bounded(wc.executeJavaScript(wrapped,true),signal) as {ok:boolean;value?:unknown;undefinedResult?:boolean;error?:string};
         if(!outcome?.ok)throw new Error(outcome?.error||'页面脚本执行失败');
-        return {value:outcome.value??null};
+        return outcome.undefinedResult?{value:null,note:'脚本执行完成但返回 undefined；多语句或含 await 的脚本请显式使用 return 返回结果'}:{value:outcome.value??null};
       }catch(error){await this.clearImages(t.id);throw error;}
     }
     if(name==='browser_press'){

@@ -1359,9 +1359,8 @@ button .svg-icon{vertical-align:middle}
 .tools-size-menu{top:auto;bottom:calc(100% + 6px);width:150px}
 .composer #send,.composer #stop{display:inline-flex;align-items:center;justify-content:center;flex:0 0 34px;width:34px;height:34px;padding:0;gap:0;border:0;border-radius:10px;background:#347e68;color:#fff;box-shadow:0 1px 2px #214d3810;transition:background .14s,transform .14s}
 .composer #send .svg-icon,.composer #stop .svg-icon{width:18px;height:18px}
-.composer-mode{flex:0 1 auto;min-width:0;display:flex;align-items:center}
 .composer-approval{flex:0 1 auto;min-width:0;display:flex;align-items:center}
-.composer-mode .approval-trigger,.composer-approval .approval-trigger{padding:0 8px}
+#chat-mode,.composer-approval .approval-trigger{padding:0 8px}
 .todo-panel{margin:0 14px 6px;padding:8px 10px;border:1px solid #e2e6e3;border-radius:12px;background:#fbfcfb;box-shadow:0 1px 2px #1a2d2208;font-size:12px;color:#2e3832}
 .todo-panel[data-status-only=true]{margin:0 14px 4px;padding:2px 2px;border:0;border-radius:0;background:transparent;box-shadow:none}
 .todo-status-line{display:flex;align-items:center;gap:6px;font-size:12px;color:#5a665f;line-height:1.4}
@@ -1520,11 +1519,16 @@ html.downloads-overlay .downloads-menu{position:static;margin:6px 14px 18px;widt
 .trace>summary::marker{color:#75877e}
 .trace>summary:focus-visible{outline:2px solid #6aa69d;outline-offset:2px}
 .skill-popup{position:absolute;z-index:5;left:0;right:0;bottom:calc(100% + 6px);border:1px solid #dce5df;border-radius:12px;background:#fff;box-shadow:0 8px 24px #263b2a1f;padding:5px}
-#skill-options{max-height:min(250px,35vh);overflow:auto}
-.skill-option{display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:center;gap:3px 8px;padding:7px 9px;border-radius:7px;cursor:pointer}
+#skill-options{max-height:min(360px,45vh);overflow:auto}
+.skill-option{display:grid;grid-template-columns:16px minmax(0,max-content) minmax(0,1fr) 14px;align-items:center;gap:7px;height:30px;padding:5px 9px;border-radius:6px;cursor:pointer;line-height:20px}
 .skill-option:hover,.skill-option[aria-selected=true]{background:#eef5f1}
-.skill-option-title{font-weight:600;overflow-wrap:anywhere}
-.skill-option-detail{grid-column:1/-1;min-width:0;color:#54665e;font-size:11px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.skill-option[aria-disabled=true]{opacity:.5;cursor:default}
+.slash-category{padding:4px 9px 2px;color:#77847c;font-size:10px;font-weight:500;line-height:16px}
+.skill-option-icon,.skill-option-check{display:flex;align-items:center;justify-content:center;color:#77847c}
+.skill-option-icon .svg-icon,.skill-option-check .svg-icon{width:14px;height:14px}
+.skill-option-check{color:#347e68}
+.skill-option-title{min-width:0;max-width:120px;font-size:12px;font-weight:500;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.skill-option-detail{min-width:0;color:#7b847f;font-size:11px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .skill-search-status{margin:4px 9px;color:#54665e;font-size:11px}
 .selected-skill{position:relative;display:inline-flex;max-width:calc(100% - 4px);align-items:center;margin-bottom:4px;padding:2px 12px 2px 7px;border-radius:5px;background:#eef5f1;color:#295e4e;font-size:12px;line-height:18px}
 #selected-skill-name{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:600}
