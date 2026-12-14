@@ -1282,6 +1282,102 @@ class RuntimeOptimizationsTest(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(res_inc["results"][0]["ok"], repr(res_inc))
         self.assertIn("React 19.3.1", res_inc["results"][0]["output"])
 
+    async def test_skill_read_actionable_errors(self):
+        import tempfile
+        from pathlib import Path
+        from types import SimpleNamespace
+        from dv_agent.errors import AppError
+        from dv_agent.runtime import TaskRuntime
+        from dv_agent.skills import read_skill
+
+        with tempfile.TemporaryDirectory() as tmp:
+            skill_dir = Path(tmp)
+            (skill_dir / "SKILL.md").write_text("---\nname: demo-skill\ndescription: Demo\n---\n# Demo\n", encoding="utf-8")
+            refs = skill_dir / "references"
+            refs.mkdir()
+            (refs / "components.md").write_text("# Components\n", encoding="utf-8")
+            (skill_dir / "bad_utf8.md").write_bytes(b"\xff\xfe\x00\x00")
+
+            # Missing file suggests matching relative path in references/
+            with self.assertRaises(AppError) as missing_ctx:
+                read_skill(skill_dir, "components.md")
+            self.assertIn("技能资源不存在: components.md", str(missing_ctx.exception))
+            self.assertIn("references/components.md", str(missing_ctx.exception))
+
+            # Directory target lists available files inside directory
+            with self.assertRaises(AppError) as dir_ctx:
+                read_skill(skill_dir, "references")
+            self.assertIn("目标是目录而非文件", str(dir_ctx.exception))
+            self.assertIn("references/components.md", str(dir_ctx.exception))
+
+            # Invalid UTF-8 reports encoding specifically
+            with self.assertRaises(AppError) as enc_ctx:
+                read_skill(skill_dir, "bad_utf8.md")
+            self.assertIn("UTF-8", str(enc_ctx.exception))
+
+            # Path traversal outside skill root is still blocked without leaking files
+            with self.assertRaises(AppError) as trav_ctx:
+                read_skill(skill_dir, "../outside.md")
+            self.assertIn("只能读取技能目录内的文本资源", str(trav_ctx.exception))
+
+            # Runtime skill_read distinguishes missing id vs unknown id and surfaces enabled skill IDs
+            async def noop_async(*_args, **_kwargs):
+                return {}
+
+            cfg = SimpleNamespace(
+                settings={
+                    "skills": [
+                        {"id": "skill-1", "name": "skill-dataview", "directory": str(skill_dir), "enabled": True},
+                        {"id": "skill-2", "name": "disabled-skill", "directory": str(skill_dir), "enabled": False},
+                    ],
+                    "mcpServers": [],
+                    "safety": {"autoApprove": True, "autoApproveLevels": ["readonly", "navigation"]},
+                }
+            )
+            runtime = TaskRuntime(cfg, SimpleNamespace(), SimpleNamespace(tools=lambda: []), noop_async, noop_async, noop_async, [])
+            registry = runtime.make_tools({"runId": "r-skill", "tabId": "t1"}, SimpleNamespace(context=None))
+
+            # Single enabled skill: omitting id or passing skill name resolves automatically
+            content_omitted = await registry.call("skill_read", {"file": "references/components.md"})
+            self.assertEqual(content_omitted, "# Components\n")
+            content_by_name = await registry.call("skill_read", {"id": "skill-dataview", "file": "references/components.md"})
+            self.assertEqual(content_by_name, "# Components\n")
+
+            with self.assertRaises(AppError) as bad_id_ctx:
+                await registry.call("skill_read", {"id": "unknown-id", "file": "SKILL.md"})
+            self.assertIn("技能不存在或已停用: unknown-id", str(bad_id_ctx.exception))
+            self.assertIn("skill-dataview(skill-1)", str(bad_id_ctx.exception))
+
+            content = await registry.call("skill_read", {"id": "skill-1", "file": "references/components.md"})
+            self.assertEqual(content, "# Components\n")
+
+            # Multiple enabled skills: omitting id fails with enabled list; duplicate name reports ambiguity
+            cfg_multi = SimpleNamespace(
+                settings={
+                    "skills": [
+                        {"id": "skill-1", "name": "skill-dataview", "directory": str(skill_dir), "enabled": True},
+                        {"id": "skill-2", "name": "skill-dataview", "directory": str(skill_dir), "enabled": True},
+                        {"id": "skill-3", "name": "disabled-skill", "directory": str(skill_dir), "enabled": False},
+                    ],
+                    "mcpServers": [],
+                    "safety": {"autoApprove": True, "autoApproveLevels": ["readonly", "navigation"]},
+                }
+            )
+            rt_multi = TaskRuntime(cfg_multi, SimpleNamespace(), SimpleNamespace(tools=lambda: []), noop_async, noop_async, noop_async, [])
+            reg_multi = rt_multi.make_tools({"runId": "r-skill-2", "tabId": "t1"}, SimpleNamespace(context=None))
+
+            with self.assertRaises(AppError) as no_id_ctx:
+                await reg_multi.call("skill_read", {"file": "references/components.md"})
+            self.assertIn("缺少必填参数 id", str(no_id_ctx.exception))
+            self.assertIn("skill-dataview(skill-1)", str(no_id_ctx.exception))
+            self.assertNotIn("skill-3", str(no_id_ctx.exception))
+
+            with self.assertRaises(AppError) as ambig_ctx:
+                await reg_multi.call("skill_read", {"id": "skill-dataview", "file": "SKILL.md"})
+            self.assertIn("技能名称存在歧义", str(ambig_ctx.exception))
+            self.assertIn("skill-1", str(ambig_ctx.exception))
+            self.assertIn("skill-2", str(ambig_ctx.exception))
+
 
 if __name__ == "__main__":
     unittest.main()

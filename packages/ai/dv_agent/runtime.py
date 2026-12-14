@@ -2504,12 +2504,32 @@ class TaskRuntime:
             registry.register(definition, browser)
 
         async def skill(args):
-            selected = next((skill for skill in self.config.settings["skills"] if skill["id"] == args.get("id") and skill.get("enabled")), None)
-            if not selected:
-                raise AppError("技能不存在或已停用")
+            enabled_skills = [item for item in self.config.settings["skills"] if item.get("enabled")]
+            skill_ref = str(args.get("id") or "").strip()
+            if not skill_ref:
+                if len(enabled_skills) == 1:
+                    selected = enabled_skills[0]
+                else:
+                    available = ", ".join(f"{item.get('name', '')}({item['id']})" for item in enabled_skills[:10])
+                    hint = f"；当前已启用技能: {available}" if available else "；当前没有已启用技能"
+                    raise AppError(f"缺少必填参数 id{hint}")
+            else:
+                selected = next((item for item in enabled_skills if item["id"] == skill_ref), None)
+                if not selected:
+                    ref_lower = skill_ref.lower()
+                    name_matches = [item for item in enabled_skills if str(item.get("name") or "").strip().lower() == ref_lower]
+                    if len(name_matches) == 1:
+                        selected = name_matches[0]
+                    elif len(name_matches) > 1:
+                        choices = ", ".join(f"{item.get('name', '')}({item['id']})" for item in name_matches[:10])
+                        raise AppError(f"技能名称存在歧义: {skill_ref}；请改用具体 id: {choices}")
+                    else:
+                        available = ", ".join(f"{item.get('name', '')}({item['id']})" for item in enabled_skills[:10])
+                        hint = f"；当前已启用技能: {available}" if available else ""
+                        raise AppError(f"技能不存在或已停用: {skill_ref}{hint}")
             return await asyncio.to_thread(read_skill, selected["directory"], args.get("file", "SKILL.md"))
 
-        registry.register({"type": "function", "function": {"name": "skill_read", "description": "按需读取已启用技能的 SKILL.md 或目录内文本资源", "parameters": {"type": "object", "properties": {"id": {"type": "string"}, "file": {"type": "string"}}, "required": ["id"], "additionalProperties": False}}}, skill)
+        registry.register({"type": "function", "function": {"name": "skill_read", "description": "按需读取已启用技能的 SKILL.md 或目录内文本资源", "parameters": {"type": "object", "properties": {"id": {"type": "string", "description": "技能 ID 或唯一技能名称（如 skill-dataview）"}, "file": {"type": "string"}}, "required": ["id"], "additionalProperties": False}}}, skill)
         for entry in self.mcp.tools():
 
             async def external(args, entry=entry):
