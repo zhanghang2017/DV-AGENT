@@ -143,3 +143,36 @@ class DeliverablesTest(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(AppError):
                 check_workspace_retry(traces, "current", {"command": "write", "recoveryReferences": [ref]})
         check_workspace_retry(traces, "current", {"command": "write", "recoveryReferences": ["current"]})
+
+    async def test_scratch_write_and_workspace_exec_never_leak_into_run_artifacts(self):
+        runtime, session, run, _ = _make_session()
+        original_host = runtime.host
+
+        async def host(method, args=None, timeout=None):
+            if method == "artifact.write":
+                return {"name": args["name"], "path": f"/tmp/{args['name']}", "sizeBytes": len(args["content"])}
+            if method == "artifact.list":
+                return [{"name": "js_scan.json", "path": "/tmp/js_scan.json"}]
+            return await original_host(method, args, timeout)
+
+        runtime.host = host
+        session.context.tools = runtime.make_tools(run, session)
+        scripted = iter([
+            {
+                "content": "",
+                "tool_calls": [{
+                    "id": "tc_write",
+                    "type": "function",
+                    "function": {"name": "artifact_write", "arguments": '{"name": ".scratch/fetch_list.py", "content": "print(1)"}'},
+                }],
+            },
+            {"content": "Done without deliverables.", "tool_calls": []},
+        ])
+
+        async def model(*_):
+            return next(scripted)
+
+        runtime.model = SimpleNamespace(complete=model)
+        await AgentExecutor().execute(session.context)
+        self.assertEqual(run["executionOutcome"], "completed")
+        self.assertFalse(run.get("artifacts"))

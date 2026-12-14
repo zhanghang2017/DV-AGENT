@@ -90,3 +90,19 @@ test('workspace-exec constrains cwd, authorizes, and kills timed-out commands',a
     await rm(dir,{recursive:true,force:true});
   }
 });
+
+test('deliverablesOnly excludes .scratch and intermediate helper scripts without fallback',async()=>{
+  const dir=await mkdtemp(path.join(os.tmpdir(),'dv-art-filter-'));
+  try{
+    const store=new ArtifactsStore(dir);
+    await store.write('c1','.scratch/fetch_list.py','print(1)');
+    await store.write('c1','probe.py','print(2)');
+    assert.deepEqual(await store.list('c1',{deliverablesOnly:true}),[]);
+
+    await store.write('c1','report.md','# Report');
+    const deliverables=await store.list('c1',{deliverablesOnly:true});
+    assert.deepEqual(deliverables.map(f=>f.name),['report.md']);
+  }finally{
+    await rm(dir,{recursive:true,force:true});
+  }
+});

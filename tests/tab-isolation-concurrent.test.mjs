@@ -12,13 +12,13 @@ function createMockTabs() {
     ['tab-1', { id: 'tab-1', revision: 1, url: 'https://a.test', view: { webContents: { getURL: () => 'https://a.test', isDestroyed: () => false } } }],
     ['tab-2', { id: 'tab-2', revision: 1, url: 'https://b.test', view: { webContents: { getURL: () => 'https://b.test', isDestroyed: () => false } } }],
   ]);
-  return { get: (id) => { const t = map.get(id); if (!t) throw new Error('missing'); return t; } };
+  return { items:[...map.values()], get: (id) => { const t = map.get(id); if (!t) throw new Error('missing'); return t; } };
 }
 
 test('switching cannot steal another run tab and retains earlier leases until finish',async()=>{
   const tabs={...createMockTabs(),select:()=>{}};
   const host=new DesktopHost(tabs,()=>{},()=>{},()=>false);
-  host.register({runId:'a',chatId:'ca',tabId:'tab-1'});
+  host.register({runId:'a',chatId:'ca',tabId:'tab-1',sharedTabGrants:[{id:'tab-2',grantedOrigin:'https://b.test'}]});
   host.register({runId:'b',chatId:'cb',tabId:'tab-2'});
   await assert.rejects(host.execute('browser.run',{runId:'a',name:'browser_select',args:{tabId:'tab-2'}}),/其他任务占用/);
   assert.equal(host.activeRuns.find(r=>r.runId==='a').target.tabId,'tab-1');
@@ -32,10 +32,11 @@ test('switching cannot steal another run tab and retains earlier leases until fi
 
 test('concurrent claims for an unowned tab allow exactly one owner',async()=>{
   const tabs=createMockTabs(),get=tabs.get;
-  tabs.get=id=>id==='tab-3'?{id}:get(id);tabs.select=()=>{};
+  tabs.get=id=>id==='tab-3'?{id,url:'https://c.test',view:{webContents:{getURL:()=>'https://c.test',isDestroyed:()=>false}}}:get(id);tabs.select=()=>{};
+  tabs.items.push({id:'tab-3',url:'https://c.test',view:{webContents:{getURL:()=>'https://c.test'}}});
   const host=new DesktopHost(tabs,()=>{},()=>{},()=>false);
-  host.register({runId:'a',chatId:'ca',tabId:'tab-1'});
-  host.register({runId:'b',chatId:'cb',tabId:'tab-2'});
+  host.register({runId:'a',chatId:'ca',tabId:'tab-1',sharedTabGrants:[{id:'tab-3',grantedOrigin:'https://c.test'}]});
+  host.register({runId:'b',chatId:'cb',tabId:'tab-2',sharedTabGrants:[{id:'tab-3',grantedOrigin:'https://c.test'}]});
   const outcomes=await Promise.allSettled(['a','b'].map(runId=>host.execute('browser.run',{runId,name:'browser_select',args:{tabId:'tab-3'}})));
   assert.equal(outcomes.filter(r=>r.status==='fulfilled').length,1);
   assert.equal(outcomes.filter(r=>r.status==='rejected').length,1);

@@ -281,7 +281,19 @@ export class DesktopApplication {
         const {skills,mcp,toolLimits,executionLimits}=this.repository.runtimeConfig();
         run.timing.elapsedMs=Math.floor(Math.max(0,performance.now()-this.liveTimings.get(runId)!.anchor));
         const rawTabs=Array.isArray(args.tabContext)?args.tabContext:[];
-        const tabContext=rawTabs.slice(0,20).map((t:any)=>({id:String(t.id??''),url:String(t.url??'').slice(0,300),title:String(t.title??'').slice(0,120),active:Boolean(t.active||t.id===tabId)}));
+        const tabContext=rawTabs.slice(0,20).map((t:any)=>({
+          id:String(t.id??''),
+          origin:String(t.origin??'').slice(0,200),
+          url:String(t.url??'').slice(0,300),
+          title:String(t.title??'').slice(0,120),
+          active:Boolean(t.active||t.id===tabId),
+          ...(t.shared?{shared:true}:{}),
+        }));
+        const sharedTabGrants=tabContext
+          .filter((t:any)=>t.shared&&t.id&&t.origin)
+          .slice(0,10)
+          .map((t:any)=>({id:t.id,grantedOrigin:t.origin}));
+        if(sharedTabGrants.length)(run as any).sharedTabGrants=sharedTabGrants;
         const input=clone({run,chat,model,tabUrl:args.tabUrl,tabContext,selectedSkill,previousTaskState,config:{skills,mcp,toolLimits,executionLimits}});
         this.actives.set(runId,{runId,chatId:args.chatId,modelId:args.modelId,tabId,sequence:0});this.changed();
         try{return await this.backend.request('run.start',input,timeout);}catch(error){this.finishActive(runId);this.finishHostRun(runId);void this.backend.request('chat.stop',{runId}).catch(()=>{});await this.repository.call('recover',{runId}).catch(()=>{});throw error;}

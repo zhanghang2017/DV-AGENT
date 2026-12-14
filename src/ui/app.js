@@ -11,6 +11,7 @@ import {bindDropdown} from './dropdown.js';
 import {createNameEditor,createRecordMenu} from './browser-controls.js';
 import {builtinSkillStatus,skillQuery} from './skill-picker.js';
 import {createSlashPicker} from './slash-picker.js';
+import {createTabPicker,MAX_SHARED_TABS,tabOrigin} from './tab-picker.js';
 import {createCredentialEditor} from './credential-editor.js';
 import {createResponseTimer} from './response-timing.js';
 import {createMessageProcess,mergeLinkedTraces} from './message-process.js';
@@ -202,6 +203,7 @@ function showChat(id){
   if(chatId===id)return;
   chatId=id;
   currentChat=null;
+  sharedTabs=[];
   selectionRevision++;
   streamRun=null;
   if(messageFrame!==null)cancelAnimationFrame(messageFrame);
@@ -236,6 +238,87 @@ async function syncComposerState(){
   await refresh();
 }
 let selectedSkill=null;
+let sharedTabs=[];
+let lastSharedProfileId='';
+function renderSharedTabs(){
+  const chips=$('shared-tabs-chips'),addBtn=$('add-shared-tab');
+  if(!chips||!addBtn)return;
+  const nodes=sharedTabs.map(tab=>{
+    const chip=document.createElement('span');
+    chip.className='shared-tab-chip';
+    chip.title=`${tab.title} (${tab.origin})`;
+    const sym=document.createElement('span');
+    sym.className='shared-tab-chip-icon';
+    if(tab.favicon){
+      const img=document.createElement('img');
+      img.src=tab.favicon;img.alt='';
+      img.onerror=()=>{sym.innerHTML=icon('globe');};
+      sym.append(img);
+    }else{
+      sym.innerHTML=icon('globe');
+    }
+    const title=document.createElement('span');
+    title.className='shared-tab-chip-title';
+    title.textContent=tab.title;
+    const rm=document.createElement('button');
+    rm.type='button';
+    rm.className='shared-tab-chip-remove';
+    rm.setAttribute('aria-label',`取消共享 ${tab.title}`);
+    rm.innerHTML=icon('close');
+    rm.onclick=()=>{sharedTabs=sharedTabs.filter(t=>t.id!==tab.id);renderComposer();$('prompt').focus();};
+    chip.append(sym,title,rm);
+    return chip;
+  });
+  chips.replaceChildren(...nodes);
+  addBtn.disabled=!state?.side||state.settingsOpen||sharedTabs.length>=MAX_SHARED_TABS;
+}
+function reconcileSharedTabs(){
+  if(!state)return;
+  const profileId=String(state.activeProfileId??state.profile?.id??'');
+  if(lastSharedProfileId&&profileId&&lastSharedProfileId!==profileId&&sharedTabs.length){
+    sharedTabs=[];
+    toast('已切换身份，共享标签页授权已清除');
+  }
+  if(profileId)lastSharedProfileId=profileId;
+  if(!sharedTabs.length||!Array.isArray(state.tabs))return;
+  let invalidated=false;
+  const next=[];
+  for(const item of sharedTabs){
+    const live=state.tabs.find(t=>t.id===item.id&&!t.hidden);
+    if(!live||live.id===state.active||tabOrigin(live.url)!==item.origin){
+      invalidated=true;
+      continue;
+    }
+    next.push({...item,title:String(live.title||live.url||item.title).trim(),favicon:live.favicon||item.favicon});
+  }
+  sharedTabs=next;
+  if(invalidated)toast('部分共享标签页已关闭或跳转，授权已自动失效');
+}
+const tabPicker=createTabPicker({
+  input:$('prompt'),popup:$('tab-popup'),list:$('tab-options'),notice:$('tab-search-status'),trigger:$('add-shared-tab'),
+  getTabs:()=>(state?.side&&!state.settingsOpen&&$('history').hidden&&Array.isArray(state.tabs))?state.tabs:null,
+  getActiveTabId:()=>state?.active??'',
+  getSharedIds:()=>sharedTabs.map(t=>t.id),
+  onSelect:(item,mention)=>{
+    if(mention&&mention.start!==null&&mention.end!==null){
+      const raw=$('prompt').value;
+      const before=raw.slice(0,mention.start).replace(/[ \t]+$/,'');
+      const after=raw.slice(mention.end).replace(/^[ \t]+/,'');
+      const joined=before&&after?`${before} ${after}`:`${before}${after}`;
+      $('prompt').value=joined;
+      const cursor=before.length+(before&&after?1:0);
+      $('prompt').setSelectionRange(cursor,cursor);
+    }
+    const exists=sharedTabs.some(t=>t.id===item.id);
+    if(exists){
+      sharedTabs=sharedTabs.filter(t=>t.id!==item.id);
+    }else if(sharedTabs.length<MAX_SHARED_TABS){
+      sharedTabs=[...sharedTabs,{id:item.id,title:item.title,origin:item.origin,favicon:item.favicon}];
+    }
+    renderComposer();
+  },
+  onVisibilityChange:renderComposer,
+});
 const slashPicker=createSlashPicker({
   input:$('prompt'),popup:$('skill-popup'),list:$('skill-options'),notice:$('skill-search-status'),
   getSettings:()=>state?.side&&!state.settingsOpen&&$('history').hidden?{...state.settings,builtinSkills:state.builtinSkills}:null,
@@ -266,7 +349,7 @@ const composer=createComposer({
     const skill=selectedSkill,draft=$('prompt').value;
     const modelId=modelChoice,attachmentIds=chatImages.ids();
     if(chatId)scrollMessagesToBottom();
-    const sent=await call('chat.send',{...(chatId?{chatId}:{}),text,modelId,mode:execMode,attachmentIds,...(skill?{skillId:skill.id}:{})});
+    const sent=await call('chat.send',{...(chatId?{chatId}:{}),text,modelId,mode:execMode,attachmentIds,...(skill?{skillId:skill.id}:{}),...(sharedTabs.length?{sharedTabIds:sharedTabs.map(t=>t.id)}:{})});
     const target=sent?.chatId||chatId;
     if(target&&chatId!==target)showChat(target);
     if(target)chatImages.consume(target,attachmentIds);
@@ -282,15 +365,17 @@ function renderComposer(){
   const phase=composer.phase(),stopping=phase==='stopping',working=phase==='submitting'||stopping;
   const showStop=phase==='running'||stopping,button=$(showStop?'stop':'send');
   $('send').hidden=showStop;$('stop').hidden=!showStop;
-  $('send').disabled=phase!=='ready'||slashPicker.isOpen();$('stop').disabled=stopping||state?.backend?.status!=='ready';
+  $('send').disabled=phase!=='ready'||slashPicker.isOpen()||tabPicker.isOpen();$('stop').disabled=stopping||state?.backend?.status!=='ready';
   $('selected-skill').hidden=!selectedSkill;
   $('selected-skill-name').textContent=selectedSkill?.label??'';
   if(state){
+    reconcileSharedTabs();
     approvalPicker.render(state.settings.approvalMode??'approval');
     modePicker.render(execMode,!!runningChat()||compacting||phase==='submitting');
     modelPicker.render(state.settings.models,modelChoice,!!runningChat()||compacting||phase==='submitting'||state.backend?.status!=='ready');
-    if(!state.side||state.settingsOpen){modelPicker.close(false);approvalPicker.close(false);slashPicker.close();}
+    if(!state.side||state.settingsOpen){modelPicker.close(false);approvalPicker.close(false);slashPicker.close();tabPicker.close();}
   }
+  renderSharedTabs();
   renderContextMeter();
   chatImages.render();
   const label=phase==='submitting'?'正在发送':stopping?'正在停止':showStop?'停止生成':phase==='offline'?'AI 后端未就绪':phase==='empty'?'输入消息后发送':'发送消息';
@@ -1471,16 +1556,18 @@ document.addEventListener('keydown',e=>{if(e.key==='Escape'&&!$('history').hidde
 $('prompt').oninput=()=>{
   const command=$('prompt').value.trimStart().match(/^\/\S+(?=\s)/)?.[0].toLowerCase();
   if(command&&state?.builtinSkills?.some(skill=>skill.id!==selectedSkill?.id&&skill.command.toLowerCase()===command))selectedSkill=null;
-  slashPicker.update();renderComposer();
+  slashPicker.update();tabPicker.update();renderComposer();
 };
+$('add-shared-tab').onclick=()=>{slashPicker.close();if(tabPicker.isOpen())tabPicker.close();else tabPicker.show('');};
 $('remove-selected-skill').onclick=()=>{selectedSkill=null;renderComposer();$('prompt').focus();};
 $('chat-form').onsubmit=async e=>{
-  e.preventDefault();if(slashPicker.isOpen())return;
+  e.preventDefault();if(slashPicker.isOpen()||tabPicker.isOpen())return;
   const mode=modeCommand($('prompt').value);
   if(mode){if(!runningChat()&&!compacting&&composer.phase()!=='submitting'){$('prompt').value='';selectExecMode(mode);}return;}
   try{await composer.send();}catch{}
 };
 $('prompt').onkeydown=e=>{
+  if(tabPicker.handleKey(e))return;
   if(slashPicker.handleKey(e))return;
   if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();$('chat-form').requestSubmit();}
 };

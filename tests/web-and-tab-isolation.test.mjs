@@ -166,15 +166,15 @@ test('web_search and web_fetch run headless without creating or mutating browser
   }
 });
 
-test('browser_open activates foreground tab by default (reusing blank newtab) and supports activate=false for background', async () => {
-  // 1. Blank newtab gets reused in foreground
+test('browser_open opens in background by default and supports activate=true (reusing blank newtab)', async () => {
+  // 1. Blank newtab gets reused in foreground when activate=true
   const blankTabs = createMockTabs([{ id: 'blank-1', url: 'dv://newtab', title: '新标签页' }]);
   const hostBlank = new DesktopHost(blankTabs, () => {}, () => {}, () => false, undefined, [], () => true);
   hostBlank.register({ runId: 'run-open-1', chatId: 'chat-open-1', tabId: 'blank-1' });
   const openReused = await hostBlank.execute('browser.run', {
     runId: 'run-open-1',
     name: 'browser_open',
-    args: { url: 'https://www.stats.gov.cn' },
+    args: { url: 'https://www.stats.gov.cn', activate: true },
   });
   assert.equal(openReused.result.tabId, 'blank-1');
   assert.equal(openReused.result.url, 'https://www.stats.gov.cn/');
@@ -184,7 +184,7 @@ test('browser_open activates foreground tab by default (reusing blank newtab) an
   assert.deepEqual(openReused.tabContext[0], { id: 'blank-1', origin: 'https://www.stats.gov.cn', active: true });
   assert.equal(blankTabs.createdIds.length, 0);
 
-  // 2. Non-blank user tab creates new foreground tab by default; activate=false opens in background without select()
+  // 2. Non-blank user tab opens in background by default without select(); activate=true opens in foreground
   const busyTabs = createMockTabs([{ id: 'user-gh', url: 'https://github.com/zhanghang2017', title: 'GitHub' }]);
   const hostBusy = new DesktopHost(busyTabs, () => {}, () => {}, () => false, undefined, [], () => true);
   hostBusy.register({ runId: 'run-open-2', chatId: 'chat-open-2', tabId: 'user-gh' });
@@ -192,7 +192,7 @@ test('browser_open activates foreground tab by default (reusing blank newtab) an
   const openBg = await hostBusy.execute('browser.run', {
     runId: 'run-open-2',
     name: 'browser_open',
-    args: { url: 'https://example.org', activate: false },
+    args: { url: 'https://example.org' },
   });
   assert.equal(openBg.result.tabId, 'work-1');
   assert.equal(openBg.result.active, false);
@@ -201,7 +201,7 @@ test('browser_open activates foreground tab by default (reusing blank newtab) an
   const openFg = await hostBusy.execute('browser.run', {
     runId: 'run-open-2',
     name: 'browser_open',
-    args: { url: 'https://www.stats.gov.cn' },
+    args: { url: 'https://www.stats.gov.cn', activate: true },
   });
   assert.equal(openFg.result.tabId, 'work-2');
   assert.equal(openFg.result.active, true);

@@ -1,7 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import path from 'node:path';
-import {mkdir,readFile,rm} from 'node:fs/promises';
+import {mkdir,mkdtemp,readFile,rm} from 'node:fs/promises';
+import {tmpdir} from 'node:os';
 import {ArtifactsStore} from '../dist/desktop/artifacts.js';
 import {DesktopApplication} from '../dist/desktop/application.js';
 import {Repository} from '../dist/desktop/repository.js';
@@ -48,7 +49,7 @@ test('file publication is scoped to the run, idempotent and supports binary byte
   }
 });
 
-test('ArtifactsStore.list filters .scratch and helper scripts for deliverablesOnly while preserving pure script tasks',async()=>{
+test('ArtifactsStore.list filters .scratch and helper scripts for deliverablesOnly without fallback',async()=>{
   const dir=path.join(tmpBase,'store');
   await mkdir(dir,{recursive:true});
   try{
@@ -64,11 +65,11 @@ test('ArtifactsStore.list filters .scratch and helper scripts for deliverablesOn
     const deliverables=await store.list('c1',{includeInternal:false});
     assert.deepEqual(deliverables.map(x=>x.name).sort(),['stats-2026.csv','stats-report.html']);
 
-    // Pure script task keeps script if no non-script deliverable exists
+    // No non-script deliverable exists: helper/scratch .py scripts are not exposed as deliverables
     await store.write('c2','analyze.py','print("hi")');
     await store.write('c2','.scratch/tmp.py','print("tmp")');
     const c2Deliverables=await store.list('c2',{includeInternal:false});
-    assert.deepEqual(c2Deliverables.map(x=>x.name),['analyze.py']);
+    assert.deepEqual(c2Deliverables.map(x=>x.name),[]);
   }finally{
     await rm(tmpBase,{recursive:true,force:true});
   }
@@ -213,6 +214,18 @@ test('ArtifactsStore.edit performs atomic multi-span replacements and DesktopHos
     });
     assert.equal(execRes.ok, true);
     assert.match(execRes.stdout, /中文输出测试：正常/);
+  } finally {
+    await rm(tmpBase, { recursive: true, force: true });
+  }
+});
+
+test('ArtifactsStore deliverablesOnly never leaks .scratch scripts when no deliverables exist', async () => {
+  const tmpBase = await mkdtemp(path.join(tmpdir(), 'dv-scratch-only-'));
+  try {
+    const store = new ArtifactsStore(path.join(tmpBase, 'artifacts'));
+    await store.write('chat-s', '.scratch/probe.py', 'print(1)');
+    const deliverables = await store.list('chat-s', { deliverablesOnly: true });
+    assert.deepEqual(deliverables, []);
   } finally {
     await rm(tmpBase, { recursive: true, force: true });
   }

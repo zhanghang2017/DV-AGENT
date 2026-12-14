@@ -361,8 +361,8 @@ export class ArtifactsStore{
   }
 
   async list(chatId:string,options:{includeInternal?:boolean;deliverablesOnly?:boolean;runId?:string}={}):Promise<ArtifactMeta[]>{
-    const includeInternal=options.includeInternal!==false;
-    const deliverablesOnly=options.deliverablesOnly===true||!includeInternal;
+    const deliverablesOnly=options.deliverablesOnly===true||options.includeInternal===false;
+    const includeInternal=deliverablesOnly?options.includeInternal===true:options.includeInternal!==false;
     const chatDir=this.folder(chatId);
     const dir=options.runId?this.resolvePath(chatId,`${RUN_DRAFTS}/${runKey(options.runId)}`).target:chatDir;
     let realDir:string;
@@ -394,8 +394,8 @@ export class ArtifactsStore{
     await walk(dir,'');
     const sorted=out.sort((a,b)=>b.updatedAt-a.updatedAt);
     if(deliverablesOnly){
-      const deliverables=sorted.filter(item=>!isHelperScript(item.name));
-      if(deliverables.length)return deliverables;
+      const nonScratch=sorted.filter(item=>!item.name.replace(/\\/g,'/').replace(/^\/+/,'').startsWith('.scratch/'));
+      return nonScratch.filter(item=>!isHelperScript(item.name));
     }
     return sorted;
   }

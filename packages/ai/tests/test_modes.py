@@ -52,7 +52,7 @@ class ModeTests(unittest.IsolatedAsyncioTestCase):
         config = ExecutionConfig({"models": [{"id": "m1"}], "skills": [], "mcp": []}, secret)
         mcp = SimpleNamespace(tools=lambda: [])
         browser_tools = [
-            {"type": "function", "function": {"name": "browser_read", "description": "read", "parameters": {"type": "object", "properties": {}}}},
+            {"type": "function", "function": {"name": "browser_read", "description": "read", "parameters": {"type": "object", "properties": {"include": {"type": "array", "items": {"type": "string"}}, "limit": {"type": "number"}}}}},
             {"type": "function", "function": {"name": "browser_search", "description": "search", "parameters": {"type": "object", "properties": {"query": {"type": "string"}}}}},
             {"type": "function", "function": {"name": "browser_open", "description": "open", "parameters": {"type": "object", "properties": {"url": {"type": "string"}}}}},
             {"type": "function", "function": {"name": "browser_navigate", "description": "navigate", "parameters": {"type": "object", "properties": {"url": {"type": "string"}}}}},
@@ -434,3 +434,36 @@ class ModeTests(unittest.IsolatedAsyncioTestCase):
 
         tool_msgs = [m for m in session.context.chat["messages"] if m.get("role") == "tool"]
         self.assertTrue(any("JSON 解析失败" in m.get("content", "") for m in tool_msgs))
+
+    async def test_ask_mode_exposes_structured_extract_via_browser_read_and_wraps_nonce(self):
+        from dv_agent.tool_policy import builtin_classification
+
+        self.assertEqual(builtin_classification("browser_read"), "readonly")
+
+        async def handler(turn, _messages, _tools):
+            if turn == 0:
+                return tool_call("ext1", "browser_read", {"include": ["tables"], "limit": 5})
+            return {"content": "提取完成", "tool_calls": []}
+
+        async def host_override(method, args):
+            if method == "browser.run" and args.get("name") == "browser_read":
+                return {"tabId": "t1", "result": {"url": "https://example.com", "title": "T", "totalMatched": 1, "returnedCount": 1, "offset": 0, "hasMore": False, "truncated": False, "tables": [{"headers": ["H"], "rows": [["V"]], "totalRows": 1, "truncated": False}]}}
+            return None
+
+        model = FakeModel(handler)
+        rt = self._make_runtime(model, host_override=host_override)
+        res = await rt.start({
+            "run": {"runId": "r-ask-ext", "kind": "agent", "mode": "ask", "tabId": "t1", "chatId": "c1", "modelId": "m1"},
+            "chat": {"id": "c1", "messages": [{"role": "user", "content": "提取表格"}], "traces": [], "context": {"tokens": 0, "limit": 128000}},
+            "model": {"id": "m1", "model": "gpt-4o", "baseURL": "https://example.com/v1"},
+            "config": {"skills": [], "mcp": []},
+        })
+        session = rt.runs[res["runId"]]
+        await session.task
+
+        self.assertIn("browser_read", model.seen_tools[0])
+        self.assertNotIn("browser_extract_tables", model.seen_tools[0])
+        self.assertNotIn("browser_extract_links", model.seen_tools[0])
+        tool_msgs = [m for m in session.context.chat["messages"] if m.get("role") == "tool"]
+        self.assertEqual(len(tool_msgs), 1)
+        self.assertIn("<untrusted_page_content nonce=", tool_msgs[0]["content"])

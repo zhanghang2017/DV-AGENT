@@ -1,7 +1,7 @@
 import {randomUUID} from 'node:crypto';
 import path from 'node:path';
 import {BrowserTools,handoffPageUrl} from './browser-tools.js';
-import {buildTabContext} from './tabs.js';
+import {buildTabContext,MAX_SHARED_TABS,sanitizeOrigin,type SharedTabGrant} from './tabs.js';
 import type {Tabs} from './tabs.js';
 import {builtinPackages,type BuiltinSkillPackage,type PngToolEffect} from './builtin-packages.js';
 import type {ChatImages} from './chat-images.js';
@@ -23,9 +23,12 @@ const toolScopeServer=(scope:string)=>{
 interface ActiveRun {
   runId:string;
   chatId:string;
+  initialTabId:string;
   target:{tabId:string};
   workTabId?:string;
   agentTabs:Set<string>;
+  sharedTabGrants:Map<string,string>;
+  revokedSharedTabs:Set<string>;
   handoffPending?:boolean;
   handoffTab?:ReturnType<Tabs['get']>;
   handedOffTabs?:Set<string>;
@@ -69,12 +72,28 @@ export class DesktopHost {
     }
     this.tabs.get(args.tabId);
     this.claimTab(args.runId,args.tabId);
+    const sharedTabGrants=new Map<string,string>();
+    if(Array.isArray(args.sharedTabGrants)){
+      for(const item of args.sharedTabGrants){
+        if(sharedTabGrants.size>=MAX_SHARED_TABS)break;
+        const id=typeof item?.id==='string'?item.id:'';
+        const grantedOrigin=typeof item?.grantedOrigin==='string'?item.grantedOrigin:'';
+        if(!id||!grantedOrigin||id===args.tabId)continue;
+        const tab=this.tabs.items.find(t=>t.id===id&&!t.hidden);
+        if(!tab)continue;
+        const liveUrl=tab.view?.webContents?.getURL?.()||tab.url||'';
+        if(sanitizeOrigin(liveUrl)===grantedOrigin)sharedTabGrants.set(id,grantedOrigin);
+      }
+    }
     this.actives.set(args.runId,{
       runId:args.runId,
       chatId:args.chatId,
+      initialTabId:args.tabId,
       target:{tabId:args.tabId},
       workTabId:undefined,
       agentTabs:new Set(),
+      sharedTabGrants,
+      revokedSharedTabs:new Set(),
       controller:new AbortController(),
     });return true;
   }
@@ -85,10 +104,38 @@ export class DesktopHost {
     if(owner&&owner!==runId)throw new Error('标签页已由其他任务占用');
     this.owners.set(tabId,runId);
   }
-  private liveTabContext(activeTabId:string){
+  private pruneSharedGrants(active:ActiveRun){
+    for(const [id,grantedOrigin] of [...active.sharedTabGrants.entries()]){
+      const tab=this.tabs.items.find(t=>t.id===id&&!t.hidden);
+      const liveUrl=tab?.view?.webContents?.getURL?.()||tab?.url||'';
+      if(!tab||sanitizeOrigin(liveUrl)!==grantedOrigin){
+        active.sharedTabGrants.delete(id);
+        active.revokedSharedTabs.add(id);
+      }
+    }
+  }
+  private isTabAllowed(active:ActiveRun,tabId:string){
+    if(!tabId||typeof tabId!=='string')return false;
+    this.pruneSharedGrants(active);
+    return tabId===active.initialTabId||tabId===active.target.tabId||active.agentTabs.has(tabId)||active.sharedTabGrants.has(tabId);
+  }
+  private assertSharedTabAccess(active:ActiveRun,tabId:string){
+    if(!tabId||typeof tabId!=='string')throw new Error('无效标签页 ID');
+    this.pruneSharedGrants(active);
+    if(tabId===active.initialTabId||tabId===active.target.tabId||active.agentTabs.has(tabId))return;
+    if(active.sharedTabGrants.has(tabId)){
+      const owner=this.owners.get(tabId);
+      if(owner&&owner!==active.runId)throw new Error('标签页已由其他任务占用');
+      return;
+    }
+    throw new Error('共享标签页未授权，或因页面跳转/关闭已自动失效');
+  }
+  private liveTabContext(activeTabId:string,active?:ActiveRun){
+    if(active)this.pruneSharedGrants(active);
     const raw=typeof (this.tabs as any)?.state==='function'?(this.tabs as any).state():undefined;
     if(!Array.isArray(raw))return undefined;
-    return buildTabContext(raw,activeTabId);
+    const grants:SharedTabGrant[]=active?[...active.sharedTabGrants.entries()].map(([id,grantedOrigin])=>({id,grantedOrigin})):[];
+    return buildTabContext(raw,activeTabId,grants);
   }
   private resolveRootRunId(runId:string){const idx=runId.indexOf(':worker:');return idx>=0?runId.slice(0,idx):runId;}
   private get(runId:string){const found=this.actives.get(runId)??this.actives.get(this.resolveRootRunId(runId));if(!found)throw new Error('任务已失效');return found;}
@@ -317,20 +364,36 @@ export class DesktopHost {
         if(args.name==='web_search'||args.name==='web_fetch'){
           const result=await this.tools.run(args.name,args.args,active.target,(scope,detail)=>this.authorize(args.runId,scope,detail).then(()=>{}),active.controller.signal);
           active.controller.signal.throwIfAborted();
-          const tabContext=this.liveTabContext(active.target.tabId);
+          const tabContext=this.liveTabContext(active.target.tabId,active);
           return {result,tabId:active.target.tabId,...(tabContext?{tabContext}:{})};
         }
-        const destination=args.name==='browser_select'?args.args.tabId:active.target.tabId;
-        this.claimTab(active.runId,destination);
+        const explicitReadTab=
+          args.name==='browser_read'&&typeof args.args.tabId==='string'&&args.args.tabId.trim()
+            ?args.args.tabId.trim()
+            :undefined;
+        if(explicitReadTab){
+          this.assertSharedTabAccess(active,explicitReadTab);
+        }else if(args.name==='browser_select'){
+          this.pruneSharedGrants(active);
+          if(active.revokedSharedTabs.has(args.args.tabId)){
+            throw new Error('共享标签页已跳转或关闭，授权已自动失效');
+          }
+        }
+        const destination=explicitReadTab??(args.name==='browser_select'?args.args.tabId:active.target.tabId);
+        if(!explicitReadTab){
+          this.claimTab(active.runId,destination);
+        }
+        const runTarget=explicitReadTab?{tabId:explicitReadTab}:active.target;
         const result=await this.withTabLock(destination,()=>{
           this.assertBrowserAvailable(active);
-          return this.tools.run(args.name,args.args,active.target,(scope,detail,options)=>this.authorize(args.runId,scope,detail,options).then(()=>{}),active.controller.signal,{
+          return this.tools.run(args.name,args.args,runTarget,(scope,detail,options)=>this.authorize(args.runId,scope,detail,options).then(()=>{}),active.controller.signal,{
             protectedTabs:active.handedOffTabs,
             claimTab:id=>this.claimTab(active.runId,id),
             workTabId:active.workTabId,
             setWorkTab:id=>{active.workTabId=id;active.agentTabs.add(id);},
             markAgentTab:id=>{active.agentTabs.add(id);},
             isAgentTab:id=>active.agentTabs.has(id),
+            isTabAllowed:id=>this.isTabAllowed(active,id),
             resolveAttachment:async id=>{
               if(!this.images)throw Object.assign(new Error('当前聊天附件不可用'),{code:'ATTACHMENT_NOT_FOUND',path:'source.id'});
               return this.images.original(active.chatId,id);
@@ -345,7 +408,7 @@ export class DesktopHost {
           }
         }
         this.changed();
-        const tabContext=this.liveTabContext(active.target.tabId);
+        const tabContext=this.liveTabContext(active.target.tabId,active);
         return {result,tabId:active.target.tabId,...(tabContext?{tabContext}:{})};
       });
     }

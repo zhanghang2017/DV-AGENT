@@ -23,8 +23,13 @@ function artifactPreviewUrl(item){
   return ['csv','tsv','md'].includes(ext)&&!url.includes('?')?`${url}?preview=1`:url;
 }
 
+function isInternalArtifactPath(name=''){
+  const parts=String(name||'').replace(/\\/g,'/').replace(/^\/+/,'').split('/').filter(Boolean);
+  return parts.some(p=>p.startsWith('.')||p==='__pycache__'||p==='node_modules');
+}
+
 function renderArtifactCards(container,artifacts,chatId,delivery){
-  const list=Array.isArray(artifacts)?artifacts:[];
+  const list=(Array.isArray(artifacts)?artifacts:[]).filter(item=>item&&!isInternalArtifactPath(item.name));
   const missing=delivery?.missing??[];
   container.hidden=!list.length&&!missing.length;
   if(container.hidden){container.dataset.sig='';reconcile(container,[]);return;}
@@ -32,57 +37,40 @@ function renderArtifactCards(container,artifacts,chatId,delivery){
   if(container.dataset.sig===signature)return;
   container.dataset.sig=signature;
   const nodes=list.map(item=>{
-    const card=document.createElement('div');
-    card.className='artifact-card';
-    card.dataset.artifactName=item.name||'';
-    const info=document.createElement('div');
-    info.className='artifact-info';
-    const ext=(String(item.name||'').split('.').pop()||'FILE').toUpperCase().slice(0,8);
-    const badge=document.createElement('span');
-    badge.className='artifact-ext';
-    badge.textContent=ext;
-    const title=document.createElement('span');
-    title.className='artifact-name';
-    title.textContent=item.displayName||item.name||'未命名产物';
-    title.title=item.path||item.name||'';
-    const size=document.createElement('span');
-    size.className='artifact-size';
-    size.textContent=formatBytes(item.sizeBytes);
-    info.append(badge,title,size);
-    const actions=document.createElement('div');
-    actions.className='artifact-actions';
+    const row=document.createElement('div');
+    row.className='artifact-link-row';
+    row.dataset.artifactName=item.name||'';
+    const link=document.createElement('button');
+    link.type='button';
+    link.className='artifact-link';
+    link.textContent=item.displayName||item.name||'未命名产物';
+    const sizeText=item.sizeBytes?` (${formatBytes(item.sizeBytes)})`:'';
+    link.title=`${item.path||item.name||''}${sizeText}`;
     if(item.previewUrl&&previewableArtifact(item.name)){
-      const btn=document.createElement('button');
-      btn.type='button';
-      btn.className='ghost artifact-btn';
-      btn.textContent='预览';
-      btn.dataset.artifactPreview=artifactPreviewUrl(item);
-      actions.append(btn);
+      link.dataset.artifactPreview=artifactPreviewUrl(item);
+    }else{
+      link.dataset.artifactOpen=item.name||'';
+      if(chatId)link.dataset.artifactChat=chatId;
     }
-    const openBtn=document.createElement('button');
-    openBtn.type='button';
-    openBtn.className='ghost artifact-btn';
-    openBtn.textContent='打开';
-    openBtn.dataset.artifactOpen=item.name||'';
-    if(chatId)openBtn.dataset.artifactChat=chatId;
-    const revealBtn=document.createElement('button');
-    revealBtn.type='button';
-    revealBtn.className='ghost artifact-btn';
-    revealBtn.textContent='文件夹';
-    revealBtn.dataset.artifactReveal=item.name||'';
-    if(chatId)revealBtn.dataset.artifactChat=chatId;
-    actions.append(openBtn,revealBtn);
+    const actions=document.createElement('span');
+    actions.className='artifact-link-actions';
     if(item.name){
+      const revealBtn=document.createElement('button');
+      revealBtn.type='button';
+      revealBtn.className='artifact-link-action';
+      revealBtn.textContent='文件夹';
+      revealBtn.dataset.artifactReveal=item.name;
+      if(chatId)revealBtn.dataset.artifactChat=chatId;
       const save=document.createElement('button');
       save.type='button';
-      save.className='ghost artifact-btn';
+      save.className='artifact-link-action';
       save.textContent='保存副本';
       save.dataset.artifactSave=item.name;
       if(chatId)save.dataset.artifactChat=chatId;
-      actions.append(save);
+      actions.append(revealBtn,save);
     }
-    card.append(info,actions);
-    return card;
+    row.append(link,actions);
+    return row;
   });
   if(missing.length){
     const status=document.createElement('div');

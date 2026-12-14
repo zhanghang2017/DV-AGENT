@@ -894,7 +894,8 @@ app.whenReady().then(async()=>{
         chatId=await service.request('chat.new',sourceMeta);
       }
       if(tab.chatId!==chatId){tab.chatId=chatId;tabs.persist();}
-      const tabContext=buildTabContext(tabs.state(),tab.id);
+      const sharedTabIds=Array.isArray(args.sharedTabIds)?args.sharedTabIds.filter((id:unknown):id is string=>typeof id==='string'&&Boolean(id.trim())):[];
+      const tabContext=buildTabContext(tabs.state(),tab.id,sharedTabIds);
       const outcome=await service.request(method,{...args,chatId,tabId:tab.id,tabUrl:tab.url,tabContext,...sourceMeta});
       return outcome&&typeof outcome==='object'?{...outcome,chatId}:outcome;
     }

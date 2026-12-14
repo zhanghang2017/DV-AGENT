@@ -1,0 +1,214 @@
+import asyncio
+import json
+import sys
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import test_modes as fixtures
+from dv_agent.runtime import TaskRuntime
+from dv_agent.tool_policy import builtin_classification, is_deferred_tool
+
+
+async def _noop(*_args, **_kwargs):
+    return None
+
+
+def _make_mcp_tool(name: str, server: str = "demo", classification: str = "readonly", description: str = "扩展工具"):
+    return {
+        "server": server,
+        "original": name,
+        "limitKey": f"{server}:{name}",
+        "classification": classification,
+        "definition": {
+            "type": "function",
+            "function": {
+                "name": name,
+                "description": description,
+                "parameters": {
+                    "type": "object",
+                    "properties": {"input": {"type": "string"}},
+                    "required": ["input"],
+                    "additionalProperties": False,
+                },
+            },
+        },
+    }
+
+
+class ToolSearchTests(unittest.IsolatedAsyncioTestCase):
+    def test_deferral_classification_metadata(self):
+        self.assertEqual(builtin_classification("tool_search"), "readonly")
+        self.assertTrue(is_deferred_tool("doc_write"))
+        self.assertTrue(is_deferred_tool("browser_drag"))
+        self.assertTrue(is_deferred_tool("any_mcp_tool", protocol="mcp"))
+        self.assertFalse(is_deferred_tool("doc_read"))
+        self.assertFalse(is_deferred_tool("artifact_write"))
+        self.assertFalse(is_deferred_tool("workspace_exec"))
+        self.assertFalse(is_deferred_tool("browser_read"))
+
+    async def test_first_turn_defers_schemas_and_activates_append_only(self):
+        seen_tools: list[list[str]] = []
+        seen_messages: list[list[dict]] = []
+        mcp_calls: list[dict] = []
+
+        async def handler(turn, messages, tools):
+            seen_tools.append([t["function"]["name"] for t in tools])
+            seen_messages.append(messages)
+            if turn == 0:
+                return fixtures.tool_call("ts1", "tool_search", {"names": ["notion_search"]})
+            if turn == 1:
+                return fixtures.tool_call("mc1", "notion_search", {"input": "Q4"})
+            return {"content": "检索完成", "tool_calls": []}
+
+        async def host(method, params=None, timeout=None):
+            if method == "run.checkpoint":
+                return {"sequence": params["sequence"]}
+            if method == "mcp.call":
+                mcp_calls.append(params)
+                return {"ok": True, "hits": ["doc1"]}
+            return {"ok": True}
+
+        mcp_entries = [
+            _make_mcp_tool("notion_search", server="notion", classification="readonly", description="检索 Notion 页面内容"),
+            _make_mcp_tool("notion_write", server="notion", classification="side_effect", description="写入 Notion 页面"),
+        ]
+        cfg = SimpleNamespace(
+            settings={"models": [{"id": "m1", "model": "m1", "maxContextTokens": 32000}], "skills": [], "mcp": [], "executionLimits": {}},
+            secret=lambda _k: asyncio.sleep(0, result=""),
+        )
+        async def mcp_call(server, tool, args):
+            mcp_calls.append({"server": server, "tool": tool, "args": args})
+            return {"ok": True, "hits": ["doc1"]}
+
+        mcp = SimpleNamespace(tools=lambda: mcp_entries, config=lambda s: {"name": s}, call=mcp_call)
+        rt = TaskRuntime(cfg, fixtures.FakeModel(handler), mcp, host, _noop, _noop, [], {})
+        await rt.start({
+            "run": {"runId": "r-ts-1", "kind": "agent", "mode": "craft", "tabId": "t1", "chatId": "c-ts-1", "modelId": "m1"},
+            "chat": {"id": "c-ts-1", "messages": [{"role": "user", "content": "查一下 Notion 里关于 Q4 的页面"}], "traces": [], "context": {"tokens": 0, "limit": 32000}},
+            "model": {"id": "m1", "model": "m1", "maxContextTokens": 32000},
+            "config": {"skills": [], "mcp": []},
+        })
+        await rt.runs["r-ts-1"].task
+
+        self.assertNotIn("doc_write", seen_tools[0])
+        self.assertNotIn("notion_search", seen_tools[0])
+        self.assertNotIn("notion_write", seen_tools[0])
+        self.assertIn("tool_search", seen_tools[0])
+
+        index_msgs = [m["content"] for m in seen_messages[0] if isinstance(m.get("content"), str) and "[可用扩展工具索引" in m["content"]]
+        self.assertEqual(len(index_msgs), 1)
+        self.assertIn("notion_search", index_msgs[0])
+        self.assertIn("mcp:notion", index_msgs[0])
+
+        self.assertIn("notion_search", seen_tools[1])
+        self.assertIn("notion_search", seen_tools[2])
+        self.assertEqual(len(mcp_calls), 1)
+        self.assertEqual(mcp_calls[0]["tool"], "notion_search")
+
+    async def test_ask_mode_tool_search_cannot_activate_side_effect_tools(self):
+        seen_tools: list[list[str]] = []
+        search_results: list[dict] = []
+
+        async def handler(turn, messages, _tools):
+            seen_tools.append([t["function"]["name"] for t in _tools])
+            if turn == 0:
+                return fixtures.tool_call("ts-ask", "tool_search", {"names": ["doc_write", "notion_write", "notion_search"]})
+            for msg in messages:
+                if msg.get("role") == "tool" and msg.get("tool_call_id") == "ts-ask":
+                    search_results.append(json.loads(msg["content"]))
+            return {"content": "只读完成", "tool_calls": []}
+
+        async def host(method, params=None, timeout=None):
+            if method == "run.checkpoint":
+                return {"sequence": params["sequence"]}
+            return {"ok": True}
+
+        mcp_entries = [
+            _make_mcp_tool("notion_search", server="notion", classification="readonly", description="检索 Notion 页面"),
+            _make_mcp_tool("notion_write", server="notion", classification="side_effect", description="写入 Notion 页面"),
+        ]
+        cfg = SimpleNamespace(
+            settings={"models": [{"id": "m1", "model": "m1", "maxContextTokens": 32000}], "skills": [], "mcp": [], "executionLimits": {}},
+            secret=lambda _k: asyncio.sleep(0, result=""),
+        )
+        async def mcp_call(server, tool, args):
+            mcp_calls.append({"server": server, "tool": tool, "args": args})
+            return {"ok": True, "hits": ["doc1"]}
+
+        mcp = SimpleNamespace(tools=lambda: mcp_entries, config=lambda s: {"name": s}, call=mcp_call)
+        rt = TaskRuntime(cfg, fixtures.FakeModel(handler), mcp, host, _noop, _noop, [], {})
+        await rt.start({
+            "run": {"runId": "r-ts-ask", "kind": "agent", "mode": "ask", "tabId": "t1", "chatId": "c-ts-ask", "modelId": "m1"},
+            "chat": {"id": "c-ts-ask", "messages": [{"role": "user", "content": "查一下 Notion"}], "traces": [], "context": {"tokens": 0, "limit": 32000}},
+            "model": {"id": "m1", "model": "m1", "maxContextTokens": 32000},
+            "config": {"skills": [], "mcp": []},
+        })
+        await rt.runs["r-ts-ask"].task
+
+        self.assertEqual(len(search_results), 1)
+        self.assertEqual(search_results[0]["activated"], ["notion_search"])
+        self.assertNotIn("doc_write", seen_tools[1])
+        self.assertNotIn("notion_write", seen_tools[1])
+        self.assertIn("notion_search", seen_tools[1])
+
+    async def test_first_turn_passthrough_for_deliverables_and_history(self):
+        seen_tools: list[list[str]] = []
+
+        async def handler(_turn, _messages, tools):
+            seen_tools.append([t["function"]["name"] for t in tools])
+            return {"content": "ok", "tool_calls": []}
+
+        async def host(method, params=None, timeout=None):
+            if method == "run.checkpoint":
+                return {"sequence": params["sequence"]}
+            return {"ok": True}
+
+        mcp_entries = [
+            _make_mcp_tool("notion_search", server="notion", classification="readonly", description="检索 Notion 页面"),
+        ]
+        cfg = SimpleNamespace(
+            settings={"models": [{"id": "m1", "model": "m1", "maxContextTokens": 32000}], "skills": [], "mcp": [], "executionLimits": {}},
+            secret=lambda _k: asyncio.sleep(0, result=""),
+        )
+        async def mcp_call(server, tool, args):
+            mcp_calls.append({"server": server, "tool": tool, "args": args})
+            return {"ok": True, "hits": ["doc1"]}
+
+        mcp = SimpleNamespace(tools=lambda: mcp_entries, config=lambda s: {"name": s}, call=mcp_call)
+        rt = TaskRuntime(cfg, fixtures.FakeModel(handler), mcp, host, _noop, _noop, [], {})
+        await rt.start({
+            "run": {
+                "runId": "r-ts-pass",
+                "kind": "agent",
+                "mode": "craft",
+                "tabId": "t1",
+                "chatId": "c-ts-pass",
+                "modelId": "m1",
+                "deliverables": [{"id": "d1", "requirement": "Word 报告", "format": "docx", "required": True}],
+            },
+            "chat": {
+                "id": "c-ts-pass",
+                "messages": [
+                    {"role": "user", "content": "先查一下"},
+                    {"role": "assistant", "content": "", "tool_calls": [{"id": "old1", "type": "function", "function": {"name": "notion_search", "arguments": "{}"}}]},
+                    {"role": "tool", "tool_call_id": "old1", "content": "{}"},
+                    {"role": "user", "content": "生成 Word 报告"},
+                ],
+                "traces": [],
+                "context": {"tokens": 0, "limit": 32000},
+            },
+            "model": {"id": "m1", "model": "m1", "maxContextTokens": 32000},
+            "config": {"skills": [], "mcp": []},
+        })
+        await rt.runs["r-ts-pass"].task
+
+        self.assertIn("doc_write", seen_tools[0])
+        self.assertIn("notion_search", seen_tools[0])
+
+
+if __name__ == "__main__":
+    unittest.main()

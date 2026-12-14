@@ -140,13 +140,56 @@ export function sanitizeOrigin(rawUrl:unknown):string{
   }
 }
 
+export const MAX_SHARED_TABS=10;
+
+export interface TabContextEntry {
+  id:string;
+  origin:string;
+  title?:string;
+  active:boolean;
+  shared?:boolean;
+}
+
+export interface SharedTabGrant {
+  id:string;
+  grantedOrigin:string;
+}
+
 export function buildTabContext(
-  rawTabs:ReadonlyArray<{id?:unknown;url?:unknown}>,
+  rawTabs:ReadonlyArray<{id?:unknown;url?:unknown;title?:unknown;hidden?:unknown}>,
   targetTabId:string,
-):Array<{id:string;origin:string;active:boolean}>{
+  sharedGrants?:ReadonlyArray<SharedTabGrant|string>,
+):TabContextEntry[]{
   const target=rawTabs.find(t=>String(t?.id??'')===targetTabId);
   if(!target)return [];
-  return [{id:String(target.id??''),origin:sanitizeOrigin(target.url),active:true}];
+  const out:TabContextEntry[]=[{
+    id:String(target.id??''),
+    origin:sanitizeOrigin(target.url),
+    active:true,
+  }];
+  if(!Array.isArray(sharedGrants)||!sharedGrants.length)return out;
+  const seen=new Set<string>([out[0].id]);
+  let sharedCount=0;
+  for(const item of sharedGrants){
+    if(sharedCount>=MAX_SHARED_TABS)break;
+    const id=typeof item==='string'?item:String(item?.id??'');
+    if(!id||seen.has(id))continue;
+    const found=rawTabs.find(t=>String(t?.id??'')===id&&!t?.hidden);
+    if(!found)continue;
+    const origin=sanitizeOrigin(found.url);
+    if(!origin)continue;
+    if(typeof item!=='string'&&item.grantedOrigin&&item.grantedOrigin!==origin)continue;
+    seen.add(id);
+    sharedCount++;
+    out.push({
+      id,
+      origin,
+      ...(typeof found.title==='string'&&found.title.trim()?{title:found.title.trim().slice(0,120)}:{}),
+      active:false,
+      shared:true,
+    });
+  }
+  return out;
 }
 
 export interface Tab {id:string;view:WebContentsView;title:string;url:string;favicon:string;revision:number;error:string;chatId?:string;sideOpen?:boolean;hidden?:boolean}

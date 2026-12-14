@@ -14,7 +14,7 @@ from typing import Protocol
 from urllib.parse import urlsplit
 from uuid import uuid4
 
-from .tool_policy import CONTROL_TOOLS, builtin_classification
+from .tool_policy import CONTROL_TOOLS, builtin_classification, is_deferred_tool
 from . import deliverables
 from .errors import AppError
 from .skills import read_skill
@@ -302,14 +302,24 @@ class ToolRegistry:
         self.entries = {}
         self.protocols = {}
         self.classifications = {}
+        self.deferred = {}
+        self.sources = {}
 
-    def register(self, definition, handler, limit_key=None, legacy_name=None, protocol=None, classification=None):
+    def register(self, definition, handler, limit_key=None, legacy_name=None, protocol=None, classification=None, deferred=None, source=None):
         name = definition["function"]["name"]
         if name in self.entries:
             raise AppError("工具名称重复")
         self.entries[name] = (definition, handler, limit_key or name, legacy_name)
         self.protocols[name] = protocol
         self.classifications[name] = classification or ("unknown" if protocol == "mcp" else builtin_classification(name))
+        self.deferred[name] = is_deferred_tool(name, protocol) if deferred is None else bool(deferred)
+        self.sources[name] = source or ("mcp" if protocol == "mcp" else "builtin")
+
+    def is_deferred(self, name):
+        return bool(self.deferred.get(name))
+
+    def source(self, name):
+        return self.sources.get(name, "builtin")
 
     @property
     def definitions(self):
@@ -339,6 +349,7 @@ class RunContext:
     user_text: str = ""
     tab_url: str | None = None
     tab_context: list[dict] | None = None
+    active_tool_filter: object = None
 
 
 class Executor(Protocol):
@@ -790,6 +801,37 @@ def _resolve_step_model_config(
     return {**model_config, "reasoningEffort": "low"}
 
 
+_DOC_DELIVERABLE_EXTS = (".docx", ".xlsx", ".pptx", ".pdf")
+
+
+def _seed_activated_tools(run: dict, chat: dict, registry: ToolRegistry) -> list[str]:
+    existing = run.get("activatedTools")
+    activated: list[str] = [n for n in existing if isinstance(n, str) and n in registry.entries] if isinstance(existing, list) else []
+    seen = set(activated)
+
+    def _add(name: str):
+        if name not in seen and name in registry.entries and registry.is_deferred(name):
+            seen.add(name)
+            activated.append(name)
+
+    for message in (chat.get("messages") or []):
+        for call in (message.get("tool_calls") or []):
+            fn_name = ((call.get("function") or {}).get("name") or "").strip()
+            if fn_name:
+                _add(fn_name)
+
+    for item in (run.get("deliverables") or []):
+        if not isinstance(item, dict):
+            continue
+        target = str(item.get("path") or item.get("name") or "").strip().lower()
+        fmt = str(item.get("format") or "").strip().lower()
+        if any(target.endswith(ext) for ext in _DOC_DELIVERABLE_EXTS) or fmt in {"docx", "xlsx", "pptx", "pdf"}:
+            _add("doc_write")
+
+    run["activatedTools"] = activated
+    return activated
+
+
 class AgentExecutor:
     async def execute(self, context):
         rt, chat, run = context.runtime, context.chat, context.run
@@ -942,7 +984,9 @@ class AgentExecutor:
                 explicit_max_ms = int(ledger.limits.get("maxActiveMs") or 0)
                 remaining_ms_low = bool(explicit_max_ms > 0 and (explicit_max_ms - ledger.active_ms()) < 60_000)
 
-                def tool_allowed(definition):
+                context.active_tool_filter = tool_filter
+
+                def base_tool_allowed(definition):
                     name = definition["function"]["name"]
                     if exhausted(name) or workflow:
                         return False
@@ -965,9 +1009,26 @@ class AgentExecutor:
                         return bool(tool_filter(name, original_name))
                     return True
 
-                tools = [] if workflow else [
-                    definition for definition in context.tools.definitions if tool_allowed(definition)
-                ]
+                activated_set = set(_seed_activated_tools(run, chat, context.tools))
+                unactivated_deferred = []
+                tools = []
+                tool_search_def = None
+                if not workflow:
+                    raw_search = context.tools.entries.get("tool_search")
+                    if raw_search and not final_reply and base_tool_allowed(raw_search[0]):
+                        tool_search_def = raw_search[0]
+                    for definition in context.tools.definitions:
+                        name = definition["function"]["name"]
+                        if name == "tool_search":
+                            continue
+                        if not base_tool_allowed(definition):
+                            continue
+                        if tool_search_def is not None and context.tools.is_deferred(name) and name not in activated_set:
+                            unactivated_deferred.append(definition)
+                            continue
+                        tools.append(definition)
+                    if tool_search_def is not None and unactivated_deferred:
+                        tools.append(tool_search_def)
                 model_messages = [prompt]
                 model_messages.extend(history)
                 tab_context = getattr(context, "tab_context", None)
@@ -975,6 +1036,19 @@ class AgentExecutor:
                     model_messages.append({
                         "role": "user",
                         "content": "[当前浏览器标签页状态，仅作环境参考]\n" + json.dumps(tab_context, ensure_ascii=False),
+                    })
+                if unactivated_deferred and not final_reply and not workflow:
+                    deferred_index = [
+                        {
+                            "name": d["function"]["name"],
+                            "source": context.tools.source(d["function"]["name"]),
+                            "summary": str(d["function"].get("description") or "").strip()[:60],
+                        }
+                        for d in unactivated_deferred
+                    ]
+                    model_messages.append({
+                        "role": "user",
+                        "content": "[可用扩展工具索引，仅作环境参考；如需使用可调用 tool_search 激活]\n" + json.dumps(deferred_index, ensure_ascii=False),
                     })
                 if node_prompt and node_prompt.strip() and not final_reply:
                     model_messages.append({"role": "user", "content": node_prompt.strip()})
@@ -1315,7 +1389,7 @@ class AgentExecutor:
                                 run.pop("pendingNavigationTarget", None)
                             if run.get("browserBlock") and tool_name in ("browser_read", "browser_open", "browser_navigate"):
                                 trace["browserTabId"] = run["tabId"]
-                                if tool_name == "browser_read" and result.get("url") and str(result.get("text") or "").strip():
+                                if tool_name == "browser_read" and result.get("url") and (str(result.get("text") or "").strip() or result.get("tables") or result.get("links")):
                                     trace["browserEvidence"] = {
                                         "tabId": run["tabId"], "url": _safe_browser_url(result["url"]),
                                         "pageKey": read_page_key or _browser_url_key(result["url"]),
@@ -1436,24 +1510,9 @@ class AgentExecutor:
             if run['executionOutcome'] != 'completed':
                 run['outcomeReason'] = '工作流未产生有效回答'
             return
-        async def sync_artifacts(_ctx):
-            if "deliverables" in run:
-                return
-            host_fn = getattr(rt, "host", None)
-            if not callable(host_fn):
-                return
-            try:
-                items = await host_fn("artifact.list", {"runId": run["runId"], "deliverablesOnly": True})
-                if isinstance(items, list) and items:
-                    run["artifacts"] = items
-                    await rt.checkpoint()
-            except Exception:
-                pass
-
         await PlanExecuteStateMachine(
             context,
             run_react_loop,
-            artifact_hook=sync_artifacts,
         ).run()
         summary = deliverables.summary(run)
         if summary and summary["missing"]:
@@ -2190,16 +2249,23 @@ class TaskRuntime:
         def artifact_payload(**fields):
             return {"runId": run["runId"], "scoped": "deliverables" in run, **fields}
 
+        def _is_internal_artifact(meta):
+            if not isinstance(meta, dict):
+                return True
+            raw_name = meta.get("name")
+            if not isinstance(raw_name, str) or not raw_name.strip():
+                return True
+            parts = [p for p in raw_name.replace("\\", "/").lstrip("/").split("/") if p]
+            return any(p.startswith(".") or p in {"__pycache__", "node_modules"} for p in parts)
+
         async def _record_artifact(meta):
-            if isinstance(meta, dict) and "deliverables" not in run:
-                run["artifacts"] = [a for a in run.get("artifacts", []) if a.get("name") != meta.get("name")] + [meta]
-                await session.checkpoint()
-            if isinstance(meta, dict):
-                name = meta.get("name")
-                if isinstance(name, str) and not name.lstrip("/").startswith(".scratch/"):
-                    ledger = getattr(session, "execution", None)
-                    if ledger is not None and hasattr(ledger, "mark_artifact_written"):
-                        ledger.mark_artifact_written()
+            if isinstance(meta, dict) and not _is_internal_artifact(meta):
+                if "deliverables" not in run:
+                    run["artifacts"] = [a for a in run.get("artifacts", []) if a.get("name") != meta.get("name")] + [meta]
+                    await session.checkpoint()
+                ledger = getattr(session, "execution", None)
+                if ledger is not None and hasattr(ledger, "mark_artifact_written"):
+                    ledger.mark_artifact_written()
             return meta
 
         async def submit_artifact(args):
@@ -2401,7 +2467,7 @@ class TaskRuntime:
             ('artifact_list', list_artifacts, '列出当前会话工作区中已写入的文件', {"type": "object", "properties": {}, "additionalProperties": False}),
             ('doc_read', read_doc, '结构化读取 PDF、Word(.docx)、Excel(.xlsx) 或 PPT(.pptx) 文档内容', doc_read_schema),
             ('doc_write', write_doc, '生成结构化 Word(.docx)、Excel(.xlsx)、PPT(.pptx) 或 PDF(.pdf) 文档并写入受控产物目录', doc_write_schema),
-            ('workspace_exec', exec_workspace, '在受控产物工作区或已授权的本地目录运行命令（默认工作目录已预创建 .scratch/）；Windows 下批量网络请求优先使用 python/node 并发脚本以免 PowerShell 串行超时。超时返回结果未知，可根据实际情况核实状态或使用其他方式继续。', workspace_exec_schema),
+            ('workspace_exec', exec_workspace, '在受控产物工作区或已授权的本地目录运行命令（默认工作目录已预创建 .scratch/）；命令的 stdout/stderr（16KB 以内）会直接返回，可直接用 python -c 或打印输出，无需先重定向到文件再用 artifact_read 读取；Windows 下批量网络请求优先使用 python/node 并发脚本以免 PowerShell 串行超时。超时返回结果未知，可根据实际情况核实状态或使用其他方式继续。', workspace_exec_schema),
             ('tool_result_read', read_tool_result, '按句柄分段读取或按关键词检索已外存的大型工具返回结果', tool_result_schema),
             ('task_state_read', read_notes, '读取本轮模型任务笔记和同一对话最近一轮已有笔记，仅作数据参考', {"type": "object", "properties": {}, "additionalProperties": False}),
             ('task_state_update', update_notes, '更新本轮任务笔记或登记用户明确要求（或已确认）的必须文件 deliverables；未明确文件交付要求时勿擅自锁定 deliverables。Plan 模式在 plan_submit 中声明。', {"type": "object", "properties": {"state": note_schema, "deliverables": deliverables.SCHEMA}, "additionalProperties": False}),
@@ -2530,12 +2596,86 @@ class TaskRuntime:
             return await asyncio.to_thread(read_skill, selected["directory"], args.get("file", "SKILL.md"))
 
         registry.register({"type": "function", "function": {"name": "skill_read", "description": "按需读取已启用技能的 SKILL.md 或目录内文本资源", "parameters": {"type": "object", "properties": {"id": {"type": "string", "description": "技能 ID 或唯一技能名称（如 skill-dataview）"}, "file": {"type": "string"}}, "required": ["id"], "additionalProperties": False}}}, skill)
+
+        async def search_tools(args):
+            raw_names = args.get("names")
+            names_req = [str(item).strip() for item in raw_names if isinstance(item, str) and item.strip()][:10] if isinstance(raw_names, list) else []
+            query = str(args.get("query") or "").strip().lower()
+            active_filter = getattr(session.context, "active_tool_filter", None) if session and session.context else None
+            candidates = []
+            for definition in registry.definitions:
+                tool_name = definition["function"]["name"]
+                if tool_name == "tool_search" or not registry.is_deferred(tool_name):
+                    continue
+                entry = registry.entries.get(tool_name)
+                orig_name = entry[3] if entry and entry[3] else tool_name
+                if active_filter is not None and not bool(active_filter(tool_name, orig_name)):
+                    continue
+                candidates.append(definition)
+
+            matched = []
+            if names_req:
+                wanted_exact = set(names_req)
+                wanted_lower = {item.lower() for item in names_req}
+                for definition in candidates:
+                    tool_name = definition["function"]["name"]
+                    if tool_name in wanted_exact or tool_name.lower() in wanted_lower:
+                        matched.append(definition)
+            elif query:
+                tokens = [tok for tok in query.split() if tok]
+                for definition in candidates:
+                    tool_name = definition["function"]["name"]
+                    haystack = " ".join([
+                        tool_name,
+                        registry.source(tool_name),
+                        str(definition["function"].get("description") or ""),
+                    ]).lower()
+                    if all(tok in haystack for tok in tokens):
+                        matched.append(definition)
+                        if len(matched) >= 8:
+                            break
+            else:
+                matched = candidates[:8]
+
+            activated_list = run.setdefault("activatedTools", [])
+            activated_seen = set(activated_list)
+            matched_names = []
+            for definition in matched:
+                tool_name = definition["function"]["name"]
+                matched_names.append(tool_name)
+                if tool_name not in activated_seen:
+                    activated_seen.add(tool_name)
+                    activated_list.append(tool_name)
+            return {
+                "activated": matched_names,
+                "tools": matched,
+                "totalMatched": len(matched),
+            }
+
+        registry.register(
+            {
+                "type": "function",
+                "function": {
+                    "name": "tool_search",
+                    "description": "按工具名或关键词检索并激活延迟加载的扩展工具，返回完整参数定义供后续轮次调用",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "names": {"type": "array", "items": {"type": "string"}, "maxItems": 10, "description": "精确激活的工具名称列表"},
+                            "query": {"type": "string", "description": "按工具名称、来源或能力关键词检索"},
+                        },
+                        "additionalProperties": False,
+                    },
+                },
+            },
+            search_tools,
+        )
         for entry in self.mcp.tools():
 
             async def external(args, entry=entry):
                 return await self.invoke_mcp(run, entry["server"], entry["original"], args, session=session)
 
-            registry.register(entry["definition"], external, entry["limitKey"], entry["original"], protocol='mcp', classification=entry.get('classification', 'unknown'))
+            registry.register(entry["definition"], external, entry["limitKey"], entry["original"], protocol='mcp', classification=entry.get('classification', 'unknown'), source=f"mcp:{entry['server']}")
         return registry
 
     async def permission(self, waiting, run_id=None):

@@ -247,7 +247,7 @@ class RuntimeOptimizationsTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(exec_trace["status"], "调用失败")
         self.assertTrue(exec_trace.get("reportedError"))
 
-    async def test_craft_direct_answer_triggers_artifact_sync_via_rt_host(self):
+    async def test_craft_direct_answer_does_not_blindly_scan_workspace_artifacts(self):
         registry = ToolRegistry()
 
         async def complete(config, key, messages, tools, delta):
@@ -258,7 +258,7 @@ class RuntimeOptimizationsTest(unittest.IsolatedAsyncioTestCase):
 
         async def host(method, payload=None, **_kwargs):
             if method == "artifact.list":
-                return [{"name": "out.txt", "path": "/tmp/out.txt"}]
+                return [{"name": "js_scan.json", "path": "/tmp/js_scan.json"}]
             return None
 
         rt = SimpleNamespace(
@@ -272,7 +272,7 @@ class RuntimeOptimizationsTest(unittest.IsolatedAsyncioTestCase):
         run = {"runId": "r-art", "tabId": "t", "mode": "craft"}
         ctx = RunContext(run, chat, {"model": "m1", "reasoningEffort": "medium"}, "", registry, rt)
         await AgentExecutor().execute(ctx)
-        self.assertEqual(run.get("artifacts"), [{"name": "out.txt", "path": "/tmp/out.txt"}])
+        self.assertFalse(run.get("artifacts"))
 
     async def test_recovery_after_tool_failure_marks_completed(self):
         registry = ToolRegistry()
@@ -756,7 +756,8 @@ class RuntimeOptimizationsTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("todo_update", model.turn_tool_names[0])
         self.assertIn("parallel_tasks", model.turn_tool_names[0])
         self.assertIn("artifact_write", model.turn_tool_names[0])
-        self.assertIn("doc_write", model.turn_tool_names[0])
+        self.assertNotIn("doc_write", model.turn_tool_names[0])
+        self.assertIn("tool_search", model.turn_tool_names[0])
         self.assertTrue(model.saw_todo_since)
         self.assertIn("deliverables", model.tool_results[0])
         self.assertEqual(session.running["askUserCount"], 1)
@@ -790,7 +791,7 @@ class RuntimeOptimizationsTest(unittest.IsolatedAsyncioTestCase):
         run3["metrics"]["modelRequests"] = 43
         self.assertIsNone(ledger3.should_soft_land())
         run3["metrics"]["modelRequests"] = 44
-        self.assertIn("模型请求配额", ledger3.should_soft_land())
+        self.assertIn("执行轮数即将达到上限", ledger3.should_soft_land())
 
         # Scratch churn increments before formal artifact creation and stops after mark_artifact_written
         for _ in range(14):

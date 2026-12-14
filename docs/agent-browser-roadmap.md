@@ -85,12 +85,12 @@ flowchart TB
    - **中断/重启恢复与防重复提交**：基于现有检查点与 `interrupted` / `timeout` 状态，明确重启或断线后对「结果未知操作」的核查规则——例如提交后断线，恢复时必须**先查询提交结果再决定后续动作**，避免重复提交（参考 [ChatGPT agent](https://openai.com/index/introducing-chatgpt-agent/)）。
    - **结构化选项确认（`ask_user`）**：遇到输出形式或关键口径歧义（如数据分析结果需要对话内 Markdown 总结、Excel/CSV 表格、Word/PDF 报告还是 HTML 可视化看板）时，通过素雅单选/多选卡片让用户一键确认，避免未经询问默认耗时生成重度产物（默认未指定格式时优先对话内直接呈现结论）。
    - **契约打磨**：`todo_update` 按 `id` 更新状态时自动继承已有 `title`，消除无意义报错重试。
-2. **`[待实现]` Phase 4B：显式 `@标签页` 多页协同与结构化网页提取原语（P1）**
-   - **显式 `@标签页` 引用与授权失效**：在默认只传 1 个目标页 `origin` 的隐私基线之上，支持通过 `@` 显式挂载多个已打开标签页进行跨页对比或填表；UI 明确展示**当前有哪些页面被共享并支持用户随时移除**；**页面发生跳转、关闭或切换 Profile 时，对应共享授权自动失效**（参考 [Dia 标签页上下文](https://www.diabrowser.com/changelog/windows/1-2-0)）。
-   - **结构化提取原语**（`src/desktop/browser-tools.ts`）：新增 `browser_extract_tables`、`browser_extract_links` 等通用只读提取工具，减少模型反复手写脆弱的 `browser_eval` JS 脚本。
-3. **`[待实现]` Phase 4C：Artifact 独立分屏工作区与 ToolSearch（工具延迟加载）**
-   - **Artifact 分屏工作区**：对标 Claude Artifacts / ChatGPT Canvas，支持在专用分屏面板中边看报告/表格预览边针对当前产物多轮局部微调与版本对比。
-   - **ToolSearch（工具延迟加载）**（`packages/ai/dv_agent/runtime.py`）：多 MCP 服务启用时默认仅暴露核心工具 + `tool_search` 元工具，按需检索并激活外部工具定义，降低上下文占用与误选率。
+2. **`[默认已启用]` Phase 4B：显式 `@标签页` 多页协同与结构化网页提取原语（P1）**（实现：[tab-picker.js](file:///d:/DV-AGENT/src/ui/tab-picker.js)、[tabs.ts](file:///d:/DV-AGENT/src/desktop/tabs.ts)、[host.ts](file:///d:/DV-AGENT/src/desktop/host.ts)、[browser-tools.ts](file:///d:/DV-AGENT/src/desktop/browser-tools.ts)；验收：[phase4b-tabs-and-extract.test.mjs](file:///d:/DV-AGENT/tests/phase4b-tabs-and-extract.test.mjs)、[test_modes.py](file:///d:/DV-AGENT/packages/ai/tests/test_modes.py)）
+   - **显式 `@标签页` 引用与授权失效**：对标 Chrome Gemini，在默认只传 1 个目标页 `origin` 的隐私基线之上，支持输入框 `@` 提及与 `+ 添加标签页` 双入口挂载最多 10 个标签页（展示 Favicon + 标题 + `origin`）；UI 以紧凑 Chip 展示当前共享标签页并支持随时移除；**页面发生跨 `origin` 跳转、关闭或切换 Profile 时，前后端联动自动失效授权**。
+   - **结构化提取原语（统一收敛至 `browser_read`）**：为只读工具 `browser_read` 增加 `include`（`text`/`elements`/`tables`/`links`）、`tabId`、`selector`、`query`、`sameOriginOnly`、`offset`、`limit`、`maxRows` 参数，穿透 `iframe` 与 `Shadow DOM` 提取结构化数据并返回有界分页元信息与 `<untrusted_page_content nonce="...">` 边界包裹。
+3. **`[部分完成]` Phase 4C：Artifact 独立分屏工作区与 ToolSearch（工具延迟加载）**
+   - **`[待实现]` Artifact 分屏工作区**：对标 Claude Artifacts / ChatGPT Canvas，支持在专用分屏面板中边看报告/表格预览边针对当前产物多轮局部微调与版本对比。
+   - **`[默认已启用]` ToolSearch（工具延迟加载）**（实现：[tool_policy.py](file:///d:/DV-AGENT/packages/ai/dv_agent/tool_policy.py)、[runtime.py](file:///d:/DV-AGENT/packages/ai/dv_agent/runtime.py)；验收：[test_tool_search.py](file:///d:/DV-AGENT/packages/ai/tests/test_tool_search.py)）：外部 MCP 工具与 `doc_write`/`browser_drag` 默认延迟加载，首轮仅暴露核心工具 + `tool_search` 元工具与纯只读能力索引，按需 Append-Only 激活（保护前缀 Prompt Cache），并在历史已用与 `deliverables` 明确声明时首轮直通预激活。
 4. **`[待实现]` Phase 4D：可核查 Deep Research、统一子智能体底座与数据生命周期（P1）**
    - **可核查 Deep Research**：补充**来源范围限定、可调整的研究计划、实时运行进度，以及主要结论对应的原始证据引用**；先验收一条“来源选择 → 引用核查”端到端流程（参考 [ChatGPT Deep Research](https://help.openai.com/en/articles/10500283-deep-research-in-chatgpt)）。
    - **统一子智能体执行底座（`SubagentRunner`）与业务智能体导入**（对标 Claude Code Subagents / OpenAI Agents SDK，详见 [multi-subagent-architecture.md](file:///d:/DV-AGENT/docs/multi-subagent-architecture.md)）：

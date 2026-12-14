@@ -282,7 +282,7 @@ class ExecutionLedger:
         effective_max_reqs = max_reqs if (max_reqs > 0 or is_worker) else DEFAULT_SAFETY_MAX_REQUESTS
         effective_max_ms = max_ms if max_ms > 0 else 0
         if effective_max_reqs > 1 and self.run["metrics"]["modelRequests"] >= effective_max_reqs - 1:
-            return "模型请求配额即将用尽，请基于已有结果向用户完整总结当前进度与后续建议。"
+            return "单次任务执行轮数即将达到上限，请基于已有结果向用户完整总结当前进度与后续建议。"
         if effective_max_ms:
             reserve = min(45_000, max(15_000, int(effective_max_ms * 0.35)))
             if self.active_ms() >= max(10_000, effective_max_ms - reserve):
