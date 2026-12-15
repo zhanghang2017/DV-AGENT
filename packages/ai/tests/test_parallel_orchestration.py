@@ -46,7 +46,7 @@ class TestParallelOrchestration(unittest.IsolatedAsyncioTestCase):
         parent_run = {"runId": "parent_1", "tabId": "t1", "metrics": {}}
         parent_chat = {"id": "chat_1", "messages": [], "context": {"tokens": 0, "limit": 128000}}
         parent_rt = SimpleNamespace(
-            config=SimpleNamespace(settings={}),
+            config=SimpleNamespace(settings={"skills": []}),
             model=SlowModel(),
             parallel_tracker=tracker,
             checkpoint=None,
@@ -63,7 +63,14 @@ class TestParallelOrchestration(unittest.IsolatedAsyncioTestCase):
                 context_cls=RunContext,
             )
         )
-        await started.wait()
+        try:
+            await asyncio.wait_for(started.wait(), 3)
+        except TimeoutError:
+            if parent_task.done():
+                self.fail(f"Workers finished before requesting the model: {parent_task.result()!r}")
+            parent_task.cancel()
+            await asyncio.gather(parent_task, return_exceptions=True)
+            raise
         parent_task.cancel()
         with self.assertRaises(asyncio.CancelledError):
             await parent_task
@@ -72,8 +79,9 @@ class TestParallelOrchestration(unittest.IsolatedAsyncioTestCase):
         self.assertGreaterEqual(len(cleaned), 1)
 
     async def test_low_parent_budget_rejects_parallel_spawn(self):
-        parent_run = {"runId": "parent_2", "tabId": "t1", "metrics": {"modelRequests": 43}}
+        parent_run = {"runId": "parent_2", "tabId": "t1"}
         ledger = ExecutionLedger(parent_run, {"executionLimits": {"maxModelRequests": 45}})
+        parent_run["metrics"]["modelRequests"] = 43
         parent_rt = SimpleNamespace(
             config=SimpleNamespace(settings={}),
             model=SimpleNamespace(),

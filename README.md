@@ -16,6 +16,12 @@ npm start
 
 后端随应用启动，通过标准输入输出通信，不监听 HTTP 端口。启动失败时仍可浏览网页、管理配置及查看聊天历史，AI 面板提供“重新连接”；模型测试、技能解析和任务执行需要后端就绪。开发时可用 `DV_AGENT_PYTHON` 指定兼容的解释器；正式版本始终使用内置后端。
 
+网页搜索和读取可直接使用。Python 脚本分析可选用 Modal。将 `MODAL_TOKEN_ID` 和 `MODAL_TOKEN_SECRET` 加入本机 `.env`。开发版读取项目根目录，安装版读取与 `DV-AGENT.exe` 同目录的文件。重启并打开 AI 后，应用会在后台连接 Modal，在工作区的 `main` 环境准备分析镜像。完成后，AI 面板显示「沙箱环境就绪」。
+
+模型按需调用 `workspace_exec({code,inputs,outputs,timeoutMs})`。用户确认后，本次代码和选中的文件会发送到 Modal。远程脚本的出站网络被禁用，声明的输出会作为当前对话的产物返回。
+
+开发者可以用测试工作区的凭据验收云端流程。执行 `npm run build` 后，从 PowerShell 运行 `$env:DV_AGENT_TEST_MODAL='1'; node --env-file=.env --test tests/workspace-sandbox.integration.test.mjs`。测试会在该 Modal 工作区创建沙箱并使用合成数据运行分析。
+
 如果 Electron 下载失败：
 
 ```powershell

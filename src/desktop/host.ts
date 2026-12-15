@@ -1,4 +1,5 @@
 import {randomUUID} from 'node:crypto';
+import {open} from 'node:fs/promises';
 import path from 'node:path';
 import {BrowserTools,handoffPageUrl} from './browser-tools.js';
 import {buildTabContext,MAX_SHARED_TABS,sanitizeOrigin,type SharedTabGrant} from './tabs.js';
@@ -6,8 +7,8 @@ import type {Tabs} from './tabs.js';
 import {builtinPackages,type BuiltinSkillPackage,type PngToolEffect} from './builtin-packages.js';
 import type {ChatImages} from './chat-images.js';
 import type {ToolResults} from './tool-results.js';
-import type {ArtifactsStore} from './artifacts.js';
-import {runWorkspaceCommand} from './workspace-exec.js';
+import {MAX_ARTIFACT_BYTES,type ArtifactsStore} from './artifacts.js';
+import {WorkspaceSandbox} from './workspace-exec.js';
 
 interface PngDownloads {
   directory():string;
@@ -56,7 +57,7 @@ export class DesktopHost {
   private tabLocks=new Map<string,Promise<void>>();
   private tools:BrowserTools;
   constructor(private tabs:Tabs,private changed:()=>void,private waiting:(runId:string,waiting:boolean)=>void,private mcpEnabled:(id:string)=>boolean,
-    private downloads?:PngDownloads,private packages:readonly BuiltinSkillPackage[]=builtinPackages,private isFullAccess:()=>boolean=()=>false,private screenshotDirectory?:string,private images?:ChatImages,private toolResults?:ToolResults,private artifacts?:ArtifactsStore,private filesystemDir?:()=>string|undefined){this.tools=new BrowserTools(tabs,screenshotDirectory);}
+    private downloads?:PngDownloads,private packages:readonly BuiltinSkillPackage[]=builtinPackages,private isFullAccess:()=>boolean=()=>false,private screenshotDirectory?:string,private images?:ChatImages,private toolResults?:ToolResults,private artifacts?:ArtifactsStore,readonly sandbox=new WorkspaceSandbox()){this.tools=new BrowserTools(tabs,screenshotDirectory);}
   get active():ActiveRun|undefined{return this.actives.values().next().value;}
   get activeRuns():ActiveRun[]{return [...this.actives.values()];}
   ownerOf(tabId:string):ActiveRun|undefined{const owner=this.owners.get(tabId);return owner?this.actives.get(owner):undefined;}
@@ -214,7 +215,7 @@ export class DesktopHost {
         this.changed();
       });
       signal.throwIfAborted();
-      if(choice==='deny')throw new Error('用户拒绝此次操作');
+      if(choice==='deny')throw Object.assign(new Error('用户拒绝此次操作'),{code:'WEB_AUTH_DENIED'});
       if(choice==='session'&&!critical){if(!this.grants.has(active.chatId))this.grants.set(active.chatId,new Set());this.grants.get(active.chatId)!.add(scope);}
       return true;
     }finally{
@@ -333,15 +334,36 @@ export class DesktopHost {
       }
       throw new Error('请提供 artifactName 或本地绝对路径 path');
     }
+    if(method==='workspace.status')return this.sandbox.status(active.controller.signal);
     if(method==='workspace.exec'){
-      if(!this.artifacts)throw new Error('产物工作区未配置');
-      return runWorkspaceCommand({
-        command:args.command,
-        cwd:args.cwd,
-        timeoutMs:args.timeoutMs,
-        artifactDir:args.scoped===true?await this.artifacts.workspace(active.chatId,active.runId):this.artifacts.folder(active.chatId),
-        filesystemDir:this.filesystemDir?.(),
-        authorize:(scope,detail)=>this.authorize(args.runId,scope,detail).then(()=>{}),
+      const artifacts=this.artifacts;
+      if(!artifacts)throw new Error('产物工作区未配置');
+      const runId=args.scoped===true?active.runId:undefined;
+      return this.sandbox.execute({
+        args,
+        readInput:async input=>{
+          if(input.attachmentId){
+            if(!this.images)throw new Error('附件服务未配置');
+            return (await this.images.original(active.chatId,input.attachmentId)).bytes;
+          }
+          const source=await artifacts.resolveAnalysisInput(active.chatId,input.artifact,runId);
+          const file=await open(source,'r');
+          try{
+            const stat=await file.stat();
+            if(!stat.isFile()||stat.size>MAX_ARTIFACT_BYTES)throw new Error('分析输入必须是 10 MiB 以内的普通产物文件');
+            const bytes=Buffer.alloc(stat.size+1);
+            let offset=0;
+            while(offset<bytes.length){
+              const {bytesRead}=await file.read(bytes,offset,bytes.length-offset,null);
+              if(!bytesRead)break;
+              offset+=bytesRead;
+            }
+            if(offset!==stat.size)throw new Error('分析输入在读取期间发生变化');
+            return bytes.subarray(0,offset);
+          }finally{await file.close();}
+        },
+        publish:(name,bytes)=>artifacts.write(active.chatId,name,bytes.toString('base64'),'base64',runId),
+        authorize:()=>this.authorize(active.runId,'workspace:analysis','将本次 Python 代码和选中的输入文件发送到 Modal 运行分析',{critical:true}).then(()=>{}),
         signal:active.controller.signal,
       });
     }
@@ -362,7 +384,20 @@ export class DesktopHost {
           active.controller.signal.throwIfAborted();return {result,tabId:active.target.tabId};
         }
         if(args.name==='web_search'||args.name==='web_fetch'){
-          const result=await this.tools.run(args.name,args.args,active.target,(scope,detail)=>this.authorize(args.runId,scope,detail).then(()=>{}),active.controller.signal);
+          let authorization=Promise.resolve();
+          const denied=new Map<string,Error>();
+          const result=await this.tools.run(args.name,args.args,active.target,(scope,detail)=>{
+            const decision=authorization.then(async()=>{
+              if(denied.has(scope))throw denied.get(scope);
+              try{await this.authorize(args.runId,scope,detail);}
+              catch(error){
+                if((error as {code?:string}).code==='WEB_AUTH_DENIED')denied.set(scope,error as Error);
+                throw error;
+              }
+            });
+            authorization=decision.catch(()=>{});
+            return decision;
+          },active.controller.signal);
           active.controller.signal.throwIfAborted();
           const tabContext=this.liveTabContext(active.target.tabId,active);
           return {result,tabId:active.target.tabId,...(tabContext?{tabContext}:{})};

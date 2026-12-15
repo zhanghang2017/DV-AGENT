@@ -219,7 +219,7 @@ class RuntimeOptimizationsTest(unittest.IsolatedAsyncioTestCase):
         registry.register(
             {"type": "function", "function": {"name": "workspace_exec", "parameters": {"type": "object", "properties": {"command": {"type": "string"}}}}},
             workspace_exec,
-            classification="side_effect",
+            classification="side_effect", deferred=False,
         )
         calls = 0
 
@@ -499,7 +499,7 @@ class RuntimeOptimizationsTest(unittest.IsolatedAsyncioTestCase):
         registry.register(
             {"type": "function", "function": {"name": "workspace_exec", "parameters": {"type": "object", "properties": {"command": {"type": "string"}}}}},
             ws_exec,
-            classification="side_effect",
+            classification="side_effect", deferred=False,
         )
         registry.register(
             {"type": "function", "function": {"name": "todo_update", "parameters": {"type": "object", "properties": {"todos": {"type": "array"}}}}},
@@ -588,7 +588,7 @@ class RuntimeOptimizationsTest(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(any("[当前节点：Craft 自主执行]" in str(c) for c in seen_prompts[14][1]))
         self.assertIn("## 完整分析报告", chat["messages"][-1]["content"])
 
-    async def test_system_prompt_includes_host_shell(self):
+    async def test_system_prompt_identifies_host_without_promoting_shell(self):
         import platform
         registry = ToolRegistry()
         seen_system = []
@@ -608,8 +608,8 @@ class RuntimeOptimizationsTest(unittest.IsolatedAsyncioTestCase):
         )
         chat = {"id": "c-env", "messages": [{"role": "user", "content": "hi"}], "traces": []}
         await AgentExecutor().execute(RunContext({"runId": "r-env", "tabId": "t1", "mode": "ask"}, chat, {}, "", registry, rt))
-        expected_shell = "Windows PowerShell" if platform.system() == "Windows" else "POSIX sh/bash"
-        self.assertIn(expected_shell, seen_system[0])
+        self.assertIn(platform.system(), seen_system[0])
+        self.assertNotIn("workspace_exec", seen_system[0])
 
     async def test_open_task_clarification_gate_and_notes_normalization(self):
         from dv_agent.runtime import TaskRuntime
@@ -853,46 +853,7 @@ class RuntimeOptimizationsTest(unittest.IsolatedAsyncioTestCase):
         run_cap["metrics"]["modelRequests"] = 20
         self.assertIn("收敛窗口", ledger_cap.should_soft_land())
 
-    async def test_reconcile_settled_todos_uses_settle_reason(self):
-        from types import SimpleNamespace
-        from dv_agent.state_machine import PlanExecuteStateMachine
-
-        class FakeRuntime:
-            async def checkpoint(self):
-                return None
-
-        async def noop_loop(_ctx):
-            return {}
-
-        run = {
-            "runId": "r-settle",
-            "mode": "craft",
-            "settleReason": "正式交付产物已生成且写后复核/微调轮次已达收敛窗口上限，请立即完成最终总结并结束本轮。",
-            "todos": [
-                {"id": "t1", "title": "写报告", "status": "in_progress", "result": ""},
-                {"id": "t2", "title": "核验", "status": "pending", "result": ""},
-            ],
-        }
-        ctx = SimpleNamespace(run=run, chat={"messages": [], "traces": []}, runtime=FakeRuntime(), tools=None)
-        sm = PlanExecuteStateMachine(ctx, noop_loop)
-        await sm._reconcile_settled_todos(run["todos"])
-        self.assertEqual(run["todos"][0]["status"], "done")
-        self.assertNotIn("安全运行预算", run["todos"][0]["result"])
-        self.assertEqual(run["todos"][1]["status"], "skipped")
-        self.assertNotIn("安全运行预算", run["todos"][1]["result"])
-
-        run_budget = {
-            "runId": "r-budget",
-            "mode": "craft",
-            "settleReason": "模型请求配额即将用尽，请基于已有结果向用户完整总结当前进度与后续建议。",
-            "todos": [{"id": "t1", "title": "抓取", "status": "in_progress", "result": ""}],
-        }
-        ctx_b = SimpleNamespace(run=run_budget, chat={"messages": [], "traces": []}, runtime=FakeRuntime(), tools=None)
-        sm_b = PlanExecuteStateMachine(ctx_b, noop_loop)
-        await sm_b._reconcile_settled_todos(run_budget["todos"])
-        self.assertIn("安全运行预算", run_budget["todos"][0]["result"])
-
-    async def test_plan_revision_loop_and_craft_trailing_todo_convergence(self):
+    async def test_plan_revision_loop_and_craft_requires_explicit_todo_completion(self):
         from dv_agent.runtime import TaskRuntime
 
         class PlanReviseModel:
@@ -984,7 +945,7 @@ class RuntimeOptimizationsTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(session.running["status"], "succeeded", json.dumps({k: session.running.get(k) for k in ("status", "outcomeReason", "error", "plan", "graphNode")}, ensure_ascii=False))
         self.assertTrue(any("不要生成docx" in p for p in model.seen_prompts), repr(model.seen_prompts))
 
-        # Craft mode: trailing single in_progress todo converges to completed when answer is delivered
+        # An existing artifact and a final answer do not complete a trailing todo.
         async def host_craft(method, args=None, **_kwargs):
             if method == "run.checkpoint":
                 return {"sequence": args["sequence"]}
@@ -1033,8 +994,8 @@ class RuntimeOptimizationsTest(unittest.IsolatedAsyncioTestCase):
         })
         session2 = rt2.runs["r-craft-trail"]
         await session2.task
-        self.assertEqual(session2.running["status"], "succeeded", repr(session2.running))
-        self.assertEqual(session2.running["todos"][1]["status"], "done")
+        self.assertEqual(session2.running["status"], "failed", repr(session2.running))
+        self.assertEqual(session2.running["todos"][1]["status"], "in_progress")
 
     async def test_plan_gate_and_craft_soft_landing_and_parallel_errors(self):
         from dv_agent.runtime import TaskRuntime
@@ -1103,7 +1064,7 @@ class RuntimeOptimizationsTest(unittest.IsolatedAsyncioTestCase):
         await s1.task
         self.assertEqual(s1.running["status"], "succeeded")
 
-        # 2. Craft mode: soft-landing with chat-only answer reconciles in_progress/pending todos to completed
+        # 2. A chat-only budget summary preserves todos and the stop reason.
         cfg_short = SimpleNamespace(settings={"models": [{"id": "m1", "model": "m1", "maxContextTokens": 32000}], "skills": [], "mcp": [], "executionLimits": {"maxActiveMs": 0, "maxModelRequests": 3}}, secret=lambda _k: asyncio.sleep(0, result=""))
 
         class CraftSoftLandModel:
@@ -1143,9 +1104,11 @@ class RuntimeOptimizationsTest(unittest.IsolatedAsyncioTestCase):
         })
         s2 = rt2.runs["r-craft-soft"]
         await s2.task
-        self.assertEqual(s2.running["status"], "succeeded", repr(s2.running))
+        self.assertEqual(s2.running["status"], "cancelled", repr(s2.running))
         self.assertTrue(s2.running.get("settled"))
-        self.assertEqual([t["status"] for t in s2.running["todos"]], ["done", "done", "skipped"])
+        self.assertEqual(s2.running["settleReasonCode"], "budget_requests")
+        self.assertEqual(s2.running["stopReason"], "budget_soft_land")
+        self.assertEqual([t["status"] for t in s2.running["todos"]], ["done", "in_progress", "pending"])
 
         # 3. parallel_tasks surfaces BudgetExceeded / exception details instead of swallowing them
         from dv_agent.runtime import _run_parallel_tasks, RunContext, ToolRegistry

@@ -439,6 +439,7 @@ async function refresh(){
 async function selectChat(id){showChat(id);await call('chat.select',{id});await refresh();}
 function render(){
   renderWindow();
+  $('sandbox-ready-note').hidden=state.sandboxPreparation?.available!==true;
   const ready=state.backend?.status==='ready';
   backendNotice.hidden=ready;$('backend-message').textContent=state.backend?.message||'AI 后端正在启动…';
   $('backend-reconnect').hidden=!['failed','stopped'].includes(state.backend?.status);

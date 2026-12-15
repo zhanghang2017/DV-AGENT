@@ -68,8 +68,8 @@ flowchart TB
    - **Plan 模式**：经过 `planner_node` → `await_confirm`（支持拒绝并带反馈修订）→ `executor_node`，`replanner_node` 仅在异常时被动唤醒。
    - **Craft 模式**：默认入口为 `craft_node`（[state_machine.py#L48-L57](file:///d:/DV-AGENT/packages/ai/dv_agent/state_machine.py#L48-L57)），对齐 Codex 在执行节点中由模型自行调用只读/截图核实结果，配合 `stop_gate`（`_todo_completion_gate`）、DSML Rescue Parser 与 `artifact_landing=True` 收尾；**`[已有实现但需配置]`** 独立 `visual_verify_node` 默认关闭（`visual_verify=False`，[execution-kernel.md#L34](file:///d:/DV-AGENT/docs/execution-kernel.md#L34)），仅在显式开启 `visual_verify=True` 时走 `verification_submit` 独立验收路径。
    - **前端工作台**：Todo 与 Subagent 面板采用 keyed 增量 DOM 复用防闪烁，工具与思考过程默认收起并在头部实时展示执行状态。
-2. **`[已有实现但需配置]` 受控本地 Shell 与脚本执行工具（`workspace_exec`）**（实现：[workspace-exec.ts](file:///d:/DV-AGENT/src/desktop/workspace-exec.ts)、[runtime.py](file:///d:/DV-AGENT/packages/ai/dv_agent/runtime.py)；验收：[test_runtime_optimizations.py](file:///d:/DV-AGENT/packages/ai/tests/test_runtime_optimizations.py)）
-   - 在授权确认（或 `full_access` 配置）与超时/进程树回收约束下，允许在受控工作目录执行命令或脚本。
+2. **`[已有实现但需配置]` Modal Python 分析（`workspace_exec`）**（实现：[workspace-exec.ts](../src/desktop/workspace-exec.ts)、[runtime.py](../packages/ai/dv_agent/runtime.py)；验收：[Modal 集成测试](../tests/workspace-sandbox.integration.test.mjs)）
+   - 公开网页调研使用默认 Web 工具。初始化 Modal 分析环境后，模型可按需激活脚本分析。用户确认上传后，每次执行使用独立且禁用出站网络的沙箱，读取显式提供的输入并导出声明的产物。
 3. **`[默认已启用]` 多格式文档读写、受控产物预览与成果交付卡片（Artifacts）**（实现：[artifacts.ts](file:///d:/DV-AGENT/src/desktop/artifacts.ts)、[artifact-preview.ts](file:///d:/DV-AGENT/src/desktop/artifact-preview.ts)、[application.ts](file:///d:/DV-AGENT/src/desktop/application.ts)；验收：[artifact-actions-and-preview.test.mjs](file:///d:/DV-AGENT/tests/artifact-actions-and-preview.test.mjs)、[test_phase3_tools.py](file:///d:/DV-AGENT/packages/ai/tests/test_phase3_tools.py)）
    - 提供 `artifact_write`/`read`/`list` 与 `doc_read`/`doc_write`（PDF/Word/Excel/PPT），自动过滤 `.scratch/` 与辅助脚本，并在对话底部渲染成果交付卡片（支持 `artifact://` 与 CSV/TSV/Markdown 有界富预览、系统打开与资源管理器定位）。
 

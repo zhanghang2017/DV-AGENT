@@ -204,16 +204,7 @@ test('ArtifactsStore.edit performs atomic multi-span replacements and DesktopHos
     const listedWithInternal = await host.execute('artifact.list', { runId: 'r-list', includeInternal: true });
     assert.deepEqual(listedWithInternal.map(x => x.name).sort(), ['.scratch/patch.py', 'report.md']);
 
-    const { runWorkspaceCommand } = await import('../dist/desktop/workspace-exec.js');
-    const execRes = await runWorkspaceCommand({
-      command: 'Write-Output "中文输出测试：正常"',
-      cwd: store.folder('chat-1'),
-      artifactDir: store.folder('chat-1'),
-      authorize: async () => {},
-      signal: new AbortController().signal,
-    });
-    assert.equal(execRes.ok, true);
-    assert.match(execRes.stdout, /中文输出测试：正常/);
+    await assert.rejects(host.execute('workspace.exec',{runId:'r-list',command:'Write-Output legacy'}),{code:'WORKSPACE_CONTRACT_CHANGED'});
   } finally {
     await rm(tmpBase, { recursive: true, force: true });
   }

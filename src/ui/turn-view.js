@@ -29,7 +29,14 @@ function isInternalArtifactPath(name=''){
 }
 
 function renderArtifactCards(container,artifacts,chatId,delivery){
-  const list=(Array.isArray(artifacts)?artifacts:[]).filter(item=>item&&!isInternalArtifactPath(item.name));
+  const list=(Array.isArray(artifacts)?artifacts:[]).filter(item=>{
+    if(!item)return false;
+    const published=/^\.deliveries\/[a-f0-9]{24}\/(.+)$/.exec(item.name??'');
+    if(published&&/^[a-f0-9]{64}$/.test(item.digest??'')&&published[1]===item.sourceName){
+      return !isInternalArtifactPath(item.sourceName);
+    }
+    return !isInternalArtifactPath(item.name);
+  });
   const missing=delivery?.missing??[];
   container.hidden=!list.length&&!missing.length;
   if(container.hidden){container.dataset.sig='';reconcile(container,[]);return;}

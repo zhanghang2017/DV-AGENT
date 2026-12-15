@@ -102,29 +102,6 @@ class PlanExecuteStateMachine:
         zones = vs.get("verifiedZones")
         return bool(vs.get("active") or (isinstance(zones, dict) and len(zones) > 0))
 
-    async def _reconcile_settled_todos(self, todos_list: list[dict]) -> bool:
-        """Reconcile remaining in_progress/pending todos when a run gracefully soft-lands."""
-        unfinished = [t for t in todos_list if t.get("status") != "done"]
-        if not unfinished:
-            return True
-        budget_hit = self._is_budget_soft_land(self.context.run)
-        if budget_hit:
-            for todo in unfinished:
-                if todo.get("status") == "in_progress" and not str(todo.get("result") or "").strip():
-                    todo["result"] = "已达到安全运行预算，阶段结束，尚未完成，可继续"
-            await self.context.runtime.checkpoint()
-            return False
-        for todo in unfinished:
-            if todo.get("status") == "in_progress":
-                todo["status"] = "done"
-                if not str(todo.get("result") or "").strip():
-                    todo["result"] = "正式交付产物已生成，已自动收敛并输出当前结论"
-            elif todo.get("status") == "pending":
-                todo["status"] = "skipped"
-                if not str(todo.get("result") or "").strip():
-                    todo["result"] = "已提前收敛并输出当前结论"
-        await self.context.runtime.checkpoint()
-        return True
     def _is_readonly_tool(self, name: str, original_name: str) -> bool:
         return self.context.tools.classifications.get(name) in {"readonly", "control"}
 
@@ -151,35 +128,11 @@ class PlanExecuteStateMachine:
             if plan.get("status") != "approved":
                 mutated_page = bool(craft_result.get("mutated_page"))
                 deliverable_missing = bool(run.get("deliverables")) and bool(deliverables.summary(run).get("missing"))
-                todos_list = run.get("todos") or []
-                has_failed_todo = any(t.get("status") == "failed" for t in todos_list)
-                unfinished_todos = [t for t in todos_list if t.get("status") != "done"]
-                if (
-                    not craft_result.get("failed")
-                    and self._has_answer()
-                    and not has_failed_todo
-                    and not deliverable_missing
-                    and (
-                        (
-                            not run.get("settled")
-                            and bool(run.get("artifacts") or run.get("deliveryReceipts"))
-                            and any(t.get("status") == "done" for t in todos_list)
-                            and len(unfinished_todos) == 1
-                            and unfinished_todos[0].get("status") == "in_progress"
-                            and not self._is_budget_soft_land(run)
-                        )
-                        or (bool(run.get("settled")) and bool(unfinished_todos))
-                    )
-                ):
-                    if run.get("settled"):
-                        await self._reconcile_settled_todos(todos_list)
-                    else:
-                        unfinished_todos[0]["status"] = "done"
-                        await self.context.runtime.checkpoint()
+                requirements_pending = deliverable_missing or self._has_unfinished_todos()
                 budget_incomplete = self._is_budget_soft_land(run) and (
-                    self._has_unfinished_todos() or self._has_incomplete_visual_state(run)
+                    requirements_pending or self._has_incomplete_visual_state(run)
                 )
-                if mutated_page and self.policy.visual_verify and not craft_result.get("failed") and not budget_incomplete:
+                if mutated_page and self.policy.visual_verify and not craft_result.get("failed") and not requirements_pending and not budget_incomplete:
                     passed, feedback = await self._verify_node(mutated_page=True)
                     if passed:
                         run["executionOutcome"] = "completed"
@@ -187,7 +140,7 @@ class PlanExecuteStateMachine:
                     else:
                         run["outcomeReason"] = feedback or "未获得明确验收结果"
                     await self._finalize_node()
-                elif not craft_result.get("failed") and (self._has_answer() or run.get("deliveryReceipts")) and not self._has_unfinished_todos() and not budget_incomplete:
+                elif not craft_result.get("failed") and (self._has_answer() or run.get("deliveryReceipts")) and not requirements_pending and not budget_incomplete:
                     run["executionOutcome"] = "completed"
                     run.pop("outcomeReason", None)
                     await self._sync_artifacts()
@@ -235,18 +188,11 @@ class PlanExecuteStateMachine:
                     break
 
             if not exec_outcome.get("completed"):
-                todos_list = run.get("todos") or []
-                has_failed_todo = any(t.get("status") == "failed" for t in todos_list)
-                deliverable_missing = bool(run.get("deliverables")) and bool(deliverables.summary(run).get("missing"))
-                if run.get("settled") and self._has_answer() and not has_failed_todo and not deliverable_missing:
-                    reconciled = await self._reconcile_settled_todos(todos_list)
-                    if reconciled and not (self._is_budget_soft_land(run) and self._has_incomplete_visual_state(run)):
-                        run["executionOutcome"] = "completed"
-                        run.pop("outcomeReason", None)
-                        break
-                    run["outcomeReason"] = run.get("settleReason") or "阶段结束，尚未完成，可继续"
-                    break
-                run["outcomeReason"] = exec_outcome.get("error") or "仍有未完成步骤"
+                run["outcomeReason"] = (
+                    (run.get("settleReason") or "阶段结束，尚未完成，可继续")
+                    if self._is_budget_soft_land(run)
+                    else (exec_outcome.get("error") or "仍有未完成步骤")
+                )
                 break
             if not self.policy.visual_verify:
                 run["executionOutcome"] = "completed"
@@ -313,18 +259,6 @@ class PlanExecuteStateMachine:
         todos = run.get("todos") or []
         incomplete = [t for t in todos if t.get("status") in ("pending", "in_progress")]
         if not incomplete:
-            return True, None
-        has_failed = any(t.get("status") == "failed" for t in todos)
-        deliverable_missing = bool(run.get("deliverables")) and bool(deliverables.summary(run).get("missing"))
-        if (
-            not has_failed
-            and not deliverable_missing
-            and bool(run.get("artifacts") or run.get("deliveryReceipts"))
-            and any(t.get("status") == "done" for t in todos)
-            and len(incomplete) == 1
-            and incomplete[0].get("status") == "in_progress"
-            and str((response or {}).get("content") or "").strip()
-        ):
             return True, None
         titles = "、".join(str(t.get("title") or t.get("id") or "") for t in incomplete[:4])
         suffix = f" 等 {len(incomplete)} 项" if len(incomplete) > 4 else ""
@@ -405,7 +339,7 @@ class PlanExecuteStateMachine:
             attempts = 0
             last_error = ""
             succeeded = False
-            while attempts <= self.policy.max_step_retries:
+            while attempts <= self.policy.max_step_retries and not run.get("settled"):
                 attempts += 1
                 step_prompt = (
                     f"\n[当前节点：Executor 执行步骤 {idx + 1}/{len(todos)}] "
@@ -440,11 +374,11 @@ class PlanExecuteStateMachine:
                 await self.context.runtime.checkpoint()
                 continue
 
+            if run.get("settled"):
+                return {"mutated_page": mutated_page, "needs_replan": False, "error": last_error}
             step = next((t for t in run.get("todos", []) if t["id"] == original_step["id"]), original_step)
             step["status"] = "failed"
             await self.context.runtime.checkpoint()
-            if run.get("settled"):
-                return {"mutated_page": mutated_page, "needs_replan": False, "error": last_error}
             if self.policy.replan_policy != "off" and run.get("replanCount", 0) < MAX_REPLANS:
                 return {"mutated_page": mutated_page, "needs_replan": True, "error": last_error}
             return {"mutated_page": mutated_page, "needs_replan": False, "error": last_error}

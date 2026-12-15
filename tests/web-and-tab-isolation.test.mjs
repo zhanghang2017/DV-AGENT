@@ -1,6 +1,35 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { fetchWithAuthorizedRedirects, htmlToReadableText, parseBingSearchResults, runWebFetch } from '../dist/desktop/web-tools.js';
+import { fetchWithAuthorizedRedirects, fetchWeb, htmlToReadableText, parseBingSearchResults, runWebFetch, searchWeb } from '../dist/desktop/web-tools.js';
+
+test('web batches preserve order, cap concurrency and retain per-item failures',async()=>{
+  const signal=new AbortController().signal;
+  const authorize=async scope=>{
+    if(scope==='web:https://denied.example')throw Object.assign(new Error('Denied'),{code:'WEB_AUTH_DENIED'});
+  };
+  let active=0,peak=0;
+  const fetchMock=async raw=>{
+    const url=new URL(raw);
+    active++;
+    peak=Math.max(peak,active);
+    await new Promise(resolve=>setTimeout(resolve,url.pathname==='/slow'?25:5));
+    active--;
+    if(url.pathname==='/blocked')return new Response('Forbidden',{status:403});
+    if(url.pathname==='/history')return new Response('Server error',{status:500});
+    return new Response('<title>Official release</title><main>GDP data</main>',{headers:{'content-type':'text/html'}});
+  };
+  const urls=['https://public.example/slow','https://public.example/blocked','https://public.example/data',
+    'https://denied.example/', 'https://public.example/history'];
+  const batch=await fetchWeb({urls},authorize,signal,fetchMock);
+  assert.deepEqual(batch.items.map(item=>item.input),urls);
+  assert.deepEqual(batch.items.map(item=>item.error?.code),[undefined,'access_blocked',undefined,'permission_denied','http_error']);
+  assert.equal(batch.items[4].result.status,500);
+  assert.match(batch.items[2].result.text,/GDP data/);
+  assert.equal(peak,3);
+  assert.throws(()=>fetchWeb({url:urls[0],urls},authorize,signal),/url/);
+  const searches=await searchWeb({queries:['GDP','CPI']},authorize,signal,async()=>new Response('',{status:429}));
+  assert.deepEqual(searches.items.map(item=>item.error.code),['rate_limited','rate_limited']);
+});
 import { DesktopHost } from '../dist/desktop/host.js';
 import { buildTabContext } from '../dist/desktop/tabs.js';
 
@@ -130,6 +159,8 @@ test('web_search and web_fetch run headless without creating or mutating browser
   const tabs = createMockTabs([{ id: 'user-gh', url: 'https://github.com/zhanghang2017', title: 'GitHub' }]);
   const host = new DesktopHost(tabs, () => {}, () => {}, () => false, undefined, [], () => true);
   host.register({ runId: 'run-2', chatId: 'chat-2', tabId: 'user-gh' });
+  const analysis = await host.execute('workspace.status', { runId: 'run-2' });
+  assert.equal(analysis.available, false);
 
   const originalFetch = globalThis.fetch;
   globalThis.fetch = async (url) => {
@@ -164,6 +195,27 @@ test('web_search and web_fetch run headless without creating or mutating browser
   } finally {
     globalThis.fetch = originalFetch;
   }
+});
+
+test('sending code to Modal requires approval even in full access mode',async()=>{
+  const tabs=createMockTabs([{id:'source',url:'https://www.stats.gov.cn',title:'GDP release'}]);
+  let uploaded=false;
+  const sandbox={execute:async ({authorize})=>{
+    await authorize();
+    uploaded=true;
+    return {ok:true};
+  }};
+  const host=new DesktopHost(tabs,()=>{},()=>{},()=>false,undefined,[],()=>true,
+    undefined,undefined,undefined,{},sandbox);
+  host.register({runId:'cloud-run',chatId:'cloud-chat',tabId:'source'});
+  const execution=host.execute('workspace.exec',{runId:'cloud-run',code:'print(1)'});
+  assert.equal(host.permission.critical,true);
+  assert.match(host.permission.detail,/Modal/);
+  host.grantPending();
+  assert.equal(uploaded,false);
+  host.permission.resolve('deny');
+  await assert.rejects(execution,{code:'WEB_AUTH_DENIED'});
+  assert.equal(uploaded,false);
 });
 
 test('browser_open opens in background by default and supports activate=true (reusing blank newtab)', async () => {

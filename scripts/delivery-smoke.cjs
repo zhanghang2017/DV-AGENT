@@ -45,22 +45,12 @@ const server=createServer(async(req,res)=>{
     assert.equal(names.has('artifact_submit'),false);
     return batch(['requirements','task_state_update',{deliverables:items}]);
   }
-  if(!results.has('timeout')){
-    const command=process.platform==='win32'?'Start-Sleep -Seconds 10':'sleep 10';
-    return batch(['timeout','workspace_exec',{command,timeoutMs:1000}]);
-  }
-  if(!results.has('alternate')){
-    assert.equal(JSON.parse(results.get('timeout')).effectState,'unknown');
-    const command=process.platform==='win32'
-      ?"[IO.File]::WriteAllBytes((Join-Path (Get-Location) 'raw.bin'), [byte[]](0,255,128)); Set-Content scratch.txt 'temporary'"
-      :"printf '\\000\\377\\200' > raw.bin; printf temporary > scratch.txt";
-    return batch(['alternate','workspace_exec',{command}]);
-  }
   if(!results.has('submit-binary')){
-    assert.equal(JSON.parse(results.get('alternate')).ok,true);
+    assert.equal(names.has('workspace_exec'),false);
     return batch(
       ['write-report','artifact_write',{name:documents.report.name,content:documents.report.content}],
       ['write-csv','artifact_write',{name:documents.data.name,content:documents.data.content}],
+      ['write-bin','artifact_write',{name:documents.binary.name,content:'AP+A',encoding:'base64'}],
       ...Object.values(documents).map(({id,name})=>['submit-'+id,'artifact_submit',{id,name}]),
     );
   }
@@ -79,7 +69,33 @@ app.whenReady().then(async()=>{
   await wait(async()=>(await invoke('state')).backend.status==='ready','backend');
   const modelId=await invoke('model.save',{value:{name:'Delivery fixture',baseURL:base+'/v1',model:'fixture',key:'fixture'}});
   await invoke('navigate',{url:base+'/fixture'});
+  assert.equal(await evaluate('document.querySelector("#sandbox-ready-note").hidden'),true);
+  assert.equal(await evaluate('!!document.querySelector("#section-tools #sandbox-initialize, #section-tools #sandbox-status, #section-tools #sandbox-check")'),false);
+  if(process.env.DV_AGENT_TEST_MODAL==='1')assert.equal((await invoke('state')).sandboxPreparation,undefined);
   await invoke('side',{open:true});
+  if(process.env.DV_AGENT_TEST_MODAL==='1'){
+    await wait(async()=>(await invoke('state')).sandboxPreparation?.available,'Modal auto-initialization on AI open');
+    await invoke('side.resize',{width:320,commit:true});
+    const readyNote=`(()=>{
+      const note=document.querySelector('#sandbox-ready-note');
+      const modelNote=note.previousElementSibling;
+      const panel=document.querySelector('#ai-panel');
+      const bounds=note.getBoundingClientRect();
+      const modelBounds=modelNote.getBoundingClientRect();
+      const panelBounds=panel.getBoundingClientRect();
+      return !note.hidden&&note.textContent==='沙箱环境就绪'&&bounds.height>0&&
+        modelNote.textContent==='由你选择的模型提供服务'&&bounds.top===modelBounds.top&&
+        bounds.left>modelBounds.right&&bounds.right<=panelBounds.right;
+    })()`;
+    await wait(()=>evaluate(readyNote),'sandbox ready note in sidebar');
+    await invoke('ai.float',{open:true});
+    const floating=await wait(()=>BrowserWindow.getAllWindows().find(window=>window!==win),'floating AI panel');
+    floating.setSize(340,460);
+    await wait(()=>floating.webContents.executeJavaScript(readyNote).catch(()=>false),'sandbox ready note in floating panel');
+    await invoke('ai.float',{open:false,dock:true});
+  }else{
+    assert.equal(await evaluate('document.querySelector("#sandbox-ready-note").hidden'),true);
+  }
   const {runId}=await invoke('chat.send',{modelId,text:'Research frontend frameworks and deliver the requested files.',mode:'craft'});
   const poll=async()=>{
     const state=await invoke('state');

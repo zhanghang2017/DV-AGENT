@@ -4,7 +4,6 @@ import os from 'node:os';
 import path from 'node:path';
 import {mkdir,mkdtemp,readFile,rm,symlink,writeFile} from 'node:fs/promises';
 import {ArtifactsStore} from '../dist/desktop/artifacts.js';
-import {resolveWorkspaceCwd,runWorkspaceCommand} from '../dist/desktop/workspace-exec.js';
 
 test('ArtifactsStore isolates per chat, rejects traversal, and resolves artifact:// URLs',async()=>{
   const dir=await mkdtemp(path.join(os.tmpdir(),'dv-art-'));
@@ -52,40 +51,6 @@ test('ArtifactsStore blocks Windows junction / symlink escape for read, write, l
     await assert.rejects(()=>store.resolvePreviewUrl(store.previewUrl('chat-j','escape/secret.txt')),/符号链接|越界/);
     assert.equal((await store.list('chat-j')).length,0);
     assert.equal(await readFile(path.join(outside,'secret.txt'),'utf8'),'top-secret');
-  }finally{
-    await rm(dir,{recursive:true,force:true});
-  }
-});
-
-test('workspace-exec constrains cwd, authorizes, and kills timed-out commands',async()=>{
-  const dir=await mkdtemp(path.join(os.tmpdir(),'dv-exec-'));
-  try{
-    const artDir=path.join(dir,'artifacts');
-    const outside=path.join(dir,'outside');
-    await assert.rejects(()=>resolveWorkspaceCwd(outside,artDir),/不存在|工作目录/);
-
-    let authedScope='';
-    const res=await runWorkspaceCommand({
-      command:'Write-Output "ok-3c"',
-      cwd:'artifacts',
-      artifactDir:artDir,
-      authorize:async scope=>{authedScope=scope;},
-      signal:new AbortController().signal,
-    });
-    assert.equal(res.ok,true);
-    assert.match(res.stdout,/ok-3c/);
-    assert.ok(authedScope.startsWith('exec:'));
-
-    const timed=await runWorkspaceCommand({
-      command:'Start-Sleep -Seconds 5',
-      cwd:'artifacts',
-      timeoutMs:1000,
-      artifactDir:artDir,
-      authorize:async()=>{},
-      signal:new AbortController().signal,
-    });
-    assert.equal(timed.timedOut,true);
-    assert.equal(timed.ok,false);
   }finally{
     await rm(dir,{recursive:true,force:true});
   }

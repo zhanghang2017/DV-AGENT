@@ -19,6 +19,7 @@ import {searchURL,configureSearchEngine,currentSearchEngine} from './search-url.
 import {TabStore} from './tab-store.js';
 import {BackendBridge} from './backend.js';
 import {DesktopHost} from './host.js';
+import {createWorkspaceSandbox,takeModalCredentials} from './workspace-exec.js';
 import {browserTools} from './browser-tools.js';
 import {dataDirectory} from './profile.js';
 import {attachDevelopment} from './development.js';
@@ -28,15 +29,22 @@ import {initializePackageServices,packageRuntime} from './builtin-packages.js';
 
 const root=app.isPackaged?app.getAppPath():path.resolve(__dirname,'../..');
 const envPath=path.join(app.isPackaged?path.dirname(app.getPath('exe')):root,'.env');
+const modalEnv=new Map<string,string>();
 if(existsSync(envPath)){
   for(const raw of readFileSync(envPath,'utf8').split(/\r?\n/)){
     const line=raw.trim();if(!line||line.startsWith('#'))continue;
     const eq=line.indexOf('=');if(eq<=0)continue;
     const key=line.slice(0,eq).trim();let val=line.slice(eq+1).trim();
     if((val.startsWith('"')&&val.endsWith('"'))||(val.startsWith("'")&&val.endsWith("'")))val=val.slice(1,-1);
+    if(/^MODAL_TOKEN_(?:ID|SECRET)$/i.test(key)){
+      if(!modalEnv.has(key.toUpperCase()))modalEnv.set(key.toUpperCase(),val);
+      continue;
+    }
     if(key&&!(key in process.env))process.env[key]=val;
   }
 }
+const modalCredentials=takeModalCredentials(process.env,modalEnv);
+modalEnv.clear();
 const development=!app.isPackaged&&process.env.DV_AGENT_DEV==='1'&&!!process.send;
 let dev:Awaited<ReturnType<typeof attachDevelopment>>|undefined;
 const profile=process.env.DV_AGENT_DATA_DIR?path.resolve(process.env.DV_AGENT_DATA_DIR):dataDirectory(root,app.getPath('exe'),app.isPackaged);
@@ -390,11 +398,13 @@ app.whenReady().then(async()=>{
     if(event.type==='find-open'){setFindOverlayOpen(true);}
     else if(event.type==='find-result'&&!findView.webContents.isDestroyed()){findView.webContents.send('app:event',event);}
   },openContextMenu,()=>{const p=activePartition();ensurePartition(p);return p;},query=>{if(currentProfile)void repository.call('searchHistoryRecord',{profileId:currentProfile.id,query,engineId:currentSearchEngine().engine}).catch(()=>{});},openIncognitoWindow);
-  tabs.selectionChanged=()=>{void host?.clearImages();if(findOverlayOpen)setFindOverlayOpen(false);if(contextMenuOpen)setContextMenuOpen(false);emit();};
   host=new DesktopHost(tabs,()=>emit(),(runId,waiting)=>{if(backend?.status==='ready')void backend.request('run.permission',{runId,waiting}).catch(()=>{});},
     id=>!!repository.publicSettings().mcp.some((config:any)=>config.id===id&&config.enabled),{
       directory:()=>activeDownloadDir(),save:(url,filename,signal)=>downloads.savePng(url,filename,signal)
-    },undefined,()=>repository.publicSettings().approvalMode==='full_access',path.join(profile,'screenshots'),images,toolResults,artifacts,()=>{const fsCfg=repository.publicSettings().mcp.find((m:any)=>m.id===FILESYSTEM_ID);return typeof fsCfg?.directory==='string'?fsCfg.directory:undefined;});
+    },undefined,()=>repository.publicSettings().approvalMode==='full_access',path.join(profile,'screenshots'),images,toolResults,artifacts,
+    createWorkspaceSandbox(process.env.DV_AGENT_SMOKE==='1'&&process.env.DV_AGENT_TEST_MODAL!=='1'?{}:modalCredentials,()=>emit()));
+  const prepareModal=()=>{void host.sandbox.initialize().catch(()=>{});};
+  tabs.selectionChanged=()=>{if(tabs.side)prepareModal();void host.clearImages();if(findOverlayOpen)setFindOverlayOpen(false);if(contextMenuOpen)setContextMenuOpen(false);emit();};
   backend=new BackendBridge({root,profile,packaged:app.isPackaged,resources:process.resourcesPath,tools:browserTools,
     config:()=>repository.runtimeConfig(),
     event:event=>{void service.event(event).catch(()=>{});emit(event);},
@@ -424,7 +434,7 @@ app.whenReady().then(async()=>{
     {name:'artifact_list',description:'列出当前会话产物目录中已生成的所有交付文件',sourceType:'builtin',sourceLabel:'内置 · 产物'},
     {name:'doc_read',description:'结构化读取 PDF、Word(.docx)、Excel(.xlsx) 或 PPT(.pptx) 文档内容',sourceType:'builtin',sourceLabel:'内置 · 文档'},
     {name:'doc_write',description:'生成结构化 Word(.docx)、Excel(.xlsx)、PPT(.pptx) 或 PDF(.pdf) 文档并写入受控产物目录',sourceType:'builtin',sourceLabel:'内置 · 文档'},
-    {name:'workspace_exec',description:'在受控工作目录（当前会话产物目录或已授权本地文件目录）执行 Shell/脚本命令，受授权确认与超时进程树回收约束',sourceType:'builtin',sourceLabel:'内置 · 执行'}
+    {name:'workspace_exec',description:'在 Modal 沙箱运行 Python 分析。用户确认后发送本次代码和选中的输入文件，并返回声明的产物。',sourceType:'builtin',sourceLabel:'内置 · 执行'}
   ];
   const snapshot=async()=>{
     const [state,activeRuns]=await Promise.all([service.snapshot(),service.activeRunsSnapshot()]);
@@ -440,6 +450,7 @@ app.whenReady().then(async()=>{
     const settingsOpen=!!activeTab&&isInternalUrl(activeTab.url);
     return {...state,...(development?{development:true}:{}),window:{maximized:win.isMaximized()},tabs:tabs.state().map(tab=>({...tab,ownerRunId:host.ownerOf(tab.id)?.runId})),active:tabs.active,activeTabChatId:activeTab?.chatId??'',side:tabs.side,sideWidth:tabs.sideWidth,settingsOpen,findOpen:tabs.findOpen,bookmarked:!!activeTab?.url&&!settingsOpen&&bookmarkedUrls.has(activeTab.url),running,runs,builtinTools,
       aiFloating:!!aiFloatWin&&!aiFloatWin.isDestroyed(),aiFloatPinned,
+      sandboxPreparation:host.sandbox.preparationStatus,
       downloads:downloads.list(),downloadsOpen,
       permission:perm?{id:perm.id,runId:perm.runId,tabId:perm.tabId,chatId:perm.chatId,scope:perm.scope,detail:perm.detail}:null,
       pendingPermissions:host.pendingPermissions(),
@@ -731,6 +742,7 @@ app.whenReady().then(async()=>{
           case 'reload':if(tab.url)void tabs.reload(ctx.tabId);return true;
           case 'inspect':wc.inspectElement(ctx.x,ctx.y);return true;
           case 'ask-ai':{
+            prepareModal();
             if(tabs.active!==ctx.tabId)tabs.select(ctx.tabId);
             if(!aiFloatWin||aiFloatWin.isDestroyed()){
               if(!tabs.side)tabs.side=true;
@@ -792,7 +804,10 @@ app.whenReady().then(async()=>{
         ]).popup({window:win});
         return;
       }
-      case 'side':tabs.side=!!args.open;tabs.layout();if(findOverlayOpen)positionFind();emit();return;
+      case 'side':{
+        if(args.open&&!tabs.side)prepareModal();
+        tabs.side=!!args.open;tabs.layout();if(findOverlayOpen)positionFind();emit();return;
+      }
       case 'side.resize.start':{
         if(historyConfirmation.open)return false;
         if(!tabs.side||win.isDestroyed())return tabs.sideWidth;
@@ -823,6 +838,7 @@ app.whenReady().then(async()=>{
       }
       case 'ai.float':{
         if(args.open){
+          prepareModal();
           tabs.side=false;tabs.layout();
           if(!aiFloatWin||aiFloatWin.isDestroyed()){
             aiFloatWin=new BrowserWindow({width:aiFloatBounds.width,height:aiFloatBounds.height,minWidth:340,minHeight:460,frame:false,alwaysOnTop:aiFloatPinned,backgroundColor:'#fcfdfd',webPreferences:{preload:path.join(__dirname,'panel-preload.js'),contextIsolation:true,nodeIntegration:false,sandbox:true}});
@@ -838,7 +854,7 @@ app.whenReady().then(async()=>{
           }
         }else{
           if(aiFloatWin&&!aiFloatWin.isDestroyed())aiFloatWin.close();
-          if(args.dock){tabs.side=true;tabs.layout();if(!win.isDestroyed()){if(win.isMinimized())win.restore();win.show();win.focus();}}
+          if(args.dock){prepareModal();tabs.side=true;tabs.layout();if(!win.isDestroyed()){if(win.isMinimized())win.restore();win.show();win.focus();}}
         }
         emit();return;
       }
@@ -884,6 +900,7 @@ app.whenReady().then(async()=>{
       case 'downloads.resize':if(Number.isFinite(args.height)){downloadsHeight=Math.max(72,Math.min(390,Number(args.height)));if(downloadsOpen)positionDownloads();}return;
     }
     if(method==='chat.send'||method==='run.start'){
+      if(!tabs.side&&!aiFloatWin)prepareModal();
       const tab=tabs.get(typeof args.tabId==='string'&&args.tabId?args.tabId:undefined);
       const isHttp=/^https?:/.test(tab.url);
       let sourceOrigin='';
@@ -972,6 +989,7 @@ app.whenReady().then(async()=>{
   if(development)dev=await attachDevelopment({win,tabs,overlays:[downloadsView,omniboxView,findView,bookmarkView,browserMenuView,contextMenuView,imagePreviewView],busy:()=>service.busy||!!host.active||!!backend.state.running,
     restartBackend:async()=>{await service.stop();await service.start();emit();}});
   await win.loadFile(path.join(__dirname,'../ui/index.html'));
+  if(tabs.side)prepareModal();
   await downloadsView.webContents.loadFile(path.join(__dirname,'../ui/downloads.html'));
   await omniboxView.webContents.loadFile(path.join(__dirname,'../ui/omnibox.html'));
   await findView.webContents.loadFile(path.join(__dirname,'../ui/find.html'));
