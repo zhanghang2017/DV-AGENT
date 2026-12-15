@@ -461,9 +461,41 @@ export class BrowserTools {
       const afterCapture=annotate?async()=>{
         await wc.executeJavaScriptInIsolatedWorld(999,[{code:`document.getElementById('__dv_som_overlay__')?.remove()`}]);
       }:undefined;
-      return captureScreenshot({page:wc,directory:this.screenshotDirectory,fullPage:args.fullPage??false,selector,url:currentURL,signal,beforeCapture,afterCapture,checkPage:()=>{
-        if(wc.isDestroyed()||this.tabs.get(t.id)!==t||t.revision!==revision||wc.getURL()!==currentURL)throw new Error('页面已变化，请重新截图');
+      const shot=await captureScreenshot({page:wc,directory:this.screenshotDirectory,fullPage:args.fullPage??false,selector,url:currentURL,signal,beforeCapture,afterCapture,checkPage:()=>{
+        if(wc.isDestroyed()||this.tabs.get(t.id)!==t||t.revision!==revision||wc.getURL()!==currentURL)throw Object.assign(new Error('页面已变化，请重新截图'),{code:'PAGE_CHANGED'});
       }});
+      const health=await bounded(wc.executeJavaScriptInIsolatedWorld(999,[{code:`(() => {
+        const root = ${selector?`document.querySelector(${JSON.stringify(selector)})`:'document.body'};
+        if (!root) return null;
+        const brokenImages = [];
+        for (const img of root.querySelectorAll('img')) {
+          const r = img.getBoundingClientRect();
+          if (r.width > 0 && r.height > 0 && img.complete && img.naturalWidth === 0) {
+            brokenImages.push({ alt: (img.alt || '').slice(0, 40), src: (img.currentSrc || img.src || '').slice(0, 120) });
+            if (brokenImages.length >= 5) break;
+          }
+        }
+        const overflowing = [];
+        for (const el of root.querySelectorAll('*')) {
+          if (el.children.length > 0 && el.tagName !== 'P' && el.tagName !== 'SPAN' && el.tagName !== 'H1' && el.tagName !== 'H2' && el.tagName !== 'H3') continue;
+          const st = getComputedStyle(el);
+          if (st.display === 'none' || st.visibility === 'hidden') continue;
+          if (['auto','scroll'].includes(st.overflowX) || ['auto','scroll'].includes(st.overflowY)) continue;
+          const r = el.getBoundingClientRect();
+          if (r.width <= 0 || r.height <= 0) continue;
+          if (el.scrollWidth > el.clientWidth + 2 || el.scrollHeight > el.clientHeight + 2) {
+            overflowing.push({ tag: el.tagName.toLowerCase(), text: (el.innerText || '').trim().slice(0, 40), sw: el.scrollWidth, cw: el.clientWidth, sh: el.scrollHeight, ch: el.clientHeight });
+            if (overflowing.length >= 5) break;
+          }
+        }
+        return (brokenImages.length || overflowing.length) ? { brokenImages, overflowing } : null;
+      })()`}]),signal,2000).catch(()=>null);
+      return {
+        ...shot,
+        pageKey:createHash('sha256').update(currentURL.split('#')[0]).digest('hex'),
+        revision,
+        ...(health&&typeof health==='object'&&!Array.isArray(health)&&(Array.isArray((health as any).brokenImages)||Array.isArray((health as any).overflowing))?{health}:{})
+      };
     }
     if(name==='browser_read') {
       const readArgs=(args&&typeof args==='object'&&!Array.isArray(args))?args:{};

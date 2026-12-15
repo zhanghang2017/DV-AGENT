@@ -12,6 +12,9 @@ const OUTLINE_MAX_LINES=600;
 const PNG_MAGIC=Buffer.from([0x89,0x50,0x4e,0x47,0x0d,0x0a,0x1a,0x0a]);
 const VECTOR_TYPES=new Set(['VECTOR','LINE','STAR','POLYGON','BOOLEAN_OPERATION']);
 const LAYOUT_CONTAINERS=new Set(['FRAME','GROUP','SECTION','COMPONENT','COMPONENT_SET','INSTANCE']);
+const GENERIC_WRAPPER_NAME=/^(Frame|Group|Container|容器|分组)\s*\d*$/i;
+const FLEX_JUSTIFY={MIN:'flex-start',CENTER:'center',MAX:'flex-end',SPACE_BETWEEN:'space-between'};
+const FLEX_ALIGN={MIN:'flex-start',CENTER:'center',MAX:'flex-end',BASELINE:'baseline'};
 
 const short=(value,max=120)=>typeof value==='string'?value.slice(0,max):undefined;
 const round=value=>Math.round(value*100)/100;
@@ -61,8 +64,73 @@ function paints(values){
   }));
 }
 
+function rgbaStr(c,paintOpacity=1){
+  if(!c||![c.r,c.g,c.b].every(Number.isFinite))return undefined;
+  const r=Math.round(Math.min(1,Math.max(0,c.r))*255);
+  const g=Math.round(Math.min(1,Math.max(0,c.g))*255);
+  const b=Math.round(Math.min(1,Math.max(0,c.b))*255);
+  const a=round((c.a??1)*(paintOpacity??1));
+  return a>=1?`rgb(${r}, ${g}, ${b})`:`rgba(${r}, ${g}, ${b}, ${a})`;
+}
+
+function translateCss(node){
+  const css={};
+  const unsupported=[];
+  const visFills=Array.isArray(node.fills)?node.fills.filter(p=>p.visible!==false):[];
+  for(const paint of visFills){
+    if(paint.type==='GRADIENT_LINEAR'){
+      const h=paint.gradientHandlePositions;
+      const stops=Array.isArray(paint.gradientStops)?paint.gradientStops:[];
+      if(Array.isArray(h)&&h.length>=2&&stops.length>=2){
+        const dx=h[1].x-h[0].x,dy=h[1].y-h[0].y;
+        const deg=round((Math.atan2(dy,dx)*180/Math.PI)+90);
+        const stopStr=stops.map(s=>`${rgbaStr(s.color,paint.opacity)??'transparent'} ${round((s.position??0)*100)}%`).join(', ');
+        css.background=css.background?`${css.background}, linear-gradient(${deg}deg, ${stopStr})`:`linear-gradient(${deg}deg, ${stopStr})`;
+      }else{
+        unsupported.push('fill:GRADIENT_LINEAR(incomplete_handles)');
+      }
+    }else if(paint.type&&paint.type!=='SOLID'&&paint.type!=='IMAGE'){
+      unsupported.push(`fill:${paint.type}`);
+    }
+  }
+  const visEffects=Array.isArray(node.effects)?node.effects.filter(e=>e.visible!==false):[];
+  const shadows=[];
+  for(const eff of visEffects){
+    if(eff.type==='DROP_SHADOW'||eff.type==='INNER_SHADOW'){
+      const inset=eff.type==='INNER_SHADOW'?'inset ':'';
+      const x=round(eff.offset?.x??0),y=round(eff.offset?.y??0),blur=round(eff.radius??0),spread=round(eff.spread??0);
+      const col=rgbaStr(eff.color)??'rgba(0, 0, 0, 0.25)';
+      shadows.push(`${inset}${x}px ${y}px ${blur}px ${spread}px ${col}`);
+    }else if(eff.type==='BACKGROUND_BLUR'){
+      css.backdropFilter=`blur(${round(eff.radius??0)}px)`;
+    }else if(eff.type==='LAYER_BLUR'){
+      css.filter=`blur(${round(eff.radius??0)}px)`;
+    }else if(eff.type){
+      unsupported.push(`effect:${eff.type}`);
+    }
+  }
+  if(shadows.length)css.boxShadow=shadows.join(', ');
+  if(node.layoutMode==='HORIZONTAL'||node.layoutMode==='VERTICAL'){
+    css.display='flex';
+    css.flexDirection=node.layoutMode==='HORIZONTAL'?'row':'column';
+    if(Number.isFinite(node.itemSpacing)&&node.itemSpacing>0)css.gap=`${round(node.itemSpacing)}px`;
+    const pt=node.paddingTop??0,pr=node.paddingRight??0,pb=node.paddingBottom??0,pl=node.paddingLeft??0;
+    if(pt||pr||pb||pl)css.padding=`${round(pt)}px ${round(pr)}px ${round(pb)}px ${round(pl)}px`;
+    if(FLEX_JUSTIFY[node.primaryAxisAlignItems])css.justifyContent=FLEX_JUSTIFY[node.primaryAxisAlignItems];
+    if(FLEX_ALIGN[node.counterAxisAlignItems])css.alignItems=FLEX_ALIGN[node.counterAxisAlignItems];
+    if(node.layoutWrap==='WRAP')css.flexWrap='wrap';
+  }
+  if(node.clipsContent)css.overflow='hidden';
+  if(node.blendMode&&node.blendMode!=='PASS_THROUGH'&&node.blendMode!=='NORMAL'){
+    unsupported.push(`blendMode:${node.blendMode}`);
+  }
+  return {css:Object.keys(css).length?css:undefined,unsupportedCss:unsupported.length?unsupported:undefined};
+}
+
 function summarize(node,origin){
   const font=node.style;
+  const {css,unsupportedCss}=translateCss(node);
+  const rawEffects=Array.isArray(node.effects)?node.effects.filter(e=>e.visible!==false).slice(0,4).map(e=>compact({type:e.type,radius:e.radius,spread:e.spread,offset:e.offset,color:color(e.color)})):undefined;
   return compact({
     id:node.id,name:short(node.name),type:node.type,bounds:bounds(node,origin),
     rotation:node.rotation?round(node.rotation):undefined,
@@ -70,12 +138,16 @@ function summarize(node,origin){
     text:short(node.characters,320),textTruncated:node.characters?.length>320||undefined,
     style:compact({
       fills:paints(node.fills),strokes:paints(node.strokes),strokeWeight:node.strokeWeight||undefined,
+      effects:unsupportedCss?.length?rawEffects:undefined,
+      blendMode:node.blendMode&&node.blendMode!=='PASS_THROUGH'&&node.blendMode!=='NORMAL'?node.blendMode:undefined,
       opacity:node.opacity!==undefined&&node.opacity!==1?node.opacity:undefined,
       cornerRadius:node.cornerRadius||undefined,cornerRadii:node.rectangleCornerRadii,
       font:font&&compact({
         family:short(font.fontFamily),size:font.fontSize,weight:font.fontWeight,
         align:font.textAlignHorizontal,lineHeight:font.lineHeightPx,letterSpacing:font.letterSpacing,
       }),
+      css,
+      unsupportedCss,
     }),
   });
 }
@@ -234,10 +306,17 @@ export function createFigmaReader({token,fetcher=fetch}){
       index++;
     }
     if(start&&start>=index)throw new FigmaError('Figma 分页游标无效，请重新读取大纲');
-    return compact({file,frame,outline:lines.join('\n'),items,lineCount:lines.length,truncated:false});
+    let chunks;
+    if(!start&&!hasFilter&&Array.isArray(node.children)){
+      chunks=node.children.filter(isVisibleRenderable).map(c=>compact({
+        id:c.id,name:short(c.name,80)||'',type:c.type,bounds:bounds(c,origin),
+        childCount:Array.isArray(c.children)?c.children.filter(isVisibleRenderable).length||undefined:undefined,
+      })).sort((a,b)=>(a.bounds?.y??0)-(b.bounds?.y??0)||(a.bounds?.x??0)-(b.bounds?.x??0)).slice(0,24);
+    }
+    return compact({file,frame,chunks,outline:lines.join('\n'),items,lineCount:lines.length,truncated:false});
   }
 
-  async function readFrame({url,nodeId,cursor,depth}){
+  async function readFrame({url,nodeId,cursor,depth,withPreview=false}){
     const {fileKey,selection}=parseLink(url);
     const id=normalizeNodeId(nodeId??selection);
     const parsedDepth=depth===undefined?undefined:Math.min(6,Math.max(1,Math.trunc(Number(depth)||1)));
@@ -263,19 +342,29 @@ export function createFigmaReader({token,fetcher=fetch}){
     const layers=[];
     let bytes=Buffer.byteLength(JSON.stringify({file,frame,layers,truncated:true,nextCursor:key+':00000000'}));
     let index=0;
-    for(const {child,parentId,depth:d,vectorGroup} of visibleLayers(node,{pruneVectors:true})){
+    let preview,previewError;
+    if(withPreview&&cursor===undefined){
+      try{
+        preview=await renderPreview({url,nodeId:id,scale:0.5});
+      }catch(err){
+        previewError=err?.message||'Figma 预览图导出失败';
+      }
+    }
+    for(const {child,parentId,depth:d,vectorGroup,collapsedFrom} of visibleLayers(node,{pruneVectors:true,collapseWrappers:true})){
       if(index<start){index++;continue;}
-      const layer=compact({...summarize(child,origin),parentId,depth:d,vectorGroup:vectorGroup?true:undefined,childCount:vectorGroup&&child.children?.length?child.children.length:undefined});
+      const layer=compact({...summarize(child,origin),parentId,depth:d,collapsedFrom,vectorGroup:vectorGroup?true:undefined,childCount:vectorGroup&&child.children?.length?child.children.length:undefined});
       bytes+=Buffer.byteLength(JSON.stringify(layer))+1;
       if(layers.length>=MAX_LAYERS||bytes>PAGE_BYTES){
         if(!layers.length)throw new FigmaError('Figma 图层数据过大，请使用更小的局部图层链接');
-        return {file,frame,layers,truncated:true,nextCursor:key+':'+index};
+        const vectorClusterHints=detectVectorClusterHints(layers);
+        return compact({file,frame,layers,vectorClusterHints,preview,previewError,truncated:true,nextCursor:key+':'+index});
       }
       layers.push(layer);
       index++;
     }
     if(start&&start>=index)throw new FigmaError('Figma 分页游标无效，请重新读取画板');
-    return {file,frame,layers,truncated:false};
+    const vectorClusterHints=detectVectorClusterHints(layers);
+    return compact({file,frame,layers,vectorClusterHints,preview,previewError,truncated:false});
   }
 
   async function renderPreview({url,nodeId,scale=0.5}={}){
@@ -325,15 +414,76 @@ export function createFigmaReader({token,fetcher=fetch}){
   return {listFrames,readOutline,readFrame,renderPreview,exportImage};
 }
 
-function* visibleLayers(root,{pruneVectors=false}={}){
+function sameBox(a,b){
+  return a&&b&&Math.abs(a.x-b.x)<=1&&Math.abs(a.y-b.y)<=1&&Math.abs(a.width-b.width)<=1&&Math.abs(a.height-b.height)<=1;
+}
+
+function isCollapsibleWrapper(node,onlyChild){
+  if(!node||!onlyChild||(node.type!=='GROUP'&&node.type!=='FRAME'))return false;
+  if(node.layoutMode==='HORIZONTAL'||node.layoutMode==='VERTICAL'||node.clipsContent)return false;
+  if(Array.isArray(node.fills)&&node.fills.some(p=>p.visible!==false))return false;
+  if(Array.isArray(node.strokes)&&node.strokes.some(p=>p.visible!==false))return false;
+  if(Array.isArray(node.effects)&&node.effects.some(e=>e.visible!==false))return false;
+  if(node.cornerRadius||node.rectangleCornerRadii)return false;
+  if(node.opacity!==undefined&&node.opacity!==1)return false;
+  if(node.blendMode&&node.blendMode!=='PASS_THROUGH'&&node.blendMode!=='NORMAL')return false;
+  return GENERIC_WRAPPER_NAME.test(node.name||'')||node.name===onlyChild.name||sameBox(node.absoluteBoundingBox,onlyChild.absoluteBoundingBox);
+}
+
+function detectVectorClusterHints(layers){
+  const byParent=new Map();
+  for(const l of layers){
+    if(!l.bounds||(!l.vectorGroup&&!VECTOR_TYPES.has(l.type)))continue;
+    const list=byParent.get(l.parentId)||[];
+    list.push(l);
+    byParent.set(l.parentId,list);
+  }
+  const hints=[];
+  const near=(a,b)=>a.x-12<=b.x+b.width&&b.x-12<=a.x+a.width&&a.y-12<=b.y+b.height&&b.y-12<=a.y+a.height;
+  for(const [parentId,items] of byParent){
+    if(items.length<3)continue;
+    const visited=new Set();
+    for(let i=0;i<items.length;i++){
+      if(visited.has(i))continue;
+      const queue=[i];visited.add(i);const cluster=[];
+      while(queue.length){
+        const cur=items[queue.shift()];
+        cluster.push(cur);
+        for(let j=0;j<items.length;j++){
+          if(!visited.has(j)&&near(cur.bounds,items[j].bounds)){visited.add(j);queue.push(j);}
+        }
+      }
+      if(cluster.length>=3){
+        const minX=Math.min(...cluster.map(c=>c.bounds.x)),minY=Math.min(...cluster.map(c=>c.bounds.y));
+        const maxX=Math.max(...cluster.map(c=>c.bounds.x+c.bounds.width)),maxY=Math.max(...cluster.map(c=>c.bounds.y+c.bounds.height));
+        hints.push({parentId,bounds:{x:round(minX),y:round(minY),width:round(maxX-minX),height:round(maxY-minY)},memberIds:cluster.map(c=>c.id),count:cluster.length,hint:'相邻矢量碎片较多，可保留节点或按父容器/区域导出整张切图'});
+      }
+    }
+  }
+  return hints.length?hints:undefined;
+}
+
+function* visibleLayers(root,{pruneVectors=false,collapseWrappers=false}={}){
   const stack=[{parent:root,depth:1,index:0}];
   while(stack.length){
     const current=stack.at(-1);
-    const child=current.parent.children?.[current.index++];
+    let child=current.parent.children?.[current.index++];
     if(!child){stack.pop();continue;}
     if(!isVisibleRenderable(child))continue;
+    let collapsedFrom;
+    if(collapseWrappers){
+      let cursor=child;
+      const ids=[];
+      while(Array.isArray(cursor.children)){
+        const vis=cursor.children.filter(isVisibleRenderable);
+        if(vis.length!==1||!isCollapsibleWrapper(cursor,vis[0]))break;
+        ids.push(cursor.id);
+        cursor=vis[0];
+      }
+      if(ids.length){child=cursor;collapsedFrom=ids;}
+    }
     const vectorGroup=pruneVectors&&isPureVectorSubtree(child);
-    yield {child,parentId:current.parent.id,depth:current.depth,vectorGroup};
+    yield {child,parentId:current.parent.id,depth:current.depth,vectorGroup,collapsedFrom};
     if(!vectorGroup&&child.children?.length)stack.push({parent:child,depth:current.depth+1,index:0});
   }
 }

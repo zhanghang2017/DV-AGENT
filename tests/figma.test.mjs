@@ -185,3 +185,69 @@ test('Figma reader preserves interleaved outline and frame cursors and skips emp
   const frame2=await reader.readFrame({url:frameURL,cursor:frame1.nextCursor});
   assert.ok(frame2.layers.length>0);
 });
+
+test('Figma AST preprocessing collapses generic wrappers, preserves layoutMode, emits CSS/unsupportedCss and vectorClusterHints',async()=>{
+  const complexFrame={
+    id:'50:1',name:'核心区',type:'FRAME',absoluteBoundingBox:box(0,0,800,600),
+    layoutMode:'HORIZONTAL',itemSpacing:16,paddingLeft:12,paddingRight:12,paddingTop:8,paddingBottom:8,clipsContent:true,
+    children:[
+      {id:'50:2',name:'Group 12',type:'GROUP',absoluteBoundingBox:box(12,8,200,80),children:[
+        {id:'50:3',name:'渐变卡片',type:'FRAME',layoutMode:'VERTICAL',absoluteBoundingBox:box(12,8,200,80),
+          fills:[{type:'GRADIENT_LINEAR',gradientHandlePositions:[{x:0,y:0},{x:1,y:0}],gradientStops:[{position:0,color:{r:1,g:0,b:0,a:1}},{position:1,color:{r:0,g:0,b:1,a:1}}]}],
+          effects:[{type:'DROP_SHADOW',offset:{x:0,y:4},radius:12,spread:0,color:{r:0,g:0,b:0,a:0.5}},{type:'BACKGROUND_BLUR',radius:8}],
+          children:[{id:'50:4',name:'数值',type:'TEXT',characters:'99.5%',absoluteBoundingBox:box(20,16,100,24)}]},
+      ]},
+      {id:'50:5',name:'复杂光效',type:'RECTANGLE',absoluteBoundingBox:box(240,8,100,100),blendMode:'OVERLAY',
+        fills:[{type:'GRADIENT_RADIAL',gradientStops:[{position:0,color:{r:1,g:1,b:1,a:1}}]}]},
+      {id:'50:6',name:'角标1',type:'VECTOR',absoluteBoundingBox:box(10,200,10,10)},
+      {id:'50:7',name:'角标2',type:'VECTOR',absoluteBoundingBox:box(22,200,10,10)},
+      {id:'50:8',name:'角标3',type:'LINE',absoluteBoundingBox:box(34,200,10,10)},
+    ],
+  };
+  const reader=createFigmaReader({token:'test-token',fetcher:async()=>Response.json({name:'F',nodes:{'50:1':{document:complexFrame}}})});
+  const outline=await reader.readOutline({url:file,nodeId:'50:1',depth:3});
+  assert.ok(Array.isArray(outline.chunks)&&outline.chunks.length>=5);
+  assert.equal(outline.chunks[0].id,'50:2');
+
+  const res=await reader.readFrame({url:file,nodeId:'50:1',depth:4});
+  assert.equal(res.frame.style.css.display,'flex');
+  assert.equal(res.frame.style.css.flexDirection,'row');
+  assert.equal(res.frame.style.css.overflow,'hidden');
+  const card=res.layers.find(l=>l.id==='50:3');
+  assert.ok(card,'layoutMode frame must not be collapsed');
+  assert.deepEqual(card.collapsedFrom,['50:2']);
+  assert.equal(card.parentId,'50:1');
+  assert.match(card.style.css.background,/linear-gradient/);
+  assert.match(card.style.css.boxShadow,/0px 4px 12px 0px/);
+  assert.equal(card.style.css.backdropFilter,'blur(8px)');
+  const radial=res.layers.find(l=>l.id==='50:5');
+  assert.ok(radial.style.unsupportedCss.includes('fill:GRADIENT_RADIAL'));
+  assert.ok(radial.style.unsupportedCss.includes('blendMode:OVERLAY'));
+  assert.ok(radial.style.fills.length===1,'raw fill preserved on unsupportedCss fallback');
+  assert.equal(res.vectorClusterHints?.length,1);
+  assert.deepEqual(res.vectorClusterHints[0].memberIds,['50:6','50:7','50:8']);
+});
+
+test('Figma readFrame withPreview attaches image on first page only and preserves text on preview failure',async()=>{
+  const pngBytes=Buffer.concat([Buffer.from([0x89,0x50,0x4e,0x47,0x0d,0x0a,0x1a,0x0a]),Buffer.from('fake-png-body')]);
+  const many={...frame,children:Array.from({length:200},(_,i)=>({...title,id:`61:${i}`,characters:'文'.repeat(600)}))};
+  const reader=createFigmaReader({token:'test-token',fetcher:async(url)=>{
+    if(url.pathname.startsWith('/v1/images/'))return Response.json({images:{'12:34':'https://assets.example.test/thumb.png'}});
+    if(url.hostname==='assets.example.test')return new Response(pngBytes,{status:200,headers:{'content-type':'image/png'}});
+    return Response.json({name:'F',nodes:{'12:34':{document:many}}});
+  }});
+  const p1=await reader.readFrame({url:frameURL,withPreview:true});
+  assert.equal(p1.truncated,true);
+  assert.equal(p1.preview?.mimeType,'image/png');
+  const p2=await reader.readFrame({url:frameURL,cursor:p1.nextCursor,withPreview:true});
+  assert.equal(p2.preview,undefined);
+
+  const failPreviewReader=createFigmaReader({token:'test-token',fetcher:async(url)=>{
+    if(url.pathname.startsWith('/v1/images/'))return new Response('err',{status:500});
+    return Response.json({name:'F',nodes:{'12:34':{document:frame}}});
+  }});
+  const fallback=await failPreviewReader.readFrame({url:frameURL,withPreview:true});
+  assert.ok(fallback.layers.length>0);
+  assert.equal(fallback.preview,undefined);
+  assert.ok(typeof fallback.previewError==='string'&&fallback.previewError.length>0);
+});

@@ -10,8 +10,8 @@ const descriptions=[
     inputSchema:{type:'object',properties:{url:{type:'string',description:'Figma Design 文件或画板链接'},nodeId:{type:'string',description:'节点 ID；省略时使用链接中的 node-id'},depth:{type:'integer',minimum:1,maximum:8,description:'读取深度（1-8，默认 6）'},query:{type:'string',description:'可选：按图层名称或文本内容关键字过滤'},region:{type:'object',properties:{x:{type:'number'},y:{type:'number'},width:{type:'number'},height:{type:'number'}},required:['x','y','width','height'],additionalProperties:false,description:'可选：按相对画板坐标区域过滤'},cursor:{type:'string',description:'上一页的 nextCursor，首页省略'}},required:['url'],additionalProperties:false}},
   {name:'figma_render_preview',description:'导出画板或模块的缩略图给模型进行视觉核对，用于识别跨图层叠放的业务模块边界。',
     inputSchema:{type:'object',properties:{url:{type:'string',description:'Figma Design 文件或画板链接'},nodeId:{type:'string',description:'节点 ID；省略时使用链接中的 node-id'},scale:{type:'number',minimum:0.25,maximum:2,description:'缩放比例（0.25-2，默认 0.5）'}},required:['url'],additionalProperties:false}},
-  {name:'figma_read_frame',description:'读取指定画板或局部模块的布局、相对坐标、文字、样式与图片资源候选（已自动折叠纯装饰矢量子树）。有 nextCursor 时用相同链接、节点和该游标读取下一页。',
-    inputSchema:{type:'object',properties:{url:{type:'string',description:'Figma Design 文件或画板链接'},nodeId:{type:'string',description:'从画板或布局列表选择的节点 ID；省略时使用链接中的 node-id'},depth:{type:'integer',minimum:1,maximum:6,description:'可选：限制节点树最大深度（1-6）'},cursor:{type:'string',description:'上一页的 nextCursor，首页省略'}},required:['url'],additionalProperties:false}},
+  {name:'figma_read_frame',description:'读取指定画板或局部模块的布局、相对坐标、文字、样式（含 CSS 预转译与 unsupportedCss 回落）、矢量聚类建议与图片资源候选（已自动折叠冗余空容器与纯装饰矢量子树）。可选 withPreview=true 在首页同时返回局部缩略图；有 nextCursor 时用相同链接、节点和该游标读取下一页。',
+    inputSchema:{type:'object',properties:{url:{type:'string',description:'Figma Design 文件或画板链接'},nodeId:{type:'string',description:'从画板或布局列表选择的节点 ID；省略时使用链接中的 node-id'},depth:{type:'integer',minimum:1,maximum:6,description:'可选：限制节点树最大深度（1-6）'},cursor:{type:'string',description:'上一页的 nextCursor，首页省略'},withPreview:{type:'boolean',description:'可选：首页同时返回该节点的局部缩略图（分页游标续读时不重复附图，失败时仍保留结构数据）'}},required:['url'],additionalProperties:false}},
   {name:'figma_download_image',description:'将指定 Figma 画板、图标或图层导出为 PNG 并保存到系统下载目录。每次导出一个节点。',
     inputSchema:{type:'object',properties:{url:{type:'string',description:'Figma Design 文件、画板或图层链接'},nodeId:{type:'string',description:'节点 ID；省略时使用链接中的 node-id'},scale:{type:'number',minimum:0.5,maximum:4,description:'导出倍率（0.5-4，默认 1）'}},required:['url'],additionalProperties:false}},
 ];
@@ -29,7 +29,14 @@ server.setRequestHandler(CallToolRequestSchema,async({params})=>{
       const preview=await reader.renderPreview(args);
       const {data,mimeType,...meta}=preview;
       return {content:[{type:'text',text:JSON.stringify(meta)},{type:'image',data,mimeType}]};
-    }else if(params.name==='figma_read_frame')result=await reader.readFrame(args);
+    }else if(params.name==='figma_read_frame'){
+      const {preview,...rest}=await reader.readFrame(args);
+      if(preview){
+        const {data,mimeType,...meta}=preview;
+        return {content:[{type:'text',text:JSON.stringify({...rest,preview:meta})},{type:'image',data,mimeType}]};
+      }
+      result=rest;
+    }
     else if(params.name==='figma_download_image')return {content:[],structuredContent:await reader.exportImage(args)};
     else throw new FigmaError('未知 Figma 工具');
     return {content:[{type:'text',text:JSON.stringify(result)}]};

@@ -25,7 +25,7 @@ export function createExecutionView(root){
     if(next===signature)return;
     signature=next;root.hidden=!execution?.metrics&&!execution?.taskState;
     if(root.hidden)return;
-    const summary=document.createElement('summary');summary.textContent=execution.stopReason==='budget_exhausted'?'执行预算已用尽 · 任务进度':'任务进度与耗时';
+    const summary=document.createElement('summary');summary.textContent=execution.stopReason==='budget_soft_land'?'阶段结束，尚未完成，可继续':execution.stopReason==='budget_exhausted'?'执行预算已用尽 · 任务进度':'任务进度与耗时';
     const content=document.createElement('div');content.className='execution-content';
     const line=text=>{const p=document.createElement('p');p.textContent=text;content.append(p);};
     if(execution.metrics){

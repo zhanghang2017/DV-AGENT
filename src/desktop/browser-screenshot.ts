@@ -6,6 +6,9 @@ import {bounded} from './control.js';
 
 const MAX_BYTES=10*1024*1024;
 const MAX_MODEL_SIDE=1280;
+const TOTAL_BUDGET_MS=20_000;
+const CAPTURE_STAGE_MS=8_000;
+const CLEANUP_TIMEOUT_MS=2_500;
 function isPng(buf:Buffer){
   return buf.length>=24&&buf.subarray(0,8).toString('hex')==='89504e470d0a1a0a';
 }
@@ -13,29 +16,38 @@ function checkSize(width:number,height:number){
   if(!Number.isFinite(width)||!Number.isFinite(height)||width<=0||height<=0||width>32767||height>32767||width*height>32_000_000)
     throw new Error('截图尺寸超限或无效，请改用较小的可见区域');
 }
+async function runCleanup(fn:()=>Promise<unknown>){
+  let timer:NodeJS.Timeout|undefined;
+  try{
+    await Promise.race([fn(),new Promise<void>(resolve=>{timer=setTimeout(resolve,CLEANUP_TIMEOUT_MS);})]);
+  }catch{}finally{if(timer)clearTimeout(timer);}
+}
 
 export async function captureScreenshot(options:{page:WebContents;directory:string;fullPage:boolean;selector?:string;url:string;signal:AbortSignal;checkPage:()=>void;beforeCapture?:()=>Promise<void>;afterCapture?:()=>Promise<void>}){
   const {page,directory,fullPage,selector,url,signal,checkPage,beforeCapture,afterCapture}=options;
-  // One deadline covers capture and persistence. Late native results cannot save files.
+  // Total 20s budget covers beforeCapture, capture/CDP fallback, and persistence. Late results cannot save files.
   const controller=new AbortController();
   const abort=()=>controller.abort();
   signal.addEventListener('abort',abort,{once:true});
   if(signal.aborted)abort();
-  const timer=setTimeout(abort,30000);
-  const check=()=>{controller.signal.throwIfAborted();checkPage();};
+  const timer=setTimeout(abort,TOTAL_BUDGET_MS);
+  const check=()=>{
+    controller.signal.throwIfAborted();
+    try{checkPage();}catch(err){throw Object.assign(err instanceof Error?err:new Error(String(err)),{code:(err as any)?.code||'PAGE_CHANGED'});}
+  };
   let attached=false,file:string|undefined,hookRan=false;
   try{
     check();
-    if(beforeCapture){await beforeCapture();hookRan=true;check();}
+    if(beforeCapture){hookRan=true;await bounded(beforeCapture(),controller.signal,TOTAL_BUDGET_MS);check();}
     let png:Buffer,modelPng:Buffer|undefined;
     const captureViaCdp=async(clip:{x:number;y:number;width:number;height:number}|undefined)=>{
       if(page.isDevToolsOpened()||page.debugger.isAttached()){
-        throw new Error('截图需要空闲的调试连接，请关闭开发者工具后重试');
+        throw Object.assign(new Error('截图需要空闲的调试连接，请关闭开发者工具后重试'),{code:'DEVTOOLS_ATTACHED'});
       }
       page.debugger.attach('1.3');attached=true;
       let targetClip=clip;
       if(!targetClip){
-        const {cssContentSize}=await bounded(page.debugger.sendCommand('Page.getLayoutMetrics'),controller.signal);
+        const {cssContentSize}=await bounded(page.debugger.sendCommand('Page.getLayoutMetrics'),controller.signal,TOTAL_BUDGET_MS);
         check();
         targetClip={
           x:cssContentSize.x,
@@ -48,7 +60,7 @@ export async function captureScreenshot(options:{page:WebContents;directory:stri
       const result=await bounded(page.debugger.sendCommand('Page.captureScreenshot',{
         format:'png',fromSurface:true,captureBeyondViewport:true,
         clip:{...targetClip,scale:1}
-      }),controller.signal);
+      }),controller.signal,TOTAL_BUDGET_MS);
       check();
       if(typeof result.data!=='string'||result.data.length>Math.ceil(MAX_BYTES/3)*4)throw new Error('PNG 截图超过 10 MiB，请改用可见区域');
       const fullBuf=Buffer.from(result.data,'base64');
@@ -58,7 +70,7 @@ export async function captureScreenshot(options:{page:WebContents;directory:stri
         const scaled=await bounded(page.debugger.sendCommand('Page.captureScreenshot',{
           format:'png',fromSurface:true,captureBeyondViewport:true,
           clip:{...targetClip,scale}
-        }),controller.signal);
+        }),controller.signal,TOTAL_BUDGET_MS);
         check();
         if(typeof scaled.data==='string'){
           const candidate=Buffer.from(scaled.data,'base64');
@@ -75,7 +87,7 @@ export async function captureScreenshot(options:{page:WebContents;directory:stri
       let clipRect:{x:number;y:number;width:number;height:number}|undefined;
       let pageClip:{x:number;y:number;width:number;height:number}|undefined;
       if(selector){
-        const rect=await bounded(page.executeJavaScriptInIsolatedWorld(999,[{code:`(async () => {
+        const rawRect=await bounded(page.executeJavaScriptInIsolatedWorld(999,[{code:`(async () => {
           const el = document.querySelector(${JSON.stringify(selector)});
           if (!el) return null;
           el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
@@ -97,8 +109,11 @@ export async function captureScreenshot(options:{page:WebContents;directory:stri
           return width > 0 && height > 0
             ? { viewport: { x, y, width, height }, page: pageRect }
             : { viewport: null, page: pageRect };
-        })()`}]),controller.signal);
+        })()`}]),controller.signal,CAPTURE_STAGE_MS);
         check();
+        const rect=rawRect&&typeof rawRect==='object'&&!rawRect.page&&typeof rawRect.width==='number'&&typeof rawRect.height==='number'
+          ?{viewport:rawRect,page:rawRect}
+          :rawRect;
         if(!rect||!rect.page||typeof rect.page.width!=='number'||typeof rect.page.height!=='number'||rect.page.width<=0||rect.page.height<=0)
           throw new Error('未找到可见的目标元素，请检查 selector 或改用默认可见区域截图');
         pageClip=rect.page;
@@ -109,7 +124,7 @@ export async function captureScreenshot(options:{page:WebContents;directory:stri
       }
       try{
         if(selector&&!clipRect&&pageClip)throw new Error('ELEMENT_OUTSIDE_VIEWPORT');
-        const image=await bounded(page.capturePage(clipRect,{stayHidden:true,stayAwake:true}),controller.signal);
+        const image=await bounded(page.capturePage(clipRect,{stayHidden:true,stayAwake:true}),controller.signal,CAPTURE_STAGE_MS);
         check();
         const size=image.getSize();checkSize(size.width,size.height);
         png=image.toPNG();
@@ -128,7 +143,9 @@ export async function captureScreenshot(options:{page:WebContents;directory:stri
         }
       }catch(captureError){
         if(controller.signal.aborted)throw captureError;
-        if(page.isDevToolsOpened()||page.debugger.isAttached())throw captureError;
+        if(page.isDevToolsOpened()||page.debugger.isAttached()){
+          throw Object.assign(new Error('截图失败且开发者工具或调试连接占用，无法回退 CDP 截图；请关闭开发者工具后重试'),{code:'DEVTOOLS_ATTACHED'});
+        }
         let fallbackClip=pageClip;
         if(!fallbackClip){
           const vp=await bounded(page.executeJavaScriptInIsolatedWorld(999,[{code:`(() => ({
@@ -136,9 +153,9 @@ export async function captureScreenshot(options:{page:WebContents;directory:stri
             y: Math.max(0, Math.floor(window.scrollY)),
             width: Math.max(1, Math.ceil(window.innerWidth)),
             height: Math.max(1, Math.ceil(window.innerHeight))
-          }))()`}]),controller.signal).catch(()=>undefined);
+          }))()`}]),controller.signal,CAPTURE_STAGE_MS).catch(()=>undefined);
           check();
-          if(vp&&typeof vp.width==='number'&&typeof vp.height==='number')fallbackClip=vp;
+          if(vp&&typeof vp.width==='number'&&typeof vp.height==='number'&&vp.width>0&&vp.height>0)fallbackClip=vp;
         }
         if(!fallbackClip)throw captureError;
         const captured=await captureViaCdp(fallbackClip);
@@ -158,12 +175,12 @@ export async function captureScreenshot(options:{page:WebContents;directory:stri
     await writeFile(file,png,{flag:'wx',signal:controller.signal});check();
     return {path:file,url,width,height,modelWidth,modelHeight,scale,fullPage,...(selector?{selector}:{}),content:[{type:'image',mimeType:'image/png',data:sentPng.toString('base64')}]};
   }catch(error){
-    if(file)await rm(file,{force:true});
+    if(file)await runCleanup(()=>rm(file!,{force:true}));
     if(controller.signal.aborted)throw Object.assign(new Error(signal.aborted?'截图已停止':'截图超时，请重试'),{code:signal.aborted?'TOOL_CANCELLED':'TOOL_TIMEOUT'});
     throw error;
   }finally{
-    if(hookRan&&afterCapture){try{await afterCapture();}catch{}}
     clearTimeout(timer);signal.removeEventListener('abort',abort);
+    if(hookRan&&afterCapture)await runCleanup(afterCapture);
     if(attached){try{if(page.debugger.isAttached())page.debugger.detach();}catch{/* Page may have closed. */}}
   }
 }

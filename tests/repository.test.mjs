@@ -817,3 +817,19 @@ test('SQLite v3 browser history, bookmarks, and omnibox suggestions persist and 
   await repository.call('historyClear',{});
   assert.equal((await repository.call('historyList',{})).items.length,0);
 });
+
+test('previousTaskState persists and restores active visualState across runs',async t=>{
+  const {open}=await fixture(t),repository=await open();
+  const modelId=repository.publicSettings().models[0]?.id??'m1';
+  const chatId=await repository.call('newChat',{id:'chat-visual',modelId,title:'Visual',updated:Date.now(),messages:[],traces:[]});
+  const run={
+    runId:'run-visual-1',chatId,modelId,status:'running',mode:'craft',created:Date.now(),updated:Date.now(),
+    checkpoint:0,timing:{elapsedMs:0,sampledAt:Date.now()},
+    visualState:{active:true,profileId:'p1',pageKey:'pk1',pageRevision:2,implRevision:1,fullPageVerifiedRevision:null,verifiedZones:{zoneA:{implRevision:1}},zoneRevisions:{zoneA:1}}
+  };
+  await repository.startRun({chatId,modelId,text:'恢复区域',run});
+  const prev=await repository.call('previousTaskState',{chatId});
+  assert.ok(prev?.visualState);
+  assert.equal(prev.visualState.pageKey,'pk1');
+  assert.equal(prev.visualState.verifiedZones.zoneA.implRevision,1);
+});

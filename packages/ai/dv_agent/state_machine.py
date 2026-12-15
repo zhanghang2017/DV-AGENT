@@ -82,32 +82,47 @@ class PlanExecuteStateMachine:
         self.context.run["graphNode"] = node
         await self.context.runtime.checkpoint()
 
+    @staticmethod
+    def _is_budget_soft_land(run: dict) -> bool:
+        if run.get("stopReason") == "budget_soft_land":
+            return True
+        if run.get("settleReasonCode") in {"budget_requests", "budget_time", "budget_rounds", "tool_streak"}:
+            return True
+        reason = str(run.get("settleReason") or "")
+        return ("配额" in reason) or ("时间" in reason) or ("执行轮数" in reason)
+
+    @staticmethod
+    def _has_incomplete_visual_state(run: dict) -> bool:
+        vs = run.get("visualState")
+        if not isinstance(vs, dict):
+            return False
+        impl_rev = vs.get("implRevision", 0)
+        if vs.get("fullPageVerifiedRevision") == impl_rev and impl_rev > 0:
+            return False
+        zones = vs.get("verifiedZones")
+        return bool(vs.get("active") or (isinstance(zones, dict) and len(zones) > 0))
+
     async def _reconcile_settled_todos(self, todos_list: list[dict]) -> bool:
         """Reconcile remaining in_progress/pending todos when a run gracefully soft-lands."""
         unfinished = [t for t in todos_list if t.get("status") != "done"]
         if not unfinished:
             return True
-        reason = str(self.context.run.get("settleReason") or "")
-        budget_hit = ("配额" in reason) or ("时间" in reason)
-        in_progress_msg = (
-            "已达到安全运行预算，基于已收集数据完成阶段性汇总并输出结论"
-            if budget_hit
-            else "正式交付产物已生成，已自动收敛并输出当前结论"
-        )
-        pending_msg = (
-            "达到安全运行预算，已提前收敛并输出当前结论"
-            if budget_hit
-            else "已提前收敛并输出当前结论"
-        )
+        budget_hit = self._is_budget_soft_land(self.context.run)
+        if budget_hit:
+            for todo in unfinished:
+                if todo.get("status") == "in_progress" and not str(todo.get("result") or "").strip():
+                    todo["result"] = "已达到安全运行预算，阶段结束，尚未完成，可继续"
+            await self.context.runtime.checkpoint()
+            return False
         for todo in unfinished:
             if todo.get("status") == "in_progress":
                 todo["status"] = "done"
                 if not str(todo.get("result") or "").strip():
-                    todo["result"] = in_progress_msg
+                    todo["result"] = "正式交付产物已生成，已自动收敛并输出当前结论"
             elif todo.get("status") == "pending":
                 todo["status"] = "skipped"
                 if not str(todo.get("result") or "").strip():
-                    todo["result"] = pending_msg
+                    todo["result"] = "已提前收敛并输出当前结论"
         await self.context.runtime.checkpoint()
         return True
     def _is_readonly_tool(self, name: str, original_name: str) -> bool:
@@ -151,6 +166,7 @@ class PlanExecuteStateMachine:
                             and any(t.get("status") == "done" for t in todos_list)
                             and len(unfinished_todos) == 1
                             and unfinished_todos[0].get("status") == "in_progress"
+                            and not self._is_budget_soft_land(run)
                         )
                         or (bool(run.get("settled")) and bool(unfinished_todos))
                     )
@@ -160,7 +176,10 @@ class PlanExecuteStateMachine:
                     else:
                         unfinished_todos[0]["status"] = "done"
                         await self.context.runtime.checkpoint()
-                if mutated_page and self.policy.visual_verify and not craft_result.get("failed"):
+                budget_incomplete = self._is_budget_soft_land(run) and (
+                    self._has_unfinished_todos() or self._has_incomplete_visual_state(run)
+                )
+                if mutated_page and self.policy.visual_verify and not craft_result.get("failed") and not budget_incomplete:
                     passed, feedback = await self._verify_node(mutated_page=True)
                     if passed:
                         run["executionOutcome"] = "completed"
@@ -168,12 +187,14 @@ class PlanExecuteStateMachine:
                     else:
                         run["outcomeReason"] = feedback or "未获得明确验收结果"
                     await self._finalize_node()
-                elif not craft_result.get("failed") and (self._has_answer() or run.get("deliveryReceipts")) and not self._has_unfinished_todos():
+                elif not craft_result.get("failed") and (self._has_answer() or run.get("deliveryReceipts")) and not self._has_unfinished_todos() and not budget_incomplete:
                     run["executionOutcome"] = "completed"
                     run.pop("outcomeReason", None)
                     await self._sync_artifacts()
                 else:
-                    if craft_result.get("failed"):
+                    if budget_incomplete:
+                        run["outcomeReason"] = run.get("settleReason") or "阶段结束，尚未完成，可继续"
+                    elif craft_result.get("failed"):
                         run["outcomeReason"] = craft_result.get("error") or (
                             "存在未完成或失败的任务步骤，任务未全部完成" if self._has_unfinished_todos() else "任务尚未完成"
                         )
@@ -218,9 +239,12 @@ class PlanExecuteStateMachine:
                 has_failed_todo = any(t.get("status") == "failed" for t in todos_list)
                 deliverable_missing = bool(run.get("deliverables")) and bool(deliverables.summary(run).get("missing"))
                 if run.get("settled") and self._has_answer() and not has_failed_todo and not deliverable_missing:
-                    await self._reconcile_settled_todos(todos_list)
-                    run["executionOutcome"] = "completed"
-                    run.pop("outcomeReason", None)
+                    reconciled = await self._reconcile_settled_todos(todos_list)
+                    if reconciled and not (self._is_budget_soft_land(run) and self._has_incomplete_visual_state(run)):
+                        run["executionOutcome"] = "completed"
+                        run.pop("outcomeReason", None)
+                        break
+                    run["outcomeReason"] = run.get("settleReason") or "阶段结束，尚未完成，可继续"
                     break
                 run["outcomeReason"] = exec_outcome.get("error") or "仍有未完成步骤"
                 break

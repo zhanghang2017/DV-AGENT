@@ -294,7 +294,7 @@ export class DesktopApplication {
           .slice(0,10)
           .map((t:any)=>({id:t.id,grantedOrigin:t.origin}));
         if(sharedTabGrants.length)(run as any).sharedTabGrants=sharedTabGrants;
-        const input=clone({run,chat,model,tabUrl:args.tabUrl,tabContext,selectedSkill,previousTaskState,config:{skills,mcp,toolLimits,executionLimits}});
+        const input=clone({run,chat,model,profileId:this.profileId,tabUrl:args.tabUrl,tabContext,selectedSkill,previousTaskState,config:{skills,mcp,toolLimits,executionLimits}});
         this.actives.set(runId,{runId,chatId:args.chatId,modelId:args.modelId,tabId,sequence:0});this.changed();
         try{return await this.backend.request('run.start',input,timeout);}catch(error){this.finishActive(runId);this.finishHostRun(runId);void this.backend.request('chat.stop',{runId}).catch(()=>{});await this.repository.call('recover',{runId}).catch(()=>{});throw error;}
       }finally{this.startPending--;}

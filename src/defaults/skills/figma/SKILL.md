@@ -47,9 +47,12 @@ workflow:
 
 ## 工具
 
-- `figma_outline` 以紧凑树形大纲读取画板或模块层级（默认 `depth=6`，支持 `query` 关键字搜索与 `region` 区域过滤），用于一次看清数百图层的结构并定位目标 `nodeId`。
+- `figma_outline` 以紧凑树形大纲读取画板或模块层级（默认 `depth=6`，支持 `query` 关键字搜索与 `region` 区域过滤），首页还会返回顶层业务分片 `chunks`（按阅读顺序排列），用于拆分区块并定位目标 `nodeId`。
 - `figma_render_preview` 导出画板或节点缩略图，供视觉识别跨图层叠放的业务模块边界（建议与 `figma_outline` 配合做“视觉 + 坐标”双校验）。
-- `figma_read_frame` 仅在锁定具体局部模块 `nodeId` 后用于精读详细样式与属性。可以用模块链接、节点 ID，或先在 `figma_outline` 里按名称/区域定位。
+- `figma_read_frame` 仅在锁定具体局部模块 `nodeId` 后用于精读详细样式与属性：
+  - 传入 `withPreview: true` 可在首页同时获取局部缩略图（双模态对照，分页游标续读时不重复附图）；
+  - 返回已预处理 `style.css`（渐变、阴影、模糊、Flex/overflow），无法精确转译的复杂属性会保留原始字段并在 `unsupportedCss` 中标出；
+  - 遇到 `vectorClusterHints` 提示密集矢量碎片时，可保留原节点或按提示合并导出为切图；已导出局部预览图时勿重复调用 `figma_render_preview`。
 - `figma_list_frames` 列出文件中的候选画板。向用户提供名称、所在页面和对应的斜杠命令，等待用户选择。
 
 ## 回答
@@ -58,6 +61,7 @@ workflow:
 
 ## 还原验收与收尾
 
+- **分区分步 + 真实预览验收**：先按 `chunks` 拆分区块并逐区实现（尽量为区块容器保留稳定标识/选择器）；在**真实运行/预览页**上优先使用 `selector` 调用 `browser_visual_compare` 生成对比证据，并通过 `verification_submit` 绑定 `zoneId` 与 `compareTraceId` 提交分区验收，最后对整页（`zoneId="__full_page__"`）完成终验。若无法确认当前处于真实预览态，应如实标注未验收，不得在占位态上盲调。
 - **默认标准还原模式**：当主要布局结构、数据、配色、字体与坐标轴等核心要素已与设计稿一致时，即视为达标并直接总结结束；禁止围绕 1–3px 的柱宽、间距或边距差异反复执行 `browser_eval` 微调循环。
 - **精细微调模式**：仅当用户明确要求「微调 / 精细化 / 像素级对齐」时，才允许针对局部几何细节做最多 3 轮微调，随后收敛收尾。
-- **禁止重复导图**：同一节点已通过 `figma_render_preview` 导出预览图后，不要对同一节点重复导出高清图。
+- **禁止重复导图**：同一节点已通过 `figma_read_frame(withPreview=true)` 或 `figma_render_preview` 获取预览图后，不要对同一节点重复导图。

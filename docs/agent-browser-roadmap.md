@@ -155,3 +155,16 @@ flowchart TB
     - 移除单选默认 `checked` 强绑定；为 `user-handoff-btn` 补充 `try / finally` 恢复 `disabled = false`。
 13. **`[已完成]` `browser-tools.ts` / `workspace-exec.ts` / `toolResult.save` 边界加固**（`src/desktop/browser-tools.ts`、`src/desktop/workspace-exec.ts`、`packages/ai/dv_agent/runtime.py`）
     - `browser_drag` 接入 `authorizeCritical` 关键动作确认；`workspace-exec.ts` 超时 `killProcessTree` 增加 1.5s 强行收口兜底；`runtime.py` 记录 `toolResult.save` 异常日志并在超长截断时附加长度提示。
+
+---
+
+## 7. 2026-12-15 日志审查待闭环问题清单
+
+基于 `data/dv-agent.sqlite`（会话 `56c971d5`）长程执行日志审查沉淀以下 3 项共性问题：
+
+1. **`[待解决]` 通用页面视觉还原度不足、预算软着陆误判成功与截图超时**（`src/desktop/browser-screenshot.ts`、`src/desktop/browser-tools.ts`、`packages/ai/dv_agent/runtime.py`、`packages/ai/dv_agent/state_machine.py`、`src/desktop/storage-worker.ts`、`src/defaults/skills/figma/`）
+   - 缺乏真实运行页分区域 Visual Diff 闭环、预算耗尽软着陆仍将未完成任务收口为成功、独立视觉进度与版本化续跑状态缺失、Figma 工具缺少可回溯精简/矢量聚类建议/CSS 预转译与双模态直出、`browser_screenshot` 30s 超时率偏高。
+2. **`[待解决]` `skill_read` 碎片化读取与压缩后重复读取**（`packages/ai/dv_agent/runtime.py`、`packages/ai/dv_agent/compact.py`）
+   - 单轮调用 `skill_read` 29 次且 `clear_tool_results` 清除后导致 `_has_active_skill_read` 去重失效，缺少批量读取与持久契约保护。
+3. **`[待解决]` 延迟加载工具误报 `TOOL_NOT_ALLOWED`**（`packages/ai/dv_agent/runtime.py`）
+   - 未通过 `tool_search` 激活的延迟工具被笼统报权限错误，缺少自愈引导与 Skill 关联工具预激活。

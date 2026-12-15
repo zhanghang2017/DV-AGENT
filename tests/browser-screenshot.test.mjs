@@ -74,19 +74,56 @@ test('busy debugger and open DevTools are preserved',async t=>{
   assert.deepEqual(f.calls,[]);
 });
 
-test('hidden full-page targets fail with instructions before attaching',async t=>{
+test('hidden full-page targets capture via CDP without requiring active visibility',async t=>{
   const f=await fixture(t);f.page.executeJavaScriptInIsolatedWorld=async()=> 'hidden';
-  await assert.rejects(captureScreenshot({...f.options,fullPage:true}),/切换到目标标签页/);
-  assert.deepEqual(f.calls,[]);
+  const result=await captureScreenshot({...f.options,fullPage:true});
+  assert.equal(result.fullPage,true);
+  assert.equal(f.calls.at(-1),'detach');
 });
 
-test('deadline discards a stalled capture without saving files',async t=>{
+test('deadline (20s) discards a stalled capture without saving files',async t=>{
   const f=await fixture(t);
   t.mock.timers.enable({apis:['setTimeout']});
   f.page.capturePage=()=>new Promise(()=>{});
+  f.page.debugger.sendCommand=()=>new Promise(()=>{});
   const pending=captureScreenshot(f.options);
-  t.mock.timers.tick(30000);
+  t.mock.timers.tick(20000);
   await assert.rejects(pending,/超时/);
+  assert.deepEqual(await readdir(f.directory),[]);
+});
+
+test('capturePage 8s stage timeout falls back to CDP using pageClip and allows open DevTools when capturePage succeeds',async t=>{
+  const f=await fixture(t);
+  f.page.isDevToolsOpened=()=>true;
+  const ok=await captureScreenshot(f.options);
+  assert.equal(ok.width,1);
+  assert.deepEqual(f.calls,[]);
+
+  f.page.isDevToolsOpened=()=>false;
+  f.page.executeJavaScriptInIsolatedWorld=async()=>({viewport:{x:0,y:0,width:100,height:80},page:{x:50,y:420,width:100,height:80}});
+  f.page.capturePage=()=>{throw new Error('native failed');};
+  await captureScreenshot({...f.options,selector:'#scrolled'});
+  const cdpCall=f.calls.find(c=>c&&c.name==='Page.captureScreenshot');
+  assert.deepEqual(cdpCall.args.clip,{x:50,y:420,width:100,height:80,scale:1});
+  assert.equal(f.calls.at(-1),'detach');
+
+  f.page.isDevToolsOpened=()=>true;
+  await assert.rejects(captureScreenshot({...f.options,selector:'#scrolled'}),err=>err.code==='DEVTOOLS_ATTACHED');
+});
+
+test('timeout abort still runs afterCapture cleanup independently and discards late native result',async t=>{
+  const f=await fixture(t);
+  t.mock.timers.enable({apis:['setTimeout']});
+  let cleaned=false,release,started;
+  const ready=new Promise(r=>started=r);
+  f.page.capturePage=()=>{started();return new Promise(resolve=>{release=resolve;});};
+  f.page.debugger.sendCommand=()=>new Promise(()=>{});
+  const pending=captureScreenshot({...f.options,beforeCapture:async()=>{},afterCapture:async()=>{cleaned=true;}});
+  await ready;
+  t.mock.timers.tick(20000);
+  await assert.rejects(pending,/超时/);
+  assert.equal(cleaned,true);
+  release?.({getSize:()=>({width:1,height:1}),toPNG:()=>png});
   assert.deepEqual(await readdir(f.directory),[]);
 });
 

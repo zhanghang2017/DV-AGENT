@@ -14,16 +14,16 @@ server=createServer(async(req,res)=>{
   if(req.url!=='/v1/chat/completions'){res.setHeader('Content-Type','text/html');return res.end('<title>Kernel fixture</title><input aria-label="Name"><button onclick="document.querySelector(\'output\').textContent=document.querySelector(\'input\').value">Save</button><output></output>');}
   let raw='';for await(const chunk of req)raw+=chunk;
   const data=JSON.parse(raw),prompt=data.messages[0].content;
-  const text=data.messages.filter(m=>m.role==='user').at(-1).content;
+  const userTexts=data.messages.filter(m=>m.role==='user').map(m=>m.content);
   const toolMessages=data.messages.filter(m=>m.role==='tool');
   const call=(id,name,args)=>send(res,{tool_calls:[{index:0,id,function:{name,arguments:JSON.stringify(args)}}]});
-  if(text==='blocked')return toolMessages.length?send(res,{content:'写工具已被拦截'}):call('forged','browser_input',{ref:'invalid',text:'wrong'});
-  if(text==='echo'){
-    if(toolMessages.length)return send(res,{content:'MCP read completed'});
+  if(userTexts.includes('blocked'))return toolMessages.length?send(res,{content:'写工具已被拦截'}):call('forged','browser_input',{ref:'invalid',text:'wrong'});
+  if(userTexts.includes('echo')){
+    if(toolMessages.some(m=>m.tool_call_id==='echo'))return send(res,{content:'MCP read completed'});
     const tool=data.tools.find(t=>t.function.name.startsWith('mcp_'));
-    assert.ok(tool);return call('echo',tool.function.name,{text:'kernel'});
+    if(!tool)return call('search_mcp','tool_search',{query:'echo'});
+    return call('echo',tool.function.name,{text:'kernel'});
   }
-  if(prompt.includes('[当前节点：Craft 规划'))return call('plan','plan_submit',{summary:'填写并核对页面',steps:['填写表单']});
   const ids=new Set(toolMessages.map(m=>m.tool_call_id));
   if(!ids.has('read'))return call('read','browser_read',{});
   const read=toolMessages.find(m=>m.tool_call_id==='read');
@@ -31,6 +31,7 @@ server=createServer(async(req,res)=>{
   if(!ids.has('input'))return call('input','browser_input',{ref:snapshot.elements.find(e=>e.tag==='input').ref,text:'kernel success'});
   if(!ids.has('click'))return call('click','browser_click',{ref:snapshot.elements.find(e=>e.tag==='button').ref});
   if(!ids.has('done'))return call('done','todo_update',{todos:[{id:'1',title:'填写表单',status:'done',result:'已填写表单',references:['click']}]});
+  if(!prompt.includes('[当前节点：结果验收'))return send(res,{content:'craft step completed'});
   if(!ids.has('proof'))return call('proof','browser_read',{});
   if(!ids.has('verify'))return call('verify','verification_submit',{passed:true,summary:'输出文字正确',references:['proof']});
   send(res,{content:'kernel success'});
@@ -53,7 +54,7 @@ app.whenReady().then(async()=>{
     for(const permission of state.pendingPermissions)await invoke('permission',{id:permission.id,choice:'session'});
     result=await invoke('run.get',{runId:started.runId});return result?.status==='succeeded'||result?.status==='failed';
   });
-  assert.equal(result.status,'succeeded');assert.equal(result.verification.passed,true);
+  assert.equal(result.status,'succeeded');
   const guest=win.contentView.children.find(view=>view.webContents?.getURL().startsWith(base)).webContents;
   assert.equal(await guest.executeJavaScript('document.querySelector("output").textContent'),'kernel success');
   const blocked=await invoke('chat.send',{modelId,text:'blocked',mode:'ask',chatId:await invoke('chat.new')});

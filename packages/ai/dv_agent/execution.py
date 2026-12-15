@@ -276,19 +276,23 @@ class ExecutionLedger:
                 self.scratch_churn += 1
 
     def should_soft_land(self):
+        reason, _code = self.soft_land_info()
+        return reason
+
+    def soft_land_info(self):
         max_reqs = self.limits["maxModelRequests"]
         max_ms = self.limits["maxActiveMs"]
         is_worker = bool(self.run.get("parentRunId"))
         effective_max_reqs = max_reqs if (max_reqs > 0 or is_worker) else DEFAULT_SAFETY_MAX_REQUESTS
         effective_max_ms = max_ms if max_ms > 0 else 0
         if effective_max_reqs > 1 and self.run["metrics"]["modelRequests"] >= effective_max_reqs - 1:
-            return "单次任务执行轮数即将达到上限，请基于已有结果向用户完整总结当前进度与后续建议。"
+            return "单次任务执行轮数即将达到上限，请基于已有结果向用户完整总结当前进度与后续建议。", "budget_requests"
         if effective_max_ms:
             reserve = min(45_000, max(15_000, int(effective_max_ms * 0.35)))
             if self.active_ms() >= max(10_000, effective_max_ms - reserve):
-                return "有效执行时间即将到达上限，请基于已有结果向用户完整总结当前进度与后续建议。"
+                return "有效执行时间即将到达上限，请基于已有结果向用户完整总结当前进度与后续建议。", "budget_time"
         if self.tool_streak >= 14:
-            return "同一工具连续调用轮次过多且可能处于停滞状态，请立即汇总已验证信息并结束本轮。"
+            return "同一工具连续调用轮次过多且可能处于停滞状态，请立即汇总已验证信息并结束本轮。", "tool_streak"
         if (
             self.post_artifact_request_base is not None
             and not self.run.get("parentRunId")
@@ -301,8 +305,8 @@ class ExecutionLedger:
                 )
             )
         ):
-            return "正式交付产物已生成且写后复核/微调轮次已达收敛窗口上限，请立即完成最终总结并结束本轮。"
-        return None
+            return "正式交付产物已生成且写后复核/微调轮次已达收敛窗口上限，请立即完成最终总结并结束本轮。", "deliverable_ready"
+        return None, None
 
     def update_token_anchor(self, prompt_tokens: int, message_count: int):
         if type(prompt_tokens) is int and prompt_tokens > 0 and message_count > 0:
