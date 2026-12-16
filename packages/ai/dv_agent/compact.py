@@ -340,3 +340,49 @@ async def compact_history(chat, system, model_client, model_config, api_key, *, 
             clean['content'] = (clean.get('content') or '') + '\n[图片附件，可用 readImage 按 ID 读取]\n' + json.dumps(message['attachments'], ensure_ascii=False)
         messages.append(clean)
     return messages, changed
+
+
+def has_active_skill_read(chat: dict, skill_id: str, skill_file: str) -> bool:
+    """Return True if an un-cleared, un-compacted successful `skill_read` exists for `(skill_id, skill_file)`."""
+    if not skill_id:
+        return False
+    messages = chat.get("messages") or []
+    compact_upto = chat.get("compact", {}).get("upto", 0) if isinstance(chat.get("compact"), dict) else 0
+    clear_upto = chat.get("toolClear", {}).get("upto", 0) if isinstance(chat.get("toolClear"), dict) else 0
+    start = max(
+        compact_upto if isinstance(compact_upto, int) and not isinstance(compact_upto, bool) and 0 <= compact_upto <= len(messages) else 0,
+        clear_upto if isinstance(clear_upto, int) and not isinstance(clear_upto, bool) and 0 <= clear_upto <= len(messages) else 0,
+    )
+    matched_ids = set()
+    for msg in messages[start:]:
+        for tc in msg.get("tool_calls") or []:
+            fn = tc.get("function") or {}
+            if fn.get("name") != "skill_read":
+                continue
+            try:
+                parsed = json.loads(fn.get("arguments") or "{}")
+            except (ValueError, TypeError):
+                continue
+            if isinstance(parsed, dict) and parsed.get("id") == skill_id and (parsed.get("file") or "SKILL.md") == skill_file:
+                matched_ids.add(tc.get("id"))
+        if msg.get("role") == "tool" and msg.get("tool_call_id") in matched_ids:
+            raw = msg.get("content") or ""
+            if not raw:
+                continue
+            try:
+                body = json.loads(raw)
+            except (ValueError, TypeError):
+                stripped = raw.lstrip()
+                if stripped.startswith('"') or (
+                    not stripped.startswith('{"error":') and not stripped.startswith('{"deduplicated":')
+                ):
+                    return True
+                continue
+            if isinstance(body, str) and body:
+                return True
+            if isinstance(body, dict) and not body.get("error") and not body.get("deduplicated"):
+                if isinstance(body.get("text"), str) and body["text"]:
+                    return True
+                if body:
+                    return True
+    return False

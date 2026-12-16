@@ -33,7 +33,7 @@ class ResponseTimingTests(unittest.IsolatedAsyncioTestCase):
         await runtime.stop()
         self.assertEqual(commits[-1]['run']['status'], 'cancelled')
         self.assertEqual(commits[-1]['chat']['messages'][-1]['responseTiming']['status'], 'cancelled')
-        self.assertIsNone(runtime.response_clock)
+        self.assertEqual(runtime.runs, {})
 
     async def test_monotonic_clock_pauses_idempotently_and_freezes(self):
         seconds = 0
@@ -75,7 +75,7 @@ class ResponseTimingTests(unittest.IsolatedAsyncioTestCase):
                         nonlocal seconds
                         context.chat['messages'].append({'role': 'assistant', 'content': 'intermediate'})
                         seconds += 2  # Model and tool work.
-                        await runtime.checkpoint()
+                        await context.runtime.checkpoint()
                         await runtime.permission(True)
                         seconds += 9
                         await runtime.permission(True)  # Duplicate browser/MCP notification.
@@ -96,14 +96,14 @@ class ResponseTimingTests(unittest.IsolatedAsyncioTestCase):
                                                  'modelId': 'm', 'status': 'pending'},
                                          'chat': {'id': 'c', 'messages': [previous, {'role': 'user', 'content': 'go'}], 'traces': []},
                                          'model': {'id': 'm'}, 'config': {'skills': [], 'mcp': []}})
-                    await runtime.task
+                    await runtime.runs['r'].task
                 final = commits[-1]
                 self.assertEqual(final['run']['status'], status)
                 self.assertEqual(final['run']['timing']['elapsedMs'], 3250)
                 self.assertEqual(final['chat']['messages'][0], previous)
                 footers = [m['responseTiming'] for m in final['chat']['messages'][2:] if 'responseTiming' in m]
                 self.assertEqual(footers, [{'runId': 'r', 'elapsedMs': 3250, 'status': status}])
-                self.assertIsNone(runtime.response_clock)
+                self.assertEqual(runtime.runs, {})
 
     async def test_model_and_summary_never_receive_timing_metadata(self):
         original = {'role': 'assistant', 'content': 'hello', 'responseTiming': {

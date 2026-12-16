@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto';
 import path from 'node:path';
 import type { TabStore } from './tab-store.js';
 import { searchURL, SEARCH_ENGINES, currentSearchEngine } from './search-url.js';
+import { CertificatePolicy, type CertErrorInfo } from './certificate-policy.js';
 
 const INTERNAL_PAGES:Record<string,string>={
   'dv://settings':'设置',
@@ -192,11 +193,11 @@ export function buildTabContext(
   return out;
 }
 
-export interface Tab {id:string;view:WebContentsView;title:string;url:string;favicon:string;revision:number;error:string;chatId?:string;sideOpen?:boolean;hidden?:boolean}
+export interface Tab {id:string;view:WebContentsView;title:string;url:string;favicon:string;revision:number;error:string;certError?:CertErrorInfo|null;insecure?:boolean;chatId?:string;sideOpen?:boolean;hidden?:boolean}
 export class Tabs {
   items:Tab[]=[];active='';settings=false;findOpen=false;sideWidth=DEFAULT_SIDE_WIDTH;
   private faviconCache=new Map<string,string>();
-  constructor(private win:BrowserWindow,private store:TabStore,private emit:()=>void,private closed:(id:string)=>void,private saveError:(error:Error)=>void=()=>{},private onViewCreated:()=>void=()=>{},private onViewFocus:()=>void=()=>{},private onVisit:(url:string,title:string,tabId?:string)=>void=()=>{},private onFindEvent:(event:any)=>void=()=>{},private onContextMenu?:(tabId:string,params:Electron.ContextMenuParams)=>void,private getPartition:()=>string=()=>'persist:browser',private onSearch:(query:string)=>void=()=>{},private onNewIncognito:()=>void=()=>{}){}
+  constructor(private win:BrowserWindow,private store:TabStore,private emit:()=>void,private closed:(id:string)=>void,private saveError:(error:Error)=>void=()=>{},private onViewCreated:()=>void=()=>{},private onViewFocus:()=>void=()=>{},private onVisit:(url:string,title:string,tabId?:string)=>void=()=>{},private onFindEvent:(event:any)=>void=()=>{},private onContextMenu?:(tabId:string,params:Electron.ContextMenuParams)=>void,private getPartition:()=>string=()=>'persist:browser',private onSearch:(query:string)=>void=()=>{},private onNewIncognito:()=>void=()=>{},private certPolicy:CertificatePolicy=new CertificatePolicy()){}
   get side(){return this.items.find(t=>t.id===this.active)?.sideOpen??false;}
   set side(value:boolean){const tab=this.items.find(t=>t.id===this.active);if(tab){tab.sideOpen=!!value;this.persist();}}
   effectiveSideWidth(contentWidth?:number){
@@ -204,13 +205,13 @@ export class Tabs {
     const w=typeof contentWidth==='number'?contentWidth:(this.win.isDestroyed?.()?0:this.win.getContentSize()[0]);
     return clampSideWidth(this.sideWidth,w);
   }
-  state(){return this.items.filter(t=>!t.hidden).map(t=>({id:t.id,title:t.title,url:t.url,favicon:t.favicon,error:t.error,chatId:t.chatId??'',sideOpen:!!t.sideOpen,loading:t.view.webContents.isLoading(),back:t.view.webContents.navigationHistory.canGoBack(),forward:t.view.webContents.navigationHistory.canGoForward()}));}
+  state(){return this.items.filter(t=>!t.hidden).map(t=>({id:t.id,title:t.title,url:t.url,favicon:t.favicon,error:t.error,certError:t.certError??null,insecure:!!t.insecure,chatId:t.chatId??'',sideOpen:!!t.sideOpen,loading:t.view.webContents.isLoading(),back:t.view.webContents.navigationHistory.canGoBack(),forward:t.view.webContents.navigationHistory.canGoForward()}));}
   get(id=this.active){const t=this.items.find(t=>t.id===id);if(!t)throw new Error('目标标签已关闭');return t;}
   create(url='',options?:{afterId?:string;chatId?:string;sideOpen?:boolean;activate?:boolean;hidden?:boolean}) {
     const partition=this.getPartition();
     const view=new WebContentsView({webPreferences:{partition,preload:path.join(__dirname,'page-preload.js'),contextIsolation:true,nodeIntegration:false,sandbox:true}});
     const isHidden=Boolean(options?.hidden);
-    const t:Tab={id:randomUUID(),view,title:'新标签页',url:'',favicon:'',revision:0,error:'',chatId:options?.chatId??'',sideOpen:!!options?.sideOpen,...(isHidden?{hidden:true}:{})};
+    const t:Tab={id:randomUUID(),view,title:'新标签页',url:'',favicon:'',revision:0,error:'',certError:null,insecure:false,chatId:options?.chatId??'',sideOpen:!!options?.sideOpen,...(isHidden?{hidden:true}:{})};
     const afterIndex=options?.afterId?this.items.findIndex(item=>item.id===options.afterId):-1;
     if(afterIndex>=0)this.items.splice(afterIndex+1,0,t);else this.items.push(t);
     this.win.contentView.addChildView(view);view.setBackgroundColor('#ffffff');this.onViewCreated();
@@ -221,7 +222,7 @@ export class Tabs {
     wc.on('page-title-updated',(_e,title)=>{t.title=title;recordVisit();this.emit();});
     wc.on('did-start-navigation',(_e,navUrl,_inPlace,main)=>{
       if(!main)return;
-      t.revision++;t.error='';
+      t.revision++;t.error='';t.certError=null;t.insecure=false;
       try{if(!t.url||new URL(navUrl).origin!==new URL(t.url).origin)t.favicon='';}catch{t.favicon='';}
       this.emit();
     });
@@ -238,14 +239,27 @@ export class Tabs {
         }
       })();
     });
-    const update=()=>{t.url=wc.getURL();t.title=wc.getTitle()||t.url||'新标签页';recordVisit();this.persist();this.emit();};
+    const update=()=>{t.url=wc.getURL();t.title=wc.getTitle()||t.url||'新标签页';t.insecure=this.certPolicy.isBypassed(wc.session,t.url);recordVisit();this.persist();this.emit();};
     wc.on('did-navigate',update);wc.on('did-navigate-in-page',update);wc.on('did-stop-loading',update);
     wc.on('found-in-page',(_e,result)=>{if(t.id===this.active)this.onFindEvent({type:'find-result',activeMatchOrdinal:result.activeMatchOrdinal,matches:result.matches});});
     wc.on('context-menu',(_e,params)=>{
       if(this.onContextMenu)this.onContextMenu(t.id,params);
     });
     wc.on('did-start-loading',()=>this.emit());
-    wc.on('did-fail-load',(_e,code,description,_url,main)=>{if(main&&code!==-3){t.error=`页面加载失败 (${code}) ${description}`;this.emit();}});
+    wc.on('did-fail-load',(_e,code,description,failedUrl,main)=>{
+      if(main&&code!==-3){
+        const cert=this.certPolicy.consumePendingError(wc.id,failedUrl||t.url,code,description);
+        if(cert){
+          t.certError=cert;
+          t.insecure=false;
+          t.error=`您的连接不是私密连接 (${cert.error})`;
+        }else{
+          t.certError=null;
+          t.error=`页面加载失败 (${code}) ${description}`;
+        }
+        this.emit();
+      }
+    });
     wc.on('render-process-gone',()=>{t.error='页面进程已退出，请刷新';t.revision++;this.emit();});
     const httpOnly=(raw:string)=>{const href=address(raw);const u=new URL(href);if(u.protocol!=='http:'&&u.protocol!=='https:'&&u.protocol!=='artifact:')throw new Error('仅支持 HTTP(S) 或 artifact:// 链接');return href;};
     wc.on('will-navigate',(event,href)=>{try{httpOnly(href);}catch{event.preventDefault();}});
@@ -263,7 +277,7 @@ export class Tabs {
   async navigate(id:string,value:string){
     const t=this.get(id);
     if(isSearchInput(value))this.onSearch(value.trim());
-    const href=address(value);t.url=href;t.error='';
+    const href=address(value);t.url=href;t.error='';t.certError=null;t.insecure=false;
     if(isInternalUrl(href)){t.title=INTERNAL_PAGES[href];t.favicon='';this.layout();this.persist();this.emit();return;}
     this.layout();this.emit();
     try{await t.view.webContents.loadURL(href);}catch(error:any){if(error.code!=='ERR_ABORTED'){const detail=(t.error&&t.error!=='页面加载失败，请检查地址及网络')?t.error:(error?.code?`页面加载失败 (${error.code})${error.message?` ${error.message}`:''}`:'页面加载失败，请检查地址及网络');t.error=detail;this.emit();throw new Error(detail);}}
@@ -274,7 +288,7 @@ export class Tabs {
     const group=href.startsWith('dv://settings')?'dv://settings':href;
     const existing=this.items.find(t=>t.url===group||(group==='dv://settings'&&t.url.startsWith('dv://settings')));
     if(existing){
-      existing.url=href;existing.title=INTERNAL_PAGES[href];existing.error='';
+      existing.url=href;existing.title=INTERNAL_PAGES[href];existing.error='';existing.certError=null;existing.insecure=false;
       this.select(existing.id);return existing.id;
     }
     return this.create(href);
@@ -291,8 +305,40 @@ export class Tabs {
     await wc.session.clearCache();
     if(!wc.isDestroyed())wc.reloadIgnoringCache();
   }
+  /** Allows the current tab's untrusted certificate for this session and reloads the target URL. */
+  async proceedUnsafe(id=this.active):Promise<void>{
+    const t=this.get(id);
+    const cert=t.certError;
+    if(!cert)return;
+    const wc=t.view.webContents;
+    this.certPolicy.allow(wc.session,cert.url,cert.fingerprint);
+    t.certError=null;
+    t.error='';
+    t.insecure=true;
+    await this.navigate(t.id,cert.url);
+  }
+  /** Navigates back to a safe page or resets the tab to the new-tab state when no history exists. */
+  backToSafety(id=this.active):void{
+    const t=this.get(id);
+    const wc=t.view.webContents;
+    if(wc.navigationHistory?.canGoBack?.()){
+      t.certError=null;
+      t.error='';
+      wc.navigationHistory.goBack();
+      return;
+    }
+    t.url='';
+    t.title='新标签页';
+    t.favicon='';
+    t.error='';
+    t.certError=null;
+    t.insecure=false;
+    this.layout();
+    this.persist();
+    this.emit();
+  }
   action(action:string){const wc=this.get().view.webContents;if(action==='back'&&wc.navigationHistory.canGoBack())wc.navigationHistory.goBack();if(action==='forward'&&wc.navigationHistory.canGoForward())wc.navigationHistory.goForward();if(action==='reload')this.reload();if(action==='reload-clear-cache')void this.reloadClearCache();if(action==='stop')wc.stop();}
-  close(id:string){const t=this.get(id);const wasActive=this.active===id;this.closed(id);this.items.splice(this.items.indexOf(t),1);this.win.contentView.removeChildView(t.view);t.view.webContents.close();const visible=this.items.filter(item=>!item.hidden);if(wasActive){this.selectionChanged?.();this.active=visible[Math.max(0,visible.length-1)]?.id??'';}if(!visible.length)this.create();else if(!t.hidden||wasActive){this.layout();this.persist();this.emit();}}
+  close(id:string){const t=this.get(id);const wasActive=this.active===id;this.certPolicy.clearPending(t.view.webContents.id);this.closed(id);this.items.splice(this.items.indexOf(t),1);this.win.contentView.removeChildView(t.view);t.view.webContents.close();const visible=this.items.filter(item=>!item.hidden);if(wasActive){this.selectionChanged?.();this.active=visible[Math.max(0,visible.length-1)]?.id??'';}if(!visible.length)this.create();else if(!t.hidden||wasActive){this.layout();this.persist();this.emit();}}
   private closeMany(targets:Tab[],keepId:string){
     if(!targets.length)return;
     const closing=new Set(targets.map(t=>t.id));

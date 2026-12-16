@@ -37,14 +37,14 @@ async def within_budget(operation, ledger):
 
 class SummaryModel:
     """Charge automatic summary requests to the same run ledger."""
-    def __init__(self, model, ledger):
-        self.model, self.ledger = model, ledger
+    def __init__(self, model, ledger, *, purpose='compaction'):
+        self.model, self.ledger, self.purpose = model, ledger, purpose
 
     async def complete(self, config, key, messages, tools, delta):
         ledger = self.ledger
         ledger.check(model=True)
         record = ledger.model_record(messages, tools)
-        record['purpose'] = 'compaction'
+        record['purpose'] = self.purpose
         ledger.begin(record, 'model')
         kwargs = {}
         params = inspect.signature(self.model.complete).parameters
@@ -116,6 +116,7 @@ class ExecutionLedger:
         }
         run["executionLimits"] = self.limits.copy()
         run["metrics"] = {"modelMs": 0, "toolMs": 0, "authorizationMs": 0, "modelRequests": 0, "toolCalls": 0, "systemPreloads": 0}
+        run["descendantMetrics"] = {}
         run["modelRequests"] = []
         self.starts, self.failures = {}, {}
         self.tool_consecutive_failures = {}
@@ -200,7 +201,7 @@ class ExecutionLedger:
             if type(val) is int and val >= 0:
                 prev = record.get(key)
                 record[key] = val
-                if key in ("promptTokens", "cachedTokens"):
+                if key in ("promptTokens", "completionTokens", "cachedTokens"):
                     delta_val = val - (prev if type(prev) is int else 0)
                     self.run["metrics"][key] = self.run["metrics"].get(key, 0) + delta_val
 
@@ -234,6 +235,8 @@ class ExecutionLedger:
 
     def record_tool_streak(self, identity, args=None):
         streak_key = self._call_key(identity, args) if identity == "workspace_exec" and args is not None else identity
+        if self.last_tool_identity == "browser_eval" and streak_key in ("browser_screenshot", "browser_read"):
+            return False
         if streak_key == self.last_tool_identity:
             self.tool_streak += 1
         else:

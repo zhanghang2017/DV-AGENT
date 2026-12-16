@@ -94,7 +94,7 @@ class ReasoningTests(unittest.IsolatedAsyncioTestCase):
         async def checkpoint():
             checkpoints.append(copy.deepcopy(chat))
         rt = SimpleNamespace(config=SimpleNamespace(settings={'skills': []}), model=SimpleNamespace(complete=complete), event=event, checkpoint=checkpoint)
-        with patch('dv_agent.runtime.time', SimpleNamespace(monotonic=lambda: clock[0])):
+        with patch('dv_agent.model_service.time', SimpleNamespace(monotonic=lambda: clock[0])):
             await AgentExecutor().execute(RunContext({'runId': 'r', 'tabId': 't'}, chat, {}, '', registry, rt))
         self.assertTrue(any(e['content'] == '' and e['reasoning'] == '思考一，思考二' and e['reasoningStatus'] == 'thinking' for e in events))
         self.assertEqual({e['messageIndex'] for e in events}, {1, 3})

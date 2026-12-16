@@ -4,6 +4,7 @@ import { randomUUID } from 'node:crypto';
 import path from 'node:path';
 import type { Repository } from './repository.js';
 import { Tabs, address, buildOmniboxDirectSuggestion, isInternalUrl, clampSideWidth, SASH_WIDTH, MIN_SIDE_WIDTH, MAX_SIDE_WIDTH, MIN_WORKSPACE_WIDTH } from './tabs.js';
+import type { CertificatePolicy } from './certificate-policy.js';
 import { rankOmniboxSuggestions } from './omnibox-ranker.js';
 import { TabStore } from './tab-store.js';
 import { searchURL, currentSearchEngine } from './search-url.js';
@@ -15,6 +16,7 @@ export interface IncognitoWindowDeps {
   onNewIncognito: () => void;
   registerHandler: (wc: WebContents, handler: (method: string, args: any, frame: Electron.WebFrameMain|null) => Promise<any>) => void;
   unregisterHandler: (wc: WebContents) => void;
+  certificatePolicy?: CertificatePolicy;
 }
 
 export async function createIncognitoWindow(deps: IncognitoWindowDeps): Promise<BrowserWindow> {
@@ -227,6 +229,7 @@ export async function createIncognitoWindow(deps: IncognitoWindowDeps): Promise<
     () => partition,
     () => {},
     deps.onNewIncognito,
+    deps.certificatePolicy,
   );
   tabs.selectionChanged = () => {
     if (findOverlayOpen) setFindOverlayOpen(false);
@@ -300,6 +303,8 @@ export async function createIncognitoWindow(deps: IncognitoWindowDeps): Promise<
       }
       case 'navigate': setOmniboxOpen(false); if (typeof args.url !== 'string') throw new Error('无效网址'); return tabs.navigate(tabs.active, args.url);
       case 'navigation': return tabs.action(String(args.action));
+      case 'cert.proceed': return tabs.proceedUnsafe(typeof args.tabId === 'string' && args.tabId ? args.tabId : undefined);
+      case 'cert.back': tabs.backToSafety(typeof args.tabId === 'string' && args.tabId ? args.tabId : undefined); return true;
       case 'find.open': setFindOverlayOpen(!!args.open); return findOverlayOpen;
       case 'find.query': return tabs.find(String(args.text ?? ''), args.forward !== false, !!args.findNext);
       case 'tab.zoom': {

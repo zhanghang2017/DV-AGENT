@@ -8,6 +8,13 @@ from urllib.parse import urlsplit
 from uuid import uuid4
 
 from .visual_compare import invalidate_visual_state
+from .errors import AppError
+
+
+class StateIntegrityError(AppError):
+    def __init__(self):
+        super().__init__("关键浏览器状态更新失败，旧视觉验收已作废，请重新验收", "STATE_INTEGRITY_ERROR")
+
 
 PAGE_MUTATING_TOOLS = {
     "browser_eval",
@@ -79,7 +86,25 @@ class RunBrowserState:
             browser_navigation if isinstance(browser_navigation, dict) else {}
         )
 
-    def on_tool_outcome(
+    def on_tool_outcome(self, run, trace, tool_name, args, result, **kwargs):
+        try:
+            return self._apply_tool_outcome(run, trace, tool_name, args, result, **kwargs)
+        except Exception as error:
+            # Independent fallback: do not invoke the failed invalidation hook again.
+            vs = run.get("visualState")
+            if isinstance(vs, dict):
+                vs["verifiedZones"] = {}
+                vs["fullPageVerifiedRevision"] = None
+                revision = vs.get("implRevision", 0)
+                vs["implRevision"] = (revision if isinstance(revision, int) else 0) + 1
+            media = kwargs.get("media")
+            if media is not None:
+                media.transient_images.pop("browser_screenshot:latest", None)
+            run.update(executionOutcome="incomplete", stopReason="state_integrity_error",
+                       outcomeReason="关键浏览器状态更新失败，需重新验收", stateIntegrityError=str(error))
+            raise StateIntegrityError() from error
+
+    def _apply_tool_outcome(
         self,
         run: dict,
         trace: dict,
@@ -91,11 +116,16 @@ class RunBrowserState:
         has_new_images: bool = False,
         media: Any = None,
     ) -> dict[str, Any]:
-        """Apply browser navigation and visualState invalidation across succeeded/failed/cancelled/unknown."""
+        """Apply domain outcomes; failed means the trusted caller confirmed no effect.
+
+        Errors after dispatch use unknown. Tool-supplied text or effectState is
+        never sufficient to establish that a browser operation had no effect.
+        has_new_images is retained for caller compatibility, not invalidation.
+        """
         is_mutating = tool_name in PAGE_MUTATING_TOOLS
         is_navigation = tool_name in ("browser_open", "browser_navigate")
         may_have_side_effect = (
-            (status == "succeeded" and not has_new_images)
+            status == "succeeded"
             or status in ("cancelled", "unknown")
         )
         if (is_mutating or is_navigation) and may_have_side_effect:

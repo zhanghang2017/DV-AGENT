@@ -80,6 +80,16 @@ function createPanelMockDoc(){
   return doc;
 }
 
+test('cancelled workers render a terminal state without a running spinner',()=>{
+  const doc=createPanelMockDoc(),panel=doc.createElement('div');
+  patchWorkerPanel(panel,[{id:'queued',prompt:'未启动任务',status:'cancelled',activity:'已取消',durationMs:0,error:'任务已取消'}]);
+  const li=panel.querySelector(':scope > .worker-list').firstElementChild;
+  const state=li.firstElementChild.firstElementChild.children[2];
+  assert.equal(li.dataset.status,'cancelled');
+  assert.equal(state.children[0].hidden,true);
+  assert.equal(state.children[1].textContent,'已取消');
+});
+
 test('patchWorkerPanel and patchTodoPanel reuse spinning SVG nodes across progress updates', () => {
   const doc = createPanelMockDoc();
   const workerPanel = doc.createElement('div');

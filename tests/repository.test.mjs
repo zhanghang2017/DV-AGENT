@@ -143,15 +143,20 @@ test('generic execution limits, notes and timing survive restart and are exposed
   const state={goal:'opaque goal',currentStep:'step',completed:['model claim'],pending:[],blockers:[],references:[]};
   await r.startRun({chatId:'c',modelId:'m',text:'go',run:{runId:'r',chatId:'c',modelId:'m',created:1,status:'pending',checkpoint:0}});
   const current=await r.chat('c');
-  await r.checkpoint({runId:'r',sequence:1,chat:current,run:{runId:'r',chatId:'c',modelId:'m',created:1,status:'cancelled',checkpoint:1,stopReason:'budget_exhausted',taskState:state,metrics:{modelRequests:1,modelMs:300,toolCalls:0,toolMs:0,authorizationMs:20},modelRequests:[{id:'model_1',invocationStatus:'succeeded',durationMs:300}]}});
+  const descendantMetrics={modelRequests:16,modelMs:800,toolCalls:3,promptTokens:100,completionTokens:20};
+  await r.checkpoint({runId:'r',sequence:1,chat:current,run:{runId:'r',chatId:'c',modelId:'m',created:1,status:'cancelled',checkpoint:1,stopReason:'budget_exhausted',taskState:state,metrics:{modelRequests:1,modelMs:300,toolCalls:0,toolMs:0,authorizationMs:20},descendantMetrics,modelRequests:[{id:'model_1',invocationStatus:'succeeded',durationMs:300}]}});
   const detail=await service.request('chat.get',{id:'c'});
   assert.equal(detail.execution.stopReason,'budget_exhausted');assert.deepEqual(detail.execution.taskState,state);
+  assert.equal(detail.execution.metrics.modelRequests,1);
+  assert.deepEqual(detail.execution.descendantMetrics,descendantMetrics);
   assert.deepEqual((await r.call('previousTaskState',{chatId:'c'})).state,state);
   assert.deepEqual((await r.chat('c')).messages,current.messages);
   await r.close();const reopened=await f.open();
   assert.deepEqual(reopened.publicSettings().executionLimits,{maxActiveMs:0,maxModelRequests:7});
   assert.deepEqual((await reopened.run('r')).taskState,state);
   assert.equal((await reopened.run('r')).modelRequests[0].durationMs,300);
+  const reloadedService=new DesktopApplication(reopened,{status:'offline',state:{}},()=>{},()=>{});
+  assert.deepEqual((await reloadedService.request('chat.get',{id:'c'})).execution.descendantMetrics,descendantMetrics);
 });
 test('manual compaction locks tasks, persists metadata only and preserves history across restart',async t=>{
   const f=await fixture(t,seed()),r=await f.open();

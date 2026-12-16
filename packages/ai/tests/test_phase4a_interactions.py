@@ -3,6 +3,8 @@ import json
 import unittest
 from types import SimpleNamespace
 
+from dv_agent.browser_tools import handle_browser_handoff
+from dv_agent.control_tools import handle_ask_user
 from dv_agent.errors import AppError
 from dv_agent.runtime import (
     AgentExecutor,
@@ -10,8 +12,6 @@ from dv_agent.runtime import (
     RunSession,
     TaskRuntime,
     ToolRegistry,
-    _handle_ask_user,
-    _handle_browser_handoff,
 )
 from dv_agent.tool_policy import builtin_classification
 
@@ -59,7 +59,7 @@ class Phase4AInteractionsTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_ask_user_suspend_and_resume(self):
         runtime, session, run, _ = _make_session()
-        task = asyncio.create_task(_handle_ask_user(session, {
+        task = asyncio.create_task(handle_ask_user(session, {
             "question": "请选择输出格式",
             "options": [
                 {"id": "md", "label": "对话内 Markdown 总结"},
@@ -85,7 +85,7 @@ class Phase4AInteractionsTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_ask_user_cancelled_and_skip(self):
         runtime, session, run, _ = _make_session()
-        task = asyncio.create_task(_handle_ask_user(session, {
+        task = asyncio.create_task(handle_ask_user(session, {
             "question": "确认方式",
             "options": [{"id": "a", "label": "A"}, {"id": "b", "label": "B"}],
         }))
@@ -96,7 +96,7 @@ class Phase4AInteractionsTest(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(result["cancelled"])
         self.assertTrue(result["skipped"])
 
-        task2 = asyncio.create_task(_handle_ask_user(session, {
+        task2 = asyncio.create_task(handle_ask_user(session, {
             "question": "确认方式",
             "options": [{"id": "a", "label": "A"}, {"id": "b", "label": "B"}],
         }))
@@ -105,9 +105,70 @@ class Phase4AInteractionsTest(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(asyncio.CancelledError):
             await task2
 
+    async def test_ask_user_multi_questions_suspend_and_resume(self):
+        runtime, session, run, _ = _make_session()
+        task = asyncio.create_task(handle_ask_user(session, {
+            "questions": [
+                {
+                    "id": "topic",
+                    "header": "指标范围",
+                    "question": "请选择要抓取的指标？",
+                    "options": [{"id": "macro", "label": "宏观经济"}, {"id": "pop", "label": "人口民生"}],
+                    "multiSelect": True,
+                },
+                {
+                    "id": "granularity",
+                    "header": "时间粒度",
+                    "question": "请选择时间粒度？",
+                    "options": [{"id": "annual", "label": "年度"}, {"id": "monthly", "label": "月度"}],
+                    "multiSelect": False,
+                    "allowCustom": False,
+                },
+            ]
+        }))
+        await asyncio.sleep(0.02)
+        pending = run["pendingInteraction"]
+        self.assertEqual(len(pending["questions"]), 2)
+        await runtime.respond_interaction(pending["id"], {
+            "answers": [
+                {"questionId": "topic", "selectedIds": ["macro", "pop"], "customText": "含PMI"},
+                {"questionId": "granularity", "selectedIds": ["annual", "monthly"], "customText": "ignored"},
+            ]
+        }, run_id="run-1")
+        result = await task
+        self.assertTrue(result["answered"])
+        self.assertEqual(len(result["answers"]), 2)
+        self.assertEqual(result["answers"][0]["selectedIds"], ["macro", "pop"])
+        self.assertEqual(result["answers"][0]["customText"], "含PMI")
+        self.assertEqual(result["answers"][1]["selectedIds"], ["annual"])
+        self.assertEqual(result["answers"][1]["customText"], "")
+
+    async def test_ask_user_validation_errors(self):
+        _, session, _, _ = _make_session()
+        with self.assertRaises(AppError):
+            await handle_ask_user(session, {"questions": []})
+        with self.assertRaises(AppError):
+            await handle_ask_user(session, {
+                "questions": [
+                    {"id": "dup", "question": "Q1", "options": [{"id": "a", "label": "A"}, {"id": "b", "label": "B"}]},
+                    {"id": "dup", "question": "Q2", "options": [{"id": "a", "label": "A"}, {"id": "b", "label": "B"}]},
+                ]
+            })
+
+    def test_tool_streak_keeps_eval_count_across_passive_reads(self):
+        from dv_agent.execution import ExecutionLedger
+        _, _, run, _ = _make_session()
+        ledger = ExecutionLedger(run, {"maxModelRequests": 30, "maxActiveMs": 0})
+        for _ in range(5):
+            self.assertFalse(ledger.record_tool_streak("browser_eval"))
+        self.assertFalse(ledger.record_tool_streak("browser_screenshot"))
+        self.assertFalse(ledger.record_tool_streak("browser_read"))
+        self.assertTrue(ledger.record_tool_streak("browser_eval"))
+        self.assertEqual(ledger.tool_streak, 6)
+
     async def test_browser_handoff_isolates_credentials_and_reports_url_change(self):
         runtime, session, run, _ = _make_session()
-        task = asyncio.create_task(_handle_browser_handoff(runtime.host, session, run, {
+        task = asyncio.create_task(handle_browser_handoff(runtime.host, session, run, {
             "reason": "请完成登录验证",
             "expectedState": "进入控制台首页",
         }))
@@ -154,11 +215,28 @@ class Phase4AInteractionsTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(run["todos"][1]["title"], "步骤二")
         self.assertEqual(run["todos"][1]["status"], "done")
 
-    async def test_uncertain_actions_block_mutating_tools_until_readonly_check(self):
+    async def test_uncertain_actions_block_mutating_tools_until_resolved_with_evidence(self):
+        from dv_agent.browser_state import browser_url_key
+        from dv_agent.control_tools import register_control_tools
+        from dv_agent.uncertain_actions import action_fingerprint
+
         runtime, session, run, chat = _make_session()
+        run["profileId"] = "prof-1"
         run["previousTaskState"] = {
             "runId": "old-run",
-            "uncertainActions": [{"id": "call_1", "name": "browser_click", "detail": "提交订单", "status": "timeout"}],
+            "uncertainActions": [
+                {
+                    "id": "call_1",
+                    "runId": "old-run",
+                    "profileId": "prof-1",
+                    "name": "browser_click",
+                    "source": "builtin",
+                    "target": {"kind": "browser", "pageKey": browser_url_key("https://example.com/order"), "tabId": "tab-1", "url": "https://example.com/order"},
+                    "fingerprint": action_fingerprint("prof-1", "browser_click", {"selector": "#submit"}),
+                    "detail": "提交订单",
+                    "status": "timeout",
+                }
+            ],
         }
         mutating_calls = 0
         readonly_calls = 0
@@ -171,10 +249,11 @@ class Phase4AInteractionsTest(unittest.IsolatedAsyncioTestCase):
         async def do_read(_args):
             nonlocal readonly_calls
             readonly_calls += 1
-            return {"url": "https://example.com", "text": "已支付"}
+            return {"url": "https://example.com/order", "text": "未支付"}
 
+        register_control_tools(session.context.tools, session, run)
         session.context.tools.register(
-            {"type": "function", "function": {"name": "browser_click", "parameters": {"type": "object", "properties": {}}}},
+            {"type": "function", "function": {"name": "browser_click", "parameters": {"type": "object", "properties": {"selector": {"type": "string"}}}}},
             do_click,
             classification="side_effect",
         )
@@ -192,11 +271,13 @@ class Phase4AInteractionsTest(unittest.IsolatedAsyncioTestCase):
             round_no += 1
             seen_contents.extend(str(m.get("content") or "") for m in messages)
             if round_no == 1:
-                return {"content": "", "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "browser_click", "arguments": "{}"}}], "reasoning": ""}
+                return {"content": "", "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "browser_click", "arguments": "{\"selector\":\"#other\"}"}}], "reasoning": ""}
             if round_no == 2:
                 return {"content": "", "tool_calls": [{"id": "c2", "type": "function", "function": {"name": "browser_read", "arguments": "{}"}}], "reasoning": ""}
             if round_no == 3:
-                return {"content": "", "tool_calls": [{"id": "c3", "type": "function", "function": {"name": "browser_click", "arguments": "{}"}}], "reasoning": ""}
+                return {"content": "", "tool_calls": [{"id": "c3", "type": "function", "function": {"name": "uncertain_action_resolve", "arguments": json.dumps({"actionId": "call_1", "conclusion": "not_applied", "evidenceCallId": "c2"})}}], "reasoning": ""}
+            if round_no == 4:
+                return {"content": "", "tool_calls": [{"id": "c4", "type": "function", "function": {"name": "browser_click", "arguments": "{\"selector\":\"#other\"}"}}], "reasoning": ""}
             return {"content": "已核查并完成。", "tool_calls": [], "reasoning": ""}
 
         runtime.model = SimpleNamespace(complete=complete)

@@ -11,13 +11,15 @@ from typing import Any
 from .browser_state import PAGE_MUTATING_TOOLS
 from .context import now
 from .errors import AppError
-from .execution import BudgetExceeded, ExecutionLedger, empty_notes, within_budget
+from .execution import BudgetExceeded, ExecutionLedger, SummaryModel, empty_notes, within_budget
 
 WORKER_EXCLUDED_TOOLS = PAGE_MUTATING_TOOLS | {
     "browser_navigate",
     "browser_open",
+    "browser_read",
     "browser_scroll",
     "browser_search",
+    "browser_tabs",
     "parallel_tasks",
     "task_state_update",
     "task_state_read",
@@ -30,12 +32,17 @@ async def _noop_async(*_args: Any, **_kwargs: Any) -> None:
     return None
 
 
-def build_worker_registry(source_registry: Any, registry_cls: type | None = None) -> Any:
+def build_worker_registry(
+    source_registry: Any,
+    registry_cls: type | None = None,
+    excluded_tools: set[str] | frozenset[str] | None = None,
+) -> Any:
     """Create a read-only/isolated ToolRegistry for parallel worker tasks."""
     cls = registry_cls or type(source_registry)
+    excluded = WORKER_EXCLUDED_TOOLS if excluded_tools is None else excluded_tools
     worker_registry = cls()
     for name, (definition, handler, limit_key, legacy_name) in source_registry.entries.items():
-        if name in WORKER_EXCLUDED_TOOLS or source_registry.classifications.get(name) != "readonly":
+        if name in excluded or source_registry.classifications.get(name) != "readonly":
             continue
         protocol = source_registry.protocols.get(name, "builtin")
         worker_registry.register(
@@ -64,13 +71,13 @@ def extract_worker_partial_findings(worker_chat: dict) -> str:
     return "\n---\n".join(snippets)
 
 
-async def synthesize_worker_timeout(model_client: Any, model_cfg: dict, api_key: str, worker_chat: dict) -> str:
+async def synthesize_worker_timeout(model_client: Any, model_cfg: dict, api_key: str, worker_chat: dict, *, ledger=None) -> str:
     tool_msgs = [
         m
         for m in (worker_chat.get("messages") or [])
         if m.get("role") == "tool" and str(m.get("content") or "").strip()
     ]
-    if not tool_msgs:
+    if not tool_msgs or ledger is None:
         return ""
     synth_messages = [
         *worker_chat.get("messages", []),
@@ -81,7 +88,8 @@ async def synthesize_worker_timeout(model_client: Any, model_cfg: dict, api_key:
     ]
     try:
         async with asyncio.timeout(15):
-            resp = await model_client.complete(model_cfg, api_key, synth_messages, [], _noop_async)
+            model = SummaryModel(model_client, ledger, purpose="worker_summary")
+            resp = await within_budget(model.complete(model_cfg, api_key, synth_messages, [], _noop_async), ledger)
             return str((resp or {}).get("content") or "").strip()
     except Exception:
         return ""
@@ -101,11 +109,12 @@ async def fallback_incomplete_worker(
     activity_on_synth: str,
     activity_on_fail: str,
     existing_answer: str = "",
+    ledger=None,
 ) -> dict:
     """Converge an incomplete or budget-capped worker into partial output before failing."""
     synth = existing_answer.strip() if existing_answer and existing_answer.strip() else ""
     if not synth:
-        synth = await synthesize_worker_timeout(parent_rt.model, worker_model, api_key, worker_chat)
+        synth = await synthesize_worker_timeout(parent_rt.model, worker_model, api_key, worker_chat, ledger=ledger)
     entry["finishedAt"] = now()
     entry["durationMs"] = int((time.monotonic() - started_mono) * 1000)
     if synth:
@@ -142,7 +151,8 @@ class RunParallelTracker:
     async def cancel_all(self) -> None:
         pending = [t for t in list(self.active_tasks) if not t.done()]
         for t in pending:
-            t.cancel()
+            if not t.cancelling():
+                t.cancel()
         if pending:
             await asyncio.gather(*pending, return_exceptions=True)
         self.active_tasks.clear()
@@ -245,10 +255,28 @@ async def run_parallel_tasks(
     ]
     entry_by_id = {entry["id"]: entry for entry in worker_entries}
     parent_context.run["workers"] = worker_entries
-    await sync_parent(force=True)
     semaphore = asyncio.Semaphore(max_concurrency)
 
+    def cancel_entry(entry):
+        if entry["status"] not in {"queued", "running"}:
+            return
+        entry.update(status="cancelled", activity="已取消", error="任务已取消", finishedAt=now())
+        entry["durationMs"] = max(0, entry["finishedAt"] - entry["startedAt"]) if entry["startedAt"] is not None else 0
+
     async def run_one(item: dict) -> dict:
+        entry = entry_by_id[item["id"]]
+        try:
+            return await run_started(item)
+        except asyncio.CancelledError:
+            cancel_entry(entry)
+            raise
+        except Exception as error:
+            if entry["status"] in {"queued", "running"}:
+                entry.update(status="failed", activity="失败", error=str(error), finishedAt=now())
+                entry["durationMs"] = max(0, entry["finishedAt"] - entry["startedAt"]) if entry["startedAt"] is not None else 0
+            raise
+
+    async def run_started(item: dict) -> dict:
         entry = entry_by_id[item["id"]]
         async with semaphore:
             started_mono = time.monotonic()
@@ -404,6 +432,7 @@ async def run_parallel_tasks(
                         activity_on_synth="部分完成(降级收敛)",
                         activity_on_fail="失败",
                         existing_answer=str(last["content"]) if last and last.get("content") else "",
+                        ledger=worker_ledger,
                     )
                 preview = " ".join(str(last["content"]).split())[:160]
                 entry["status"] = "succeeded"
@@ -413,11 +442,7 @@ async def run_parallel_tasks(
                 return {"id": item["id"], "ok": True, "output": last["content"]}
             except asyncio.CancelledError:
                 update_worker_activity()
-                entry["finishedAt"] = now()
-                entry["durationMs"] = int((time.monotonic() - started_mono) * 1000)
-                entry["status"] = "failed"
-                entry["activity"] = "已取消"
-                entry["error"] = "任务已取消"
+                cancel_entry(entry)
                 raise
             except BudgetExceeded as err:
                 update_worker_activity()
@@ -434,6 +459,7 @@ async def run_parallel_tasks(
                     reason=msg,
                     activity_on_synth="部分完成(超时收敛)",
                     activity_on_fail="超时",
+                    ledger=worker_ledger,
                 )
             except Exception as err:
                 update_worker_activity()
@@ -447,21 +473,82 @@ async def run_parallel_tasks(
                 await sync_parent(force=True)
                 return {"id": item["id"], "ok": False, "error": msg}
             finally:
-                wm = worker_run.get("metrics") or {}
-                pm = parent_context.run.setdefault("metrics", {})
-                for key in ("modelRequests", "promptTokens", "cachedTokens", "modelMs", "toolMs", "toolCalls"):
-                    if isinstance(wm.get(key), (int, float)):
-                        pm[key] = pm.get(key, 0) + wm[key]
+                # This finally runs once per started worker. Never charge descendants
+                # to the parent's own request limits or convergence counters.
+                totals = parent_context.run.setdefault("descendantMetrics", {})
+                for metrics in (worker_run.get("metrics") or {}, worker_run.get("descendantMetrics") or {}):
+                    for key in ("modelRequests", "promptTokens", "completionTokens", "cachedTokens", "modelMs", "toolMs", "toolCalls", "systemPreloads"):
+                        if isinstance(metrics.get(key), (int, float)):
+                            totals[key] = totals.get(key, 0) + metrics[key]
+                worker_media = getattr(worker_ctx.runtime, "media", None)
+                if worker_media is not None:
+                    worker_media.clear()
 
-    spawned = [asyncio.create_task(run_one(item)) for item in tasks]
-    for task in spawned:
-        tracker.register(task)
+    spawned = []
     try:
+        await sync_parent(force=True)
+        spawned = [asyncio.create_task(run_one(item)) for item in tasks]
+        for task in spawned:
+            tracker.register(task)
         results = await asyncio.gather(*spawned)
     except BaseException:
         for task in spawned:
-            if not task.done():
+            if not task.done() and not task.cancelling():
                 task.cancel()
         await asyncio.gather(*spawned, return_exceptions=True)
+        for entry in worker_entries:
+            cancel_entry(entry)
         raise
+    finally:
+        await sync_parent(force=True)
     return {"results": results}
+
+
+def register_parallel_tool(registry, session, runner) -> None:
+    """Register `parallel_tasks` with parent quota checks and context delegation."""
+
+    async def run_parallel(args):
+        if not session.context:
+            raise AppError("当前执行上下文不可用", "INVALID_STATE")
+        ledger = getattr(session, "execution", None)
+        if ledger is not None and hasattr(ledger, "check_parallel_quota"):
+            quota_error = ledger.check_parallel_quota()
+            if quota_error:
+                raise AppError(quota_error, "QUOTA_EXCEEDED")
+            ledger.record_parallel_call()
+        return await runner(session.context, args)
+
+    parallel_schema = {
+        "type": "object",
+        "properties": {
+            "tasks": {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": 20,
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "id": {"type": "string", "description": "子任务唯一标识"},
+                        "prompt": {"type": "string", "description": "独立子任务指令与所需上下文"},
+                    },
+                    "required": ["id", "prompt"],
+                    "additionalProperties": False,
+                },
+            },
+            "maxConcurrency": {"type": "integer", "minimum": 1, "maximum": 8, "description": "最大并发数，默认 5"},
+            "systemHint": {"type": "string", "description": "可选，附加到每个子任务开头的通用约束提示"},
+        },
+        "required": ["tasks"],
+        "additionalProperties": False,
+    }
+    registry.register(
+        {
+            "type": "function",
+            "function": {
+                "name": "parallel_tasks",
+                "description": "并发执行多个彼此独立的只读调研/分析子任务（每个子任务拥有独立只读上下文，通过 web_search、web_fetch 等只读工具并发检索与抓取网页并向主对话返回精简结构化摘要）",
+                "parameters": parallel_schema,
+            },
+        },
+        run_parallel,
+    )

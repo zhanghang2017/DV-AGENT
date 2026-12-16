@@ -1,0 +1,358 @@
+"""Tool execution service handling validation, policy checks, invocation, offloading, and trace recording."""
+
+from __future__ import annotations
+
+import asyncio
+import copy
+import json
+import logging
+from dataclasses import dataclass
+from typing import Any
+
+from .browser_state import StateIntegrityError, wrap_untrusted_content
+from .compact import has_active_skill_read
+from .errors import AppError
+from .execution import exception_status
+from .tool_registry import default_normalize_outcome
+from .uncertain_actions import action_fingerprint, build_uncertain_record, record_uncertain_outcome
+
+logger = logging.getLogger(__name__)
+
+
+@dataclass
+class ToolBatchResult:
+    """Outcome summary for a batch of tool calls in one ReAct step."""
+
+    mutated_page: bool
+    last_failed: bool
+    last_error: str
+    policy_blocked: bool
+    circuit_broken: bool
+    stop_tool_hit: bool
+    last_known_url: str
+    last_action_sig: Any
+    same_action_streak: int
+
+
+class ToolExecutionService:
+    """Executes tool_calls sequentially within a step with policy, circuit-breaker, and trace enforcement."""
+
+    async def execute_batch(
+        self,
+        *,
+        context: Any,
+        rt: Any,
+        run: dict,
+        chat: dict,
+        ledger: Any,
+        media: Any,
+        browser_state: Any,
+        tool_calls: list[dict],
+        tools: list[dict],
+        model_messages: list[dict],
+        budget: dict,
+        tool_counts: dict[str, int],
+        total_tool_rounds: int,
+        stop_on_tools: Any,
+        last_known_url: str,
+        last_action_sig: Any,
+        same_action_streak: int,
+    ) -> ToolBatchResult:
+        mutated_page = False
+        last_failed = False
+        last_error = ""
+        policy_blocked = False
+        circuit_broken = False
+        stop_tool_hit = False
+        allowed_names = {definition["function"]["name"] for definition in tools}
+
+        for call in tool_calls:
+            ledger.check()
+            trace = {
+                "id": call["id"],
+                "runId": run["runId"],
+                "name": call["function"]["name"],
+                "target": run["tabId"],
+                "status": "执行中",
+                "detail": "",
+            }
+            chat["traces"].append(trace)
+            if getattr(rt, "user_handoff_requested", False):
+                msg = "用户已主动接管网页，本批后续未执行操作已取消"
+                trace.update(status="已取消", detail=msg)
+                trace["invocationStatus"] = "cancelled"
+                chat["messages"].append({
+                    "role": "tool",
+                    "tool_call_id": call["id"],
+                    "content": json.dumps({"error": msg}, ensure_ascii=False),
+                })
+                await rt.checkpoint()
+                continue
+
+            ledger.begin(trace, "tool")
+            tool_name = call["function"]["name"]
+            args: Any = call["function"].get("arguments") or "{}"
+            failed = False
+            dispatched = False
+            result: Any = None
+            desc = context.tools.descriptor(tool_name) if hasattr(context.tools, "descriptor") else None
+            tool_cls = context.tools.classifications.get(tool_name)
+            tool_protocol = getattr(context.tools, "protocols", {}).get(tool_name)
+            tool_source = tool_protocol or "builtin"
+            try:
+                await rt.checkpoint()
+                raw_arguments = call["function"].get("arguments") or "{}"
+                try:
+                    args = json.loads(raw_arguments)
+                except json.JSONDecodeError as json_err:
+                    raise AppError(
+                        f"工具 {tool_name} 参数 JSON 解析失败（第 {json_err.pos} 字符：{json_err.msg}），请检查引号与转义后重新调用",
+                        "INVALID_TOOL_ARGS",
+                    ) from json_err
+                if not isinstance(args, dict):
+                    raise AppError("工具参数必须为对象", "INVALID_TOOL_ARGS")
+                trace["arguments"] = copy.deepcopy(args)
+                if desc and desc.pre_dispatch:
+                    desc.pre_dispatch(run=run, chat=chat, args=args, tool_name=tool_name, classification=tool_cls)
+                identity = context.tools.entries.get(tool_name, (None, None, tool_name))[2]
+                circuit_reason = ledger.check_call_circuit(identity, args)
+                if not circuit_reason and desc and desc.streak_scoped:
+                    action_sig = (last_known_url, tool_name, json.dumps(args, sort_keys=True, ensure_ascii=False))
+                    if action_sig == last_action_sig:
+                        same_action_streak += 1
+                    else:
+                        last_action_sig = action_sig
+                        same_action_streak = 1
+                    if same_action_streak >= 3:
+                        circuit_reason = f"工具 {tool_name} 在同一页面连续 {same_action_streak} 次以相同参数空转，已触发防鬼打墙熔断，请更换操作路径"
+                if circuit_reason:
+                    circuit_broken = True
+                    last_failed = True
+                    last_error = circuit_reason
+                    trace.update(status="已熔断", detail=circuit_reason, circuitBroken=True)
+                    ledger.finish(trace, "circuit_broken")
+                    chat["messages"].append({
+                        "role": "tool",
+                        "tool_call_id": call["id"],
+                        "content": json.dumps({"error": circuit_reason, "circuitBroken": True}, ensure_ascii=False),
+                    })
+                    await rt.checkpoint()
+                    continue
+
+                if tool_name not in allowed_names:
+                    raise AppError("当前模式或执行阶段不允许调用此工具", "TOOL_NOT_ALLOWED")
+
+                if run.get("unresolvedUncertainActions") and tool_cls in ("side_effect", "unknown"):
+                    raise AppError(
+                        "上轮中断存在结果未知的写操作，请先调用只读工具核查目标状态并通过 uncertain_action_resolve 逐项核实，或交由用户确认后再执行",
+                        "UNCERTAIN_ACTION_BLOCKED",
+                    )
+                if tool_cls in ("side_effect", "unknown"):
+                    fp = action_fingerprint(run.get("profileId") or "", tool_name, args, source=tool_source)
+                    if fp in set(run.get("appliedActionFingerprints") or []) and fp not in set(run.get("reauthorizedFingerprints") or []):
+                        raise AppError(
+                            f"操作 {tool_name} 与此前已确认生效的操作相同，已被防重复提交保护拦截；如确需再次执行，请先通过 uncertain_action_resolve（conclusion='reauthorize'）获取用户授权",
+                            "DUPLICATE_APPLIED_ACTION_BLOCKED",
+                        )
+
+                limit = context.tools.limit(rt.config.settings, tool_name)
+                if tool_counts.get(tool_name, 0) >= limit:
+                    raise AppError(f"工具 {tool_name} 已达到本轮 {limit} 次调用上限")
+                tool_counts[tool_name] = tool_counts.get(tool_name, 0) + 1
+                rt.active_tool_call_id = call["id"]
+                if tool_name == "skill_read" and has_active_skill_read(chat, str(args.get("id") or ""), str(args.get("file") or "SKILL.md")):
+                    result = {
+                        "id": args.get("id"),
+                        "file": args.get("file") or "SKILL.md",
+                        "deduplicated": True,
+                        "note": "该技能内容已在上文加载且未被清除，请直接参考上文内容，无需重复读取",
+                    }
+                else:
+                    if tool_cls in ("side_effect", "unknown"):
+                        trace["uncertainRecord"] = build_uncertain_record(
+                            call["id"],
+                            run,
+                            tool_name,
+                            args,
+                            source=tool_source,
+                            classification=tool_cls,
+                            last_known_url=last_known_url,
+                        )
+                        trace["effectCertainty"] = "unknown"
+                    dispatched = True
+                    result = await context.tools.call(tool_name, args)
+                    if hasattr(ledger, "record_scratch_activity"):
+                        ledger.record_scratch_activity(tool_name, args)
+
+                outcome_obj = (
+                    desc.normalize_result(tool_name, result)
+                    if desc and desc.normalize_result
+                    else default_normalize_outcome(tool_name, result, protocol=tool_protocol)
+                )
+                result = outcome_obj.result
+                reported_error = outcome_obj.reported_error
+                trace["reportedError"] = reported_error
+                failed = reported_error
+                if outcome_obj.diagnostic_status == "timeout":
+                    trace["resultState"] = "none" if outcome_obj.effect_certainty == "not_applied" else "unknown"
+                if outcome_obj.error_message:
+                    last_error = outcome_obj.error_message
+
+                if not failed and (desc.evidence_eligible if desc else (tool_cls == "readonly" and tool_name not in {"task_state_read", "tool_result_read", "skill_read", "parallel_tasks"})):
+                    trace["verifiedRead"] = True
+
+                record_uncertain_outcome(
+                    run,
+                    trace,
+                    status=outcome_obj.diagnostic_status or outcome_obj.status,
+                    effect_certainty=outcome_obj.effect_certainty,
+                    detail=last_error,
+                )
+
+                media_result = media.ingest_tool_result_details(tool_name, call["id"], result, total_tool_rounds)
+                result = media_result.cleaned_result
+                has_new_images = media_result.new_image_count > 0
+                if desc and desc.domain_update:
+                    bs_info = desc.domain_update(
+                        browser_state=browser_state,
+                        run=run,
+                        trace=trace,
+                        tool_name=tool_name,
+                        args=args,
+                        result=result,
+                        status=outcome_obj.status,
+                        has_new_images=has_new_images,
+                        media=media,
+                    )
+                    if bs_info.get("mutated_page"):
+                        mutated_page = True
+                    if bs_info.get("last_url"):
+                        last_known_url = bs_info["last_url"]
+                    if bs_info.get("last_url") or last_known_url:
+                        trace["observedUrl"] = bs_info.get("last_url") or last_known_url
+                    if bs_info.get("reset_streak"):
+                        last_action_sig, same_action_streak = None, 0
+                trace.update(status="调用失败" if reported_error else "调用结束", detail=json.dumps(result, ensure_ascii=False)[:4000])
+                ledger.finish(trace, outcome_obj.diagnostic_status or ("failed" if reported_error else "succeeded"))
+            except asyncio.CancelledError:
+                if desc and desc.domain_update:
+                    try:
+                        desc.domain_update(
+                            browser_state=browser_state,
+                            run=run,
+                            trace=trace,
+                            tool_name=tool_name,
+                            args=args,
+                            result=None,
+                            status="cancelled" if dispatched else "failed",
+                            has_new_images=False,
+                            media=media,
+                        )
+                    except StateIntegrityError:
+                        pass
+                trace.update(status="已停止", detail="已停止；已发出的操作可能已经生效")
+                if dispatched and tool_cls in ("side_effect", "unknown"):
+                    record_uncertain_outcome(run, trace, status="cancelled", effect_certainty="unknown", detail=trace["detail"])
+                else:
+                    record_uncertain_outcome(run, trace, status="cancelled", effect_certainty="not_applied", detail=trace["detail"])
+                ledger.finish(trace, "cancelled")
+                chat["messages"].append({"role": "tool", "tool_call_id": call["id"], "content": json.dumps({"error": trace["detail"]}, ensure_ascii=False)})
+                raise
+            except StateIntegrityError as error:
+                if dispatched and tool_cls in ("side_effect", "unknown"):
+                    record_uncertain_outcome(run, trace, status="unknown", effect_certainty="unknown", detail=str(error))
+                ledger.finish(trace, "failed", error)
+                raise
+            except Exception as error:
+                failed = True
+                if getattr(error, "code", None) == "TOOL_NOT_ALLOWED":
+                    policy_blocked = True
+                outcome = exception_status(error)
+                try:
+                    if desc and desc.domain_update:
+                        desc.domain_update(
+                            browser_state=browser_state,
+                            run=run,
+                            trace=trace,
+                            tool_name=tool_name,
+                            args=args,
+                            result=None,
+                            status="unknown" if dispatched else "failed",
+                            has_new_images=False,
+                            media=media,
+                        )
+                finally:
+                    if dispatched and tool_cls in ("side_effect", "unknown"):
+                        record_uncertain_outcome(run, trace, status="unknown", effect_certainty="unknown", detail=str(error))
+                    else:
+                        record_uncertain_outcome(run, trace, status="failed", effect_certainty="not_applied", detail=str(error))
+                    ledger.finish(trace, outcome, error)
+                detail = str(error) if isinstance(error, AppError) else "工具执行失败，请检查参数；结果未知时请读取核实"
+                last_error = detail
+                trace.update(status="失败", detail=detail[:2000])
+                result = {"error": trace["detail"]}
+
+            last_failed = failed
+            if not failed:
+                last_error = ""
+                policy_blocked = False
+            if not failed and stop_on_tools and tool_name in stop_on_tools:
+                if tool_name != "plan_submit" or (isinstance(result, dict) and result.get("approved") is True):
+                    stop_tool_hit = True
+            identity = context.tools.entries.get(tool_name, (None, None, tool_name))[2]
+            outcome_flags = ledger.record_call_outcome(identity, args, failed)
+            if outcome_flags["repeat_warning"]:
+                run["repeatWarning"] = True
+                trace["repeatWarning"] = True
+            if outcome_flags["tool_disabled"]:
+                circuit_broken = True
+                run["toolDisabledWarning"] = f"工具 {tool_name} 已连续失败 6 次，本轮已熔断停用。请改用其他方式或向用户汇总当前进度。"
+            if not failed and ledger.record_tool_streak(identity, args):
+                if tool_name == "browser_eval":
+                    run["streakWarning"] = (
+                        f"已连续使用 browser_eval 达 {ledger.tool_streak} 轮。"
+                        "若正在逆向页面接口或解析表格，请立即改用 browser_read（已升级为无障碍树语义结构）、web_search(domain=...) 检索官方公报，或 browser_screenshot 视觉核对，避免耗尽轮次。"
+                    )
+                else:
+                    run["streakWarning"] = f"同一工具（{tool_name}）已连续调用 {ledger.tool_streak} 轮。请检查是否陷入局部反复试探；若核心目标已达成，请汇总当前已验证状态并结束，或改用更直接的批量操作。"
+
+            serialized = json.dumps(result, ensure_ascii=False)
+            remaining_tokens = max(2000, budget["usable_limit"] - ledger.estimate_with_anchor(model_messages))
+            inline_limit = min(24000, max(4000, remaining_tokens * 2))
+            max_chars = min(30000, inline_limit + 6000)
+            if len(serialized) > max_chars:
+                message_content = serialized[:max_chars] + f"\n...[内容过长已截断，共 {len(serialized)} 字符]"
+            else:
+                message_content = serialized
+            if not failed and (desc is None or desc.allow_offload) and len(serialized) > inline_limit:
+                host_fn = getattr(rt, "host", None)
+                if callable(host_fn):
+                    try:
+                        saved = await host_fn("toolResult.save", {"runId": run.get("parentRunId") or run["runId"], "tool": tool_name, "content": serialized})
+                        if isinstance(saved, dict) and isinstance(saved.get("ref"), str):
+                            message_content = json.dumps({
+                                "resultRef": saved["ref"],
+                                "tool": tool_name,
+                                "totalChars": saved.get("totalChars", len(serialized)),
+                                "previewChars": 4000,
+                                "preview": serialized[:4000],
+                                "note": f"结果超过 {inline_limit} 字符已外存，如需查看后续片段或按关键词检索请调用 tool_result_read",
+                            }, ensure_ascii=False)
+                    except Exception as save_err:
+                        logger.warning("toolResult.save failed for %s: %s", tool_name, save_err)
+            if not failed and desc and desc.untrusted_output:
+                message_content = wrap_untrusted_content(message_content)
+            chat["messages"].append({"role": "tool", "tool_call_id": call["id"], "content": message_content})
+            await rt.checkpoint()
+
+        return ToolBatchResult(
+            mutated_page=mutated_page,
+            last_failed=last_failed,
+            last_error=last_error,
+            policy_blocked=policy_blocked,
+            circuit_broken=circuit_broken,
+            stop_tool_hit=stop_tool_hit,
+            last_known_url=last_known_url,
+            last_action_sig=last_action_sig,
+            same_action_streak=same_action_streak,
+        )

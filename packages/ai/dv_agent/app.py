@@ -40,11 +40,12 @@ class Application:
 
     def snapshot(self):
         runs = [s.running for s in self.runtime.runs.values()]
-        return copy.deepcopy({"mcp": self.mcp.state(), "running": self.runtime.running, "runs": runs,
+        running = runs[0] if runs else None
+        return copy.deepcopy({"mcp": self.mcp.state(), "running": running, "runs": runs,
                               "builtinSkills": [skill.summary() for skill in self.runtime.builtin_skills.values()]})
 
     def idle(self):
-        if self.runtime.running:
+        if self.runtime.runs:
             raise AppError("请先停止任务", "BUSY")
 
     async def configure(self, config, reconnect=()):

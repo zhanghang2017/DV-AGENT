@@ -456,6 +456,13 @@ function render(){
   }).join('');
   if(document.activeElement!==$('url'))$('url').value=active?.url??'';
   const isInternal=!!active?.url?.startsWith('dv://');
+  const siteIcon=$('site-icon');
+  if(siteIcon){
+    const insecure=!isInternal&&!!active?.insecure;
+    siteIcon.classList.toggle('insecure',insecure);
+    siteIcon.innerHTML=icon(insecure?'shieldAlert':'globe');
+    siteIcon.title=insecure?'连接不安全（已忽略证书警告）':'';
+  }
   const pageKind=active?.url==='dv://bookmarks'?'bookmarks':active?.url==='dv://history'?'history':active?.url==='dv://passwords'?'passwords':isInternal?'settings':'';
   if(pageKind==='settings'){
     const mapped=active.url.startsWith('dv://settings/')?active.url.slice('dv://settings/'.length):section;
@@ -478,7 +485,35 @@ function render(){
   $('ai-close').innerHTML=icon('close');
   $('ai-close').title=isAiFloat?'关闭悬浮窗':'关闭';
   $('ai-close').setAttribute('aria-label',$('ai-close').title);
-  $('new-page').hidden=!!active?.url||isInternal;$('page-error').hidden=!active?.error||isInternal;$('page-error-text').textContent=active?.error??'';
+  $('new-page').hidden=!!active?.url||isInternal;
+  const hasCertError=!isInternal&&!!active?.certError;
+  $('page-error').hidden=!active?.error||isInternal;
+  $('network-error-view').hidden=hasCertError;
+  $('cert-error-view').hidden=!hasCertError;
+  if(hasCertError){
+    const cert=active.certError;
+    const host=cert.host||active.url||'该站点';
+    const nextCertKey=`${active.id}:${cert.url}:${cert.error}`;
+    if(nextCertKey!==certErrorKey){
+      certErrorKey=nextCertKey;
+      $('cert-details').hidden=true;
+      $('cert-advanced').setAttribute('aria-expanded','false');
+    }
+    $('cert-error-lead').textContent=`攻击者可能会试图从 ${host} 窃取您的信息（例如：密码、通讯内容或信用卡信息）。`;
+    $('cert-error-code').textContent=`NET::${cert.error||'ERR_CERT_INVALID'}`;
+    $('cert-error-explain').textContent=`此服务器无法证明它是 ${host}；其安全证书不被您的设备信任（${cert.error||'ERR_CERT_INVALID'}）。这可能是因为配置有误，或者有人拦截了您的连接。`;
+    const metaRows=[];
+    if(cert.subjectName)metaRows.push(['颁发给',cert.subjectName]);
+    if(cert.issuerName)metaRows.push(['颁发者',cert.issuerName]);
+    if(cert.validExpiry)metaRows.push(['过期时间',new Date(cert.validExpiry*1000).toLocaleString()]);
+    if(cert.fingerprint)metaRows.push(['指纹',cert.fingerprint]);
+    $('cert-meta').innerHTML=metaRows.map(([k,v])=>`<div><dt>${esc(k)}</dt><dd>${esc(v)}</dd></div>`).join('');
+    $('cert-meta').hidden=metaRows.length===0;
+    $('cert-proceed').textContent=`继续前往 ${host}（不安全）`;
+  }else{
+    certErrorKey='';
+    $('page-error-text').textContent=active?.error??'';
+  }
   const enteredBookmarks=pageKind==='bookmarks'&&$('bookmarks-page').hidden;
   const enteredHistory=pageKind==='history'&&$('history-page').hidden;
   const enteredPasswords=pageKind==='passwords'&&$('passwords-page').hidden;
@@ -544,21 +579,57 @@ messageBox.innerHTML=`<div class="welcome"><div class="welcome-icon">${icon('spa
   <div class="message-list"></div>`;
 const welcome=messageBox.querySelector('.welcome'),messageList=messageBox.querySelector('.message-list');
 const moreMessages=messageBox.querySelector('[data-messages-more]');
-let renderedChatId,renderedInteractionId='';
+let renderedChatId,renderedInteractionId='',interactionWizard=null;
+function saveWizardStep(card){
+  if(!interactionWizard||!card)return;
+  const block=card.querySelector('.interaction-question-block');
+  if(!block)return;
+  const entry=interactionWizard.answers[interactionWizard.step];
+  if(!entry)return;
+  entry.selectedIds=[...block.querySelectorAll('input[type="radio"]:checked, input[type="checkbox"]:checked')].map(el=>el.value);
+  entry.customText=block.querySelector('.interaction-custom')?.value??'';
+}
+function isWizardAnswerFilled(ans){
+  return Boolean(ans&&((ans.selectedIds&&ans.selectedIds.length)||(ans.customText&&ans.customText.trim())));
+}
+function renderAskUserStep(card,highlightIncomplete=false){
+  if(!interactionWizard||!card)return;
+  const {id,step,questions,answers}=interactionWizard;
+  const q=questions[step];
+  const ans=answers[step]||{questionId:String(q.id||`q_${step+1}`),selectedIds:[],customText:''};
+  const selectedSet=new Set(ans.selectedIds||[]);
+  const qid=String(q.id||`q_${step+1}`);
+  const type=q.multiSelect?'checkbox':'radio';
+  const inputName=`ask-user-opt-${qid}`;
+  const headerText=q.header?(questions.length>1?`${step+1}. ${q.header}`:q.header):(questions.length>1?`问题 ${step+1}`:'');
+  const headerHtml=headerText?`<div class="interaction-q-header">${esc(headerText)}</div>`:'';
+  const optionsHtml=(q.options??[]).map(opt=>`<label class="interaction-opt"><input type="${type}" name="${esc(inputName)}" value="${esc(opt.id)}"${selectedSet.has(String(opt.id))?' checked':''}><span><span>${esc(opt.label)}</span>${opt.description?`<span class="interaction-opt-desc">${esc(opt.description)}</span>`:''}</span></label>`).join('');
+  const customHtml=q.allowCustom!==false?`<input class="interaction-custom" type="text" maxlength="500" placeholder="可选：补充说明或自定义要求" value="${esc(ans.customText||'')}">`:'';
+  const stepperHtml=questions.length>1?`<div class="interaction-stepper">${questions.map((item,i)=>`<button type="button" class="interaction-step-dot${i===step?' is-active':''}${isWizardAnswerFilled(answers[i])?' is-done':''}" data-interaction-step="${i}" title="${esc(item.header||item.question||`问题 ${i+1}`)}">${i+1}</button>`).join('')}<span class="interaction-step-counter">${step+1} / ${questions.length}</span></div>`:'';
+  const prevBtn=questions.length>1&&step>0?`<button type="button" data-interaction-prev="${esc(id)}">上一题</button>`:'';
+  const primaryBtn=step<questions.length-1?`<button type="button" class="primary" data-interaction-next="${esc(id)}">下一题</button>`:`<button type="button" class="primary" data-interaction-submit="${esc(id)}">确认选择</button>`;
+  card.innerHTML=`<div class="interaction-head"><strong>需要你的确认</strong>${stepperHtml}</div><div class="interaction-question-block${highlightIncomplete?' is-incomplete':''}" data-question-id="${esc(qid)}">${headerHtml}<div class="interaction-sub">${esc(q.question??'')}</div><div class="interaction-options">${optionsHtml}</div>${customHtml}${highlightIncomplete?'<div class="interaction-hint">请先选择一项或填写补充说明，或点击「跳过此步」</div>':''}</div><div class="interaction-actions"><button type="button" data-interaction-stop="${esc(id)}">取消任务</button><button type="button" data-interaction-skip="${esc(id)}">跳过此步</button>${prevBtn}${primaryBtn}</div>`;
+}
 function renderInteractionCard(activeRun){
   const card=$('interaction-card');
   if(!card)return;
   const interaction=activeRun?.status==='waiting_user'?activeRun.pendingInteraction:null;
-  if(!interaction){card.hidden=true;card.innerHTML='';renderedInteractionId='';return;}
+  if(!interaction){card.hidden=true;card.innerHTML='';renderedInteractionId='';interactionWizard=null;return;}
   card.hidden=false;
   if(renderedInteractionId===interaction.id)return;
   renderedInteractionId=interaction.id;
   if(interaction.kind==='ask_user'){
-    const type=interaction.multiSelect?'checkbox':'radio';
-    const optionsHtml=(interaction.options??[]).map(opt=>`<label class="interaction-opt"><input type="${type}" name="ask-user-opt" value="${esc(opt.id)}"><span><span>${esc(opt.label)}</span>${opt.description?`<span class="interaction-opt-desc">${esc(opt.description)}</span>`:''}</span></label>`).join('');
-    card.innerHTML=`<strong>需要你的确认</strong><div class="interaction-sub">${esc(interaction.question??'')}</div><div class="interaction-options">${optionsHtml}</div>${interaction.allowCustom!==false?'<input class="interaction-custom" type="text" maxlength="500" placeholder="可选：补充说明或自定义要求">':''}<div class="interaction-actions"><button type="button" data-interaction-stop="${esc(interaction.id)}">取消任务</button><button type="button" data-interaction-skip="${esc(interaction.id)}">跳过此步</button><button type="button" class="primary" data-interaction-submit="${esc(interaction.id)}">确认选择</button></div>`;
+    const questions=Array.isArray(interaction.questions)&&interaction.questions.length?interaction.questions:[{id:'q_1',question:interaction.question??'',options:interaction.options??[],multiSelect:interaction.multiSelect,allowCustom:interaction.allowCustom}];
+    interactionWizard={
+      id:interaction.id,
+      step:0,
+      questions,
+      answers:questions.map((q,idx)=>({questionId:String(q.id||`q_${idx+1}`),selectedIds:[],customText:''})),
+    };
+    renderAskUserStep(card);
     return;
   }
+  interactionWizard=null;
   const siteText=interaction.origin||interaction.url||'当前目标网页';
   card.innerHTML=`<strong>${interaction.userInitiated?'你已接管网页操作':'需要你接管网页操作'}</strong><div class="interaction-sub">${esc(interaction.reason??'请先在网页中完成人工操作后继续')}</div><pre>${esc(siteText)}${interaction.expectedState?`\n预期状态 ${esc(interaction.expectedState)}`:''}</pre><div class="interaction-note">接管期间代理暂停网页操作。归还控制权后，代理会重新核对页面。</div><div class="interaction-actions"><button type="button" data-interaction-stop="${esc(interaction.id)}">取消任务</button>${!interaction.userInitiated?`<button type="button" data-interaction-skip="${esc(interaction.id)}">跳过此步</button>`:''}<button type="button" class="primary" data-handoff-resume="${esc(interaction.id)}">归还控制权</button></div>`;
 }
@@ -1314,8 +1385,12 @@ clearDataForm.onsubmit=async event=>{
     if(clearDataDialog.open)clearDataSubmit.focus();
   }
 };
+let certErrorKey='';
 $('search-form').onsubmit=e=>{e.preventDefault();act('navigate',{url:$('search').value});};
 $('back').onclick=()=>act('navigation',{action:'back'});$('forward').onclick=()=>act('navigation',{action:'forward'});$('reload').onclick=()=>act('navigation',{action:state.tabs.find(t=>t.id===state.active)?.loading?'stop':'reload'});$('reload').oncontextmenu=e=>{e.preventDefault();void act('navigation.menu');};$('retry').onclick=()=>act('navigation',{action:'reload'});
+$('cert-back').onclick=()=>void act('cert.back',{tabId:state?.active??''});
+$('cert-advanced').onclick=()=>{const next=$('cert-details').hidden;$('cert-details').hidden=!next;$('cert-advanced').setAttribute('aria-expanded',String(next));};
+$('cert-proceed').onclick=()=>void act('cert.proceed',{tabId:state?.active??''});
 $('ai-toggle').onclick=()=>{if(state?.aiFloating)void act('ai.float',{open:true});else void act('side',{open:!state?.side});};$('start-ai').onclick=()=>{if(state?.aiFloating)void act('ai.float',{open:true});else void act('side',{open:true});};$('ai-popout').onclick=()=>act('ai.float',{open:!isAiFloat,dock:isAiFloat});$('ai-float-pin').onclick=()=>act('ai.float.pin',{pinned:!state?.aiFloatPinned});$('ai-close').onclick=()=>isAiFloat?act('ai.float',{open:false,dock:false}):act('side',{open:false});
 $('settings-toggle').onclick=()=>{const rect=$('settings-toggle').getBoundingClientRect();void act('browser.menu',{open:true,anchorRight:Math.round(rect.right)});};
 document.querySelectorAll('[data-section]').forEach(b=>b.onclick=()=>{
@@ -1452,13 +1527,63 @@ document.addEventListener('click',async e=>{const b=e.target.closest('button');i
     }catch{}finally{for(const button of actions.children)button.disabled=false;}
     return;
   }
+  if(d.interactionStep!==undefined){
+    const card=$('interaction-card');const targetStep=Number(d.interactionStep);
+    if(interactionWizard&&card&&Number.isInteger(targetStep)&&targetStep>=0&&targetStep<interactionWizard.questions.length){
+      saveWizardStep(card);
+      interactionWizard.step=targetStep;
+      renderAskUserStep(card);
+    }
+    return;
+  }
+  if(d.interactionPrev){
+    const card=$('interaction-card');
+    if(interactionWizard&&card&&interactionWizard.step>0){
+      saveWizardStep(card);
+      interactionWizard.step-=1;
+      renderAskUserStep(card);
+    }
+    return;
+  }
+  if(d.interactionNext){
+    const card=$('interaction-card');
+    if(interactionWizard&&card){
+      saveWizardStep(card);
+      if(!isWizardAnswerFilled(interactionWizard.answers[interactionWizard.step])){
+        renderAskUserStep(card,true);
+        return;
+      }
+      if(interactionWizard.step<interactionWizard.questions.length-1){
+        interactionWizard.step+=1;
+        renderAskUserStep(card);
+      }
+    }
+    return;
+  }
   if(d.interactionSubmit){
     const run=runningChat();const card=$('interaction-card');
     if(run&&card){
+      let answers;
+      if(interactionWizard&&interactionWizard.id===d.interactionSubmit){
+        saveWizardStep(card);
+        const firstEmpty=interactionWizard.answers.findIndex(ans=>!isWizardAnswerFilled(ans));
+        if(firstEmpty>=0){
+          interactionWizard.step=firstEmpty;
+          renderAskUserStep(card,true);
+          return;
+        }
+        answers=interactionWizard.answers;
+      }else{
+        const blocks=[...card.querySelectorAll('.interaction-question-block')];
+        answers=blocks.map(block=>({
+          questionId:block.dataset.questionId||'',
+          selectedIds:[...block.querySelectorAll('input[type="radio"]:checked, input[type="checkbox"]:checked')].map(el=>el.value),
+          customText:block.querySelector('.interaction-custom')?.value??'',
+        }));
+      }
       b.disabled=true;
-      const selectedIds=[...card.querySelectorAll('input[name="ask-user-opt"]:checked')].map(el=>el.value);
-      const customText=card.querySelector('.interaction-custom')?.value??'';
-      try{await call('run.interaction.respond',{runId:run.runId,interactionId:d.interactionSubmit,response:{selectedIds,customText}});await refresh();}catch{}finally{b.disabled=false;}
+      const response=answers.length===1?{answers,selectedIds:answers[0].selectedIds,customText:answers[0].customText}:{answers};
+      try{await call('run.interaction.respond',{runId:run.runId,interactionId:d.interactionSubmit,response});await refresh();}catch{}finally{b.disabled=false;}
     }
   }
   if(d.handoffResume){

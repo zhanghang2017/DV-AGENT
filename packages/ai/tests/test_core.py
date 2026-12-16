@@ -216,7 +216,7 @@ class RegistryTests(unittest.IsolatedAsyncioTestCase):
             if method == "run.checkpoint":
                 recorded.append(json.loads(json.dumps(args)))
                 if args["sequence"] == 2:
-                    asyncio.get_running_loop().call_soon(runtime.task.cancel)
+                    asyncio.get_running_loop().call_soon(runtime.runs["r"].task.cancel)
                     await asyncio.sleep(.01)
                 return {"sequence": args["sequence"]}
             return True
@@ -232,7 +232,7 @@ class RegistryTests(unittest.IsolatedAsyncioTestCase):
         await runtime.start({'run': {'runId': 'r', 'kind': 'custom', 'chatId': 'c', 'modelId': 'm', 'tabId': 't', 'status': 'pending'},
                 'chat': {'id': 'c', 'messages': [{'role': 'user', 'content': 'run'}], 'traces': []},
                 'model': {'id': 'm'}, 'config': {'skills': [], 'mcp': []}})
-        await runtime.task
+        await runtime.runs['r'].task
         self.assertEqual([r['sequence'] for r in recorded], [1, 2, 3])
         self.assertEqual(recorded[-1]['run']['status'], 'cancelled')
 
@@ -257,11 +257,11 @@ class RegistryTests(unittest.IsolatedAsyncioTestCase):
                 'chat': {'id': 'c', 'messages': [{'role': 'user', 'content': 'run'}], 'traces': []},
                 'model': {'id': 'm'}, 'config': {'skills': [], 'mcp': []}}
         result = await runtime.start(args)
-        await runtime.task
+        await runtime.runs['r'].task
         self.assertEqual(result['runId'], 'r')
         self.assertEqual(recorded[-1]['run']['status'], 'succeeded')
         self.assertEqual([r['sequence'] for r in recorded], [1, 2])
-        self.assertIsNone(runtime.running)
+        self.assertEqual(runtime.runs, {})
         self.assertFalse(hasattr(store, 'directory'))
 
     async def test_python_initialization_has_no_persistence_and_rejects_crud(self):
@@ -517,7 +517,7 @@ class ToolLimitTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([registry.limit(limits, alias) for alias in aliases], [50, 8])
 
     def test_extract_mcp_images_strips_base64_and_builds_image_url_parts(self):
-        from dv_agent.runtime import _extract_mcp_images
+        from dv_agent.media import extract_tool_images
 
         raw = {
             'content': [
@@ -525,7 +525,7 @@ class ToolLimitTests(unittest.IsolatedAsyncioTestCase):
                 {'type': 'image', 'mimeType': 'image/png', 'data': 'AAAA'},
             ]
         }
-        sanitized, images = _extract_mcp_images(raw)
+        sanitized, images = extract_tool_images(raw)
         self.assertEqual(sanitized['_attachedImages'], 1)
         self.assertEqual(sanitized['content'], [{'type': 'text', 'text': '{"nodeId":"12:34"}'}])
         self.assertEqual(images, [{'type': 'image_url', 'image_url': {'url': 'data:image/png;base64,AAAA'}}])
@@ -560,7 +560,7 @@ class ReviewRegressionTests(unittest.IsolatedAsyncioTestCase):
         await rt.start({'run': run, 'chat': chat, 'model': {'id': 'm1'}, 'config': {'models': [], 'skills': [], 'mcp': []}})
         # Cancel immediately before _execute enters its try block
         await rt.stop()
-        self.assertIsNone(rt.running)
+        self.assertEqual(rt.runs, {})
         self.assertIn('early-stop', ended)
 
     async def test_mcp_connect_failure_during_changed_raises_app_error_not_key_error(self):
@@ -715,7 +715,7 @@ class ContextClearAndDedupTests(unittest.TestCase):
         self.assertEqual(again[:len(above)], above)
 
     def test_skill_read_dedup_respects_active_and_cleared_boundaries(self):
-        from dv_agent.runtime import _has_active_skill_read
+        from dv_agent.compact import has_active_skill_read
         chat = {
             'messages': [
                 {'role': 'assistant', 'content': '', 'tool_calls': [
@@ -724,10 +724,10 @@ class ContextClearAndDedupTests(unittest.TestCase):
                 {'role': 'tool', 'tool_call_id': 's1', 'content': json.dumps({'text': '# Skill body'})},
             ]
         }
-        self.assertTrue(_has_active_skill_read(chat, 'dataview', 'SKILL.md'))
-        self.assertFalse(_has_active_skill_read(chat, 'dataview', 'extra.md'))
+        self.assertTrue(has_active_skill_read(chat, 'dataview', 'SKILL.md'))
+        self.assertFalse(has_active_skill_read(chat, 'dataview', 'extra.md'))
         chat['toolClear'] = {'upto': 2}
-        self.assertFalse(_has_active_skill_read(chat, 'dataview', 'SKILL.md'))
+        self.assertFalse(has_active_skill_read(chat, 'dataview', 'SKILL.md'))
 
     def test_trigger_zero_disables_new_clearing_and_usage_parser_tracks_prefix_cache(self):
         from dv_agent.model import parse_usage
@@ -765,11 +765,11 @@ class ContextClearAndDedupTests(unittest.TestCase):
         self.assertEqual(default_ledger.tool_clear, {'trigger': 72000, 'keep': 4, 'clear_at_least': 16000})
 
         # Page mutating tools invalidate stale browser_screenshot:latest while preserving reference images
-        from dv_agent.runtime import _PAGE_MUTATING_TOOLS
-        self.assertIn('browser_eval', _PAGE_MUTATING_TOOLS)
-        self.assertNotIn('browser_read', _PAGE_MUTATING_TOOLS)
+        from dv_agent.browser_state import PAGE_MUTATING_TOOLS
+        self.assertIn('browser_eval', PAGE_MUTATING_TOOLS)
+        self.assertNotIn('browser_read', PAGE_MUTATING_TOOLS)
         transient = {'figma_preview': [{'type': 'image_url'}], 'browser_screenshot:latest': [{'type': 'image_url'}]}
-        if 'browser_eval' in _PAGE_MUTATING_TOOLS:
+        if 'browser_eval' in PAGE_MUTATING_TOOLS:
             transient.pop('browser_screenshot:latest', None)
         self.assertEqual(list(transient.keys()), ['figma_preview'])
 

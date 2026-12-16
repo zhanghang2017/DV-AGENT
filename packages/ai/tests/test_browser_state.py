@@ -2,7 +2,7 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from dv_agent.browser_state import RunBrowserState, ensure_browser_state
+from dv_agent.browser_state import RunBrowserState, StateIntegrityError, ensure_browser_state
 from dv_agent.media import RunMediaBuffer
 
 
@@ -30,7 +30,7 @@ class TestBrowserState(unittest.TestCase):
 
         # 1. succeeded with zoneId -> invalidates only z1
         run1 = {"runId": "r1", "tabId": "t1", "visualState": _active_visual_state()}
-        bs.on_tool_outcome(run1, {}, "browser_click", {"zoneId": "z1"}, {"ok": True}, status="succeeded", media=media)
+        bs.on_tool_outcome(run1, {}, "browser_click", {"zoneId": "z1"}, {"ok": True}, status="succeeded", has_new_images=True, media=media)
         self.assertNotIn("z1", run1["visualState"]["verifiedZones"])
         self.assertIn("z2", run1["visualState"]["verifiedZones"])
         self.assertNotIn("browser_screenshot:latest", media.transient_images)
@@ -72,10 +72,18 @@ class TestBrowserState(unittest.TestCase):
         self.assertEqual(run["pendingNavigationTarget"]["landedUrl"], "https://example.test/login")
         self.assertEqual(run["visualState"]["verifiedZones"], {})
 
+        unaffected = {"runId": "other", "visualState": _active_visual_state()}
         run_err = {"runId": "r2", "tabId": "t1", "visualState": _active_visual_state()}
         with patch("dv_agent.browser_state.invalidate_visual_state", side_effect=RuntimeError("invalidation failed")):
-            with self.assertRaises(RuntimeError):
+            with self.assertRaises(StateIntegrityError):
                 bs.on_tool_outcome(run_err, {}, "browser_click", {}, {"ok": True}, status="succeeded")
+
+        self.assertEqual(run_err["visualState"]["verifiedZones"], {})
+        self.assertIsNone(run_err["visualState"]["fullPageVerifiedRevision"])
+        self.assertGreater(run_err["visualState"]["implRevision"], 1)
+        self.assertEqual(run_err["executionOutcome"], "incomplete")
+        self.assertEqual(run_err["stopReason"], "state_integrity_error")
+        self.assertEqual(len(unaffected["visualState"]["verifiedZones"]), 2)
 
 
 if __name__ == "__main__":

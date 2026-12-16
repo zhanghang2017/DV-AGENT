@@ -67,7 +67,7 @@ export class DesktopApplication {
     const value=await this.repository.call('chatPage',args),stream=value?this.streams.get(value.id):undefined;
     if(value){
       const execution=await this.repository.call('latestExecution',{chatId:value.id});
-      if(execution)value.execution={runId:execution.runId,status:execution.status,stopReason:execution.stopReason,settleReasonCode:execution.settleReasonCode,settleReason:execution.settleReason,outcomeReason:execution.outcomeReason,metrics:execution.metrics,taskState:execution.taskState,modelRequests:execution.modelRequests,executionLimits:execution.executionLimits};
+      if(execution)value.execution={runId:execution.runId,status:execution.status,stopReason:execution.stopReason,settleReasonCode:execution.settleReasonCode,settleReason:execution.settleReason,outcomeReason:execution.outcomeReason,metrics:execution.metrics,descendantMetrics:execution.descendantMetrics,taskState:execution.taskState,modelRequests:execution.modelRequests,executionLimits:execution.executionLimits};
     }
     if(value&&stream?.chatId===value.id&&args.messageBefore===undefined){
       const item=value.messages.items.find((m:any)=>m._position===stream.messageIndex);

@@ -366,7 +366,7 @@ class PlanExecuteStateMachine:
                         break
                     last_error = "执行已结束，但当前步骤没有通过 todo_update 明确完成"
                 except AppError as err:
-                    if err.code in ("CONTEXT_LIMIT", "BUDGET_EXCEEDED"):
+                    if err.code in ("CONTEXT_LIMIT", "BUDGET_EXCEEDED", "STATE_INTEGRITY_ERROR"):
                         raise
                     last_error = str(err)
 

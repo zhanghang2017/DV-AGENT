@@ -1,5 +1,8 @@
+import { Readability } from '@mozilla/readability';
+import { parseHTML } from 'linkedom';
+import TurndownService from 'turndown';
 import { bounded } from './control.js';
-import { currentSearchEngine, searchURL } from './search-url.js';
+import { currentSearchEngine, searchURL, type SearchEngineId } from './search-url.js';
 
 const USER_AGENT =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
@@ -32,6 +35,7 @@ export interface WebFetchResponse {
   title: string;
   text: string;
   truncated: boolean;
+  needsBrowserRender?: boolean;
 }
 
 type AuthorizeFn = (scope: string, detail: string) => Promise<void>;
@@ -79,10 +83,47 @@ async function runBatch<T>(
   return {items: results};
 }
 
-export function searchWeb(args: {query?: unknown; queries?: unknown}, authorize: AuthorizeFn, signal: AbortSignal, fetchImpl: FetchImpl = fetch) {
-  if (args.queries === undefined) return runWebSearch(args.query, authorize, signal, fetchImpl);
+export interface SearchProviderConfig {
+  provider: 'bocha' | 'tavily' | 'serper' | 'searxng';
+  apiKey?: string;
+  baseUrl?: string;
+}
+
+let configuredSearchProvider: SearchProviderConfig | null = null;
+
+export function configureSearchProvider(config: SearchProviderConfig | null) {
+  configuredSearchProvider = config;
+}
+
+function activeSearchProvider(): SearchProviderConfig | null {
+  if (configuredSearchProvider) return configuredSearchProvider;
+  const rawProvider = (process.env.DV_SEARCH_PROVIDER || '').trim().toLowerCase();
+  const apiKey = (process.env.DV_SEARCH_API_KEY || '').trim();
+  const searxUrl = (process.env.DV_SEARXNG_URL || '').trim();
+  if (rawProvider === 'searxng' || (!rawProvider && searxUrl)) {
+    return searxUrl ? { provider: 'searxng', baseUrl: searxUrl, ...(apiKey ? { apiKey } : {}) } : null;
+  }
+  if ((rawProvider === 'bocha' || rawProvider === 'tavily' || rawProvider === 'serper') && apiKey) {
+    return { provider: rawProvider, apiKey };
+  }
+  if (!rawProvider && apiKey) {
+    if (process.env.BOCHA_API_KEY) return { provider: 'bocha', apiKey: process.env.BOCHA_API_KEY };
+    if (process.env.TAVILY_API_KEY) return { provider: 'tavily', apiKey: process.env.TAVILY_API_KEY };
+    if (process.env.SERPER_API_KEY) return { provider: 'serper', apiKey: process.env.SERPER_API_KEY };
+  }
+  return null;
+}
+
+export function searchWeb(
+  args: { query?: unknown; queries?: unknown; domain?: unknown },
+  authorize: AuthorizeFn,
+  signal: AbortSignal,
+  fetchImpl: FetchImpl = fetch,
+) {
+  const domain = typeof args.domain === 'string' && args.domain.trim() ? args.domain.trim() : undefined;
+  if (args.queries === undefined) return runWebSearch({ query: args.query, domain }, authorize, signal, fetchImpl);
   if (args.query !== undefined) throw new Error('query 和 queries 只能指定一个');
-  return runBatch(args.queries, signal, query => runWebSearch(query, authorize, signal, fetchImpl), result =>
+  return runBatch(args.queries, signal, query => runWebSearch({ query, domain }, authorize, signal, fetchImpl), result =>
     result.httpStatus ? httpFailure(result.httpStatus) : result.results.length ? undefined :
       {code: 'no_results', message: result.note ?? '没有搜索结果'});
 }
@@ -131,7 +172,7 @@ export function stripHtmlTags(html: string): string {
     .trim();
 }
 
-export function htmlToReadableText(html: string): { title: string; text: string } {
+function stripHtmlFallback(html: string): { title: string; text: string } {
   const titleMatch = html.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
   const title = titleMatch ? stripHtmlTags(titleMatch[1]) : '';
 
@@ -146,15 +187,155 @@ export function htmlToReadableText(html: string): { title: string; text: string 
   const decoded = decodeHtmlEntities(cleaned);
   const lines = decoded
     .split(/\r?\n/)
-    .map((line) => line.replace(/[ \t\f\v]+/g, ' ').trim())
+    .map((line) => line.replace(/[ \t\f\v\u00a0]+/g, ' ').trim())
     .filter(Boolean);
 
   return { title, text: lines.join('\n') };
 }
 
-function unwrapBingRedirect(rawUrl: string): string {
+function createTurndown(): TurndownService {
+  const td = new TurndownService({ headingStyle: 'atx', codeBlockStyle: 'fenced', bulletListMarker: '-' });
+  td.remove(['script', 'style', 'noscript', 'template']);
+  td.addRule('stripSvg', { filter: (node) => node.nodeName === 'SVG', replacement: () => '' });
+  td.addRule('tableCell', {
+    filter: ['th', 'td'],
+    replacement: (content) => ` ${content.replace(/\s+/g, ' ').trim()} |`,
+  });
+  td.addRule('tableRow', {
+    filter: 'tr',
+    replacement: (content, node) => {
+      const trimmed = content.trim();
+      if (!trimmed) return '';
+      const row = `| ${trimmed}\n`;
+      const parent = (node as any)?.parentNode;
+      const isHead = parent?.nodeName === 'THEAD' || (!(node as any)?.previousElementSibling && (node as any)?.querySelector?.('th'));
+      if (isHead) {
+        const cols = Math.max(1, (trimmed.match(/\|/g) || []).length);
+        return row + `|${' --- |'.repeat(cols)}\n`;
+      }
+      return row;
+    },
+  });
+  td.addRule('table', {
+    filter: 'table',
+    replacement: (content) => `\n\n${content.trim()}\n\n`,
+  });
+  return td;
+}
+
+function extractDirectoryLinks(document: Document, baseUrl?: string): string {
+  const scope =
+    document.querySelector('main, article, [role="main"], .list, .news-list, .content, #content') ??
+    document.body;
+  if (!scope) return '';
+  const items: string[] = [];
+  const seen = new Set<string>();
+  const anchors = Array.from(scope.querySelectorAll('li a[href], h2 a[href], h3 a[href], h4 a[href], td a[href], article a[href], a[href]'));
+  for (const a of anchors) {
+    if (a.closest('nav, header, footer, .footer, .header, .nav')) continue;
+    const rawHref = (a.getAttribute('href') || '').trim();
+    if (!rawHref || rawHref.startsWith('#') || rawHref.startsWith('javascript:')) continue;
+    let href = rawHref;
+    if (baseUrl) {
+      try {
+        href = new URL(rawHref, baseUrl).href;
+      } catch {
+        continue;
+      }
+    }
+    if (!/^https?:\/\//i.test(href) || seen.has(href)) continue;
+    const label = (a.textContent || '').replace(/\s+/g, ' ').trim();
+    if (label.length < 4) continue;
+    seen.add(href);
+    items.push(`- [${label}](${href})`);
+    if (items.length >= 60) break;
+  }
+  return items.length >= 5 ? items.join('\n') : '';
+}
+
+export function looksLikeSpaShell(html: string, extractedTextLen: number): boolean {
+  if (html.length < 1200 || extractedTextLen >= 220) return false;
+  return /<script\b|id=["'](?:root|app|__next)["']|__NEXT_DATA__|data-reactroot/i.test(html);
+}
+
+export function htmlToReadableMarkdown(html: string, url?: string): { title: string; text: string } {
   try {
-    const parsed = new URL(rawUrl);
+    const { document } = parseHTML(html);
+    if (url) {
+      try {
+        Object.defineProperty(document, 'documentURI', { value: url, configurable: true });
+      } catch {
+        /* Ignore read-only documentURI. */
+      }
+    }
+    const pageTitle = (document.title || '').trim();
+    const reader = new Readability(document as unknown as Document);
+    const article = reader.parse();
+    if (article && article.content) {
+      const markdown = createTurndown().turndown(article.content).replace(/\n{3,}/g, '\n\n').trim();
+      if (markdown) {
+        if (markdown.length < 220) {
+          const dirLinks = extractDirectoryLinks(document as unknown as Document, url);
+          if (dirLinks) return { title: pageTitle, text: dirLinks };
+        }
+        return {
+          title: (article.title || pageTitle).trim(),
+          text: markdown,
+        };
+      }
+    }
+    const dirLinks = extractDirectoryLinks(document as unknown as Document, url);
+    if (dirLinks) {
+      return { title: pageTitle, text: dirLinks };
+    }
+  } catch {
+    /* Fall back to lightweight HTML stripping if Readability fails. */
+  }
+  return stripHtmlFallback(html);
+}
+
+export function htmlToReadableText(html: string, url?: string): { title: string; text: string } {
+  try {
+    const { document } = parseHTML(html);
+    if (url) {
+      try {
+        Object.defineProperty(document, 'documentURI', { value: url, configurable: true });
+      } catch {
+        /* Ignore read-only documentURI. */
+      }
+    }
+    const pageTitle = (document.title || '').trim();
+    const reader = new Readability(document as unknown as Document);
+    const article = reader.parse();
+    if (article && article.content) {
+      const plain = stripHtmlFallback(article.content).text;
+      if (plain) {
+        if (plain.length < 220) {
+          const dirLinks = extractDirectoryLinks(document as unknown as Document, url);
+          if (dirLinks) return { title: pageTitle, text: dirLinks };
+        }
+        return {
+          title: (article.title || pageTitle).trim(),
+          text: plain,
+        };
+      }
+    }
+    const dirLinks = extractDirectoryLinks(document as unknown as Document, url);
+    if (dirLinks) {
+      return { title: pageTitle, text: dirLinks };
+    }
+  } catch {
+    /* Fall back to lightweight HTML stripping if Readability fails. */
+  }
+  return stripHtmlFallback(html);
+}
+
+const SEARCH_ENGINE_HOSTS = ['bing.com', 'duckduckgo.com', 'baidu.com', 'google.com', 'so.com', 'sogou.com'];
+
+export function unwrapSearchRedirect(rawUrl: string): string {
+  const normalized = rawUrl.startsWith('//') ? `https:${rawUrl}` : rawUrl;
+  try {
+    const parsed = new URL(normalized);
     if (parsed.hostname.endsWith('bing.com') && parsed.pathname === '/ck/a') {
       const u = parsed.searchParams.get('u');
       if (u && u.startsWith('a1')) {
@@ -163,10 +344,59 @@ function unwrapBingRedirect(rawUrl: string): string {
         if (/^https?:\/\//i.test(decoded)) return decoded;
       }
     }
+    if (parsed.hostname.endsWith('duckduckgo.com') && parsed.pathname.startsWith('/l/')) {
+      const uddg = parsed.searchParams.get('uddg');
+      if (uddg && /^https?:\/\//i.test(uddg)) return uddg;
+    }
   } catch {
-    // Keep original URL on parse failure
+    // Keep normalized URL on parse failure
   }
-  return rawUrl;
+  return normalized;
+}
+
+function isSearchEngineUrl(rawUrl: string): boolean {
+  try {
+    const host = new URL(rawUrl).hostname.toLowerCase();
+    return SEARCH_ENGINE_HOSTS.some((d) => host === d || host.endsWith(`.${d}`));
+  } catch {
+    return false;
+  }
+}
+
+export function extractTargetDomain(domain?: string, query?: string): string {
+  const clean = typeof domain === 'string'
+    ? domain.trim().replace(/^https?:\/\//i, '').replace(/\/.*$/, '').toLowerCase()
+    : '';
+  if (clean) return clean;
+  const siteMatch = typeof query === 'string' ? query.match(/(?:^|\s)site:([a-z0-9.-]+\.[a-z]{2,})(?:\s|$)/i) : null;
+  return siteMatch ? siteMatch[1].toLowerCase() : '';
+}
+
+export function matchesSearchDomain(rawUrl: string, targetDomain: string): boolean {
+  if (!targetDomain) return true;
+  try {
+    const host = new URL(rawUrl).hostname.toLowerCase();
+    return host === targetDomain || host.endsWith(`.${targetDomain}`);
+  } catch {
+    return false;
+  }
+}
+
+export function filterSearchResults(
+  items: WebSearchResultItem[],
+  domain?: string,
+  query?: string,
+): WebSearchResultItem[] {
+  const cleaned = items.filter((item) => {
+    if (!item.url || !item.title) return false;
+    if (isSearchEngineUrl(item.url)) return false;
+    if (/^(?:here|continue|next|more)$/i.test(item.title.trim())) return false;
+    return true;
+  });
+  const targetDomain = extractTargetDomain(domain, query);
+  if (!targetDomain) return cleaned;
+  const onDomain = cleaned.filter((item) => matchesSearchDomain(item.url, targetDomain));
+  return onDomain;
 }
 
 export function parseDuckDuckGoResults(html: string, limit = MAX_SEARCH_RESULTS): WebSearchResultItem[] {
@@ -176,8 +406,8 @@ export function parseDuckDuckGoResults(html: string, limit = MAX_SEARCH_RESULTS)
   for (const block of blocks) {
     const linkMatch = block.match(/<a\b[^>]*class="[^"]*\bresult__a\b[^"]*"[^>]*href="([^"]+)"[^>]*>([\s\S]*?)<\/a>/i);
     if (!linkMatch) continue;
-    const url = unwrapBingRedirect(decodeHtmlEntities(linkMatch[1]).trim());
-    if (!/^https?:\/\//i.test(url) || seen.has(url)) continue;
+    const url = unwrapSearchRedirect(decodeHtmlEntities(linkMatch[1]).trim());
+    if (!/^https?:\/\//i.test(url) || isSearchEngineUrl(url) || seen.has(url)) continue;
     const title = stripHtmlTags(linkMatch[2]);
     if (!title) continue;
     const snippetMatch = block.match(/<a\b[^>]*class="[^"]*\bresult__snippet\b[^"]*"[^>]*>([\s\S]*?)<\/a>/i)
@@ -221,8 +451,8 @@ export function parseBingSearchResults(html: string, limit = MAX_SEARCH_RESULTS)
     if (!linkMatch) continue;
 
     const rawHref = decodeHtmlEntities(linkMatch[1]).trim();
-    const url = unwrapBingRedirect(rawHref);
-    if (!/^https?:\/\//i.test(url) || seen.has(url)) continue;
+    const url = unwrapSearchRedirect(rawHref);
+    if (!/^https?:\/\//i.test(url) || isSearchEngineUrl(url) || seen.has(url)) continue;
     const title = stripHtmlTags(linkMatch[2]);
     if (!title) continue;
 
@@ -251,11 +481,11 @@ export function parseGenericSearchLinks(html: string, baseUrl: string, limit = M
     if (!rawHref || rawHref.startsWith('#') || rawHref.startsWith('javascript:')) continue;
     let resolved: string;
     try {
-      resolved = unwrapBingRedirect(new URL(rawHref, baseUrl).href);
+      resolved = unwrapSearchRedirect(new URL(rawHref, baseUrl).href);
     } catch {
       continue;
     }
-    if (!/^https?:\/\//i.test(resolved)) continue;
+    if (!/^https?:\/\//i.test(resolved) || isSearchEngineUrl(resolved)) continue;
     try {
       if (new URL(resolved).origin === baseOrigin) continue;
     } catch {
@@ -382,63 +612,203 @@ export async function fetchWithAuthorizedRedirects(
   }
 }
 
+function applyDomainToQuery(query: string, domain?: string): string {
+  if (!domain) return query;
+  const cleanDomain = domain.replace(/^https?:\/\//i, '').replace(/\/.*$/, '').trim();
+  if (!cleanDomain || /\bsite:\S+/i.test(query)) return query;
+  return `site:${cleanDomain} ${query}`;
+}
+
+async function searchViaProvider(
+  providerCfg: SearchProviderConfig,
+  query: string,
+  domain: string | undefined,
+  authorize: AuthorizeFn,
+  signal: AbortSignal,
+  fetchImpl: FetchImpl,
+): Promise<WebSearchResponse | null> {
+  const scopedQuery = applyDomainToQuery(query, domain);
+  const cleanDomain = domain?.replace(/^https?:\/\//i, '').replace(/\/.*$/, '').trim();
+  let endpoint = '';
+  let init: RequestInit = {};
+
+  if (providerCfg.provider === 'bocha') {
+    endpoint = 'https://api.bochaai.com/v1/web-search';
+    init = {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${providerCfg.apiKey}` },
+      body: JSON.stringify({ query: scopedQuery, count: MAX_SEARCH_RESULTS, summary: true }),
+    };
+  } else if (providerCfg.provider === 'tavily') {
+    endpoint = 'https://api.tavily.com/search';
+    init = {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        api_key: providerCfg.apiKey,
+        query,
+        max_results: MAX_SEARCH_RESULTS,
+        include_answer: false,
+        ...(cleanDomain ? { include_domains: [cleanDomain] } : {}),
+      }),
+    };
+  } else if (providerCfg.provider === 'serper') {
+    endpoint = 'https://google.serper.dev/search';
+    init = {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-API-KEY': providerCfg.apiKey || '' },
+      body: JSON.stringify({ q: scopedQuery, num: MAX_SEARCH_RESULTS }),
+    };
+  } else if (providerCfg.provider === 'searxng' && providerCfg.baseUrl) {
+    const base = providerCfg.baseUrl.replace(/\/$/, '');
+    endpoint = `${base}/search?q=${encodeURIComponent(scopedQuery)}&format=json`;
+    init = { method: 'GET', headers: { Accept: 'application/json' } };
+  } else {
+    return null;
+  }
+
+  await authorize(`web:${new URL(endpoint).origin}`, `结构化搜索 (${providerCfg.provider}) · ${scopedQuery}`);
+  const { signal: reqSignal, cleanup } = combinedSignal(signal);
+  try {
+    const response = await bounded(fetchImpl(endpoint, { ...init, signal: reqSignal }), reqSignal);
+    if (!response.ok) return null;
+    const data = await bounded(response.json(), reqSignal) as any;
+    let items: WebSearchResultItem[] = [];
+    if (providerCfg.provider === 'bocha') {
+      const list = data?.data?.webPages?.value ?? data?.webPages?.value ?? [];
+      items = (Array.isArray(list) ? list : []).slice(0, MAX_SEARCH_RESULTS).map((x: any) => ({
+        title: String(x?.name || x?.title || '').trim(),
+        url: String(x?.url || '').trim(),
+        snippet: String(x?.summary || x?.snippet || '').trim(),
+      })).filter((x: WebSearchResultItem) => x.url && x.title);
+    } else if (providerCfg.provider === 'tavily') {
+      const list = data?.results ?? [];
+      items = (Array.isArray(list) ? list : []).slice(0, MAX_SEARCH_RESULTS).map((x: any) => ({
+        title: String(x?.title || '').trim(),
+        url: String(x?.url || '').trim(),
+        snippet: String(x?.content || '').trim(),
+      })).filter((x: WebSearchResultItem) => x.url && x.title);
+    } else if (providerCfg.provider === 'serper') {
+      const list = data?.organic ?? [];
+      items = (Array.isArray(list) ? list : []).slice(0, MAX_SEARCH_RESULTS).map((x: any) => ({
+        title: String(x?.title || '').trim(),
+        url: String(x?.link || '').trim(),
+        snippet: String(x?.snippet || '').trim(),
+      })).filter((x: WebSearchResultItem) => x.url && x.title);
+    } else if (providerCfg.provider === 'searxng') {
+      const list = data?.results ?? [];
+      items = (Array.isArray(list) ? list : []).slice(0, MAX_SEARCH_RESULTS).map((x: any) => ({
+        title: String(x?.title || '').trim(),
+        url: String(x?.url || '').trim(),
+        snippet: String(x?.content || '').trim(),
+      })).filter((x: WebSearchResultItem) => x.url && x.title);
+    }
+    if (!items.length) return null;
+    return { query: scopedQuery, engine: providerCfg.provider, searchUrl: endpoint, results: items };
+  } catch {
+    return null;
+  } finally {
+    cleanup();
+  }
+}
+
+function engineSearchUrl(engine: SearchEngineId, query: string): string {
+  if (engine === 'duckduckgo') {
+    return `https://html.duckduckgo.com/html/?q=${encodeURIComponent(query)}`;
+  }
+  return searchURL(query, engine);
+}
+
 export async function runWebSearch(
-  queryInput: unknown,
+  queryOrArgs: unknown,
   authorize: AuthorizeFn,
   signal: AbortSignal,
   fetchImpl: FetchImpl = fetch,
 ): Promise<WebSearchResponse> {
-  if (typeof queryInput !== 'string' || !queryInput.trim()) {
+  const rawQuery = typeof queryOrArgs === 'string'
+    ? queryOrArgs
+    : (queryOrArgs && typeof queryOrArgs === 'object' ? (queryOrArgs as { query?: unknown }).query : undefined);
+  const domain = queryOrArgs && typeof queryOrArgs === 'object' && typeof (queryOrArgs as { domain?: unknown }).domain === 'string'
+    ? String((queryOrArgs as { domain?: string }).domain).trim() || undefined
+    : undefined;
+
+  if (typeof rawQuery !== 'string' || !rawQuery.trim()) {
     throw new Error('请输入搜索词');
   }
-  const query = queryInput.trim();
-  const engine = currentSearchEngine().engine;
-  const targetUrl = searchURL(query);
+  const query = rawQuery.trim();
+  const providerCfg = activeSearchProvider();
+  if (providerCfg) {
+    const providerRes = await searchViaProvider(providerCfg, query, domain, authorize, signal, fetchImpl);
+    if (providerRes) return providerRes;
+  }
 
-  const { response, finalUrl, reqSignal, cleanup } = await fetchWithAuthorizedRedirects(
-    targetUrl,
-    {
-      'User-Agent': USER_AGENT,
-      Accept: 'text/html,application/xhtml+xml;q=0.9,*/*;q=0.8',
-      'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8',
-    },
-    authorize,
-    signal,
-    `后台搜索 · ${query}\n${targetUrl}`,
-    fetchImpl,
-  );
-  try {
+  const effectiveQuery = applyDomainToQuery(query, domain);
+  const primaryEngine = currentSearchEngine().engine;
+  const candidates: SearchEngineId[] = [];
+  for (const e of [primaryEngine, 'bing', 'duckduckgo', 'baidu'] as SearchEngineId[]) {
+    if (!candidates.includes(e)) candidates.push(e);
+  }
+
+  let lastResponse: WebSearchResponse | null = null;
+  for (const engine of candidates) {
     signal.throwIfAborted();
-
-    if (!response.ok) {
-      return {
-        query,
+    const targetUrl = engineSearchUrl(engine, effectiveQuery);
+    const { response, finalUrl, reqSignal, cleanup } = await fetchWithAuthorizedRedirects(
+      targetUrl,
+      {
+        'User-Agent': USER_AGENT,
+        Accept: 'text/html,application/xhtml+xml;q=0.9,*/*;q=0.8',
+        'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8',
+      },
+      authorize,
+      signal,
+      `后台搜索 · ${effectiveQuery}\n${targetUrl}`,
+      fetchImpl,
+    );
+    try {
+      signal.throwIfAborted();
+      if (!response.ok) {
+        lastResponse = {
+          query: effectiveQuery,
+          engine,
+          searchUrl: finalUrl,
+          results: [],
+          httpStatus: response.status,
+          note: `搜索引擎返回 HTTP ${response.status}（可能触发限流或反爬拦截），如需继续可改用 browser_search 或直接抓取目标官网。`,
+        };
+        continue;
+      }
+      const html = await bounded(readBoundedText(response, MAX_FETCH_BYTES, reqSignal), reqSignal);
+      let results = engine === 'baidu'
+        ? parseBaiduSearchResults(html, MAX_SEARCH_RESULTS)
+        : engine === 'duckduckgo'
+          ? parseDuckDuckGoResults(html, MAX_SEARCH_RESULTS)
+          : parseBingSearchResults(html, MAX_SEARCH_RESULTS);
+      if (!results.length && engine !== 'bing') {
+        results = parseBingSearchResults(html, MAX_SEARCH_RESULTS);
+      }
+      results = filterSearchResults(results, domain, effectiveQuery);
+      if (results.length) {
+        return { query: effectiveQuery, engine, searchUrl: finalUrl, results };
+      }
+      lastResponse = {
+        query: effectiveQuery,
         engine,
         searchUrl: finalUrl,
         results: [],
-        httpStatus: response.status,
-        note: `搜索引擎返回 HTTP ${response.status}（可能触发限流或反爬拦截），如需继续可改用 browser_search 或直接抓取目标官网。`,
+        note: '后台检索未解析到结构化搜索结果（可能触发站点反爬或需要 JS 渲染），如需继续可改用 browser_search。',
       };
+    } finally {
+      cleanup();
     }
-    const html = await bounded(readBoundedText(response, MAX_FETCH_BYTES, reqSignal), reqSignal);
-    let results = engine === 'baidu'
-      ? parseBaiduSearchResults(html, MAX_SEARCH_RESULTS)
-      : engine === 'duckduckgo'
-        ? parseDuckDuckGoResults(html, MAX_SEARCH_RESULTS)
-        : parseBingSearchResults(html, MAX_SEARCH_RESULTS);
-    if (!results.length && engine !== 'bing') {
-      results = parseBingSearchResults(html, MAX_SEARCH_RESULTS);
-    }
-    if (!results.length) {
-      results = parseGenericSearchLinks(html, finalUrl, MAX_SEARCH_RESULTS);
-    }
-    const note = results.length
-      ? undefined
-      : '后台检索未解析到结构化搜索结果（可能触发站点反爬或需要 JS 渲染），如需继续可改用 browser_search。';
-    return { query, engine, searchUrl: finalUrl, results, ...(note ? { note } : {}) };
-  } finally {
-    cleanup();
   }
+  return lastResponse ?? {
+    query: effectiveQuery,
+    engine: primaryEngine,
+    searchUrl: engineSearchUrl(primaryEngine, effectiveQuery),
+    results: [],
+    note: '后台检索未解析到结构化搜索结果（可能触发站点反爬或需要 JS 渲染），如需继续可改用 browser_search。',
+  };
 }
 
 export async function runWebFetch(
@@ -495,10 +865,14 @@ export async function runWebFetch(
     const raw = await bounded(readBoundedText(response, MAX_FETCH_BYTES, reqSignal), reqSignal);
     let title = '';
     let text = raw;
+    let needsBrowserRender = false;
     if (contentType.includes('html')) {
-      const extracted = htmlToReadableText(raw);
+      const extracted = htmlToReadableText(raw, finalUrl);
       title = extracted.title;
       text = extracted.text;
+      if (response.ok && looksLikeSpaShell(raw, text.length)) {
+        needsBrowserRender = true;
+      }
     } else if (contentType.includes('json')) {
       try {
         text = JSON.stringify(JSON.parse(raw), null, 2);
@@ -515,6 +889,7 @@ export async function runWebFetch(
       title,
       text: truncated ? text.slice(0, maxChars) : text,
       truncated,
+      ...(needsBrowserRender ? { needsBrowserRender: true } : {}),
     };
   } finally {
     cleanup();

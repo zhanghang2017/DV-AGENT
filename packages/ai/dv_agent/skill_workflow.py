@@ -251,3 +251,171 @@ def resolved_workflow_call(workflow, call, target_id):
     url_argument = workflow["url"]["argument"]
     args = {**workflow.get("args", {}), url_argument: call.args[url_argument], call.lookup["node_argument"]: target_id}
     return WorkflowCall(call.lookup["tool"], args)
+
+
+class SkillWorkflowService:
+    """Stateless skill matching, preloading, pagination, targeting, and budget-scoped workflow runner."""
+
+    @staticmethod
+    def skill_record(*, builtin_skills: dict, settings: dict, identifier, require_enabled: bool):
+        if isinstance(identifier, str) and identifier in builtin_skills:
+            return builtin_skills[identifier].record
+        record = next((skill for skill in settings["skills"] if skill["id"] == identifier), None)
+        if not record:
+            raise AppError("所选技能已移除，请重新选择")
+        if require_enabled and not record.get("enabled"):
+            raise AppError("所选技能已停用，请重新选择或前往设置启用")
+        return record
+
+    def resolve_skill(self, *, builtin_skills: dict, settings: dict, selection, text: str, tab_url):
+        if selection is not None:
+            if not isinstance(selection, dict) or not isinstance(selection.get("text"), str):
+                raise AppError("无效的技能选择")
+            record = self.skill_record(builtin_skills=builtin_skills, settings=settings, identifier=selection.get("id"), require_enabled=True)
+            skill = load_skill(record, selection["text"])
+            return None if skill_excludes_request(skill, text) else skill
+        return next((skill for skill in builtin_skills.values() if matches_skill(skill, text, tab_url)), None)
+
+    @staticmethod
+    def record_skill(context) -> None:
+        from uuid import uuid4
+        skill, run, chat = context.skill, context.run, context.chat
+        call_id = "skill_" + uuid4().hex
+        arguments = json.dumps({"id": skill.record["id"], "file": "SKILL.md"}, ensure_ascii=False)
+        chat["messages"].extend([
+            {"role": "assistant", "content": "", "tool_calls": [{
+                "id": call_id, "type": "function", "function": {"name": "skill_read", "arguments": arguments}
+            }]},
+            {"role": "tool", "tool_call_id": call_id, "content": json.dumps(
+                {"text": skill.body if skill.workflow else skill.text}, ensure_ascii=False
+            )},
+        ])
+        chat["traces"].append({
+            "id": call_id, "runId": run["runId"], "name": "skill_read", "target": run["tabId"],
+            "status": "已完成", "detail": "已读取技能的 SKILL.md", "source": "system_preload",
+        })
+        run["metrics"]["systemPreloads"] += 1
+
+    async def run_workflow(self, context, workflow: dict, *, session, config, mcp, host, mcp_service) -> str:
+        from .compact import DEFAULT_CONTEXT_WINDOW
+
+        call = workflow_call(workflow, context.user_text, context.tab_url)
+        reference = workflow["server"]
+        server_cfg = mcp.config(reference) if context.skill.record.get("policy") else mcp.workflow_server(reference)
+        await mcp.require_enabled(server_cfg)
+        server = server_cfg["id"]
+        await mcp.connect(server)
+        budget = (context.model.get("contextWindow") or DEFAULT_CONTEXT_WINDOW) // 2
+        pagination = workflow.get("pagination")
+        pages, coverage, remaining = await self._run_pages(
+            context, server, call, pagination, budget,
+            session=session, config=config, mcp=mcp, host=host, mcp_service=mcp_service,
+        )
+        if not call.lookup:
+            return coverage
+        if coverage:
+            return coverage + " 定位范围不完整，无法确认目标唯一。请让用户提供该模块的节点链接或节点 ID。"
+        targets = workflow_targets(call.lookup, call.target_name, pages)
+        if len(targets) != 1:
+            reason = "有多个同名节点" if targets else "未找到该名称的节点"
+            return f"布局中{reason}。请让用户确认目标并提供模块节点链接或节点 ID。"
+        if remaining <= 0:
+            return "已定位目标，但本轮上下文预算不足以深读。请说明范围并请用户用模块节点链接继续。"
+        detail = resolved_workflow_call(workflow, call, targets.pop())
+        _, coverage, _ = await self._run_pages(
+            context, server, detail, pagination, remaining,
+            session=session, config=config, mcp=mcp, host=host, mcp_service=mcp_service,
+        )
+        return coverage
+
+    async def _run_pages(self, context, server: str, call, pagination, budget: int, *, session, config, mcp, host, mcp_service):
+        from .tool_registry import tool_limit
+
+        name, args = call.tool, dict(call.args)
+        entry = next((item for item in mcp.tools() if item["server"] == server and item["original"] == name), None)
+        if not entry:
+            raise AppError(f"MCP 服务未提供工作流所需的工具 {name}")
+        if entry.get("classification") != "readonly":
+            raise AppError("技能工作流仅可调用已确认的只读工具", "TOOL_NOT_ALLOWED")
+        limit = tool_limit(config.settings, entry["limitKey"], entry["original"])
+        if call.max_pages is not None:
+            limit = min(limit, call.max_pages)
+        cursors: set[str] = set()
+        pages = []
+        for _ in range(limit):
+            payload, length = await self._run_tool(
+                context, server, name, args, authorize=True,
+                session=session, mcp=mcp, host=host, mcp_service=mcp_service,
+            )
+            budget -= length
+            if call.lookup:
+                pages.append(payload)
+            if not pagination:
+                return pages, "", budget
+            if not isinstance(payload, dict):
+                raise AppError("工作流分页需要 MCP 工具返回 JSON 对象")
+            cursor = payload.get(pagination["next"])
+            if cursor is None or cursor == "":
+                coverage = "工具只返回了部分内容，请提示用户选择更小的范围。" if payload.get(pagination.get("truncated")) else ""
+                return pages, coverage, budget
+            if not isinstance(cursor, str) or cursor == args.get(pagination["argument"]) or cursor in cursors:
+                raise AppError("工作流分页返回了无效或重复的游标")
+            if length > budget:
+                return pages, "只读取了部分内容，已达到本轮模型上下文预算。请在回答中说明范围，并建议缩小读取范围。", budget
+            cursors.add(cursor)
+            args[pagination["argument"]] = cursor
+        return pages, "只读取了部分内容，已达到本轮工具调用上限。请在回答中说明范围，并建议缩小读取范围。", budget
+
+    async def _run_tool(self, context, server: str, name: str, args: dict, *, authorize: bool, session, mcp, host, mcp_service):
+        import asyncio
+        from uuid import uuid4
+        from .compact import estimate_text_tokens
+        from .execution import exception_status
+
+        session.execution.check()
+        call_id = "workflow_" + uuid4().hex
+        chat, run = context.chat, context.run
+        trace = {"id": call_id, "runId": run["runId"], "name": name, "target": run["tabId"], "status": "执行中", "detail": ""}
+        chat["traces"].append(trace)
+        session.execution.begin(trace, "tool")
+        chat["messages"].append({"role": "assistant", "content": "", "tool_calls": [{
+            "id": call_id, "type": "function", "function": {"name": name, "arguments": json.dumps(args, ensure_ascii=False)}
+        }]})
+        try:
+            await session.checkpoint()
+            result = await mcp_service.invoke(
+                host=host, mcp=mcp, run=run, server=server, name=name, args=args, session=session, authorize=authorize,
+            )
+            content = result.get("content", [])
+            if result.get("isError"):
+                trace["reportedError"] = True
+                detail = next((part.get("text") for part in content if part.get("type") == "text"), None)
+                raise AppError((detail or "工作流工具执行失败")[:2000], "MCP_REPORTED_ERROR")
+            payload = result.get("structuredContent", result if "content" not in result else None)
+            if payload is None:
+                payload = content
+                if len(content) == 1 and content[0].get("type") == "text":
+                    text_content = content[0]["text"]
+                    try:
+                        payload = json.loads(text_content)
+                    except ValueError:
+                        payload = text_content
+            text = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+            if len(text) > 30000:
+                raise AppError("工作流工具单次返回数据过大，请缩小读取范围")
+            trace.update(status="调用结束", detail="已取得工作流工具结果")
+            session.execution.finish(trace, "succeeded")
+        except asyncio.CancelledError:
+            trace.update(status="已停止", detail="已停止工作流")
+            session.execution.finish(trace, "cancelled")
+            raise
+        except Exception as error:
+            detail = str(error) if isinstance(error, AppError) else "工作流工具执行失败，请重试"
+            status = exception_status(error)
+            trace.update(status="失败", detail=detail)
+            session.execution.finish(trace, status, error)
+            chat["messages"].append({"role": "tool", "tool_call_id": call_id, "content": json.dumps({"error": detail}, ensure_ascii=False)})
+            raise AppError(detail, getattr(error, "code", "APPLICATION_ERROR")) from error
+        chat["messages"].append({"role": "tool", "tool_call_id": call_id, "content": text})
+        await session.checkpoint()
+        return payload, estimate_text_tokens(text)

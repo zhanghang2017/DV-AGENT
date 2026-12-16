@@ -203,3 +203,24 @@ class ModelClient:
         if calls:
             result["tool_calls"] = [calls[i] for i in sorted(calls)]
         return result
+
+
+def resolve_step_model_config(
+    model_config: dict,
+    *,
+    graph_node: str,
+    node_rounds: int,
+    last_failed: bool,
+    has_repeat_warning: bool,
+) -> dict:
+    """Step down reasoningEffort to 'low' for routine execution turns while preserving prefix cache."""
+    if model_config.get("adaptiveReasoning") is False:
+        return model_config
+    effort = str(model_config.get("reasoningEffort") or "").strip().lower()
+    if effort not in ("medium", "high", "xhigh"):
+        return model_config
+    if graph_node not in ("craft_node", "executor_node"):
+        return model_config
+    if node_rounds == 0 or last_failed or has_repeat_warning:
+        return model_config
+    return {**model_config, "reasoningEffort": "low"}

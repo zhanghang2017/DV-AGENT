@@ -1,0 +1,279 @@
+import json
+import unittest
+from types import SimpleNamespace
+
+from dv_agent.browser_state import browser_url_key
+from dv_agent.control_tools import register_control_tools
+from dv_agent.runtime import AgentExecutor, RunContext, RunSession, TaskRuntime, ToolRegistry
+from dv_agent.uncertain_actions import (
+    MAX_CONTEXT_UNCERTAIN_SUMMARY,
+    action_fingerprint,
+    context_summary_for_model,
+    merge_resume_uncertain_actions,
+)
+
+
+def _make_runtime(interaction_reply=None):
+    async def host(method, args=None, timeout=None):
+        if method == "run.checkpoint":
+            return {"sequence": args["sequence"]}
+        return {}
+
+    async def event(*_args, **_kwargs):
+        pass
+
+    async def changed():
+        pass
+
+    config = SimpleNamespace(settings={"models": [], "skills": [], "mcp": [], "toolLimits": {}, "executionLimits": {}}, secret=lambda _k: "")
+    runtime = TaskRuntime(config, SimpleNamespace(), SimpleNamespace(tools=lambda: []), host, event, changed, [])
+    run = {
+        "runId": "run-2",
+        "chatId": "chat-1",
+        "profileId": "prof-a",
+        "modelId": "m1",
+        "tabId": "tab-1",
+        "kind": "agent",
+        "mode": "craft",
+        "status": "running",
+        "timing": {"elapsedMs": 0},
+        "todos": [],
+        "artifacts": [],
+        "metrics": {"modelRequests": 0, "toolCalls": 0, "toolErrors": 0, "systemPreloads": 0, "compactions": 0},
+        "taskState": {},
+    }
+    chat = {"id": "chat-1", "messages": [], "traces": []}
+    session = RunSession(runtime, run)
+    if interaction_reply is not None:
+        async def wait_interaction(_kind, _payload):
+            return interaction_reply
+        session.wait_interaction = wait_interaction
+    session.context = RunContext(run, chat, {"id": "m1"}, "", ToolRegistry(), session, None, "test", "")
+    runtime.runs["run-2"] = session
+    register_control_tools(session.context.tools, session, run)
+    return runtime, session, run, chat
+
+
+def _browser_action(action_id, *, profile_id="prof-a", url="https://example.com/pay", selector="#submit"):
+    return {
+        "id": action_id,
+        "runId": "run-1",
+        "profileId": profile_id,
+        "name": "browser_click",
+        "source": "builtin",
+        "target": {"kind": "browser", "pageKey": browser_url_key(url), "tabId": "tab-1", "url": url},
+        "fingerprint": action_fingerprint(profile_id, "browser_click", {"selector": selector}),
+        "detail": f"click {selector}",
+        "status": "timeout",
+    }
+
+
+class TestUncertainActionsBatchA(unittest.IsolatedAsyncioTestCase):
+    async def test_unrelated_readonly_does_not_unlock_and_mismatched_evidence_rejected(self):
+        runtime, session, run, chat = _make_runtime()
+        run["previousTaskState"] = {
+            "runId": "run-1",
+            "uncertainActions": [_browser_action("u1", url="https://example.com/pay")],
+        }
+        click_calls = 0
+
+        async def do_click(_args):
+            nonlocal click_calls
+            click_calls += 1
+            return {"ok": True}
+
+        async def do_read(_args):
+            return {"url": "https://other.example.com/home", "text": "home"}
+
+        session.context.tools.register(
+            {"type": "function", "function": {"name": "browser_click", "parameters": {"type": "object", "properties": {"selector": {"type": "string"}}}}},
+            do_click,
+            classification="side_effect",
+        )
+        session.context.tools.register(
+            {"type": "function", "function": {"name": "browser_read", "parameters": {"type": "object", "properties": {}}}},
+            do_read,
+            classification="readonly",
+        )
+
+        round_no = 0
+
+        async def complete(_config, _key, _messages, _tools, _delta):
+            nonlocal round_no
+            round_no += 1
+            if round_no == 1:
+                return {"content": "", "tool_calls": [{"id": "c_note", "type": "function", "function": {"name": "task_state_read", "arguments": "{}"}}], "reasoning": ""}
+            if round_no == 2:
+                return {"content": "", "tool_calls": [{"id": "c_read", "type": "function", "function": {"name": "browser_read", "arguments": "{}"}}], "reasoning": ""}
+            if round_no == 3:
+                return {"content": "", "tool_calls": [{"id": "c_res1", "type": "function", "function": {"name": "uncertain_action_resolve", "arguments": json.dumps({"actionId": "u1", "conclusion": "applied", "evidenceCallId": "c_note"})}}], "reasoning": ""}
+            if round_no == 4:
+                return {"content": "", "tool_calls": [{"id": "c_res2", "type": "function", "function": {"name": "uncertain_action_resolve", "arguments": json.dumps({"actionId": "u1", "conclusion": "applied", "evidenceCallId": "c_read"})}}], "reasoning": ""}
+            if round_no == 5:
+                return {"content": "", "tool_calls": [{"id": "c_click", "type": "function", "function": {"name": "browser_click", "arguments": "{\"selector\":\"#submit\"}"}}], "reasoning": ""}
+            return {"content": "仍处于保护中。", "tool_calls": [], "reasoning": ""}
+
+        runtime.model = SimpleNamespace(complete=complete)
+        await AgentExecutor().execute(session.context)
+
+        self.assertEqual(click_calls, 0)
+        self.assertEqual(len(run["unresolvedUncertainActions"]), 1)
+        tool_msgs = "\n".join(m["content"] for m in chat["messages"] if m.get("role") == "tool")
+        self.assertIn("不是有效的领域核查只读证据", tool_msgs)
+        self.assertIn("目标页面不一致", tool_msgs)
+        self.assertIn("UNCERTAIN_ACTION_BLOCKED" if False else "上轮中断存在结果未知的写操作", tool_msgs)
+
+    async def test_profile_mismatch_and_per_item_resolution_keep_remaining_protected(self):
+        runtime, session, run, chat = _make_runtime()
+        run["profileId"] = "prof-b"
+        run["previousTaskState"] = {
+            "runId": "run-1",
+            "uncertainActions": [
+                _browser_action("u1", profile_id="prof-a", url="https://example.com/pay", selector="#a"),
+                _browser_action("u2", profile_id="prof-b", url="https://example.com/pay", selector="#b"),
+                _browser_action("u3", profile_id="prof-b", url="https://example.com/pay", selector="#c"),
+            ],
+        }
+
+        async def do_read(_args):
+            return {"url": "https://example.com/pay", "text": "ok"}
+
+        session.context.tools.register(
+            {"type": "function", "function": {"name": "browser_read", "parameters": {"type": "object", "properties": {}}}},
+            do_read,
+            classification="readonly",
+        )
+        session.context.tools.register(
+            {"type": "function", "function": {"name": "browser_click", "parameters": {"type": "object", "properties": {"selector": {"type": "string"}}}}},
+            lambda _args: None,
+            classification="side_effect",
+        )
+
+        round_no = 0
+
+        async def complete(_config, _key, _messages, _tools, _delta):
+            nonlocal round_no
+            round_no += 1
+            if round_no == 1:
+                return {"content": "", "tool_calls": [{"id": "c_read", "type": "function", "function": {"name": "browser_read", "arguments": "{}"}}], "reasoning": ""}
+            if round_no == 2:
+                return {"content": "", "tool_calls": [{"id": "c_r1", "type": "function", "function": {"name": "uncertain_action_resolve", "arguments": json.dumps({"actionId": "u1", "conclusion": "applied", "evidenceCallId": "c_read"})}}], "reasoning": ""}
+            if round_no == 3:
+                return {"content": "", "tool_calls": [{"id": "c_r2", "type": "function", "function": {"name": "uncertain_action_resolve", "arguments": json.dumps({"actionId": "u2", "conclusion": "applied", "evidenceCallId": "c_read"})}}], "reasoning": ""}
+            return {"content": "已逐项处理。", "tool_calls": [], "reasoning": ""}
+
+        runtime.model = SimpleNamespace(complete=complete)
+        await AgentExecutor().execute(session.context)
+
+        remaining_ids = [item["id"] for item in run["unresolvedUncertainActions"]]
+        self.assertEqual(remaining_ids, ["u1", "u3"])
+        self.assertIn("u2", run["resolvedUncertainActions"])
+        tool_msgs = "\n".join(m["content"] for m in chat["messages"] if m.get("role") == "tool")
+        self.assertIn("profileId", tool_msgs)
+
+    async def test_applied_blocks_duplicate_resubmission_until_reauthorized(self):
+        runtime, session, run, chat = _make_runtime()
+        u1 = _browser_action("u1", profile_id="prof-a", url="https://example.com/pay", selector="#submit")
+        run["previousTaskState"] = {"runId": "run-1", "uncertainActions": [u1]}
+        click_calls = []
+
+        async def do_click(args):
+            click_calls.append(args)
+            return {"ok": True}
+
+        async def do_read(_args):
+            return {"url": "https://example.com/pay", "text": "已提交"}
+
+        session.context.tools.register(
+            {"type": "function", "function": {"name": "browser_click", "parameters": {"type": "object", "properties": {"selector": {"type": "string"}}}}},
+            do_click,
+            classification="side_effect",
+        )
+        session.context.tools.register(
+            {"type": "function", "function": {"name": "browser_read", "parameters": {"type": "object", "properties": {}}}},
+            do_read,
+            classification="readonly",
+        )
+
+        round_no = 0
+
+        async def complete(_config, _key, _messages, _tools, _delta):
+            nonlocal round_no
+            round_no += 1
+            if round_no == 1:
+                return {"content": "", "tool_calls": [{"id": "c_read", "type": "function", "function": {"name": "browser_read", "arguments": "{}"}}], "reasoning": ""}
+            if round_no == 2:
+                return {"content": "", "tool_calls": [{"id": "c_res", "type": "function", "function": {"name": "uncertain_action_resolve", "arguments": json.dumps({"actionId": "u1", "conclusion": "applied", "evidenceCallId": "c_read"})}}], "reasoning": ""}
+            if round_no == 3:
+                return {"content": "", "tool_calls": [{"id": "c_dup", "type": "function", "function": {"name": "browser_click", "arguments": json.dumps({"selector": "#submit"})}}], "reasoning": ""}
+            if round_no == 4:
+                return {"content": "", "tool_calls": [{"id": "c_other", "type": "function", "function": {"name": "browser_click", "arguments": json.dumps({"selector": "#next"})}}], "reasoning": ""}
+            return {"content": "完成。", "tool_calls": [], "reasoning": ""}
+
+        runtime.model = SimpleNamespace(complete=complete)
+        await AgentExecutor().execute(session.context)
+
+        self.assertEqual(click_calls, [{"selector": "#next"}])
+        self.assertIn(u1["fingerprint"], run["appliedActionFingerprints"])
+        tool_msgs = "\n".join(m["content"] for m in chat["messages"] if m.get("role") == "tool")
+        self.assertIn("已被防重复提交保护拦截", tool_msgs)
+
+    async def test_legacy_record_requires_user_confirmation_and_skip_keeps_locked(self):
+        runtime, session, run, _chat = _make_runtime(interaction_reply={"cancelled": True, "skipStep": True})
+        run["previousTaskState"] = {
+            "runId": "run-1",
+            "uncertainActions": [{"id": "legacy_1", "name": "browser_click", "detail": "旧提交", "status": "timeout"}],
+        }
+
+        round_no = 0
+
+        async def complete(_config, _key, _messages, _tools, _delta):
+            nonlocal round_no
+            round_no += 1
+            if round_no == 1:
+                return {"content": "", "tool_calls": [{"id": "c_res", "type": "function", "function": {"name": "uncertain_action_resolve", "arguments": json.dumps({"actionId": "legacy_1", "conclusion": "not_applied"})}}], "reasoning": ""}
+            return {"content": "等待确认。", "tool_calls": [], "reasoning": ""}
+
+        runtime.model = SimpleNamespace(complete=complete)
+        await AgentExecutor().execute(session.context)
+        self.assertEqual(len(run["unresolvedUncertainActions"]), 1)
+
+        # Now confirm applied via user interaction
+        runtime2, session2, run2, _chat2 = _make_runtime(interaction_reply={"selectedIds": ["applied"]})
+        run2["previousTaskState"] = run["previousTaskState"]
+
+        r2 = 0
+
+        async def complete2(_config, _key, _messages, _tools, _delta):
+            nonlocal r2
+            r2 += 1
+            if r2 == 1:
+                return {"content": "", "tool_calls": [{"id": "c_res2", "type": "function", "function": {"name": "uncertain_action_resolve", "arguments": json.dumps({"actionId": "legacy_1", "conclusion": "not_applied"})}}], "reasoning": ""}
+            return {"content": "已确认。", "tool_calls": [], "reasoning": ""}
+
+        runtime2.model = SimpleNamespace(complete=complete2)
+        await AgentExecutor().execute(session2.context)
+        self.assertEqual(run2["unresolvedUncertainActions"], [])
+        self.assertEqual(run2["resolvedUncertainActions"]["legacy_1"]["conclusion"], "applied")
+
+    def test_bounded_context_summary_and_resume_never_resurrects_resolved(self):
+        actions = [_browser_action(f"u{i}", selector=f"#s{i}") for i in range(8)]
+        run = {
+            "runId": "run-3",
+            "previousTaskState": {
+                "uncertainActions": actions,
+                "resolvedUncertainActions": {"u0": {"conclusion": "applied"}},
+                "appliedActionFingerprints": [actions[0]["fingerprint"]],
+            },
+        }
+        merge_resume_uncertain_actions(run)
+        self.assertEqual(len(run["unresolvedUncertainActions"]), 7)
+        self.assertNotIn("u0", [a["id"] for a in run["unresolvedUncertainActions"]])
+        summary = context_summary_for_model(run)
+        self.assertEqual(summary["totalCount"], 7)
+        self.assertEqual(len(summary["items"]), MAX_CONTEXT_UNCERTAIN_SUMMARY)
+        self.assertEqual(summary["truncatedCount"], 2)
+
+
+if __name__ == "__main__":
+    unittest.main()

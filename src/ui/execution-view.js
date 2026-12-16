@@ -34,6 +34,11 @@ export function createExecutionView(root){
       const m=execution.metrics;
       const cacheInfo=Number.isFinite(m.cachedTokens)&&Number.isFinite(m.promptTokens)&&m.promptTokens>0?`；前缀缓存命中 ${Math.min(100,Math.round((m.cachedTokens/m.promptTokens)*100))}%（${m.cachedTokens}/${m.promptTokens} tokens）`:'';
       line(`模型请求 ${m.modelRequests} 次 · ${duration(m.modelMs)}${cacheInfo}；工具执行 ${m.toolCalls} 次 · ${duration(m.toolMs)}${Number.isFinite(m.systemPreloads)?'；系统预加载 '+m.systemPreloads+' 次':''}；授权等待 ${duration(m.authorizationMs)}（单独统计）`);
+      if(execution.descendantMetrics){
+        const d=execution.descendantMetrics;
+        line(`主任务请求 ${m.modelRequests??0} 次；子任务累计请求 ${d.modelRequests??0} 次；合计 ${(m.modelRequests??0)+(d.modelRequests??0)} 次`);
+        line(`任务树累计调用耗时：模型 ${duration((m.modelMs??0)+(d.modelMs??0))}；工具 ${duration((m.toolMs??0)+(d.toolMs??0))}（并行耗时分别累加）`);
+      }
     }
     const notes=execution.taskState;
     line('任务笔记由模型记录，结论需要结合工具结果核对。');

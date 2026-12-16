@@ -7,11 +7,11 @@ from types import SimpleNamespace
 
 from dv_agent.compact import clear_tool_results, resolve_context_budget
 from dv_agent.errors import AppError
+from dv_agent.model import resolve_step_model_config
 from dv_agent.runtime import (
     AgentExecutor,
     RunContext,
     ToolRegistry,
-    _resolve_step_model_config,
     _run_parallel_tasks,
 )
 
@@ -190,23 +190,23 @@ class RuntimeOptimizationsTest(unittest.IsolatedAsyncioTestCase):
     def test_resolve_step_model_config_routes_reasoning_effort(self):
         base = {"model": "m1", "reasoningEffort": "medium"}
         self.assertEqual(
-            _resolve_step_model_config(base, graph_node="planner_node", node_rounds=2, last_failed=False, has_repeat_warning=False)["reasoningEffort"],
+            resolve_step_model_config(base, graph_node="planner_node", node_rounds=2, last_failed=False, has_repeat_warning=False)["reasoningEffort"],
             "medium",
         )
         self.assertEqual(
-            _resolve_step_model_config(base, graph_node="craft_node", node_rounds=0, last_failed=False, has_repeat_warning=False)["reasoningEffort"],
+            resolve_step_model_config(base, graph_node="craft_node", node_rounds=0, last_failed=False, has_repeat_warning=False)["reasoningEffort"],
             "medium",
         )
         self.assertEqual(
-            _resolve_step_model_config(base, graph_node="craft_node", node_rounds=1, last_failed=False, has_repeat_warning=False)["reasoningEffort"],
+            resolve_step_model_config(base, graph_node="craft_node", node_rounds=1, last_failed=False, has_repeat_warning=False)["reasoningEffort"],
             "low",
         )
         self.assertEqual(
-            _resolve_step_model_config(base, graph_node="craft_node", node_rounds=3, last_failed=True, has_repeat_warning=False)["reasoningEffort"],
+            resolve_step_model_config(base, graph_node="craft_node", node_rounds=3, last_failed=True, has_repeat_warning=False)["reasoningEffort"],
             "medium",
         )
         self.assertEqual(
-            _resolve_step_model_config(base, graph_node="executor_node", node_rounds=2, last_failed=False, has_repeat_warning=True)["reasoningEffort"],
+            resolve_step_model_config(base, graph_node="executor_node", node_rounds=2, last_failed=False, has_repeat_warning=True)["reasoningEffort"],
             "medium",
         )
         self.assertEqual(base["reasoningEffort"], "medium")

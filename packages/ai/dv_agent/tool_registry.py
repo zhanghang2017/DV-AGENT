@@ -1,0 +1,417 @@
+"""Tool registry and discovery/retrieval infrastructure."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Any, Callable
+
+from .browser_state import wrap_untrusted_content
+from .errors import AppError
+from .tool_policy import builtin_classification, is_deferred_tool
+
+
+@dataclass
+class ToolDescriptor:
+    """Static metadata and domain hooks for a registered tool."""
+
+    name: str
+    category: str
+    source: str
+    protocol: str | None
+    limit_key: str
+    original_name: str
+    deferred: bool
+    untrusted_output: bool = False
+    allow_offload: bool = True
+    allow_in_final_reply_with_deliverables: bool = False
+    evidence_eligible: bool = False
+    streak_scoped: bool = False
+    visibility_check: Callable[[dict], bool] | None = None
+    pre_dispatch: Callable[..., None] | None = None
+    normalize_result: Callable[..., "NormalizedToolOutcome"] | None = None
+    domain_update: Callable[..., dict[str, Any]] | None = None
+
+
+@dataclass
+class NormalizedToolOutcome:
+    """Execution-layer outcome for a single tool invocation."""
+
+    status: str  # succeeded | failed | cancelled | unknown
+    effect_certainty: str = "certain"  # certain | not_applied | unknown
+    diagnostic_status: str | None = None  # e.g. "timeout"
+    reported_error: bool = False
+    error_message: str = ""
+    result: Any = None
+
+
+def default_normalize_outcome(
+    tool_name: str,
+    result: Any,
+    *,
+    protocol: str | None = None,
+) -> NormalizedToolOutcome:
+    """Default outcome normalizer for tools without a specialized domain normalizer."""
+    if protocol == "mcp" and isinstance(result, dict) and result.get("isError") is True:
+        return NormalizedToolOutcome(
+            status="failed",
+            effect_certainty="not_applied",
+            reported_error=True,
+            result=result,
+        )
+    return NormalizedToolOutcome(
+        status="succeeded",
+        effect_certainty="certain",
+        reported_error=False,
+        result=result,
+    )
+
+
+def default_workspace_normalize_result(_tool_name: str, result: Any) -> NormalizedToolOutcome:
+    """Default outcome normalizer for `workspace_exec` when registered without `register_workspace_tools`."""
+    if isinstance(result, dict) and (result.get("ok") is False or result.get("timedOut") is True):
+        if result.get("timedOut") is True:
+            result_state = "none" if result.get("effectState") == "none" else "unknown"
+            norm_result = {**result, "errorCode": "TOOL_TIMEOUT", "effectState": result_state}
+            return NormalizedToolOutcome(
+                status="unknown" if result_state == "unknown" else "failed",
+                effect_certainty="not_applied" if result_state == "none" else "unknown",
+                diagnostic_status="timeout",
+                reported_error=True,
+                error_message="workspace_exec 执行超时",
+                result=norm_result,
+            )
+        return NormalizedToolOutcome(
+            status="failed",
+            effect_certainty="not_applied",
+            reported_error=True,
+            error_message=f"workspace_exec 执行失败（退出码 {result.get('exitCode')}）",
+            result=result,
+        )
+    return NormalizedToolOutcome(status="succeeded", effect_certainty="certain", reported_error=False, result=result)
+
+
+def default_browser_domain_update(
+    *,
+    browser_state: Any,
+    run: dict,
+    trace: dict,
+    tool_name: str,
+    args: Any,
+    result: Any,
+    status: str,
+    has_new_images: bool,
+    media: Any,
+) -> dict[str, Any]:
+    """Default domain update adapter delegating browser outcomes to RunBrowserState."""
+    return browser_state.on_tool_outcome(
+        run,
+        trace,
+        tool_name,
+        args,
+        result,
+        status=status,
+        has_new_images=has_new_images,
+        media=media,
+    )
+
+
+def tool_limit(settings, name, legacy_name=None):
+    """Resolve per-tool call limit from settings, defaulting to 50."""
+    limits = settings.get("toolLimits")
+    if not isinstance(limits, dict):
+        return 50
+    limit = limits.get(name, limits.get(legacy_name))
+    return limit if type(limit) is int and 1 <= limit <= 500 else 50
+
+
+class ToolRegistry:
+    """Per-run registry of tool definitions, handlers, classifications, and deferrals."""
+
+    def __init__(self):
+        self.entries = {}
+        self.protocols = {}
+        self.classifications = {}
+        self.deferred = {}
+        self.sources = {}
+        self.descriptors: dict[str, ToolDescriptor] = {}
+
+    def register(
+        self,
+        definition,
+        handler,
+        limit_key=None,
+        legacy_name=None,
+        protocol=None,
+        classification=None,
+        deferred=None,
+        source=None,
+        *,
+        untrusted_output=None,
+        allow_offload=None,
+        allow_in_final_reply_with_deliverables=None,
+        evidence_eligible=None,
+        streak_scoped=None,
+        visibility_check=None,
+        pre_dispatch=None,
+        normalize_result=None,
+        domain_update=None,
+    ):
+        name = definition["function"]["name"]
+        if name in self.entries:
+            raise AppError("工具名称重复")
+        resolved_cls = classification or ("unknown" if protocol == "mcp" else builtin_classification(name))
+        resolved_deferred = is_deferred_tool(name, protocol) if deferred is None else bool(deferred)
+        resolved_source = source or ("mcp" if protocol == "mcp" else "builtin")
+        resolved_limit_key = limit_key or name
+        resolved_orig = legacy_name
+
+        self.entries[name] = (definition, handler, resolved_limit_key, resolved_orig)
+        self.protocols[name] = protocol
+        self.classifications[name] = resolved_cls
+        self.deferred[name] = resolved_deferred
+        self.sources[name] = resolved_source
+
+        if domain_update is None and name.startswith("browser_"):
+            domain_update = default_browser_domain_update
+        if normalize_result is None and name == "workspace_exec":
+            normalize_result = default_workspace_normalize_result
+
+        self.descriptors[name] = ToolDescriptor(
+            name=name,
+            category=resolved_cls,
+            source=resolved_source,
+            protocol=protocol,
+            limit_key=resolved_limit_key,
+            original_name=resolved_orig or name,
+            deferred=resolved_deferred,
+            untrusted_output=(
+                name in {"browser_read", "browser_eval", "web_search", "web_fetch"}
+                if untrusted_output is None
+                else bool(untrusted_output)
+            ),
+            allow_offload=(
+                name not in {"skill_read", "tool_result_read", "task_state_read", "task_state_update"}
+                if allow_offload is None
+                else bool(allow_offload)
+            ),
+            allow_in_final_reply_with_deliverables=(
+                name in {"artifact_write", "artifact_edit", "artifact_submit", "artifact_read", "artifact_list", "doc_write", "tool_result_read", "todo_update"}
+                if allow_in_final_reply_with_deliverables is None
+                else bool(allow_in_final_reply_with_deliverables)
+            ),
+            evidence_eligible=(
+                (resolved_cls == "readonly")
+                and name not in {"task_state_read", "tool_result_read", "skill_read", "parallel_tasks", "uncertain_action_resolve"}
+                if evidence_eligible is None
+                else bool(evidence_eligible)
+            ),
+            streak_scoped=(name.startswith("browser_") if streak_scoped is None else bool(streak_scoped)),
+            visibility_check=visibility_check,
+            pre_dispatch=pre_dispatch,
+            normalize_result=normalize_result,
+            domain_update=domain_update,
+        )
+
+    def descriptor(self, name: str) -> ToolDescriptor | None:
+        return self.descriptors.get(name)
+
+    def is_deferred(self, name):
+        return bool(self.deferred.get(name))
+
+    def source(self, name):
+        return self.sources.get(name, "builtin")
+
+    @property
+    def definitions(self):
+        return [entry[0] for entry in self.entries.values()]
+
+    def limit(self, settings, name):
+        entry = self.entries.get(name)
+        return tool_limit(settings, entry[2], entry[3]) if entry else tool_limit(settings, name)
+
+    async def call(self, name, args):
+        if name not in self.entries:
+            raise AppError("未知工具")
+        if not isinstance(args, dict):
+            raise AppError("工具参数必须为对象")
+        return await self.entries[name][1](args)
+
+
+def register_tool_search(registry: ToolRegistry, session, run: dict, host) -> None:
+    """Register `tool_search` on the registry to discover and activate deferred tools."""
+
+    async def search_tools(args):
+        raw_names = args.get("names")
+        names_req = (
+            [str(item).strip() for item in raw_names if isinstance(item, str) and item.strip()][:10]
+            if isinstance(raw_names, list)
+            else []
+        )
+        query = str(args.get("query") or "").strip().lower()
+        active_filter = (
+            getattr(session.context, "active_tool_filter", None)
+            if session and session.context
+            else None
+        )
+        candidates = []
+        for definition in registry.definitions:
+            tool_name = definition["function"]["name"]
+            if tool_name == "tool_search" or not registry.is_deferred(tool_name):
+                continue
+            entry = registry.entries.get(tool_name)
+            orig_name = entry[3] if entry and entry[3] else tool_name
+            if active_filter is not None and not bool(active_filter(tool_name, orig_name)):
+                continue
+            candidates.append(definition)
+
+        matched = []
+        if names_req:
+            wanted_exact = set(names_req)
+            wanted_lower = {item.lower() for item in names_req}
+            for definition in candidates:
+                tool_name = definition["function"]["name"]
+                if tool_name in wanted_exact or tool_name.lower() in wanted_lower:
+                    matched.append(definition)
+        elif query:
+            tokens = [tok for tok in query.split() if tok]
+            for definition in candidates:
+                tool_name = definition["function"]["name"]
+                haystack = " ".join([
+                    tool_name,
+                    registry.source(tool_name),
+                    str(definition["function"].get("description") or ""),
+                ]).lower()
+                if all(tok in haystack for tok in tokens):
+                    matched.append(definition)
+                    if len(matched) >= 8:
+                        break
+        else:
+            matched = candidates[:8]
+
+        unavailable = {}
+        if any(item["function"]["name"] == "workspace_exec" for item in matched):
+            status = await host("workspace.status", {"runId": run["runId"]})
+            if not status.get("available"):
+                unavailable["workspace_exec"] = status.get("message", "分析沙箱不可用")
+                matched = [item for item in matched if item["function"]["name"] != "workspace_exec"]
+        activated_list = run.setdefault("activatedTools", [])
+        activated_seen = set(activated_list)
+        matched_names = []
+        for definition in matched:
+            tool_name = definition["function"]["name"]
+            matched_names.append(tool_name)
+            if tool_name not in activated_seen:
+                activated_seen.add(tool_name)
+                activated_list.append(tool_name)
+        return {
+            "activated": matched_names,
+            "tools": matched,
+            "totalMatched": len(matched),
+            **({"unavailable": unavailable} if unavailable else {}),
+        }
+
+    registry.register(
+        {
+            "type": "function",
+            "function": {
+                "name": "tool_search",
+                "description": "按工具名或关键词检索并激活延迟加载的扩展工具，返回完整参数定义供后续轮次调用",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "names": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                            "maxItems": 10,
+                            "description": "精确激活的工具名称列表",
+                        },
+                        "query": {
+                            "type": "string",
+                            "description": "按工具名称、来源或能力关键词检索",
+                        },
+                    },
+                    "additionalProperties": False,
+                },
+            },
+        },
+        search_tools,
+    )
+
+
+def register_tool_result_read(registry: ToolRegistry, run: dict, host) -> None:
+    """Register `tool_result_read` for paged retrieval of offloaded large tool outputs."""
+
+    async def read_tool_result(args):
+        if not isinstance(args, dict) or not isinstance(args.get("ref"), str) or not args["ref"].strip():
+            raise AppError("请提供有效的结果句柄 ref")
+        payload = {"runId": run["runId"], "ref": args["ref"].strip()}
+        for k in ("offset", "limit", "query"):
+            if k in args and args[k] is not None:
+                payload[k] = args[k]
+        res = await host("toolResult.read", payload, timeout=0)
+        if (
+            isinstance(res, dict)
+            and res.get("tool") in ("browser_read", "browser_eval", "web_search", "web_fetch")
+            and isinstance(res.get("content"), str)
+        ):
+            res = {**res, "content": wrap_untrusted_content(res["content"])}
+        return res
+
+    tool_result_schema = {
+        "type": "object",
+        "properties": {
+            "ref": {"type": "string", "description": "外存工具返回的 resultRef 句柄"},
+            "offset": {"type": "integer", "description": "起始字符偏移量（默认 0）"},
+            "limit": {"type": "integer", "description": "最大读取字符数（200–8000，默认 4000）"},
+            "query": {"type": "string", "description": "可选关键词检索，传入后返回匹配上下文片段"},
+        },
+        "required": ["ref"],
+        "additionalProperties": False,
+    }
+    registry.register(
+        {
+            "type": "function",
+            "function": {
+                "name": "tool_result_read",
+                "description": "按句柄分段读取或按关键词检索已外存的大型工具返回结果",
+                "parameters": tool_result_schema,
+            },
+        },
+        read_tool_result,
+    )
+
+
+_DOC_DELIVERABLE_EXTS = (".docx", ".xlsx", ".pptx", ".pdf")
+
+
+def seed_activated_tools(run: dict, chat: dict, registry: ToolRegistry) -> list[str]:
+    """Restore/seed deferred tools activated in history or implied by deliverables."""
+    existing = run.get("activatedTools")
+    activated: list[str] = (
+        [n for n in existing if isinstance(n, str) and n in registry.entries]
+        if isinstance(existing, list)
+        else []
+    )
+    seen = set(activated)
+
+    def _add(name: str):
+        if name not in seen and name in registry.entries and registry.is_deferred(name):
+            seen.add(name)
+            activated.append(name)
+
+    for message in (chat.get("messages") or []):
+        for call in (message.get("tool_calls") or []):
+            fn_name = ((call.get("function") or {}).get("name") or "").strip()
+            if fn_name and fn_name != "workspace_exec":
+                _add(fn_name)
+
+    for item in (run.get("deliverables") or []):
+        if not isinstance(item, dict):
+            continue
+        target = str(item.get("path") or item.get("name") or "").strip().lower()
+        fmt = str(item.get("format") or "").strip().lower()
+        if any(target.endswith(ext) for ext in _DOC_DELIVERABLE_EXTS) or fmt in {"docx", "xlsx", "pptx", "pdf"}:
+            _add("doc_write")
+
+    run["activatedTools"] = activated
+    return activated

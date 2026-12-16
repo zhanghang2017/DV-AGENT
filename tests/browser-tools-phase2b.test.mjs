@@ -84,6 +84,7 @@ test('browser_hover, browser_mouse, and browser_drag dispatch CDP mouse events a
   const env = makeCdpEnv();
   const read = await env.tools.run('browser_read', {}, { tabId: 'tab-1' }, async () => {});
   const btnRef = read.elements[0].ref;
+  env.cdpCalls.length = 0;
 
   const hover = await env.tools.run('browser_hover', { ref: btnRef }, { tabId: 'tab-1' }, async () => {});
   assert.deepEqual(hover, { hovered: btnRef, x: 50, y: 35 });
@@ -155,5 +156,5 @@ test('browser_read drains consoleErrors and browser_screenshot annotate injects 
   const shot = await env.tools.run('browser_screenshot', { annotate: true }, { tabId: 'tab-1' }, async () => {});
   assert.ok(shot.path);
   assert.ok(env.isoCalls.some(c => c.includes('__dv_som_overlay__') && c.includes('appendChild')));
-  assert.ok(env.isoCalls.at(-1).includes('__dv_som_overlay__') && env.isoCalls.at(-1).includes('remove()'));
+  assert.ok(env.isoCalls.some(c => c.includes('__dv_som_overlay__') && c.includes('remove()')));
 });

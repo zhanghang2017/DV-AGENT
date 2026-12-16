@@ -18,7 +18,7 @@ export function taskPhaseLabel(node){
 }
 
 const TODO_STATES={pending:'待办',in_progress:'进行中',done:'已完成',skipped:'已跳过',failed:'失败'};
-const WORKER_STATES={queued:'等待调度',running:'执行中',succeeded:'已完成',failed:'失败'};
+const WORKER_STATES={queued:'等待调度',running:'执行中',succeeded:'已完成',failed:'失败',cancelled:'已取消'};
 
 function todoStatusIcon(status){
   if(status==='done'){

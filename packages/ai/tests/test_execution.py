@@ -131,7 +131,7 @@ class ExecutionTests(unittest.IsolatedAsyncioTestCase):
         await rt.start({'run': {'runId': 'r', 'kind': 'agent', 'chatId': 'c', 'status': 'pending', 'tabId': 't'},
                         'chat': {'id': 'c', 'messages': [{'role': 'user', 'content': 'go'}], 'traces': []}, 'model': {'id': 'm'},
                         'previousTaskState': previous, 'config': {'skills': [], 'mcp': [], 'executionLimits': limits or {'maxActiveMs': 0, 'maxModelRequests': 100}}})
-        await rt.task
+        await rt.runs['r'].task
         return commits[-1], calls
 
     async def test_independent_generic_calls_use_one_round_in_order_without_notebook(self):
@@ -224,7 +224,7 @@ class ExecutionTests(unittest.IsolatedAsyncioTestCase):
             self.assertIsNone(ledger.check_budget_watermark())
 
     def test_has_active_skill_read_supports_strings_and_truncated_json(self):
-        from dv_agent.runtime import _has_active_skill_read
+        from dv_agent.compact import has_active_skill_read
 
         def make_chat(file_name, content):
             return {
@@ -234,11 +234,11 @@ class ExecutionTests(unittest.IsolatedAsyncioTestCase):
                 ]
             }
 
-        self.assertTrue(_has_active_skill_read(make_chat('SKILL.md', json.dumps({'text': 'hello'})), 's1', 'SKILL.md'))
-        self.assertTrue(_has_active_skill_read(make_chat('ref.md', json.dumps('# Markdown')), 's1', 'ref.md'))
-        self.assertTrue(_has_active_skill_read(make_chat('schema.json', '"' + 'x' * 29999), 's1', 'schema.json'))
-        self.assertFalse(_has_active_skill_read(make_chat('err.md', json.dumps({'error': 'missing'})), 's1', 'err.md'))
-        self.assertFalse(_has_active_skill_read(make_chat('dup.md', json.dumps({'deduplicated': True})), 's1', 'dup.md'))
+        self.assertTrue(has_active_skill_read(make_chat('SKILL.md', json.dumps({'text': 'hello'})), 's1', 'SKILL.md'))
+        self.assertTrue(has_active_skill_read(make_chat('ref.md', json.dumps('# Markdown')), 's1', 'ref.md'))
+        self.assertTrue(has_active_skill_read(make_chat('schema.json', '"' + 'x' * 29999), 's1', 'schema.json'))
+        self.assertFalse(has_active_skill_read(make_chat('err.md', json.dumps({'error': 'missing'})), 's1', 'err.md'))
+        self.assertFalse(has_active_skill_read(make_chat('dup.md', json.dumps({'deduplicated': True})), 's1', 'dup.md'))
 
     async def test_transient_images_provenance_transitions_from_new_to_cached(self):
         registry = ToolRegistry()

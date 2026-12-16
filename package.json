@@ -56,8 +56,20 @@
       "allowToChangeInstallationDirectory": true
     },
     "extraResources": [
-      {"from":"dist/mcp/filesystem","to":"mcp/filesystem","filter":["**/*"]},
-      {"from":"dist/defaults/skills","to":"skills/builtin","filter":["**/*"]},
+      {
+        "from": "dist/mcp/filesystem",
+        "to": "mcp/filesystem",
+        "filter": [
+          "**/*"
+        ]
+      },
+      {
+        "from": "dist/defaults/skills",
+        "to": "skills/builtin",
+        "filter": [
+          "**/*"
+        ]
+      },
       {
         "from": "build/backend/dv-agent-ai",
         "to": "backend",
@@ -68,9 +80,13 @@
     ]
   },
   "dependencies": {
+    "@mozilla/readability": "^0.6.0",
+    "@types/turndown": "^5.0.6",
     "dompurify": "^3.5.0",
+    "linkedom": "^0.18.15",
     "marked": "^18.3.0",
     "modal": "0.12.0",
-    "sanitize-html": "^2.18.2"
+    "sanitize-html": "^2.18.2",
+    "turndown": "^7.2.5"
   }
 }

@@ -1,0 +1,253 @@
+"""Run-scoped ReAct loop coordinator reused across state-machine nodes."""
+
+from __future__ import annotations
+
+from typing import Any
+
+from . import deliverables
+from .browser_state import browser_block_reason, ensure_browser_state
+from .execution import SummaryModel
+from .media import ensure_media_buffer
+from .model_service import ModelRequestService
+from .react_context import ContextService
+from .tool_executor import ToolExecutionService
+
+
+class ReactLoopRunner:
+    """Coordinates ReAct steps across state-machine nodes without resetting run-level counters."""
+
+    def __init__(
+        self,
+        context: Any,
+        ledger: Any,
+        *,
+        system: dict,
+        workflow: Any = None,
+        max_tool_rounds: int = 45,
+        context_service: ContextService | None = None,
+        model_service: ModelRequestService | None = None,
+        tool_executor: ToolExecutionService | None = None,
+    ) -> None:
+        self.context = context
+        self.rt = context.runtime
+        self.run_dict = context.run
+        self.chat = context.chat
+        self.ledger = ledger
+        self.system = system
+        self.workflow = workflow
+        self.max_tool_rounds = max_tool_rounds
+        self.summary_model = SummaryModel(self.rt.model, ledger)
+        self.media = ensure_media_buffer(self.rt)
+        self.browser_state = ensure_browser_state(self.rt)
+        self.tool_counts: dict[str, int] = {}
+        self.total_tool_rounds = 0
+        self.last_known_url = str(getattr(context, "tab_url", None) or "")
+        self.last_action_sig: Any = None
+        self.same_action_streak = 0
+        self.context_service = context_service or ContextService(max_tool_rounds=max_tool_rounds)
+        self.model_service = model_service or ModelRequestService()
+        self.tool_executor = tool_executor or ToolExecutionService()
+
+    def _exhausted(self, name: str) -> bool:
+        entry = self.context.tools.entries.get(name)
+        identity = entry[2] if entry else name
+        return identity in getattr(self.ledger, "disabled_tools", ()) or self.tool_counts.get(name, 0) >= self.context.tools.limit(self.rt.config.settings, name)
+
+    async def run(
+        self,
+        _ctx: Any = None,
+        *,
+        system: dict | None = None,
+        node_prompt: str = "",
+        tool_filter: Any = None,
+        stop_on_tools: Any = None,
+        stop_when_step_done: Any = None,
+        max_rounds: int | None = None,
+        stop_gate: Any = None,
+        max_stop_gate_retries: int = 2,
+    ) -> dict:
+        run, chat, rt, ledger = self.run_dict, self.chat, self.rt, self.ledger
+        node_rounds = 0
+        final_reply = False
+        soft_land_reason = None
+        soft_land_code = None
+        mutated_page = False
+        last_failed = False
+        last_error = ""
+        policy_blocked = False
+        circuit_broken = False
+        pending_feedback: str | None = None
+        dsml_retries = 0
+        gate_retries = 0
+        only_exhausted = False
+
+        while True:
+            if run.get("settled"):
+                return {"mutated_page": mutated_page, "failed": True, "error": "本轮已用完收尾机会"}
+            if not self.workflow and not final_reply:
+                soft_land_reason, soft_land_code = ledger.soft_land_info()
+                final_reply = bool(soft_land_reason)
+            if final_reply:
+                reason_code = soft_land_code or (
+                    "budget_rounds" if self.total_tool_rounds >= self.max_tool_rounds
+                    else "tools_exhausted" if only_exhausted
+                    else "node_rounds"
+                )
+                run["settleReasonCode"] = reason_code
+                run["settleReason"] = soft_land_reason or ("工具执行轮数已达到上限" if reason_code == "budget_rounds" else "本轮已达到收敛条件")
+                if reason_code in {"budget_requests", "budget_time", "budget_rounds", "tool_streak"}:
+                    run["stopReason"] = "budget_soft_land"
+                await rt.checkpoint()
+
+            step_ctx = await self.context_service.prepare_step(
+                context=self.context,
+                rt=rt,
+                run=run,
+                chat=chat,
+                ledger=ledger,
+                summary_model=self.summary_model,
+                media=self.media,
+                system=system or self.system,
+                workflow=self.workflow,
+                final_reply=final_reply,
+                soft_land_reason=soft_land_reason,
+                total_tool_rounds=self.total_tool_rounds,
+                tool_counts=self.tool_counts,
+                node_prompt=node_prompt,
+                tool_filter=tool_filter,
+                pending_feedback=pending_feedback,
+            )
+            pending_feedback = step_ctx.pending_feedback
+            if step_ctx.reset_streak:
+                self.last_action_sig, self.same_action_streak = None, 0
+
+            model_res = await self.model_service.request(
+                context=self.context,
+                rt=rt,
+                run=run,
+                chat=chat,
+                ledger=ledger,
+                model_messages=step_ctx.model_messages,
+                tools=step_ctx.tools,
+                workflow=self.workflow,
+                final_reply=final_reply,
+                node_rounds=node_rounds,
+                last_failed=last_failed,
+                has_repeat_warning=step_ctx.has_repeat_warning,
+            )
+            response = model_res.response
+            stripped_dsml = model_res.stripped_dsml
+
+            if not response.get("tool_calls"):
+                if getattr(rt, "user_handoff_requested", False):
+                    continue
+                max_requests = ledger.limits["maxModelRequests"]
+                can_retry_reply = not max_requests or run["metrics"]["modelRequests"] < max_requests
+                if (
+                    final_reply
+                    and not step_ctx.tools
+                    and can_retry_reply
+                    and stripped_dsml
+                    and len(str(response.get("content") or "").strip()) < 80
+                    and dsml_retries < 1
+                ):
+                    dsml_retries += 1
+                    pending_feedback = (
+                        "[执行反馈] 当前收尾阶段所有工具调用已关闭，系统已忽略你输出的工具调用标签，且正文尚未包含完整结果。"
+                        "请不要输出任何工具调用或“开始写入”等过渡语，直接在本回复中输出完整正文分析与未完成项说明。"
+                    )
+                    continue
+                if final_reply:
+                    run["settled"] = True
+                if final_reply and browser_block_reason(run):
+                    return {"mutated_page": mutated_page, "failed": True, "error": browser_block_reason(run)}
+                if not self.workflow and not final_reply and step_ctx.tools:
+                    if stripped_dsml:
+                        if dsml_retries < 2:
+                            dsml_retries += 1
+                            pending_feedback = (
+                                "[执行反馈] 检测到你以纯文本 DSML 标签形式输出了工具调用但无法解析为有效结构化调用，未执行任何操作。"
+                                "请立即使用标准 function calling（tool_calls）重新调用工具继续执行。"
+                            )
+                            continue
+                        last_failed = True
+                        last_error = "模型连续输出无法解析的文本工具调用标签（DSML）且未触发结构化工具调用"
+                        return {"mutated_page": mutated_page, "failed": True, "circuit_broken": circuit_broken, "error": last_error, "stop_reason": "malformed_tool_leak"}
+                    delivery = deliverables.summary(run)
+                    missing_files = delivery["missing"] if delivery and run.get("graphNode") == "craft_node" else []
+                    if run.get("browserBlock") or missing_files or callable(stop_gate):
+                        nudge_reason = browser_block_reason(run)
+                        if not nudge_reason and missing_files:
+                            nudge_reason = "仍缺少已登记的交付项：" + "、".join(missing_files)
+                        allow_stop = False
+                        if not nudge_reason and callable(stop_gate):
+                            allow_stop, nudge_reason = stop_gate(run, response)
+                        if not allow_stop:
+                            if gate_retries < max_stop_gate_retries:
+                                gate_retries += 1
+                                pending_feedback = (
+                                    f"[执行反馈] 尚不能结束当前阶段：{nudge_reason or '未满足退出条件'}。"
+                                    "请继续调用相应工具完成或核实，切勿在未满足条件时直接结束。"
+                                )
+                                continue
+                            return {
+                                "mutated_page": mutated_page,
+                                "failed": True,
+                                "circuit_broken": circuit_broken,
+                                "error": nudge_reason or last_error,
+                                "stop_reason": "gate_unmet",
+                            }
+                if last_failed and not final_reply and not self.workflow and step_ctx.tools and not policy_blocked and not circuit_broken:
+                    if not str(response.get("content") or "").strip():
+                        if gate_retries < max_stop_gate_retries:
+                            gate_retries += 1
+                            pending_feedback = f"[执行反馈] 上一步操作失败（{last_error or '工具调用失败'}），且未给出有效说明。请继续使用工具排查或向用户说明阻塞原因。"
+                            continue
+                        return {"mutated_page": mutated_page, "failed": True, "error": last_error}
+                return {"mutated_page": mutated_page, "failed": policy_blocked or (last_failed and not str(response.get("content") or "").strip()), "circuit_broken": circuit_broken, "error": last_error}
+
+            self.total_tool_rounds += 1
+            node_rounds += 1
+            only_exhausted = all(self._exhausted(call["function"]["name"]) for call in response["tool_calls"])
+
+            batch_res = await self.tool_executor.execute_batch(
+                context=self.context,
+                rt=rt,
+                run=run,
+                chat=chat,
+                ledger=ledger,
+                media=self.media,
+                browser_state=self.browser_state,
+                tool_calls=response["tool_calls"],
+                tools=step_ctx.tools,
+                model_messages=step_ctx.model_messages,
+                budget=step_ctx.budget,
+                tool_counts=self.tool_counts,
+                total_tool_rounds=self.total_tool_rounds,
+                stop_on_tools=stop_on_tools,
+                last_known_url=self.last_known_url,
+                last_action_sig=self.last_action_sig,
+                same_action_streak=self.same_action_streak,
+            )
+            mutated_page = mutated_page or batch_res.mutated_page
+            last_failed = batch_res.last_failed
+            last_error = batch_res.last_error
+            policy_blocked = batch_res.policy_blocked
+            circuit_broken = circuit_broken or batch_res.circuit_broken
+            self.last_known_url = batch_res.last_known_url
+            self.last_action_sig = batch_res.last_action_sig
+            self.same_action_streak = batch_res.same_action_streak
+
+            if final_reply:
+                run["settled"] = True
+            if batch_res.stop_tool_hit:
+                return {"mutated_page": mutated_page, "failed": last_failed, "circuit_broken": circuit_broken, "error": last_error}
+            if stop_when_step_done is not None:
+                matched_step = next((s for s in (run.get("todos") or []) if s.get("id") == stop_when_step_done), None)
+                if matched_step and matched_step.get("status") == "done" and not browser_block_reason(run):
+                    return {"mutated_page": mutated_page, "failed": last_failed, "circuit_broken": circuit_broken, "error": last_error}
+            if final_reply:
+                return {"mutated_page": mutated_page, "failed": last_failed, "error": last_error}
+
+            soft_land_reason, soft_land_code = ledger.soft_land_info()
+            final_reply = only_exhausted or self.total_tool_rounds >= self.max_tool_rounds or (max_rounds is not None and node_rounds >= max_rounds) or bool(soft_land_reason)

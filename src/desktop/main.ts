@@ -12,6 +12,7 @@ import {access,copyFile,mkdir,rm} from 'node:fs/promises';
 import {Repository} from './repository.js';
 import {DesktopApplication} from './application.js';
 import {Tabs,isInternalUrl,address,buildOmniboxDirectSuggestion,buildTabContext,clampSideWidth,SASH_WIDTH,MIN_SIDE_WIDTH,MAX_SIDE_WIDTH,MIN_WORKSPACE_WIDTH} from './tabs.js';
+import {CertificatePolicy} from './certificate-policy.js';
 import {rankOmniboxSuggestions} from './omnibox-ranker.js';
 import {createIncognitoWindow} from './incognito-window.js';
 import {PasswordManager} from './password-manager.js';
@@ -54,6 +55,16 @@ app.setAppLogsPath(path.join(profile,'logs'));app.setPath('crashDumps',path.join
 protocol.registerSchemesAsPrivileged([{scheme:'artifact',privileges:{standard:true,secure:true,supportFetchAPI:true,corsEnabled:true}}]);
 
 let win:BrowserWindow;let tabs:Tabs;let tabStore:TabStore;let backend:BackendBridge;let host:DesktopHost;let service:DesktopApplication;let repository:Repository;let quitting=false;
+const certificatePolicy=new CertificatePolicy();
+app.on('certificate-error',(event,webContents,url,error,certificate,callback)=>{
+  const decision=certificatePolicy.handleCertificateError(webContents,url,error,certificate);
+  if(decision.allow){
+    event.preventDefault();
+    callback(true);
+    return;
+  }
+  callback(false);
+});
 if(!app.requestSingleInstanceLock()){
   if(development)process.send?.({type:'dev:blocked'});
   app.exit(0);
@@ -364,7 +375,7 @@ app.whenReady().then(async()=>{
     finally{profileChanging=false;}
   }
   const incognitoHandlers=new Map<Electron.WebContents,(method:string,args:any,frame:Electron.WebFrameMain|null)=>Promise<any>>();
-  const openIncognitoWindow=()=>{void createIncognitoWindow({repository,uiRoot:path.join(__dirname,'../ui'),preloadPath:path.join(__dirname,'panel-preload.js'),onNewIncognito:openIncognitoWindow,registerHandler:(wc,h)=>incognitoHandlers.set(wc,h),unregisterHandler:wc=>incognitoHandlers.delete(wc)}).catch(()=>{});};
+  const openIncognitoWindow=()=>{void createIncognitoWindow({repository,uiRoot:path.join(__dirname,'../ui'),preloadPath:path.join(__dirname,'panel-preload.js'),onNewIncognito:openIncognitoWindow,registerHandler:(wc,h)=>incognitoHandlers.set(wc,h),unregisterHandler:wc=>incognitoHandlers.delete(wc),certificatePolicy}).catch(()=>{});};
   tabs=new Tabs(win,tabStore,()=>{tabs.layout();historyConfirmation.keepFocus();if(findOverlayOpen)positionFind();emit();},id=>{
     passwords.clearPending(id);
     host?.forget(id);
@@ -397,7 +408,7 @@ app.whenReady().then(async()=>{
   },event=>{
     if(event.type==='find-open'){setFindOverlayOpen(true);}
     else if(event.type==='find-result'&&!findView.webContents.isDestroyed()){findView.webContents.send('app:event',event);}
-  },openContextMenu,()=>{const p=activePartition();ensurePartition(p);return p;},query=>{if(currentProfile)void repository.call('searchHistoryRecord',{profileId:currentProfile.id,query,engineId:currentSearchEngine().engine}).catch(()=>{});},openIncognitoWindow);
+  },openContextMenu,()=>{const p=activePartition();ensurePartition(p);return p;},query=>{if(currentProfile)void repository.call('searchHistoryRecord',{profileId:currentProfile.id,query,engineId:currentSearchEngine().engine}).catch(()=>{});},openIncognitoWindow,certificatePolicy);
   host=new DesktopHost(tabs,()=>emit(),(runId,waiting)=>{if(backend?.status==='ready')void backend.request('run.permission',{runId,waiting}).catch(()=>{});},
     id=>!!repository.publicSettings().mcp.some((config:any)=>config.id===id&&config.enabled),{
       directory:()=>activeDownloadDir(),save:(url,filename,signal)=>downloads.savePng(url,filename,signal)
@@ -559,6 +570,8 @@ app.whenReady().then(async()=>{
       }
       case 'navigate':setOmniboxOpen(false);if(typeof args.url!=='string')throw new Error('无效网址');return tabs.navigate(tabs.active,args.url);
       case 'navigation':return tabs.action(String(args.action));
+      case 'cert.proceed':return tabs.proceedUnsafe(typeof args.tabId==='string'&&args.tabId?args.tabId:undefined);
+      case 'cert.back':tabs.backToSafety(typeof args.tabId==='string'&&args.tabId?args.tabId:undefined);return true;
       case 'find.open':setFindOverlayOpen(!!args.open);return findOverlayOpen;
       case 'find.query':return tabs.find(String(args.text??''),args.forward!==false,!!args.findNext);
       case 'tab.zoom':{

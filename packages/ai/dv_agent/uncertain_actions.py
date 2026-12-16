@@ -1,0 +1,347 @@
+"""Per-action verification and duplicate-submission guard for uncertain write actions."""
+from __future__ import annotations
+
+import copy
+import json
+from hashlib import sha256
+
+from .browser_state import browser_url_key
+from .context import now
+from .errors import AppError
+
+MAX_CONTEXT_UNCERTAIN_SUMMARY = 5
+NON_EVIDENCE_READONLY_TOOLS = {
+    "task_state_read",
+    "tool_result_read",
+    "skill_read",
+    "parallel_tasks",
+    "uncertain_action_resolve",
+}
+BROWSER_EVIDENCE_TOOLS = {
+    "browser_read",
+    "browser_screenshot",
+    "browser_tabs",
+    "browser_search",
+    "browser_visual_compare",
+    "web_fetch",
+}
+FILE_EVIDENCE_TOOLS = {
+    "read_file",
+    "read_text_file",
+    "read_media_file",
+    "read_multiple_files",
+    "list_directory",
+    "list_directory_with_sizes",
+    "directory_tree",
+    "search_files",
+    "get_file_info",
+    "artifact_read",
+    "artifact_list",
+    "doc_read",
+}
+_FILE_WRITE_TOOLS = {
+    "artifact_write",
+    "artifact_edit",
+    "artifact_submit",
+    "doc_write",
+    "write_file",
+    "edit_file",
+    "create_directory",
+    "move_file",
+}
+
+
+def summarize_args(args) -> str:
+    """Return a bounded JSON summary of tool arguments."""
+    if not isinstance(args, dict):
+        return str(args or "")[:240]
+    try:
+        return json.dumps(args, sort_keys=True, ensure_ascii=False)[:240]
+    except (TypeError, ValueError):
+        return str(args)[:240]
+
+
+def extract_action_target(tool_name: str, args, run: dict | None, *, last_known_url: str = "") -> dict | None:
+    """Extract a structured target descriptor from execution-layer inputs."""
+    arg_dict = args if isinstance(args, dict) else {}
+    run_dict = run if isinstance(run, dict) else {}
+    if tool_name.startswith("browser_"):
+        url = str(arg_dict.get("url") or last_known_url or run_dict.get("tabUrl") or "")
+        page_key = browser_url_key(url) if url else ""
+        tab_id = str(arg_dict.get("tabId") or run_dict.get("tabId") or "")
+        selector = str(arg_dict.get("selector") or "")
+        if page_key or tab_id:
+            return {
+                "kind": "browser",
+                "pageKey": page_key,
+                "tabId": tab_id,
+                "selector": selector[:120],
+                "url": url[:300],
+            }
+        return None
+    if tool_name in _FILE_WRITE_TOOLS:
+        path = str(
+            arg_dict.get("path")
+            or arg_dict.get("name")
+            or arg_dict.get("destination")
+            or arg_dict.get("source")
+            or ""
+        )
+        return {"kind": "file", "path": path[:300]} if path else None
+    if tool_name == "figma_download_image":
+        path = str(arg_dict.get("outputPath") or arg_dict.get("path") or "")
+        node_id = str(arg_dict.get("nodeId") or "")
+        if path or node_id:
+            return {"kind": "file", "path": path[:300], "nodeId": node_id[:120]}
+        return None
+    if tool_name == "workspace_exec":
+        cmd = str(arg_dict.get("command") or "")
+        if cmd:
+            return {
+                "kind": "workspace",
+                "cwd": str(arg_dict.get("cwd") or "")[:200],
+                "command": cmd[:120],
+            }
+        return None
+    return None
+
+
+def action_fingerprint(profile_id: str, tool_name: str, args, *, source: str = "builtin") -> str:
+    """Compute a deterministic fingerprint for duplicate-submission protection."""
+    payload = {
+        "profileId": str(profile_id or ""),
+        "source": str(source or "builtin"),
+        "tool": str(tool_name or ""),
+        "args": args if isinstance(args, dict) else {},
+    }
+    encoded = json.dumps(payload, sort_keys=True, ensure_ascii=True, separators=(",", ":"))
+    return sha256(encoded.encode("utf-8")).hexdigest()
+
+
+def build_uncertain_record(
+    call_id: str,
+    run: dict,
+    tool_name: str,
+    args,
+    *,
+    source: str = "builtin",
+    classification: str = "side_effect",
+    last_known_url: str = "",
+) -> dict:
+    """Build execution-layer metadata for an uncertain write/unknown operation."""
+    profile_id = str(run.get("profileId") or "")
+    return {
+        "id": call_id,
+        "runId": str(run.get("runId") or ""),
+        "profileId": profile_id,
+        "name": tool_name,
+        "source": source,
+        "classification": classification,
+        "argSummary": summarize_args(args),
+        "target": extract_action_target(tool_name, args, run, last_known_url=last_known_url),
+        "fingerprint": action_fingerprint(profile_id, tool_name, args, source=source),
+        "status": "unknown",
+        "effectCertainty": "unknown",
+        "detail": "",
+    }
+
+
+def normalize_loaded_record(raw: dict) -> dict:
+    """Normalize persisted or legacy uncertain action records without guessing missing targets."""
+    item = copy.deepcopy(raw) if isinstance(raw, dict) else {}
+    target = item.get("target")
+    has_target = isinstance(target, dict) and bool(target.get("kind"))
+    has_fingerprint = isinstance(item.get("fingerprint"), str) and bool(item.get("fingerprint"))
+    item.setdefault("id", "")
+    item.setdefault("runId", "")
+    item.setdefault("profileId", "")
+    item.setdefault("name", "")
+    item.setdefault("source", "")
+    item.setdefault("argSummary", "")
+    item.setdefault("detail", "")
+    item.setdefault("status", "unknown")
+    item["effectCertainty"] = "unknown"
+    if not has_target or not has_fingerprint:
+        item["legacy"] = True
+    return item
+
+
+def merge_resume_uncertain_actions(run: dict) -> None:
+    """Initialize and merge unresolved/resolved uncertain actions on run start/resume."""
+    prev = run.get("previousTaskState") or {}
+    if not isinstance(prev, dict):
+        prev = {}
+
+    resolved = run.setdefault("resolvedUncertainActions", {})
+    prev_resolved = prev.get("resolvedUncertainActions")
+    if isinstance(prev_resolved, dict):
+        for action_id, info in prev_resolved.items():
+            if isinstance(action_id, str) and action_id and action_id not in resolved:
+                resolved[action_id] = copy.deepcopy(info)
+
+    applied_fps = run.setdefault("appliedActionFingerprints", [])
+    seen_fps = {fp for fp in applied_fps if isinstance(fp, str) and fp}
+    for fp in prev.get("appliedActionFingerprints") or []:
+        if isinstance(fp, str) and fp and fp not in seen_fps:
+            applied_fps.append(fp)
+            seen_fps.add(fp)
+
+    run.setdefault("reauthorizedFingerprints", [])
+
+    if "unresolvedUncertainActions" not in run:
+        raw_list = prev.get("uncertainActions") or []
+        merged: list[dict] = []
+        seen_ids: set[str] = set()
+        for raw in raw_list:
+            if not isinstance(raw, dict):
+                continue
+            item = normalize_loaded_record(raw)
+            action_id = str(item.get("id") or "")
+            if not action_id or action_id in resolved or action_id in seen_ids:
+                continue
+            seen_ids.add(action_id)
+            merged.append(item)
+        run["unresolvedUncertainActions"] = merged
+    else:
+        existing = run.get("unresolvedUncertainActions") or []
+        run["unresolvedUncertainActions"] = [
+            normalize_loaded_record(item)
+            for item in existing
+            if isinstance(item, dict) and str(item.get("id") or "") not in resolved
+        ]
+
+
+def record_uncertain_outcome(
+    run: dict,
+    trace: dict,
+    *,
+    status: str,
+    effect_certainty: str,
+    detail: str = "",
+) -> None:
+    """Update trace and run state with the outcome's effect certainty."""
+    trace["effectCertainty"] = effect_certainty
+    if effect_certainty == "unknown":
+        trace["resultState"] = "unknown"
+        rec = trace.get("uncertainRecord")
+        if isinstance(rec, dict) and rec.get("id"):
+            entry = copy.deepcopy(rec)
+            entry["status"] = status
+            entry["effectCertainty"] = "unknown"
+            if detail:
+                entry["detail"] = detail[:400]
+            trace["uncertainRecord"] = entry
+            resolved = run.get("resolvedUncertainActions") or {}
+            action_id = str(entry["id"])
+            if action_id not in resolved:
+                unresolved = run.setdefault("unresolvedUncertainActions", [])
+                for idx, existing in enumerate(unresolved):
+                    if isinstance(existing, dict) and existing.get("id") == action_id:
+                        unresolved[idx] = entry
+                        break
+                else:
+                    unresolved.append(entry)
+    else:
+        trace.pop("uncertainRecord", None)
+
+
+def context_summary_for_model(run: dict) -> dict | None:
+    """Return a bounded summary of unresolved uncertain actions for prompt injection."""
+    items = run.get("unresolvedUncertainActions") or []
+    if not items:
+        return None
+    shown = []
+    for item in items[:MAX_CONTEXT_UNCERTAIN_SUMMARY]:
+        shown.append({
+            "id": item.get("id"),
+            "runId": item.get("runId") or "",
+            "name": item.get("name"),
+            "source": item.get("source") or "",
+            "target": item.get("target"),
+            "status": item.get("status"),
+            "detail": str(item.get("detail") or "")[:200],
+            "legacy": bool(item.get("legacy")),
+        })
+    return {
+        "totalCount": len(items),
+        "truncatedCount": max(0, len(items) - len(shown)),
+        "items": shown,
+    }
+
+
+def _extract_evidence_page_key(evidence_trace: dict, last_known_url: str = "") -> str:
+    for candidate in (
+        evidence_trace.get("observedUrl"),
+        evidence_trace.get("targetUrl"),
+        (evidence_trace.get("arguments") or {}).get("url") if isinstance(evidence_trace.get("arguments"), dict) else None,
+        last_known_url,
+    ):
+        if isinstance(candidate, str) and candidate.strip():
+            key = browser_url_key(candidate)
+            if key:
+                return key
+    return ""
+
+
+def _extract_evidence_path(evidence_trace: dict) -> str:
+    args = evidence_trace.get("arguments")
+    if not isinstance(args, dict):
+        return ""
+    return str(args.get("path") or args.get("name") or "")
+
+
+def verify_evidence_for_action(
+    action: dict,
+    evidence_trace: dict | None,
+    run: dict,
+    registry,
+    *,
+    last_known_url: str = "",
+) -> tuple[bool, str]:
+    """Verify whether a readonly evidence trace can deterministically resolve an uncertain action."""
+    if action.get("legacy") or not isinstance(action.get("target"), dict) or not action.get("fingerprint"):
+        return False, "历史记录缺少目标或指纹信息，无法自动核实，请发起人工确认"
+
+    action_profile = str(action.get("profileId") or "")
+    current_profile = str(run.get("profileId") or "")
+    if action_profile and current_profile != action_profile:
+        return False, "当前身份（profileId）与原操作不一致，禁止自动解除"
+
+    if not isinstance(evidence_trace, dict):
+        return False, "未找到对应的证据工具调用记录"
+    if evidence_trace.get("runId") != run.get("runId"):
+        return False, "证据必须来自本次恢复后的当前运行，不能使用旧运行记录"
+    if evidence_trace.get("invocationStatus") != "succeeded":
+        return False, "证据调用未成功完成，不能用于解除未知操作"
+
+    ev_name = str(evidence_trace.get("name") or "")
+    if registry.classifications.get(ev_name) != "readonly" or ev_name in NON_EVIDENCE_READONLY_TOOLS:
+        return False, f"工具 {ev_name} 不是有效的领域核查只读证据"
+
+    target = action["target"]
+    kind = target.get("kind")
+    if kind == "browser":
+        if ev_name not in BROWSER_EVIDENCE_TOOLS:
+            return False, f"工具 {ev_name} 无法核实网页操作"
+        expected_page = str(target.get("pageKey") or "")
+        observed_page = _extract_evidence_page_key(evidence_trace, last_known_url=last_known_url)
+        if expected_page and observed_page != expected_page:
+            return False, "证据页面与待核实网页操作的目标页面不一致"
+        return True, ""
+
+    if kind == "file":
+        if ev_name not in FILE_EVIDENCE_TOOLS:
+            return False, f"工具 {ev_name} 无法核实文件操作"
+        expected_path = str(target.get("path") or "").replace("\\", "/").strip()
+        observed_path = _extract_evidence_path(evidence_trace).replace("\\", "/").strip()
+        if not expected_path:
+            return False, "待核实文件操作缺少路径信息，请发起人工确认"
+        if observed_path == expected_path:
+            return True, ""
+        if ev_name in {"list_directory", "list_directory_with_sizes", "directory_tree"} and observed_path:
+            prefix = expected_path.rsplit("/", 1)[0] if "/" in expected_path else ""
+            if observed_path == prefix or expected_path.startswith(observed_path.rstrip("/") + "/"):
+                return True, ""
+        return False, "证据文件路径与待核实操作目标不一致"
+
+    return False, f"操作类型 {kind or 'unknown'} 缺少可靠的自动核实适配器，请发起人工确认"

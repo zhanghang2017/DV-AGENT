@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import Any
 
 
@@ -26,6 +27,12 @@ def extract_tool_images(result: Any) -> tuple[Any, list[dict[str, Any]]]:
     return {**result, "content": kept, "_attachedImages": len(images)}, images
 
 
+@dataclass(frozen=True)
+class MediaIngestResult:
+    cleaned_result: Any
+    new_image_count: int
+
+
 class RunMediaBuffer:
     """Isolated per-run buffer for direct attachments, tool screenshots, and reference images."""
 
@@ -44,13 +51,16 @@ class RunMediaBuffer:
 
     def ingest_tool_result(self, tool_name: str, call_id: str, result: Any, round_idx: int) -> Any:
         """Extract images from a tool result, update image_store/transient_images, and return cleaned result."""
+        return self.ingest_tool_result_details(tool_name, call_id, result, round_idx).cleaned_result
+
+    def ingest_tool_result_details(self, tool_name: str, call_id: str, result: Any, round_idx: int) -> MediaIngestResult:
         cleaned, new_images = extract_tool_images(result)
         if not new_images:
-            return cleaned
+            return MediaIngestResult(cleaned, 0)
 
+        declared_reference = cleaned.get("isReference") if isinstance(cleaned, dict) else None
         is_ref_image = (
-            tool_name.startswith("mcp_")
-            or (isinstance(cleaned, dict) and bool(cleaned.get("isReference")))
+            declared_reference if isinstance(declared_reference, bool) else tool_name.startswith("mcp_")
         ) and tool_name not in ("browser_screenshot", "browser_visual_compare")
         meta = cleaned.get("meta") if isinstance(cleaned, dict) else None
         image_id = (
@@ -110,7 +120,7 @@ class RunMediaBuffer:
                 break
             self.transient_images.pop(oldest_key)
 
-        return cleaned
+        return MediaIngestResult(cleaned, len(new_images))
 
     def invalidate_latest_screenshot(self) -> None:
         """Drop cached browser_screenshot:latest after a page-mutating tool succeeds."""

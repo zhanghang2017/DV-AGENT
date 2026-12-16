@@ -1,6 +1,27 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {traceTiming,requestDiagnostics} from '../src/ui/execution-view.js';
+import {traceTiming,requestDiagnostics,createExecutionView} from '../src/ui/execution-view.js';
+
+test('execution view separates own requests from descendants and preserves historical totals',()=>{
+  const previous=globalThis.document;
+  const element=()=>({children:[],append(...nodes){this.children.push(...nodes);},replaceChildren(...nodes){this.children=nodes;}});
+  globalThis.document={createElement:element};
+  try{
+    const root=element(),render=createExecutionView(root);
+    const old={status:'succeeded',metrics:{modelRequests:20,modelMs:1000,toolCalls:2,toolMs:500}};
+    render(old);
+    const lines=()=>root.children[1].children.map(p=>p.textContent??'').join('\n');
+    assert.match(lines(),/模型请求 20 次/);
+    assert.doesNotMatch(lines(),/主任务请求|子任务累计请求/);
+    render({...old,metrics:{...old.metrics,modelRequests:4},descendantMetrics:{modelRequests:16,modelMs:3000,toolMs:500}});
+    assert.match(lines(),/主任务请求 4 次；子任务累计请求 16 次；合计 20 次/);
+    assert.match(lines(),/任务树累计调用耗时：模型 4.00 秒；工具 1.00 秒/);
+    render({...old,descendantMetrics:{}});
+    assert.match(lines(),/子任务累计请求 0 次；合计 20 次/);
+  }finally{
+    if(previous===undefined)delete globalThis.document;else globalThis.document=previous;
+  }
+});
 test('trace labels distinguish invocation completion from protocol errors without interpreting arbitrary values',()=>{
   assert.match(traceTiming({status:'已完成'}),/未记录/);
   assert.match(traceTiming({invocationStatus:'succeeded',durationMs:1250,value:{ok:false}}),/调用结束 · 1.25 秒/);

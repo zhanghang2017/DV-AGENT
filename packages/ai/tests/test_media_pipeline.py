@@ -15,6 +15,23 @@ def _img_result(data: str, *, meta_id: str | None = None):
 
 
 class TestMediaPipeline(unittest.IsolatedAsyncioTestCase):
+    def test_explicit_image_count_and_reference_declaration(self):
+        for attached in (1, 8):
+            buf = RunMediaBuffer()
+            source = {**_img_result("YQ=="), "_attachedImages": attached, "isReference": False}
+            detail = buf.ingest_tool_result_details("mcp_figma", "c", source, 1)
+            self.assertEqual(detail.new_image_count, 1)
+            self.assertEqual(detail.cleaned_result["_attachedImages"], 1)
+            self.assertNotIn("referenceId", detail.cleaned_result)
+            self.assertIn("c", buf.transient_images)
+        detail = buf.ingest_tool_result_details("mcp_figma", "empty", {"_attachedImages": 1}, 2)
+        self.assertEqual(detail.new_image_count, 0)
+        self.assertNotIn("empty", buf.transient_images)
+        result = buf.ingest_tool_result("readImage", "ref", {**_img_result("Yg=="), "isReference": True}, 3)
+        self.assertEqual(result["referenceId"], "ref")
+        result = buf.ingest_tool_result("browser_screenshot", "shot", {**_img_result("Yw=="), "isReference": True}, 3)
+        self.assertNotIn("referenceId", result)
+
     def test_same_round_multi_image_and_multi_reference_preservation(self):
         buf = RunMediaBuffer()
         buf.ingest_direct_attachments([_img_result("ZGlyZWN0", meta_id="att_1")])
@@ -110,8 +127,8 @@ class TestMediaPipeline(unittest.IsolatedAsyncioTestCase):
             session.context = RunContext(run=run, chat=chat, model={}, key="", tools=rt.make_tools(run, session), runtime=session)
             rt.runs[run["runId"]] = session
 
-            with self.assertRaises(RuntimeError):
-                await rt._execute(session)
+            await rt._execute(session)
+            self.assertTrue(any("checkpoint:" in err for err in session.finalize_errors))
 
             self.assertEqual(session.media.image_store, {})
             self.assertEqual(session.media.transient_images, {})

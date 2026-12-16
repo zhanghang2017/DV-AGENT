@@ -7,7 +7,8 @@ import test_modes as fixtures
 from dv_agent.errors import AppError, BudgetExceeded
 from dv_agent.app import Application
 from dv_agent.execution import ExecutionLedger, SummaryModel, within_budget
-from dv_agent.runtime import AgentExecutor, RunContext, ToolRegistry, _build_worker_registry, _run_parallel_tasks
+from dv_agent.parallel import build_worker_registry
+from dv_agent.runtime import AgentExecutor, RunContext, ToolRegistry, _run_parallel_tasks
 from dv_agent.tool_policy import fingerprint, mcp_classification
 
 
@@ -28,7 +29,7 @@ class ToolPolicyTests(unittest.TestCase):
         registry = ToolRegistry()
         for name, category in [("custom_read", "readonly"), ("custom_write", "side_effect"), ("custom_unknown", "unknown"), ("browser_search", "side_effect"), ("todo_update", "control"), ("parallel_tasks", "readonly")]:
             registry.register({"function": {"name": name}}, None, classification=category)
-        worker = _build_worker_registry(registry)
+        worker = build_worker_registry(registry)
         self.assertEqual(set(worker.entries), {"custom_read"})
 
 
@@ -37,7 +38,7 @@ class HarnessSafetyTests(unittest.IsolatedAsyncioTestCase):
         app = Application(SimpleNamespace(closed=True))
         original = {"id": "s", "enabled": True, "type": "http", "url": "https://example.test/mcp"}
         app.config = SimpleNamespace(settings={"mcp": [original], "skills": []})
-        app.runtime = SimpleNamespace(running=None)
+        app.runtime = SimpleNamespace(runs={})
         app.mcp = SimpleNamespace(disconnect=AsyncMock(), connect=AsyncMock())
         updated = {**original, "toolPolicies": {"read": {"classification": "readonly", "fingerprint": "a" * 64}}}
         await app.configure({"mcp": [updated], "skills": []})
