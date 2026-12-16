@@ -31,7 +31,7 @@ class StepContext:
 class ContextService:
     """Coordinates history compaction, tool visibility, ambient state, and media injection."""
 
-    def __init__(self, max_tool_rounds: int = 45) -> None:
+    def __init__(self, max_tool_rounds: int = 80) -> None:
         self.max_tool_rounds = max_tool_rounds
 
     async def prepare_step(

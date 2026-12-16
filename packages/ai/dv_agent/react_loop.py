@@ -23,7 +23,7 @@ class ReactLoopRunner:
         *,
         system: dict,
         workflow: Any = None,
-        max_tool_rounds: int = 45,
+        max_tool_rounds: int = 80,
         context_service: ContextService | None = None,
         model_service: ModelRequestService | None = None,
         tool_executor: ToolExecutionService | None = None,

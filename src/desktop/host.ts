@@ -9,6 +9,7 @@ import type {ChatImages} from './chat-images.js';
 import type {ToolResults} from './tool-results.js';
 import {MAX_ARTIFACT_BYTES,type ArtifactsStore} from './artifacts.js';
 import {WorkspaceSandbox} from './workspace-exec.js';
+import {evalError} from './browser-eval.js';
 
 interface PngDownloads {
   directory():string;
@@ -279,7 +280,16 @@ export class DesktopHost {
     }
   }
 
-  async execute(method:string,args:any):Promise<any>{
+  execute(method:string,args:any):Promise<any>{
+    return this.executeInner(method,args).catch(error=>{
+      if(method==='browser.run'&&args?.name==='browser_eval'&&error?.executionStarted===undefined){
+        throw evalError(typeof error?.code==='string'?error.code:'EVAL_NOT_STARTED',error instanceof Error?error.message:String(error),false,{executionState:'not_started'});
+      }
+      throw error;
+    });
+  }
+
+  private async executeInner(method:string,args:any):Promise<any>{
     if(method==='run.register')return this.register(args);
     if(method==='run.cancel')return this.cancel(args.runId);
     if(method==='run.end')return this.finish(args.runId);
@@ -406,6 +416,12 @@ export class DesktopHost {
           args.name==='browser_read'&&typeof args.args.tabId==='string'&&args.args.tabId.trim()
             ?args.args.tabId.trim()
             :undefined;
+        const explicitEvalTab=args.name==='browser_eval'&&typeof args.args.tabId==='string'&&args.args.tabId.trim()?args.args.tabId.trim():undefined;
+        const canEvaluateTab=(id:string)=>{
+          this.pruneSharedGrants(active);
+          return !active.revokedSharedTabs.has(id)&&!active.handedOffTabs?.has(id)&&(id===active.initialTabId||active.agentTabs.has(id));
+        };
+        if(args.name==='browser_eval'&&!canEvaluateTab(explicitEvalTab??active.target.tabId))throw evalError('EVAL_TAB_FORBIDDEN','目标标签页没有脚本执行控制权；共享只读页不允许执行任意 JavaScript');
         if(explicitReadTab){
           this.assertSharedTabAccess(active,explicitReadTab);
         }else if(args.name==='browser_select'){
@@ -414,11 +430,11 @@ export class DesktopHost {
             throw new Error('共享标签页已跳转或关闭，授权已自动失效');
           }
         }
-        const destination=explicitReadTab??(args.name==='browser_select'?args.args.tabId:active.target.tabId);
+        const destination=explicitReadTab??explicitEvalTab??(args.name==='browser_select'?args.args.tabId:active.target.tabId);
         if(!explicitReadTab){
           this.claimTab(active.runId,destination);
         }
-        const runTarget=explicitReadTab?{tabId:explicitReadTab}:active.target;
+        const runTarget=explicitReadTab||explicitEvalTab?{tabId:destination}:active.target;
         const result=await this.withTabLock(destination,()=>{
           this.assertBrowserAvailable(active);
           return this.tools.run(args.name,args.args,runTarget,(scope,detail,options)=>this.authorize(args.runId,scope,detail,options).then(()=>{}),active.controller.signal,{
@@ -429,6 +445,7 @@ export class DesktopHost {
             markAgentTab:id=>{active.agentTabs.add(id);},
             isAgentTab:id=>active.agentTabs.has(id),
             isTabAllowed:id=>this.isTabAllowed(active,id),
+            canEvaluateTab,
             resolveAttachment:async id=>{
               if(!this.images)throw Object.assign(new Error('当前聊天附件不可用'),{code:'ATTACHMENT_NOT_FOUND',path:'source.id'});
               return this.images.original(active.chatId,id);

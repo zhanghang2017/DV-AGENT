@@ -31,3 +31,7 @@
 
 - UI 组件、下拉选择、弹窗与素雅风格严格遵循 [ui-conventions.md](./ui-conventions.md)。
 - 核心逻辑、桌面端工具与 Python 执行内核改动必须配套自动化测试，并经过构建（`npm run build`）与后端测试（`npm run backend:test`）验证后方可交付。
+
+## 5. 页面脚本执行边界
+
+- `browser_eval` 的契约、CDP 上下文与资源生命周期、权限和不确定结果处理见 [页面脚本执行](./browser-eval.md)。静态分析只辅助授权，不替代标签页控制权和执行阶段约束；已开始执行的操作不得自动换引擎或重试。

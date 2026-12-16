@@ -7,6 +7,7 @@ import {DesktopHost} from '../dist/desktop/host.js';
 import {ToolResults} from '../dist/desktop/tool-results.js';
 import {address} from '../dist/desktop/tabs.js';
 import {bounded} from '../dist/desktop/control.js';
+import {evalPage} from './helpers/eval-page.mjs';
 
 const tabs=()=>({get:id=>{if(id!=='t')throw new Error('closed');return {id,revision:1,view:{webContents:{getURL:()=> 'https://example.test',executeJavaScriptInIsolatedWorld:async()=>({done:true})}}};}});
 test('host rejects unknown and stale run ids and disallows unregistered capabilities',async()=>{
@@ -18,7 +19,7 @@ test('host rejects unknown and stale run ids and disallows unregistered capabili
   host.finish('r');
   await assert.rejects(host.execute('browser.run',{runId:'r',name:'browser_read',args:{}}),/失效/);
 });
-test('browser_tabs keeps all tab metadata while excluding large UI favicons',async()=>{
+test('browser_tabs keeps authorized tab metadata while excluding favicons and unshared tabs',async()=>{
   const metadata=[
     {id:'t',title:'Dashboard',url:'https://example.test',error:'',loading:false,back:true,forward:false},
     {id:'second',title:'Design',url:'https://example.test/design',error:'',loading:true,back:false,forward:false}
@@ -27,7 +28,7 @@ test('browser_tabs keeps all tab metadata while excluding large UI favicons',asy
   const host=new DesktopHost({...tabs(),state:()=>state},()=>{},()=>{},()=>false);
   host.register({runId:'tabs-run',chatId:'c',tabId:'t'});
   const response=await host.execute('browser.run',{runId:'tabs-run',name:'browser_tabs',args:{}});
-  assert.deepEqual(JSON.parse(JSON.stringify(response).slice(0,30000)),{tabId:'t',result:metadata});
+  assert.deepEqual(JSON.parse(JSON.stringify(response).slice(0,30000)),{tabId:'t',result:[metadata[0]],tabContext:[{id:'t',origin:'https://example.test',active:true}]});
   assert.equal(state.filter(tab=>tab.favicon).length,2);
 });
 test('session permission is revoked on backend reset and abort clears pending authorization',async()=>{
@@ -259,85 +260,70 @@ test('browser_search keeps the original target when the results fail to load',as
   }
 });
 
-test('browser_eval executes JavaScript in main world with origin authorization and validation',async()=>{
-  const calls=[];
-  const tab={id:'t',revision:1,view:{webContents:{
-    getURL:()=> 'https://designer.test/app',
-    executeJavaScript:async(code,userGesture)=>{
-      calls.push({code,userGesture});
-      if(code.includes('throwBoom'))return {ok:false,error:'boom'};
-      return {ok:true,value:{sdk:'__DVSDK__',count:2}};
-    },
-  }}};
+test('browser_eval uses CDP with origin authorization, validation and stale-page checks',async()=>{
+  const f=evalPage();
+  const tab={id:'t',revision:1,view:{webContents:f.page}};
   const host=new DesktopHost({get:()=>tab},()=>{},()=>{},()=>false);
   host.register({runId:'eval-run',chatId:'c',tabId:'t'});
-
-  for(const bad of [{},{script:''},{script:'   '},{script:'a'.repeat(20001)}]){
-    await assert.rejects(host.execute('browser.run',{runId:'eval-run',name:'browser_eval',args:bad}),/JavaScript/);
+  const execute=args=>host.execute('browser.run',{runId:'eval-run',name:'browser_eval',args});
+  for(const bad of [{},{script:''},{script:'a'.repeat(20001)},{script:'const x = (;'}]){
+    await assert.rejects(execute(bad),/JavaScript/);
     assert.equal(host.permission,undefined);
   }
-
-  const exprPending=host.execute('browser.run',{runId:'eval-run',name:'browser_eval',args:{script:'window.__DVSDK__.getState()'}});
+  const pending=execute({script:'document.title'});
   assert.equal(host.permission.scope,'web:https://designer.test');
-  assert.match(host.permission.detail,/browser_eval/);
+  assert.equal(Boolean(host.permission.critical),false);
+  host.answer(host.permission.id,'session');
+  const result=await pending;
+  assert.equal(result.result.value,'Fixture');
+  assert.equal(result.result.executionState,'completed');
+  assert.equal(f.calls[0].userGesture,false);
+  assert.equal((await execute({script:'return 42;'})).result.value,42);
+  const iife=execute({script:'(()=>42)()'});
   host.answer(host.permission.id,'once');
-  assert.deepEqual(await exprPending,{tabId:'t',result:{value:{sdk:'__DVSDK__',count:2}}});
-  assert.equal(calls[0].userGesture,true);
-  assert.match(calls[0].code,/return \(window\.__DVSDK__\.getState\(\)\);/);
-
-  const stmtPending=host.execute('browser.run',{runId:'eval-run',name:'browser_eval',args:{script:'console.log(1); return 42;'}});
+  assert.equal((await iife).result.value,42);
+  const risky=execute({script:'window.sdk.getState()'});
+  assert.equal(host.permission.scope,'web-eval:https://designer.test');
+  assert.equal(Boolean(host.permission.critical),false);
+  host.answer(host.permission.id,'session');
+  await assert.rejects(risky,e=>e.code==='EVAL_SCRIPT_ERROR'&&e.executionStarted===true);
+  const highRisk=execute({script:'fetch("/")'});
+  assert.equal(host.permission.scope,'web-eval:https://designer.test');
+  assert.equal(host.permission.critical,true);
+  host.answer(host.permission.id,'deny');
+  await assert.rejects(highRisk,/拒绝/);
+  host.finish('eval-run');
+  host.register({runId:'stale',chatId:'new-chat',tabId:'t'});
+  const stale=host.execute('browser.run',{runId:'stale',name:'browser_eval',args:{script:'1+1'}});
+  tab.revision++;
   host.answer(host.permission.id,'once');
-  await stmtPending;
-  assert.doesNotMatch(calls[1].code,/return \(console\.log/);
-
-  const iifePending=host.execute('browser.run',{runId:'eval-run',name:'browser_eval',args:{script:'(() => { return 42; })()'}});
-  host.answer(host.permission.id,'once');
-  await iifePending;
-  assert.match(calls[2].code,/return \(\(\(\) => \{ return 42; \}\)\(\)\);/);
-
-  const errPending=host.execute('browser.run',{runId:'eval-run',name:'browser_eval',args:{script:'throwBoom()'}});
-  host.answer(host.permission.id,'once');
-  await assert.rejects(errPending,/boom/);
-
-  const callCountBeforeSyntax=calls.length;
-  const syntaxPending=host.execute('browser.run',{runId:'eval-run',name:'browser_eval',args:{script:'const x = (; return x;'}});
-  host.answer(host.permission.id,'once');
-  await assert.rejects(syntaxPending,/SyntaxError/);
-  assert.equal(calls.length,callCountBeforeSyntax);
-
-  const stalePending=host.execute('browser.run',{runId:'eval-run',name:'browser_eval',args:{script:'1+1'}});
-  tab.revision=2;
-  host.answer(host.permission.id,'once');
-  await assert.rejects(stalePending,/页面已变化/);
+  await assert.rejects(stale,e=>e.executionStarted===false&&e.code==='EVAL_STALE_CONTEXT');
 });
 
-test('full_access skips authorization prompts and grantPending resolves an active prompt',async()=>{
+test('full_access skips routine and sdk eval authorization but confirms high-risk irreversible scripts',async()=>{
+  const f=evalPage();
   let fullAccess=false;
-  const tab={id:'t',url:'https://designer.test/',revision:1,view:{webContents:{
-    getURL:()=>tab.url,
-    isDestroyed:()=>false,
-    executeJavaScript:async()=>({ok:true,value:42}),
-  }}};
+  const tab={id:'t',revision:1,view:{webContents:f.page}};
   const host=new DesktopHost({get:()=>tab},()=>{},()=>{},()=>true,undefined,undefined,()=>fullAccess);
   host.register({runId:'fa-run',chatId:'c',tabId:'t'});
-
-  const pending=host.execute('authorization.request',{runId:'fa-run',scope:'mcp:figma',detail:'figma_outline'});
-  assert.equal(host.permission.scope,'mcp:figma');
-  fullAccess=true;
+  const routine=host.execute('authorization.request',{runId:'fa-run',scope:'mcp:fixture',detail:'fixture'});
+  assert.ok(host.permission);fullAccess=true;host.grantPending();await routine;
+  assert.equal(host.permission,undefined);
+  const execute=args=>host.execute('browser.run',{runId:'fa-run',name:'browser_eval',args});
+  assert.equal((await execute({script:'1+1'})).result.value,2);
+  assert.equal(host.permission,undefined);
+  assert.equal((await execute({script:'window.count=1; return 7;'})).result.value,7);
+  assert.equal(host.permission,undefined);
+  const pending=execute({script:'localStorage.setItem("k","v"); return 7;'});
+  assert.equal(host.permission.scope,'web-eval:https://designer.test');
+  assert.equal(host.permission.critical,true);
   host.grantPending();
-  assert.equal(await pending,true);
-  assert.equal(host.permission,undefined);
-
-  assert.equal(await host.execute('authorization.request',{runId:'fa-run',scope:'mcp:other',detail:'tool'}),true);
-  assert.equal(host.permission,undefined);
-  assert.deepEqual(await host.execute('browser.run',{runId:'fa-run',name:'browser_eval',args:{script:'1+1'}}),{tabId:'t',result:{value:42}});
-  assert.equal(host.permission,undefined);
-
+  assert.ok(host.permission);
+  host.answer(host.permission.id,'once');
+  assert.equal((await pending).result.value,7);
   fullAccess=false;
-  const promptAgain=host.execute('authorization.request',{runId:'fa-run',scope:'mcp:another',detail:'tool'});
-  assert.equal(host.permission.scope,'mcp:another');
-  host.answer(host.permission.id,'deny');
-  await assert.rejects(promptAgain,/用户拒绝/);
+  const promptAgain=host.execute('authorization.request',{runId:'fa-run',scope:'mcp:another',detail:'fixture'});
+  assert.ok(host.permission);host.answer(host.permission.id,'deny');await assert.rejects(promptAgain);
 });
 
 test('host offloads large tool results, supports slicing/querying and isolates across conversations',async t=>{
@@ -383,7 +369,7 @@ test('host permissionFor isolates pending prompts per tab and chat and opens sea
   host.answer(host.permission.id,'once');
   const res=await pending;
   assert.equal(res.tabId,'bg-tab');
-  assert.deepEqual(createCalls,[{url:'',options:{activate:false}}]);
+  assert.deepEqual(createCalls,[{url:'',options:{activate:false,hidden:true}}]);
   assert.equal(host.permissionFor('tab-1','chat-1'),undefined);
   host.finish('run-1');
 });

@@ -60,7 +60,7 @@ class Peer:
             if future and not future.done():
                 error = message.get("error")
                 if error:
-                    future.set_exception(AppError(error.get("message", "桌面操作失败"), error.get("code", "HOST_ERROR")))
+                    future.set_exception(AppError(error.get("message", "桌面操作失败"), error.get("code", "HOST_ERROR"), error.get("data")))
                 else:
                     future.set_result(message.get("result"))
         elif kind == "request" and isinstance(message.get("id"), str) and isinstance(message.get("method"), str):

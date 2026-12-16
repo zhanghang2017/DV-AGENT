@@ -107,7 +107,12 @@ export class BackendBridge {
       const result=await this.options.host(message.method,message.params);
       if(generation===this.generation)await this.send({type:'response',id:message.id,result});
     }catch(error){
-      if(generation===this.generation)await this.send({type:'response',id:message.id,error:{code:typeof (error as any)?.code==='string'?(error as any).code:'HOST_ERROR',message:error instanceof Error?error.message:'桌面操作失败'}}).catch(()=>{});
+      const source=error as any;
+      const data:Record<string,unknown>={};
+      for(const key of ['executionStarted','executionId','executionState','executionPending','tabId','frameId','durationMs','errorName','scriptStack','logs']){
+        if(source?.[key]!==undefined)data[key]=source[key];
+      }
+      if(generation===this.generation)await this.send({type:'response',id:message.id,error:{code:typeof source?.code==='string'?source.code:'HOST_ERROR',message:error instanceof Error?error.message:'桌面操作失败',...(Object.keys(data).length?{data}:{})}}).catch(()=>{});
     }
   }
   private stopping?:Promise<void>;

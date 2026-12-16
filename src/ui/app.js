@@ -1,3 +1,4 @@
+import {askUserHTML,isAnswerFilled,saveAnswer,submitAnswer} from './ask-user.js';
 import {escapeHTML as esc} from './html.js';
 import { marked } from './vendor/marked.esm.js';
 import DOMPurify from './vendor/purify.es.mjs';
@@ -580,35 +581,13 @@ messageBox.innerHTML=`<div class="welcome"><div class="welcome-icon">${icon('spa
 const welcome=messageBox.querySelector('.welcome'),messageList=messageBox.querySelector('.message-list');
 const moreMessages=messageBox.querySelector('[data-messages-more]');
 let renderedChatId,renderedInteractionId='',interactionWizard=null;
-function saveWizardStep(card){
-  if(!interactionWizard||!card)return;
-  const block=card.querySelector('.interaction-question-block');
-  if(!block)return;
-  const entry=interactionWizard.answers[interactionWizard.step];
-  if(!entry)return;
-  entry.selectedIds=[...block.querySelectorAll('input[type="radio"]:checked, input[type="checkbox"]:checked')].map(el=>el.value);
-  entry.customText=block.querySelector('.interaction-custom')?.value??'';
-}
-function isWizardAnswerFilled(ans){
-  return Boolean(ans&&((ans.selectedIds&&ans.selectedIds.length)||(ans.customText&&ans.customText.trim())));
-}
+function saveWizardStep(card){saveAnswer(card,interactionWizard);}
+function isWizardAnswerFilled(answer){return isAnswerFilled(answer);}
 function renderAskUserStep(card,highlightIncomplete=false){
   if(!interactionWizard||!card)return;
-  const {id,step,questions,answers}=interactionWizard;
-  const q=questions[step];
-  const ans=answers[step]||{questionId:String(q.id||`q_${step+1}`),selectedIds:[],customText:''};
-  const selectedSet=new Set(ans.selectedIds||[]);
-  const qid=String(q.id||`q_${step+1}`);
-  const type=q.multiSelect?'checkbox':'radio';
-  const inputName=`ask-user-opt-${qid}`;
-  const headerText=q.header?(questions.length>1?`${step+1}. ${q.header}`:q.header):(questions.length>1?`问题 ${step+1}`:'');
-  const headerHtml=headerText?`<div class="interaction-q-header">${esc(headerText)}</div>`:'';
-  const optionsHtml=(q.options??[]).map(opt=>`<label class="interaction-opt"><input type="${type}" name="${esc(inputName)}" value="${esc(opt.id)}"${selectedSet.has(String(opt.id))?' checked':''}><span><span>${esc(opt.label)}</span>${opt.description?`<span class="interaction-opt-desc">${esc(opt.description)}</span>`:''}</span></label>`).join('');
-  const customHtml=q.allowCustom!==false?`<input class="interaction-custom" type="text" maxlength="500" placeholder="可选：补充说明或自定义要求" value="${esc(ans.customText||'')}">`:'';
-  const stepperHtml=questions.length>1?`<div class="interaction-stepper">${questions.map((item,i)=>`<button type="button" class="interaction-step-dot${i===step?' is-active':''}${isWizardAnswerFilled(answers[i])?' is-done':''}" data-interaction-step="${i}" title="${esc(item.header||item.question||`问题 ${i+1}`)}">${i+1}</button>`).join('')}<span class="interaction-step-counter">${step+1} / ${questions.length}</span></div>`:'';
-  const prevBtn=questions.length>1&&step>0?`<button type="button" data-interaction-prev="${esc(id)}">上一题</button>`:'';
-  const primaryBtn=step<questions.length-1?`<button type="button" class="primary" data-interaction-next="${esc(id)}">下一题</button>`:`<button type="button" class="primary" data-interaction-submit="${esc(id)}">确认选择</button>`;
-  card.innerHTML=`<div class="interaction-head"><strong>需要你的确认</strong>${stepperHtml}</div><div class="interaction-question-block${highlightIncomplete?' is-incomplete':''}" data-question-id="${esc(qid)}">${headerHtml}<div class="interaction-sub">${esc(q.question??'')}</div><div class="interaction-options">${optionsHtml}</div>${customHtml}${highlightIncomplete?'<div class="interaction-hint">请先选择一项或填写补充说明，或点击「跳过此步」</div>':''}</div><div class="interaction-actions"><button type="button" data-interaction-stop="${esc(id)}">取消任务</button><button type="button" data-interaction-skip="${esc(id)}">跳过此步</button>${prevBtn}${primaryBtn}</div>`;
+  card.innerHTML=askUserHTML(interactionWizard,highlightIncomplete);
+  const target=highlightIncomplete?card.querySelector('.interaction-opt input, .interaction-custom'):card.querySelector('.interaction-question');
+  target?.focus({preventScroll:!highlightIncomplete});
 }
 function renderInteractionCard(activeRun){
   const card=$('interaction-card');
@@ -616,6 +595,7 @@ function renderInteractionCard(activeRun){
   const interaction=activeRun?.status==='waiting_user'?activeRun.pendingInteraction:null;
   if(!interaction){card.hidden=true;card.innerHTML='';renderedInteractionId='';interactionWizard=null;return;}
   card.hidden=false;
+  card.classList.toggle('is-ask-user',interaction.kind==='ask_user');
   if(renderedInteractionId===interaction.id)return;
   renderedInteractionId=interaction.id;
   if(interaction.kind==='ask_user'){
@@ -1581,9 +1561,8 @@ document.addEventListener('click',async e=>{const b=e.target.closest('button');i
           customText:block.querySelector('.interaction-custom')?.value??'',
         }));
       }
-      b.disabled=true;
       const response=answers.length===1?{answers,selectedIds:answers[0].selectedIds,customText:answers[0].customText}:{answers};
-      try{await call('run.interaction.respond',{runId:run.runId,interactionId:d.interactionSubmit,response});await refresh();}catch{}finally{b.disabled=false;}
+      await submitAnswer(card,async()=>{await call('run.interaction.respond',{runId:run.runId,interactionId:d.interactionSubmit,response});await refresh();});
     }
   }
   if(d.handoffResume){

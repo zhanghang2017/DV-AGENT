@@ -265,6 +265,8 @@ class ToolExecutionService:
                 raise
             except Exception as error:
                 failed = True
+                error_data = getattr(error, "data", {})
+                eval_not_started = tool_name == "browser_eval" and error_data.get("executionStarted") is False
                 if getattr(error, "code", None) == "TOOL_NOT_ALLOWED":
                     policy_blocked = True
                 outcome = exception_status(error)
@@ -277,12 +279,12 @@ class ToolExecutionService:
                             tool_name=tool_name,
                             args=args,
                             result=None,
-                            status="unknown" if dispatched else "failed",
+                            status="unknown" if dispatched and not eval_not_started else "failed",
                             has_new_images=False,
                             media=media,
                         )
                 finally:
-                    if dispatched and tool_cls in ("side_effect", "unknown"):
+                    if dispatched and not eval_not_started and tool_cls in ("side_effect", "unknown"):
                         record_uncertain_outcome(run, trace, status="unknown", effect_certainty="unknown", detail=str(error))
                     else:
                         record_uncertain_outcome(run, trace, status="failed", effect_certainty="not_applied", detail=str(error))
@@ -291,6 +293,8 @@ class ToolExecutionService:
                 last_error = detail
                 trace.update(status="失败", detail=detail[:2000])
                 result = {"error": trace["detail"]}
+                if tool_name == "browser_eval" and isinstance(error, AppError):
+                    result.update(code=error.code, **error_data)
 
             last_failed = failed
             if not failed:
@@ -340,7 +344,7 @@ class ToolExecutionService:
                             }, ensure_ascii=False)
                     except Exception as save_err:
                         logger.warning("toolResult.save failed for %s: %s", tool_name, save_err)
-            if not failed and desc and desc.untrusted_output:
+            if desc and desc.untrusted_output and (not failed or tool_name == "browser_eval"):
                 message_content = wrap_untrusted_content(message_content)
             chat["messages"].append({"role": "tool", "tool_call_id": call["id"], "content": message_content})
             await rt.checkpoint()

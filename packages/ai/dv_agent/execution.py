@@ -13,7 +13,7 @@ from .errors import AppError, BudgetExceeded
 from .compact import estimate_messages_tokens, estimate_text_tokens
 
 DEFAULT_LIMITS = {"maxActiveMs": 0, "maxModelRequests": 0}
-DEFAULT_SAFETY_MAX_REQUESTS = 45
+DEFAULT_SAFETY_MAX_REQUESTS = 80
 DEFAULT_SAFETY_MAX_ACTIVE_MS = 0
 DEFAULT_TOOL_CLEAR = {"toolClearTriggerTokens": 72000, "toolClearKeepRecent": 4, "toolClearMinTokens": 16000}
 NOTE_FIELDS = {"goal", "currentStep", "completed", "pending", "blockers", "references"}
@@ -339,6 +339,6 @@ class ExecutionLedger:
 
 
 def exception_status(error):
-    if isinstance(error, TimeoutError) or getattr(error, "code", "") in ("TOOL_TIMEOUT", "MCP_TIMEOUT"):
+    if isinstance(error, TimeoutError) or getattr(error, "code", "") in ("TOOL_TIMEOUT", "MCP_TIMEOUT", "EVAL_TIMEOUT", "EVAL_RESULT_TIMEOUT"):
         return "timeout"
     return "failed"

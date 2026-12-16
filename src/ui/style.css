@@ -728,139 +728,111 @@ body.side main {
 }
 
 .interaction-card {
+  flex: 0 1 auto;
+  min-height: 0;
+  min-width: 0;
+  max-height: min(560px, 60dvh);
+  display: flex;
+  flex-direction: column;
+  margin: 0 14px;
+  padding: 14px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
   background: #fafcfa;
-  border-color: #d5ded8;
+  overflow: auto;
+  overflow-wrap: anywhere;
 }
-
+.interaction-card.is-ask-user { overflow: hidden; }
 .interaction-card .interaction-head {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  margin-bottom: 6px;
+  flex-shrink: 0;
+  margin-bottom: 12px;
 }
-
-.interaction-card .interaction-stepper {
-  display: flex;
-  align-items: center;
-  gap: 4px;
-}
-
+.interaction-card strong { font-size: 13px; font-weight: 600; }
+.interaction-card .interaction-body { min-height: 0; overflow: auto; padding: 3px; margin: -3px; }
+.interaction-card .interaction-stepper { display: flex; align-items: center; gap: 5px; }
 .interaction-card .interaction-step-dot {
-  width: 20px;
-  height: 20px;
+  width: 26px;
+  height: 26px;
   padding: 0;
-  border-radius: 999px;
-  border: 1px solid #cfd9d3;
-  background: #fff;
-  color: #5b6961;
-  font-size: 10px;
-  font-weight: 600;
-  cursor: pointer;
+  border-radius: 7px;
+  color: var(--muted);
+  font-size: 12px;
 }
-
-.interaction-card .interaction-step-dot.is-done {
-  background: #e7efec;
-  border-color: #9eb5af;
-  color: #2c4a43;
-}
-
-.interaction-card .interaction-step-dot.is-active {
-  background: #2f5e53;
-  border-color: #2f5e53;
-  color: #fff;
-}
-
-.interaction-card .interaction-step-counter {
-  margin-left: 4px;
-  font-size: 11px;
-  color: #5b6961;
-  font-weight: 500;
-}
-
-.interaction-card .interaction-question-block.is-incomplete {
-  padding: 6px 8px;
-  border: 1px solid #d9826c;
-  border-radius: 8px;
-  background: #fff8f6;
-}
-
-.interaction-card .interaction-hint {
-  margin-top: 6px;
-  font-size: 11px;
-  color: #b4462c;
-}
-
-.interaction-card .interaction-q-header {
-  display: inline-block;
-  font-size: 10px;
-  font-weight: 600;
-  color: #36534d;
-  background: #e7efec;
-  padding: 2px 7px;
-  border-radius: 999px;
-  margin-bottom: 4px;
-}
-
-.interaction-card .interaction-sub {
-  margin: 4px 0 8px;
-  font-size: 11px;
-  color: #5b6961;
-  line-height: 1.5;
-}
-
-.interaction-card .interaction-options {
-  display: flex;
-  flex-direction: column;
-  gap: 5px;
-  margin: 8px 0;
-}
-
+.interaction-card .interaction-step-dot.is-done { color: var(--accent); background: #edf5f2; }
+.interaction-card .interaction-step-dot.is-active { color: #fff; background: var(--accent); border-color: var(--accent); }
+.interaction-card .interaction-step-counter { font-size: 12px; color: var(--muted); margin-left: 4px; }
+.interaction-card .interaction-question-block { display: block; min-width: 0; }
+.interaction-card .interaction-q-header { font-size: 12px; color: var(--muted); margin-bottom: 5px; }
+.interaction-card .interaction-question { font-size: 14px; font-weight: 500; line-height: 1.6; margin: 0 0 12px; }
+.interaction-card .interaction-question:focus { outline: none; }
+.interaction-card .interaction-options { display: flex; flex-direction: column; gap: 7px; }
 .interaction-card .interaction-opt {
   display: flex;
   align-items: flex-start;
-  gap: 7px;
-  padding: 7px 9px;
-  border: 1px solid #dfe6e1;
-  border-radius: 8px;
+  width: 100%;
+  min-width: 0;
+  gap: 10px;
+  padding: 11px 12px;
+  border: 1px solid var(--line);
+  border-radius: 9px;
   background: #fff;
-  font-size: 12px;
+  font-size: 13px;
+  line-height: 1.5;
   cursor: pointer;
 }
-
-.interaction-card .interaction-opt:hover {
-  border-color: #9eb5af;
-}
-
-.interaction-card .interaction-opt-desc {
-  display: block;
-  font-size: 10px;
-  color: #7b8880;
-  margin-top: 2px;
-}
-
+.interaction-card .interaction-opt input { flex: 0 0 auto; margin: 3px 0 0; accent-color: var(--accent); }
+.interaction-card .interaction-opt-copy { min-width: 0; flex: 1; }
+.interaction-card .interaction-opt-label { display: block; }
+.interaction-card .interaction-opt-desc { display: block; font-size: 12px; color: var(--muted); margin-top: 3px; }
+.interaction-card .interaction-opt:hover { border-color: #9eb5af; }
+.interaction-card .interaction-opt:has(input:checked) { border-color: var(--accent); background: #edf5f2; }
+.interaction-card .interaction-opt:has(input:focus-visible),
+.interaction-card .interaction-custom:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.interaction-card .interaction-custom-field { display: block; margin-top: 12px; font-size: 12px; color: var(--muted); }
 .interaction-card .interaction-custom {
+  display: block;
   width: 100%;
-  box-sizing: border-box;
+  min-height: 68px;
+  max-height: 180px;
+  resize: vertical;
   margin-top: 6px;
-  padding: 6px 8px;
-  border: 1px solid #d5ded8;
-  border-radius: 7px;
-  font-size: 12px;
+  padding: 9px 10px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
   background: #fff;
+  color: #273343;
+  font-size: 13px;
+  line-height: 1.5;
 }
-
-.interaction-card .interaction-note {
-  font-size: 10px;
-  color: #6b7a71;
-  margin: 6px 0 8px;
-}
-
+.interaction-card .interaction-hint,
+.interaction-card .interaction-error { color: #b4462c; font-size: 12px; margin-top: 8px; }
+.interaction-card .is-incomplete .interaction-question { color: #b4462c; }
+.interaction-card .interaction-error { flex-shrink: 0; max-height: 60px; overflow: auto; }
 .interaction-card .interaction-actions {
   display: flex;
-  gap: 6px;
-  margin-top: 8px;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 8px;
+  flex-shrink: 0;
+  margin-top: 14px;
+  padding-top: 12px;
+  border-top: 1px solid var(--line);
 }
+.interaction-card .interaction-secondary,
+.interaction-card .interaction-navigation { display: flex; flex-wrap: wrap; gap: 6px; }
+.interaction-card .interaction-navigation { margin-left: auto; }
+.interaction-card button { font-size: 12px; padding: 7px 9px; }
+.interaction-card .interaction-secondary button { border-color: transparent; background: transparent; color: var(--muted); }
+.interaction-card .primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+.interaction-card .primary:hover { background: #205f56; }
+.interaction-card .interaction-sub,
+.interaction-card .interaction-note { font-size: 12px; line-height: 1.6; margin-top: 8px; color: var(--muted); }
+.interaction-card pre { white-space: pre-wrap; overflow-wrap: anywhere; font-size: 12px; }
 
 .primary {
   background: #fff;

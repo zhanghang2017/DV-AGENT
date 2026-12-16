@@ -785,12 +785,12 @@ class RuntimeOptimizationsTest(unittest.IsolatedAsyncioTestCase):
         run2["metrics"]["modelRequests"] = 10
         self.assertIn("收敛窗口", ledger2.should_soft_land())
 
-        # Default safety cap applies to unlimited main runs (maxModelRequests=0 -> 45 requests)
+        # Default safety cap applies to unlimited main runs (maxModelRequests=0 -> 80 requests)
         run3 = {"runId": "r-safety", "mode": "craft"}
         ledger3 = ExecutionLedger(run3, {"executionLimits": {"maxActiveMs": 0, "maxModelRequests": 0}})
-        run3["metrics"]["modelRequests"] = 43
+        run3["metrics"]["modelRequests"] = 78
         self.assertIsNone(ledger3.should_soft_land())
-        run3["metrics"]["modelRequests"] = 44
+        run3["metrics"]["modelRequests"] = 79
         self.assertIn("执行轮数即将达到上限", ledger3.should_soft_land())
 
         # Scratch churn increments before formal artifact creation and stops after mark_artifact_written

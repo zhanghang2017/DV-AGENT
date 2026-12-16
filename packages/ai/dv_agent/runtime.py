@@ -33,7 +33,7 @@ from .browser_state import (
 )
 
 
-MAX_TOOL_ROUNDS = 45
+MAX_TOOL_ROUNDS = 80
 TOOL_LIMIT_NOTICE = "本轮工具调用已达到上限，请发送新消息继续。"
 
 

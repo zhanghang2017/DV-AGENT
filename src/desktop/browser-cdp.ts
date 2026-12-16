@@ -1,33 +1,12 @@
 import { randomUUID } from 'node:crypto';
 import type { WebContents } from 'electron';
 import { bounded } from './control.js';
+import { connectEvalContexts, type EvalFrameIdentity } from './browser-eval-context.js';
 
 export type MouseAction = 'move' | 'click' | 'dblclick' | 'rightclick';
 
-type SendCommand = (method: string, params?: Record<string, unknown>) => Promise<any>;
-
-/** Attaches CDP 1.3 transiently for one operation and always detaches on completion or error. */
-export async function withDebugger<T>(
-  page: WebContents,
-  signal: AbortSignal,
-  fn: (send: SendCommand) => Promise<T>
-): Promise<T> {
-  signal.throwIfAborted();
-  if (page.isDevToolsOpened?.() || page.debugger?.isAttached?.()) {
-    throw new Error('操作需要空闲的调试连接，请关闭开发者工具后重试');
-  }
-  page.debugger.attach('1.3');
-  try {
-    const send: SendCommand = (method, params) => bounded(page.debugger.sendCommand(method, params), signal);
-    return await fn(send);
-  } finally {
-    try {
-      if (page.debugger.isAttached()) page.debugger.detach();
-    } catch {
-      /* Page may have closed. */
-    }
-  }
-}
+import { withDebugger, type SendCommand } from './browser-cdp-session.js';
+export { withDebugger, sendDebuggerCommand, type SendCommand } from './browser-cdp-session.js';
 
 export async function dispatchMouse(
   page: WebContents,
@@ -253,15 +232,19 @@ function axPropValue(node: any, propName: string): unknown {
 export async function captureAXSnapshot(
   page: WebContents,
   signal: AbortSignal,
-  options: { prefix: string; maxElements?: number; maxChars?: number; protectedTab?: boolean }
+  options: { prefix: string; maxElements?: number; maxChars?: number; protectedTab?: boolean; identity?: EvalFrameIdentity }
 ): Promise<AXSnapshotResult> {
   const maxElements = options.maxElements ?? 200;
   const maxChars = options.maxChars ?? 24000;
   const protectedTab = Boolean(options.protectedTab);
 
-  return withDebugger(page, signal, async (send) => {
+  return withDebugger(page, signal, async (rawSend) => {
+    const connection = options.identity ? await connectEvalContexts(page, rawSend) : undefined;
+    try {
+    const context = options.identity ? (await connection!.forDocument(options.identity)).main : undefined;
+    const send: SendCommand = (method, params) => rawSend(method, params, context?.sessionId);
     await send('Accessibility.enable');
-    const res = await send('Accessibility.getFullAXTree');
+    const res = await send('Accessibility.getFullAXTree', context ? {frameId:context.frameId} : undefined);
     const rawNodes: any[] = Array.isArray(res?.nodes) ? res.nodes : [];
     const byId = new Map<string, any>();
     for (const n of rawNodes) {
@@ -363,17 +346,29 @@ export async function captureAXSnapshot(
       backendNodeIds,
       boxes,
     };
+    } finally { connection?.dispose(); }
   });
 }
 
 /** Resolves a backendDOMNodeId via CDP and invokes a synchronous/async function on the live DOM element. */
+async function withFrameDebugger<T>(page:WebContents,signal:AbortSignal,identity:EvalFrameIdentity|undefined,fn:(send:SendCommand)=>Promise<T>):Promise<T>{
+  return withDebugger(page,signal,async rawSend=>{
+    const connection=identity?await connectEvalContexts(page,rawSend):undefined;
+    try{
+      const context=identity?(await connection!.forDocument(identity)).main:undefined;
+      return await fn((method,params)=>rawSend(method,params,context?.sessionId));
+    }finally{connection?.dispose();}
+  });
+}
+
 export async function callOnBackendNode<T>(
   page: WebContents,
   backendNodeId: number,
   functionDeclaration: string,
-  signal: AbortSignal
+  signal: AbortSignal,
+  identity?: EvalFrameIdentity
 ): Promise<T> {
-  return withDebugger(page, signal, async (send) => {
+  return withFrameDebugger(page, signal, identity, async (send) => {
     const resolved = await send('DOM.resolveNode', { backendNodeId });
     const objectId = resolved?.object?.objectId;
     if (!objectId) throw new Error('元素已失效，请重新读取网页');
@@ -404,9 +399,10 @@ export async function setFileInputFilesByBackendNode(
   page: WebContents,
   backendNodeId: number,
   files: string[],
-  signal: AbortSignal
+  signal: AbortSignal,
+  identity?: EvalFrameIdentity
 ): Promise<void> {
-  await withDebugger(page, signal, async (send) => {
+  await withFrameDebugger(page, signal, identity, async (send) => {
     await send('DOM.setFileInputFiles', { backendNodeId, files });
   });
 }

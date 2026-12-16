@@ -82,6 +82,7 @@
   "dependencies": {
     "@mozilla/readability": "^0.6.0",
     "@types/turndown": "^5.0.6",
+    "acorn": "^8.19.2",
     "dompurify": "^3.5.0",
     "linkedom": "^0.18.15",
     "marked": "^18.3.0",
