@@ -408,6 +408,21 @@ export class ArtifactsStore{
     return realTarget;
   }
 
+  async resolveAnalysisInput(chatId:string,filename:unknown,runId?:string){
+    const relative=normalizeArtifactName(filename);
+    if(isRunDirectory(relative.split('/')[0]))throw new Error('不可直接访问内部产物目录');
+    if(runId){
+      const draft=this.draftName(runId,relative);
+      try{await lstat(this.resolvePath(chatId,draft).target);}
+      catch(error){
+        if((error as NodeJS.ErrnoException).code==='ENOENT')return this.resolveExisting(chatId,relative);
+        throw error;
+      }
+      return this.resolveExisting(chatId,draft);
+    }
+    return this.resolveExisting(chatId,relative);
+  }
+
   async resolvePreviewUrl(rawUrl:string):Promise<{filePath:string;mimeType:string}>{
     let parsed:URL;
     try{parsed=new URL(rawUrl);}catch{throw new Error('无效产物预览地址');}

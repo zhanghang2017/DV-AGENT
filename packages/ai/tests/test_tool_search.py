@@ -40,6 +40,38 @@ def _make_mcp_tool(name: str, server: str = "demo", classification: str = "reado
 
 
 class ToolSearchTests(unittest.IsolatedAsyncioTestCase):
+    async def test_workspace_exec_is_not_activated_by_history_or_when_sandbox_is_unavailable(self):
+        from test_phase4a_interactions import _make_session
+        from dv_agent.runtime import AgentExecutor
+
+        runtime, session, run, chat = _make_session()
+        chat["messages"][:0] = [
+            {"role": "assistant", "content": "", "tool_calls": fixtures.tool_call("old", "workspace_exec", {"command": "old"})["tool_calls"]},
+            {"role": "tool", "tool_call_id": "old", "content": "{}"},
+        ]
+        original_host = runtime.host
+
+        async def host(method, args=None, timeout=None):
+            if method == "workspace.status":
+                return {"available": False, "message": "Modal unavailable"}
+            if method == "workspace.exec":
+                self.fail("An unavailable sandbox must not execute")
+            return await original_host(method, args, timeout)
+
+        async def handler(turn, messages, tools):
+            self.assertNotIn("workspace_exec", [tool["function"]["name"] for tool in tools])
+            if turn == 0:
+                return fixtures.tool_call("activate", "tool_search", {"names": ["workspace_exec"]})
+            reply = next(msg for msg in messages if msg.get("tool_call_id") == "activate")
+            self.assertEqual(json.loads(reply["content"])["unavailable"], {"workspace_exec": "Modal unavailable"})
+            return {"content": "Use public data without a script."}
+
+        runtime.host = host
+        runtime.model = fixtures.FakeModel(handler)
+        session.context.tools = runtime.make_tools(run, session)
+        await AgentExecutor().execute(session.context)
+        self.assertEqual(run["executionOutcome"], "completed")
+
     def test_deferral_classification_metadata(self):
         self.assertEqual(builtin_classification("tool_search"), "readonly")
         self.assertTrue(is_deferred_tool("doc_write"))
@@ -47,7 +79,7 @@ class ToolSearchTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(is_deferred_tool("any_mcp_tool", protocol="mcp"))
         self.assertFalse(is_deferred_tool("doc_read"))
         self.assertFalse(is_deferred_tool("artifact_write"))
-        self.assertFalse(is_deferred_tool("workspace_exec"))
+        self.assertTrue(is_deferred_tool("workspace_exec"))
         self.assertFalse(is_deferred_tool("browser_read"))
 
     async def test_first_turn_defers_schemas_and_activates_append_only(self):

@@ -7,6 +7,8 @@ const DEFAULT_FETCH_TIMEOUT_MS = 15_000;
 const MAX_FETCH_BYTES = 2 * 1024 * 1024;
 const DEFAULT_MAX_CHARS = 16_000;
 const MAX_SEARCH_RESULTS = 10;
+const MAX_BATCH_ITEMS = 5;
+const MAX_BATCH_CONCURRENCY = 3;
 
 export interface WebSearchResultItem {
   title: string;
@@ -19,6 +21,7 @@ export interface WebSearchResponse {
   engine: string;
   searchUrl: string;
   results: WebSearchResultItem[];
+  httpStatus?: number;
   note?: string;
 }
 
@@ -32,6 +35,67 @@ export interface WebFetchResponse {
 }
 
 type AuthorizeFn = (scope: string, detail: string) => Promise<void>;
+
+function batchFailure(error: unknown) {
+  const message = error instanceof Error ? error.message : String(error);
+  const code = (error as {code?: string} | null)?.code;
+  if (code === 'WEB_AUTH_DENIED') return {code: 'permission_denied', message};
+  if (code === 'WEB_UNSUPPORTED_CONTENT') return {code: 'unsupported_content', message};
+  if (code === 'WEB_INVALID_URL') return {code: 'invalid_url', message};
+  if (code === 'WEB_TIMEOUT' || /超时|timed out/i.test(message)) return {code: 'timeout', message};
+  return {code: 'request_failed', message};
+}
+
+function httpFailure(status: number) {
+  const code = status === 429 ? 'rate_limited' : status === 401 || status === 403 ? 'access_blocked' : 'http_error';
+  return {code, message: `HTTP ${status}`};
+}
+
+async function runBatch<T>(
+  values: unknown, signal: AbortSignal, execute: (input: string) => Promise<T>,
+  classify: (value: T) => ReturnType<typeof batchFailure> | undefined,
+) {
+  if (!Array.isArray(values) || values.length < 1 || values.length > MAX_BATCH_ITEMS ||
+      values.some(value => typeof value !== 'string' || !value.trim())) {
+    throw new Error('批量请求需要 1–5 个非空字符串');
+  }
+  const items = values as string[];
+  const results = new Array<{input: string; ok: boolean; result?: T; error?: ReturnType<typeof batchFailure>}>(items.length);
+  let next = 0;
+  await Promise.all(Array.from({length: Math.min(items.length, MAX_BATCH_CONCURRENCY)}, async () => {
+    while (!signal.aborted && next < items.length) {
+      const index = next++;
+      const input = items[index];
+      try {
+        const result = await execute(input);
+        const error = classify(result);
+        results[index] = error ? {input, ok: false, result, error} : {input, ok: true, result};
+      } catch (error) {
+        results[index] = {input, ok: false, error: batchFailure(error)};
+      }
+    }
+  }));
+  signal.throwIfAborted();
+  return {items: results};
+}
+
+export function searchWeb(args: {query?: unknown; queries?: unknown}, authorize: AuthorizeFn, signal: AbortSignal, fetchImpl: FetchImpl = fetch) {
+  if (args.queries === undefined) return runWebSearch(args.query, authorize, signal, fetchImpl);
+  if (args.query !== undefined) throw new Error('query 和 queries 只能指定一个');
+  return runBatch(args.queries, signal, query => runWebSearch(query, authorize, signal, fetchImpl), result =>
+    result.httpStatus ? httpFailure(result.httpStatus) : result.results.length ? undefined :
+      {code: 'no_results', message: result.note ?? '没有搜索结果'});
+}
+
+export function fetchWeb(args: {url?: unknown; urls?: unknown; maxChars?: unknown}, authorize: AuthorizeFn, signal: AbortSignal, fetchImpl: FetchImpl = fetch) {
+  if (args.urls === undefined) return runWebFetch(args, authorize, signal, fetchImpl);
+  if (args.url !== undefined) throw new Error('url 和 urls 只能指定一个');
+  // Keep the entire batch within the normal single-page response ceiling.
+  const requested = typeof args.maxChars === 'number' && Number.isFinite(args.maxChars) ? args.maxChars : DEFAULT_MAX_CHARS;
+  const maxChars = Math.min(requested, 10_000);
+  return runBatch(args.urls, signal, url => runWebFetch({url, maxChars}, authorize, signal, fetchImpl), result =>
+    result.status >= 400 ? httpFailure(result.status) : undefined);
+}
 
 const NAMED_ENTITIES: Record<string, string> = {
   amp: '&',
@@ -236,16 +300,19 @@ async function readBoundedText(response: Response, maxBytes: number, signal: Abo
   return Buffer.concat(chunks).toString('utf8');
 }
 
-function combinedSignal(outer: AbortSignal, timeoutMs = DEFAULT_FETCH_TIMEOUT_MS): { signal: AbortSignal; cleanup: () => void } {
+function combinedSignal(outer: AbortSignal, timeoutMs = DEFAULT_FETCH_TIMEOUT_MS) {
   const controller = new AbortController();
   const onAbort = () => controller.abort(outer.reason);
   if (outer.aborted) controller.abort(outer.reason);
   else outer.addEventListener('abort', onAbort, { once: true });
-  const timer = setTimeout(() => controller.abort(new Error('请求超时')), timeoutMs);
+  let timer:ReturnType<typeof setTimeout>|undefined;
+  const pause=()=>clearTimeout(timer);
   return {
     signal: controller.signal,
+    pause,
+    start:()=>{timer=setTimeout(()=>controller.abort(Object.assign(new Error('请求超时'),{code:'WEB_TIMEOUT'})),timeoutMs);},
     cleanup: () => {
-      clearTimeout(timer);
+      pause();
       outer.removeEventListener('abort', onAbort);
     },
   };
@@ -265,7 +332,7 @@ export async function fetchWithAuthorizedRedirects(
   fetchImpl: FetchImpl = fetch,
   maxRedirects = MAX_REDIRECTS,
 ): Promise<{ response: Response; finalUrl: string; reqSignal: AbortSignal; cleanup: () => void }> {
-  const { signal: reqSignal, cleanup } = combinedSignal(signal);
+  const { signal: reqSignal, cleanup, pause, start } = combinedSignal(signal);
   let currentUrl = initialUrl;
   try {
     for (let hop = 0; ; hop += 1) {
@@ -278,9 +345,11 @@ export async function fetchWithAuthorizedRedirects(
       if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
         throw new Error('仅支持 HTTP(S) 协议请求');
       }
+      pause();
       await authorize(`web:${parsed.origin}`, hop === 0 ? initialDetail : parsed.href);
       signal.throwIfAborted();
       reqSignal.throwIfAborted();
+      start();
 
       const response = await bounded(
         fetchImpl(parsed.href, {
@@ -288,7 +357,7 @@ export async function fetchWithAuthorizedRedirects(
           redirect: 'manual',
           signal: reqSignal,
         }),
-        signal,
+        reqSignal,
       );
       if (!REDIRECT_STATUSES.has(response.status)) {
         return { response, finalUrl: response.url || parsed.href, reqSignal, cleanup };
@@ -349,9 +418,9 @@ export async function runWebSearch(
         results: [],
         httpStatus: response.status,
         note: `搜索引擎返回 HTTP ${response.status}（可能触发限流或反爬拦截），如需继续可改用 browser_search 或直接抓取目标官网。`,
-      } as WebSearchResponse & { httpStatus: number };
+      };
     }
-    const html = await bounded(readBoundedText(response, MAX_FETCH_BYTES, reqSignal), signal);
+    const html = await bounded(readBoundedText(response, MAX_FETCH_BYTES, reqSignal), reqSignal);
     let results = engine === 'baidu'
       ? parseBaiduSearchResults(html, MAX_SEARCH_RESULTS)
       : engine === 'duckduckgo'
@@ -385,10 +454,10 @@ export async function runWebFetch(
   try {
     parsed = new URL(args.url.trim());
   } catch {
-    throw new Error('无效网址');
+    throw Object.assign(new Error('无效网址'), {code: 'WEB_INVALID_URL'});
   }
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-    throw new Error('web_fetch 仅支持 HTTP(S) 网址');
+    throw Object.assign(new Error('web_fetch 仅支持 HTTP(S) 网址'), {code: 'WEB_INVALID_URL'});
   }
 
   const maxChars =
@@ -419,10 +488,11 @@ export async function runWebFetch(
       !contentType.includes('xhtml') &&
       !contentType.includes('javascript')
     ) {
-      throw new Error(`不支持的内容类型 ${contentType}，如需查看请改用 browser_open`);
+      if (!response.ok) return {url: finalUrl, status: response.status, contentType, title: '', text: '', truncated: false};
+      throw Object.assign(new Error(`不支持的内容类型 ${contentType}，如需查看请改用 browser_open`), {code: 'WEB_UNSUPPORTED_CONTENT'});
     }
 
-    const raw = await bounded(readBoundedText(response, MAX_FETCH_BYTES, reqSignal), signal);
+    const raw = await bounded(readBoundedText(response, MAX_FETCH_BYTES, reqSignal), reqSignal);
     let title = '';
     let text = raw;
     if (contentType.includes('html')) {

@@ -2,7 +2,8 @@ const duration=value=>Number.isFinite(value)?`${(value/1000).toFixed(2)} 秒`:'�
 export function traceTiming(trace){
   if(trace.source==='system_preload')return ' · 系统预加载（不计入模型工具调用）';
   const states={succeeded:'调用结束',failed:'调用失败',timeout:'超时、结果未知',cancelled:'已取消',interrupted:'已中断',circuit_broken:'已熔断（重复失败已拦截）',running:'执行中'};
-  const label=trace.reportedError?'调用失败（工具返回错误）':states[trace.invocationStatus]??trace.status;
+  const label=trace.invocationStatus==='timeout'&&trace.resultState==='none'?'超时，未导出结果':
+    trace.reportedError?'调用失败（工具返回错误）':states[trace.invocationStatus]??trace.status;
   return ` · ${label} · ${duration(trace.durationMs)}${trace.repeatWarning?' · 相同请求已三次失败':''}`;
 }
 export function requestDiagnostics(request){
@@ -25,9 +26,10 @@ export function createExecutionView(root){
     if(next===signature)return;
     signature=next;root.hidden=!execution?.metrics&&!execution?.taskState;
     if(root.hidden)return;
-    const summary=document.createElement('summary');summary.textContent=execution.stopReason==='budget_soft_land'?'阶段结束，尚未完成，可继续':execution.stopReason==='budget_exhausted'?'执行预算已用尽 · 任务进度':'任务进度与耗时';
+    const summary=document.createElement('summary');summary.textContent=execution.stopReason==='budget_soft_land'&&execution.status!=='succeeded'?'阶段结束，尚未完成，可继续':execution.stopReason==='budget_exhausted'?'执行预算已用尽 · 任务进度':'任务进度与耗时';
     const content=document.createElement('div');content.className='execution-content';
     const line=text=>{const p=document.createElement('p');p.textContent=text;content.append(p);};
+    for(const reason of new Set([execution.settleReason,execution.outcomeReason]))if(reason)line(reason);
     if(execution.metrics){
       const m=execution.metrics;
       const cacheInfo=Number.isFinite(m.cachedTokens)&&Number.isFinite(m.promptTokens)&&m.promptTokens>0?`；前缀缓存命中 ${Math.min(100,Math.round((m.cachedTokens/m.promptTokens)*100))}%（${m.cachedTokens}/${m.promptTokens} tokens）`:'';

@@ -691,6 +691,11 @@ body.side main {
   margin: 9px 0;
 }
 
+.sandbox-ready-note {
+  margin-inline-start: 8px;
+  color: var(--accent);
+}
+
 .permission {
   padding: 13px;
   background: #f3f7ed;

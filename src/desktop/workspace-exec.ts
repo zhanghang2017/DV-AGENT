@@ -1,134 +1,362 @@
-import {spawn} from 'node:child_process';
-import {mkdir,realpath,stat} from 'node:fs/promises';
+import {createHash,randomUUID} from 'node:crypto';
+import {readFileSync} from 'node:fs';
 import path from 'node:path';
+import {ModalClient,NotFoundError,type App,type Image,type Sandbox} from 'modal';
+import {MAX_ARTIFACT_BYTES,normalizeArtifactName} from './artifacts.js';
 
-const DEFAULT_TIMEOUT_MS=30_000;
-const MAX_TIMEOUT_MS=120_000;
-const MAX_OUTPUT_CHARS=24_000;
+const APP='dv-agent-analysis';
+const BASE='python:3.12-slim-bookworm@sha256:44cf1793efa7c7a476bb0f2cff81443f4a072c90c1cb127e2924933daa3e8c64';
+const MAX_INPUT_BYTES=32*1024*1024;
+const MAX_LOG_BYTES=24_000;
+const MAX_FILES=8;
+const errorWithCode=(code:string,message:string)=>Object.assign(new Error(message),{code});
 
-function isWithin(target:string,root:string){
-  const normTarget=process.platform==='win32'?target.toLowerCase():target;
-  const normRoot=process.platform==='win32'?root.toLowerCase():root;
-  return normTarget===normRoot||normTarget.startsWith(normRoot+path.sep);
-}
+export type ModalCredentials={tokenId?:string;tokenSecret?:string};
 
-function killProcessTree(pid:number|undefined){
-  if(!pid)return;
-  if(process.platform==='win32'){
-    try{spawn('taskkill',['/PID',String(pid),'/T','/F'],{windowsHide:true,stdio:'ignore'});}catch{}
-  }else{
-    try{process.kill(-pid,'SIGKILL');}catch{try{process.kill(pid,'SIGKILL');}catch{}}
-  }
-}
-
-export async function resolveWorkspaceCwd(
-  rawCwd:unknown,
-  artifactDir:string,
-  filesystemDir?:string,
-):Promise<string>{
-  await mkdir(artifactDir,{recursive:true});
-  const realArtifact=await realpath(artifactDir);
-  await mkdir(path.join(realArtifact,'.scratch'),{recursive:true});
-  const allowedRoots=[realArtifact];
-  if(filesystemDir){
-    try{
-      const st=await stat(filesystemDir);
-      if(st.isDirectory())allowedRoots.push(await realpath(filesystemDir));
-    }catch{}
-  }
-  if(rawCwd===undefined||rawCwd===null||String(rawCwd).trim()===''||String(rawCwd).trim()==='artifacts'){
-    return realArtifact;
-  }
-  const text=String(rawCwd).trim();
-  const candidate=path.isAbsolute(text)?path.resolve(text):path.resolve(realArtifact,text);
-  let resolved:string;
-  try{
-    resolved=await realpath(candidate);
-  }catch{
-    throw new Error('工作目录不存在：'+candidate);
-  }
-  const st=await stat(resolved);
-  if(!st.isDirectory())throw new Error('工作目录不是文件夹');
-  if(!allowedRoots.some(root=>isWithin(resolved,root))){
-    throw new Error('工作目录必须在当前会话产物目录或已授权的本地文件目录内');
-  }
-  return resolved;
-}
-
-export async function runWorkspaceCommand(options:{
-  command:unknown;
-  cwd:unknown;
-  timeoutMs?:unknown;
-  artifactDir:string;
-  filesystemDir?:string;
-  authorize:(scope:string,detail:string)=>Promise<void>;
-  signal:AbortSignal;
-}){
-  if(typeof options.command!=='string'||!options.command.trim())throw new Error('command 必须为非空字符串');
-  const command=options.command.trim();
-  if(command.length>4000)throw new Error('command 长度不能超过 4000 字符');
-  const cwd=await resolveWorkspaceCwd(options.cwd,options.artifactDir,options.filesystemDir);
-  const rawTimeout=options.timeoutMs===undefined?DEFAULT_TIMEOUT_MS:Number(options.timeoutMs);
-  if(!Number.isFinite(rawTimeout)||rawTimeout<1000)throw new Error('timeoutMs 须为 1000–120000 之间的数字');
-  const timeoutMs=Math.min(MAX_TIMEOUT_MS,Math.trunc(rawTimeout));
-
-  await options.authorize('exec:'+cwd,`在受控工作目录执行命令\n目录：${cwd}\n命令：${command}`);
-  options.signal.throwIfAborted();
-
-  return new Promise<{ok:boolean;exitCode:number|null;timedOut:boolean;cwd:string;stdout:string;stderr:string}>((resolve,reject)=>{
-    const psCommand=process.platform==='win32'
-      ?`$OutputEncoding = [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false);\n${command}`
-      :command;
-    const child=process.platform==='win32'
-      ?spawn('powershell.exe',['-NoProfile','-NonInteractive','-Command',psCommand],{cwd,windowsHide:true,stdio:['ignore','pipe','pipe']})
-      :spawn('/bin/sh',['-lc',command],{cwd,detached:true,stdio:['ignore','pipe','pipe']});
-
-    let stdout='',stderr='',stdoutTruncated=false,stderrTruncated=false,timedOut=false,settled=false;
-    const append=(current:string,chunk:Buffer,truncated:boolean):[string,boolean]=>{
-      if(truncated)return [current,true];
-      const next=current+chunk.toString('utf8');
-      if(next.length>MAX_OUTPUT_CHARS)return [next.slice(0,MAX_OUTPUT_CHARS),true];
-      return [next,false];
-    };
-    child.stdout?.on('data',(d:Buffer)=>{[stdout,stdoutTruncated]=append(stdout,d,stdoutTruncated);});
-    child.stderr?.on('data',(d:Buffer)=>{[stderr,stderrTruncated]=append(stderr,d,stderrTruncated);});
-
-    const cleanup=()=>{
-      clearTimeout(timer);
-      options.signal.removeEventListener('abort',onAbort);
-    };
-    const onAbort=()=>{
-      if(settled)return;
-      settled=true;
-      cleanup();
-      killProcessTree(child.pid);
-      reject(options.signal.reason??new Error('命令执行已取消'));
-    };
-    options.signal.addEventListener('abort',onAbort,{once:true});
-    const timer=setTimeout(()=>{
-      timedOut=true;
-      killProcessTree(child.pid);
-      setTimeout(()=>{
-        if(settled)return;
-        settled=true;
-        cleanup();
-        resolve({ok:false,exitCode:null,timedOut:true,cwd,stdout,stderr:(stderr?stderr+'\n':'')+'命令执行超时，已强制终止'});
-      },1500).unref();
-    },timeoutMs);
-
-    child.on('error',err=>{
-      if(settled)return;
-      settled=true;
-      cleanup();
-      reject(err);
-    });
-    child.on('close',code=>{
-      if(settled)return;
-      settled=true;
-      cleanup();
-      if(stdoutTruncated)stdout+='\n...[stdout 已截断]';
-      if(stderrTruncated)stderr+='\n...[stderr 已截断]';
-      resolve({ok:code===0&&!timedOut,exitCode:code,timedOut,cwd,stdout,stderr});
-    });
+/** Remove host credentials from the environment inherited by backend and MCP processes. */
+export function takeModalCredentials(env:NodeJS.ProcessEnv,file:ReadonlyMap<string,string>):ModalCredentials {
+  const keys=['MODAL_TOKEN_ID','MODAL_TOKEN_SECRET'] as const;
+  const values=keys.map(key=>{
+    const value=env[key]??file.get(key);
+    delete env[key];
+    return value?.trim();
   });
+  return {tokenId:values[0],tokenSecret:values[1]};
+}
+
+function connect(credentials:ModalCredentials) {
+  if(!credentials.tokenId||!credentials.tokenSecret)return undefined;
+  // The pinned SDK reads the endpoint from this variable at construction.
+  const previous=process.env.MODAL_SERVER_URL;
+  process.env.MODAL_SERVER_URL='https://api.modal.com:443,https://api.modal2.com:443';
+  try{
+    return new ModalClient({
+      tokenId:credentials.tokenId,tokenSecret:credentials.tokenSecret,environment:'main',
+      maxThrottleWaitSecs:0,
+      logger:{debug(){},info(){},warn(){},error(){}},
+    });
+  }finally{
+    if(previous===undefined)delete process.env.MODAL_SERVER_URL;
+    else process.env.MODAL_SERVER_URL=previous;
+  }
+}
+
+function filename(raw:unknown){
+  const name=normalizeArtifactName(raw);
+  if(name.split('/').some(part=>part.startsWith('.')||/^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(part))){
+    throw new Error('沙箱文件名必须使用普通相对路径');
+  }
+  return name;
+}
+
+interface Input {artifact?:string; attachmentId?:string; name:string}
+interface WorkspaceOptions {
+  args:Record<string,unknown>;
+  readInput:(input:Input)=>Promise<Buffer>;
+  publish:(name:string,bytes:Buffer)=>Promise<unknown>;
+  authorize:()=>Promise<void>;
+  signal:AbortSignal;
+}
+
+function parseArgs(args:WorkspaceOptions['args']){
+  if('command' in args||'cwd' in args)throw errorWithCode('WORKSPACE_CONTRACT_CHANGED','workspace_exec 使用 code、inputs、outputs 执行 Python 沙箱分析');
+  if(typeof args.code!=='string'||!args.code.trim()||Buffer.byteLength(args.code)>64*1024)throw new Error('code 必须是非空 Python 源码，最多 64 KiB');
+  const rawInputs=args.inputs??[],rawOutputs=args.outputs??[];
+  if(!Array.isArray(rawInputs)||!Array.isArray(rawOutputs)||rawInputs.length>MAX_FILES||rawOutputs.length>MAX_FILES)throw new Error('输入与输出各最多 8 个文件');
+  const inputs=rawInputs.map((item:Input):Input=>{
+    if(!item||typeof item!=='object'||(typeof item.artifact==='string')===(typeof item.attachmentId==='string'))throw new Error('每个输入须指定 artifact 或 attachmentId');
+    return {artifact:item.artifact,attachmentId:item.attachmentId,name:filename(item.name)};
+  });
+  const outputs=rawOutputs.map(filename);
+  for(const names of [inputs.map(item=>item.name),outputs]){
+    if(new Set(names.map(name=>name.toLowerCase())).size!==names.length)throw new Error('沙箱文件名不得重复');
+  }
+  const timeoutMs=args.timeoutMs??30_000;
+  if(typeof timeoutMs!=='number'||!Number.isInteger(timeoutMs)||timeoutMs<1000||timeoutMs>120_000)throw new Error('timeoutMs 须为 1000–120000 之间的整数');
+  return {code:args.code,inputs,outputs,timeoutMs};
+}
+
+// The SDK stages the files before Python runs. The trusted launcher seals inputs
+// and drops privileges before executing model-provided code.
+const RUN_CODE=`
+import ctypes, os, resource, sys
+
+for directory, _, names in os.walk("/inputs"):
+    os.chown(directory, 0, 0)
+    os.chmod(directory, 0o555)
+    for name in names:
+        filename = os.path.join(directory, name)
+        os.chown(filename, 0, 0)
+        os.chmod(filename, 0o444)
+os.chown("/work", 65532, 65532)
+os.chmod("/work", 0o700)
+os.setgroups([])
+resource.setrlimit(resource.RLIMIT_NPROC, (64, 64))
+resource.setrlimit(resource.RLIMIT_FSIZE, (64 * 1024 * 1024,) * 2)
+resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+os.setgid(65532)
+os.setuid(65532)
+if ctypes.CDLL(None, use_errno=True).prctl(38, 1, 0, 0, 0) != 0:
+    raise OSError(ctypes.get_errno(), "Unable to set no_new_privs")
+os.chdir("/work")
+os.execve(sys.executable, [sys.executable, "-IBu", "/inputs/.dv-code.py"], {
+    "HOME": "/work", "TMPDIR": "/work", "MPLCONFIGDIR": "/work/.matplotlib",
+    "MPLBACKEND": "Agg", "OPENBLAS_NUM_THREADS": "1", "PATH": "/usr/local/bin:/usr/bin:/bin",
+})
+`;
+
+// Resolve every component relative to a directory descriptor, without following symlinks.
+const EXPORT_FILE=`
+import os, stat, sys
+fd = os.open("/work", os.O_DIRECTORY | os.O_NOFOLLOW)
+parts = sys.argv[1].split("/")
+for part in parts[:-1]:
+    next_fd = os.open(part, os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+    os.close(fd)
+    fd = next_fd
+with os.fdopen(os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd), "rb") as output:
+    info = os.fstat(output.fileno())
+    limit = int(sys.argv[2])
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != 65532 or info.st_nlink != 1:
+        raise ValueError("Expected a regular output file owned by the script user")
+    if info.st_size > limit:
+        raise ValueError("Output exceeds the size limit")
+    data = output.read(limit + 1)
+    if len(data) > limit:
+        raise ValueError("Output exceeds the size limit")
+    sys.stdout.buffer.write(data)
+`;
+
+const DEFAULT_REQUIREMENTS=path.join(__dirname,'../defaults/analysis-sandbox/requirements.txt');
+const sandboxError=(message:string)=>errorWithCode('SANDBOX_UNAVAILABLE',message);
+
+function until<T>(operation:Promise<T>,signal:AbortSignal):Promise<T> {
+  return new Promise((resolve,reject)=>{
+    const cancel=()=>reject(signal.reason);
+    operation.then(resolve,reject).finally(()=>signal.removeEventListener('abort',cancel));
+    signal.addEventListener('abort',cancel,{once:true});
+    if(signal.aborted)cancel();
+  });
+}
+
+async function capture(stream:ReadableStream<Uint8Array>,limit:number) {
+  const reader=stream.getReader(),chunks:Buffer[]=[];
+  let length=0,truncated=false;
+  try {
+    for(;;) {
+      const {value,done}=await reader.read();
+      if(done)break;
+      const available=limit-length;
+      if(value.length>available)truncated=true;
+      if(available>0) {
+        const chunk=Buffer.from(value.subarray(0,available));
+        chunks.push(chunk);
+        length+=chunk.length;
+      }
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  return {bytes:Buffer.concat(chunks,length),truncated};
+}
+
+async function run(sandbox:Sandbox,argv:string[],signal:AbortSignal,outputLimit=MAX_LOG_BYTES) {
+  signal.throwIfAborted();
+  const proc=await until(sandbox.exec(argv,{mode:'binary'}),signal);
+  const [code,stdout,stderr]=await until(Promise.all([
+    proc.wait(),capture(proc.stdout,outputLimit),capture(proc.stderr,MAX_LOG_BYTES),
+  ]),signal);
+  return {code,stdout,stderr};
+}
+
+type Ready={app:App;image:Image};
+type ModalServices=Pick<ModalClient,'apps'|'images'|'sandboxes'>;
+const modalReady={available:true,message:'Modal 分析环境已就绪'};
+const modalPreparing={available:false,message:'Modal 分析环境正在初始化'};
+const modalUnconfigured={available:false,message:'请配置 MODAL_TOKEN_ID 和 MODAL_TOKEN_SECRET，并重新启动 DV-AGENT。'};
+
+export class WorkspaceSandbox {
+  private setup?:Promise<void>;
+  private cached?:{value:Ready;expires:number};
+  private lookup?:Promise<Ready>;
+  private prepared?:{available:boolean;message:string};
+
+  constructor(private client?:ModalServices,private requirementsPath=DEFAULT_REQUIREMENTS,private changed=()=>{}){}
+
+  get preparationStatus(){
+    if(!this.client)return modalUnconfigured;
+    return this.setup?modalPreparing:this.prepared;
+  }
+
+  private manifest() {
+    const requirements=readFileSync(this.requirementsPath,'utf8').trim().split(/\s+/);
+    if(!requirements.every(line=>/^[a-z0-9_-]+==[0-9]+(?:\.[0-9]+)*(?:\.post[0-9]+)?$/i.test(line))){
+      throw new Error('分析依赖清单格式无效');
+    }
+    const commands=[
+      'RUN python -m pip install --no-cache-dir --only-binary=:all: --no-deps '+requirements.join(' ')+' && python -m pip check',
+      'RUN mkdir -m 755 /inputs /work',
+    ];
+    const hash=createHash('sha256').update(JSON.stringify([BASE,commands])).digest('hex').slice(0,16);
+    return {commands,name:`${APP}:dv-agent-analysis-v1-${hash}`};
+  }
+
+  private async ready(signal:AbortSignal):Promise<Ready> {
+    signal.throwIfAborted();
+    const client=this.client;
+    if(!client)throw sandboxError(modalUnconfigured.message);
+    if(this.setup)throw sandboxError(modalPreparing.message);
+    if(this.cached&&Date.now()<this.cached.expires)return this.cached.value;
+    this.lookup??=(async()=>{
+      const {name}=this.manifest();
+      const app=await client.apps.fromName(APP);
+      const image=await client.images.fromName(name);
+      const value={app,image};
+      this.cached={value,expires:Date.now()+30_000};
+      return value;
+    })().finally(()=>{this.lookup=undefined;});
+    try{
+      return await until(this.lookup,AbortSignal.any([signal,AbortSignal.timeout(5000)]));
+    }catch(error){
+      signal.throwIfAborted();
+      if(error instanceof NotFoundError){
+        this.prepared=undefined;
+        throw sandboxError('Modal 分析镜像尚未就绪，请重新打开 AI。');
+      }
+      throw sandboxError('无法连接 Modal 分析环境，请检查凭据、工作区权限和网络。');
+    }
+  }
+
+  async status(signal:AbortSignal){
+    try{
+      await this.ready(signal);
+      return modalReady;
+    }catch(error){
+      signal.throwIfAborted();
+      return {available:false,message:(error as Error).message};
+    }
+  }
+
+  initialize():Promise<void>{
+    if(this.setup)return this.setup;
+    const client=this.client;
+    if(!client)return Promise.reject(sandboxError(modalUnconfigured.message));
+    if(this.prepared?.available)return Promise.resolve();
+    this.setup=(async()=>{
+      try{
+        const {commands,name}=this.manifest();
+        const app=await client.apps.fromName(APP,{createIfMissing:true});
+        let image:Image;
+        try{
+          image=await client.images.fromName(name);
+        }catch(error){
+          if(!(error instanceof NotFoundError))throw error;
+          image=await client.images.fromRegistry(BASE).dockerfileCommands(commands).build(app);
+          await image.publish(name);
+        }
+        this.cached={value:{app,image},expires:Date.now()+30_000};
+        this.prepared=modalReady;
+      }catch{
+        this.cached=undefined;
+        this.prepared={available:false,message:'Modal 初始化失败，请检查凭据、工作区权限、网络和镜像构建状态。'};
+        throw sandboxError(this.prepared.message);
+      }
+    })().finally(()=>{this.setup=undefined;this.changed();});
+    this.changed();
+    return this.setup;
+  }
+
+  private async terminate(sandbox:Sandbox){
+    try{
+      await until(sandbox.terminate(),AbortSignal.timeout(5000));
+    }catch{
+      // The server-side lifetime still applies after disconnection.
+    }finally{
+      sandbox.detach();
+    }
+  }
+
+  async execute(options:WorkspaceOptions){
+    const {code,inputs,outputs,timeoutMs}=parseArgs(options.args);
+    const {app,image}=await this.ready(options.signal);
+    await options.authorize();
+    options.signal.throwIfAborted();
+    const client=this.client!;
+    const name=APP+'-'+randomUUID();
+    const timeout=AbortSignal.timeout(timeoutMs);
+    const signal=AbortSignal.any([options.signal,timeout]);
+    let sandbox:Sandbox|undefined;
+    let creation:Promise<Sandbox>|undefined;
+    try{
+      let total=0;
+      const staged=[];
+      for(const input of inputs){
+        signal.throwIfAborted();
+        const bytes=await until(options.readInput(input),signal);
+        total+=bytes.length;
+        if(total>MAX_INPUT_BYTES)throw new Error('沙箱输入总量超过 32 MiB');
+        staged.push({name:input.name,bytes});
+      }
+      signal.throwIfAborted();
+      creation=client.sandboxes.create(app,image,{
+        name,blockNetwork:true,runtime:'gvisor',timeoutMs:Math.ceil(timeoutMs/1000)*1000+15_000,
+        cpu:1,cpuLimit:1,memoryMiB:1024,memoryLimitMiB:1024,
+      });
+      sandbox=await until(creation,signal);
+      for(const file of [{name:'.dv-code.py',bytes:Buffer.from(code)},...staged]){
+        signal.throwIfAborted();
+        const remote='/inputs/'+file.name;
+        await until(sandbox.filesystem.makeDirectory(path.posix.dirname(remote)),signal);
+        signal.throwIfAborted();
+        await until(sandbox.filesystem.writeBytes(file.bytes,remote),signal);
+      }
+      const execution=await run(sandbox,['python','-I','-c',RUN_CODE],signal);
+      const result={ok:execution.code===0,exitCode:execution.code,timedOut:false,
+        stdout:execution.stdout.bytes.toString('utf8')+(execution.stdout.truncated?'\n[stdout 已截断]':''),
+        stderr:execution.stderr.bytes.toString('utf8')+(execution.stderr.truncated?'\n[stderr 已截断]':'')};
+      if(!result.ok)return {...result,effectState:'none'};
+
+      const files:Array<{name:string;bytes:Buffer}>=[];
+      for(const output of outputs){
+        const file=await run(sandbox,['python','-I','-c',EXPORT_FILE,output,String(MAX_ARTIFACT_BYTES)],signal,MAX_ARTIFACT_BYTES);
+        if(file.code!==0||file.stdout.truncated)throw errorWithCode('WORKSPACE_EXPORT_FAILED',`无法导出沙箱文件 ${output}：文件不存在、路径不安全或超过大小上限`);
+        files.push({name:output,bytes:file.stdout.bytes});
+      }
+      signal.throwIfAborted();
+      const artifacts=[];
+      for(const file of files){
+        options.signal.throwIfAborted();
+        try{artifacts.push(await options.publish(file.name,file.bytes));}
+        catch(error){
+          return {...result,ok:false,artifacts,effectState:artifacts.length?'partial':'none',
+            stderr:`发布 ${file.name} 失败：${(error as Error).message}`};
+        }
+      }
+      return {...result,artifacts};
+    }catch(error){
+      options.signal.throwIfAborted();
+      if(timeout.aborted)return {ok:false,exitCode:null,timedOut:true,stdout:'',stderr:'Modal 分析已超时，未导出结果',effectState:'none'};
+      if(creation&&!(error instanceof Error&&'code' in error&&error.code==='WORKSPACE_EXPORT_FAILED')){
+        // SDK errors may carry transport metadata. Report a fixed message to the caller.
+        throw errorWithCode('MODAL_EXEC_FAILED','Modal 沙箱操作失败，请检查分析环境和网络后重试。');
+      }
+      throw error;
+    }finally{
+      if(sandbox)await this.terminate(sandbox);
+      else if(creation){
+        // A canceled or ambiguous create can still leave a running sandbox.
+        void creation.then(
+          late=>this.terminate(late),
+          async()=>{
+            try{await this.terminate(await client.sandboxes.fromName(APP,name));}
+            catch{/* The server-side lifetime bounds any sandbox not found here. */}
+          },
+        ).catch(()=>{});
+      }
+    }
+  }
+}
+
+export function createWorkspaceSandbox(credentials:ModalCredentials,changed?:()=>void) {
+  return new WorkspaceSandbox(connect(credentials),undefined,changed);
 }

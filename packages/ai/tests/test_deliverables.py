@@ -16,7 +16,7 @@ def tool(call_id, name, args):
 class DeliverablesTest(unittest.IsolatedAsyncioTestCase):
     async def run_craft(self, extension, content, *, partial=False):
         runtime, session, run, chat = _make_session()
-        session.execution.limits["maxModelRequests"] = 5
+        session.execution.limits["maxModelRequests"] = 6
         original_host = runtime.host
         files = {}
         command_calls = []
@@ -24,11 +24,13 @@ class DeliverablesTest(unittest.IsolatedAsyncioTestCase):
         name = "output" + extension
 
         async def host(method, args=None, timeout=None):
+            if method == "workspace.status":
+                return {"available": True}
             if method == "workspace.exec":
                 self.assertTrue(args["scoped"])
-                command_calls.append(args["command"])
-                if args["command"] == "slow":
-                    return {"ok": False, "timedOut": True}
+                command_calls.append(args["code"])
+                if args["code"] == "slow":
+                    return {"ok": False, "timedOut": True, "effectState": "none"}
                 files["intermediate.txt"] = "temporary"
                 return {"ok": True}
             if method == "artifact.write":
@@ -45,8 +47,9 @@ class DeliverablesTest(unittest.IsolatedAsyncioTestCase):
         calls = [
             [tool("question", "ask_user", {"question": "Choose output", "options": [{"id": "a", "label": "Proceed"}, {"id": "b", "label": "Other"}]})],
             [tool("scope", "task_state_update", {"deliverables": [item, *([{"id": "extra", "requirement": "Missing file", "required": True}] if partial else [])]})],
-            [tool("time", "workspace_exec", {"command": "slow"})],
-            [tool("retry", "workspace_exec", {"command": "slow"}), tool("alternate", "workspace_exec", {"command": "alternative"})],
+            [tool("activate", "tool_search", {"names": ["workspace_exec"]})],
+            [tool("time", "workspace_exec", {"code": "slow"})],
+            [tool("alternate", "workspace_exec", {"code": "alternative"})],
             [tool("write", "artifact_write", {"name": name, "content": content}), tool("submit", "artifact_submit", {"id": "main", "name": name})],
         ]
 
@@ -58,6 +61,8 @@ class DeliverablesTest(unittest.IsolatedAsyncioTestCase):
                 reply = next(m for m in messages if m.get("tool_call_id") == "question")
                 self.assertEqual(json.loads(reply["content"])["customText"], "  " + extension + "  ")
                 self.assertNotIn("deliverables", run)
+            if batch[0]["id"] == "activate":
+                self.assertNotIn("workspace_exec", allowed)
             if batch[0]["id"] == "write":
                 self.assertNotIn("workspace_exec", allowed)
                 self.assertNotIn("browser_handoff", allowed)

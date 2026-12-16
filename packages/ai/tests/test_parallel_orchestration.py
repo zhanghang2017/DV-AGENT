@@ -63,7 +63,14 @@ class TestParallelOrchestration(unittest.IsolatedAsyncioTestCase):
                 context_cls=RunContext,
             )
         )
-        await asyncio.wait_for(started.wait(), timeout=3)
+        try:
+            await asyncio.wait_for(started.wait(), 3)
+        except TimeoutError:
+            if parent_task.done():
+                self.fail(f"Workers finished before requesting the model: {parent_task.result()!r}")
+            parent_task.cancel()
+            await asyncio.gather(parent_task, return_exceptions=True)
+            raise
         parent_task.cancel()
         with self.assertRaises(asyncio.CancelledError):
             await parent_task
