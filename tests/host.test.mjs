@@ -314,7 +314,7 @@ test('full_access skips routine and sdk eval authorization but confirms high-ris
   assert.equal(host.permission,undefined);
   assert.equal((await execute({script:'window.count=1; return 7;'})).result.value,7);
   assert.equal(host.permission,undefined);
-  const pending=execute({script:'localStorage.setItem("k","v"); return 7;'});
+  const pending=execute({script:'eval("7")'});
   assert.equal(host.permission.scope,'web-eval:https://designer.test');
   assert.equal(host.permission.critical,true);
   host.grantPending();
