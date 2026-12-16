@@ -323,6 +323,16 @@ const methods:Record<string,(args:any)=>any>={
         UNIQUE(profile_id,origin,username)
       );
       CREATE INDEX IF NOT EXISTS saved_logins_origin ON saved_logins(profile_id,origin);
+      CREATE TABLE IF NOT EXISTS artifact_revisions(
+        chat_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+        name TEXT NOT NULL,
+        position INTEGER NOT NULL,
+        id TEXT NOT NULL UNIQUE,
+        path TEXT NOT NULL,
+        digest TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        PRIMARY KEY(chat_id,name,position)
+      );
     `);
     const credentialStorageVersion=meta('credentialStorageVersion',0);
     if(![0,1,2].includes(credentialStorageVersion))throw new Error('凭据存储版本高于当前程序支持版本');
@@ -332,6 +342,21 @@ const methods:Record<string,(args:any)=>any>={
   migrateCredentials(args){return transaction(()=>{if(![0,1].includes(meta('credentialStorageVersion',0)))throw new Error('凭据已迁移');saveConfig(args);setMeta('credentialStorageVersion',2);});},
   cleanup:()=>meta('pendingCleanup',[]),cleanupDone:()=>transaction(()=>setMeta('pendingCleanup',[])),
   config:()=>config(),saveConfig:args=>transaction(()=>saveConfig(args)),
+  artifactRevisions:args=>all(
+    'SELECT id,path,digest,created_at AS createdAt,position FROM artifact_revisions WHERE chat_id=? AND name=? ORDER BY position DESC',
+    args.chatId,args.name,
+  ),
+  artifactRevisionCommit:args=>transaction(()=>{
+    const prior=get('SELECT id,position FROM artifact_revisions WHERE chat_id=? AND name=? ORDER BY position DESC LIMIT 1',args.chatId,args.name);
+    const existing=get('SELECT chat_id,name,digest FROM artifact_revisions WHERE id=?',args.id);
+    if(existing){
+      if(existing.chat_id!==args.chatId||existing.name!==args.name||existing.digest!==args.digest)throw new Error('修订记录不一致');
+      return true;
+    }
+    if((prior?.id??null)!==args.expectedVersion)return false;
+    run('INSERT INTO artifact_revisions VALUES (?,?,?,?,?,?,?)',args.chatId,args.name,(prior?.position??0)+1,args.id,args.path,args.digest,Date.now());
+    return true;
+  }),
   recover:(args)=>recover(args),tabs:(args)=>tabs(profileIdOf(args)),tabItems:(args)=>tabItems(args),saveTabs:args=>transaction(()=>saveTabs(args)),
   profileList:()=>all('SELECT id,name,type,avatar_color AS avatarColor,partition_name AS partitionName,cloud_account_id AS cloudAccountId,sync_enabled AS syncEnabled,created_at AS createdAt,updated_at AS updatedAt FROM profiles WHERE deleted_at IS NULL ORDER BY created_at ASC'),
   activeProfile:()=>{

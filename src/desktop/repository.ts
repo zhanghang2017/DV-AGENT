@@ -41,7 +41,13 @@ export class Repository {
   onFailure:(error:Error)=>void=()=>{};
   private closing=false;
   constructor(readonly directory:string,readonly credentials:Credentials,private prepareRuntime:(config:any)=>any=value=>value,private readonly defaultModelsPath?:string,private readonly envFallback=false){}
-  private envModelKey(id:string){const specific=process.env['DV_AGENT_MODEL_KEY_'+id.toUpperCase().replace(/[^A-Z0-9]/g,'_')];return (specific||process.env.DV_AGENT_API_KEY||'').trim();}
+  private envModelKey(id:string,allowShared=true){
+    const suffix=(value:string)=>value.toUpperCase().replace(/[^A-Z0-9]/g,'_');
+    const key=suffix(id);
+    const ambiguous=this.configuration.settings.models.some(model=>model.id!==id&&suffix(model.id)===key);
+    const specific=ambiguous?undefined:process.env['DV_AGENT_MODEL_KEY_'+key];
+    return (specific||(allowShared?process.env.DV_AGENT_API_KEY:'')||'').trim();
+  }
   private failed(error:Error){this.failure=error;for(const p of this.pending.values())p.reject(error);this.pending.clear();if(!this.closing)this.onFailure(error);}
   call(method:string,args:any={}):Promise<any>{
     if(this.failure)return Promise.reject(this.failure);
@@ -109,7 +115,12 @@ export class Repository {
       await this.call('saveConfig',data);this.configuration=data;return result;
     });this.queue=operation;return operation;
   }
-  async secret(kind:'model'|'mcp',id:string){const value=this.configuration.secrets[kind+':'+id];if(value)return this.credentials.decrypt(value);if(kind==='model'&&this.envFallback)return this.envModelKey(id);return '';}
+  async secret(kind:'model'|'mcp',id:string,{allowSharedModelKey=true}={}){
+    const value=this.configuration.secrets[kind+':'+id];
+    if(value)return this.credentials.decrypt(value);
+    if(kind==='model'&&this.envFallback)return this.envModelKey(id,allowSharedModelKey);
+    return '';
+  }
   chat(id:string){return this.call('chat',{id});}
   run(id:string){return this.call('run',{id});}
   listChats(args:any={}){return this.call('chatList',args);}

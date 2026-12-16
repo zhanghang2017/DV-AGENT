@@ -1,0 +1,293 @@
+.settings-page {
+  height: 100%;
+  overflow: auto;
+  background: #fafbfc;
+}
+
+.settings-shell {
+  max-width: 1200px;
+  margin: 0 auto;
+  display: flex;
+  min-height: 100%;
+  padding: 16px 24px;
+  gap: 28px;
+}
+
+.settings-nav {
+  width: 192px;
+  min-width: 0;
+  flex-shrink: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  padding-top: 4px;
+}
+
+.eyebrow {
+  font-size: 10.5px;
+  letter-spacing: 1.4px;
+  font-weight: 400;
+  color: #6b7280;
+  padding-left: 12px;
+}
+
+.settings-nav h1 {
+  font-size: 20px;
+  font-weight: 400;
+  color: #1f2937;
+  margin: 4px 0 18px;
+  padding-left: 12px;
+  letter-spacing: .2px;
+}
+
+.settings-nav button {
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  text-align: left;
+  padding: 9px 12px;
+  margin-bottom: 2px;
+  font-size: 14px;
+  font-weight: 400;
+  color: #374151;
+  display: flex;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 10px;
+  transition: background .14s,color .14s;
+}
+
+.settings-nav button>[data-icon] {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: #6b7280;
+  flex-shrink: 0;
+  transition: color .14s;
+}
+
+.settings-nav button>[data-icon] .svg-icon {
+  width: 16px;
+  height: 16px;
+  stroke-width: 1.7;
+}
+
+.settings-nav button:hover {
+  background: #f1f4f3;
+  color: #1f2937;
+}
+
+.settings-nav button:hover>[data-icon] {
+  color: #374151;
+}
+
+.settings-nav button.selected {
+  background: #e9f2ee;
+  color: #166549;
+}
+
+.settings-nav button.selected>[data-icon] {
+  color: #166549;
+}
+
+.settings-nav button.selected:hover {
+  background: #e2eee9;
+  color: #166549;
+}
+
+.settings-nav small {
+  color: #b5bdc0;
+  font-size: 10px;
+  margin-top: auto;
+  padding-top: 20px;
+  padding-left: 12px;
+}
+
+.settings-content {
+  flex: 1;
+  min-width: 0;
+}
+
+.settings-heading {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+  margin-bottom: 10px;
+  flex-direction: row;
+}
+
+.settings-heading h2 {
+  font-size: 19px;
+  font-weight: 400;
+  margin: 0 0 4px;
+}
+
+.settings-heading p {
+  margin: 0;
+  color: #54655e;
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.settings-heading button {
+  white-space: nowrap;
+  font-size: 12px;
+  padding: 9px 12px;
+}
+
+.config-card {
+  border: 1px solid #e1e7e5;
+  background: #fff;
+  padding: 12px 14px;
+  border-radius: 8px;
+  margin: 8px 0;
+}
+
+.config-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.config-top h3 {
+  font-size: 14px;
+  font-weight: 400;
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.config-card p {
+  color: #54655e;
+  font-size: 12px;
+  line-height: 1.8;
+  overflow-wrap: anywhere;
+  margin: 8px 0;
+}
+
+.config-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 8px;
+}
+
+.config-actions button {
+  font-size: 11px;
+  padding: 5px 9px;
+}
+
+.config-card .meta {
+  font-family: Consolas,monospace;
+  font-size: 11px;
+  color: #54655e;
+  white-space: pre-wrap;
+}
+
+.badge {
+  border-radius: 4px;
+  background: #eef4f0;
+  padding: 2px 6px;
+  font-size: 10px;
+  color: #5a7a6a;
+  white-space: nowrap;
+}
+
+.empty-list {
+  border: 1px dashed #dbe4df;
+  border-radius: 8px;
+  padding: 40px 20px;
+  text-align: center;
+  color: #9aa69e;
+  font-size: 12px;
+  line-height: 2;
+}
+
+.editor {
+  background: #fff;
+  border: 1px solid #dae5df;
+  border-radius: 8px;
+  padding: 22px;
+  margin-top: 20px;
+}
+
+.editor h3 {
+  margin: 0 0 21px;
+  font-size: 15px;
+  font-weight: 400;
+}
+
+.editor label {
+  display: block;
+  margin: 14px 0 0;
+  color: #67786e;
+  font-size: 12px;
+}
+
+.editor input:not([type=checkbox]),.editor textarea,.editor select {
+  display: block;
+  width: 100%;
+  border: 1px solid #dde5e0;
+  border-radius: 7px;
+  padding: 10px;
+  background: #fcfdfc;
+  margin-top: 7px;
+  color: #344b3d;
+  resize: vertical;
+}
+
+.editor textarea {
+  font-family: Consolas,monospace;
+  font-size: 12px;
+}
+
+.editor .checkbox {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.field-hint {
+  font-size: 10px;
+  color: #a3aea7;
+  line-height: 1.8;
+  margin: 7px 0;
+}
+
+.form-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 24px;
+}
+
+.info-card {
+  border: 1px solid #e1e8e4;
+  background: #f0f5f2;
+  border-radius: 8px;
+  padding: 10px 12px;
+  font-size: 11px;
+  color: #7a9081;
+  line-height: 1.6;
+  margin-bottom: 10px;
+}
+
+.toast {
+  position: fixed;
+  bottom: 22px;
+  left: 50%;
+  transform: translateX(-50%);
+  max-width: 70%;
+  background: #fff;
+  color: #202124;
+  border: 1px solid #dadce0;
+  border-radius: 10px;
+  padding: 10px 18px;
+  font-size: 12.5px;
+  box-shadow: 0 6px 20px rgba(0,0,0,.1);
+  z-index: 20;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+

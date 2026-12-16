@@ -436,7 +436,25 @@ def register_control_tools(registry, session, run: dict) -> None:
                 raise AppError("每个步骤必须包含非空标题", "INVALID_ARGUMENT")
         is_replanning = (run.get("plan") or {}).get("status") == "replanning"
         policy = resolve_mode_policy(run.get("mode"))
+        sources = args.get("researchOrigins")
+        if sources is not None:
+            from urllib.parse import urlsplit
+            if not (policy.require_plan_confirm or run.get("researchAuto")) or not isinstance(sources, list) or not 1 <= len(sources) <= 12:
+                raise AppError("公开调研需要在确认计划中指定 1–12 个来源网站", "INVALID_ARGUMENT")
+            origins = []
+            for source in sources:
+                try:
+                    url = urlsplit(source)
+                    if url.scheme not in ("http", "https") or not url.hostname or "." not in url.hostname or url.username or url.password or url.port is not None:
+                        raise ValueError()
+                    origin = f"{url.scheme}://{url.hostname.encode('idna').decode('ascii')}"
+                except (TypeError, ValueError, AttributeError, UnicodeError):
+                    raise AppError("调研来源需使用公开网站的 HTTP(S) 地址", "INVALID_ARGUMENT") from None
+                if origin not in origins:
+                    origins.append(origin)
         proposed = deliverables.validate(args["deliverables"]) if "deliverables" in args else run.get("deliverables")
+        if sources is not None and proposed:
+            raise AppError("公开调研首版在对话中提交带引用的报告", "INVALID_ARGUMENT")
         summary = args["summary"].strip()
         if proposed:
             summary += "\n交付要求：" + "、".join(
@@ -445,7 +463,11 @@ def register_control_tools(registry, session, run: dict) -> None:
                 + (f"（{constraint}）" if (constraint := item.get("filename") or item.get("extension")) else "")
                 for item in proposed
             )
-        plan_details = {"summary": summary, "steps": steps}
+        revision = int(run.get("planRevision", 0)) + 1
+        run["planRevision"] = revision
+        plan_details = {"summary": summary, "steps": steps, "revision": revision}
+        if sources is not None:
+            plan_details["researchOrigins"] = origins
         if proposed is not None:
             plan_details["deliverables"] = proposed
         if is_replanning:
@@ -454,12 +476,18 @@ def register_control_tools(registry, session, run: dict) -> None:
             run["todos"] = [*done_todos, *new_todos]
         else:
             run["todos"] = [{"id": s["id"], "title": s["title"], "status": "pending"} for s in steps]
-        if not policy.require_plan_confirm:
+        must_confirm = policy.require_plan_confirm or (sources is not None and bool(run.get("researchAuto")))
+        if not must_confirm:
             run["plan"] = {"status": "approved", **plan_details}
             if proposed is not None:
                 deliverables.apply(run, proposed)
             await session.checkpoint()
             return {"approved": True, "message": "计划已自动确认，进入分步执行阶段。"}
+        if sources is not None and hasattr(session, "host"):
+            try:
+                await session.host("research.lock", {"runId": run["runId"], "locked": True})
+            except AppError:
+                pass
         run["graphNode"] = "await_confirm"
         run["plan"] = {"status": "pending", **plan_details}
         session.plan_event = asyncio.Event()
@@ -477,6 +505,16 @@ def register_control_tools(registry, session, run: dict) -> None:
         approved = bool(decision.get("approved"))
         feedback = str(decision.get("feedback") or "").strip()
         run["plan"]["status"] = "approved" if approved else "rejected"
+        if not approved and sources is not None and hasattr(session, "host"):
+            try:
+                await session.host("research.lock", {"runId": run["runId"], "locked": True})
+            except AppError:
+                pass
+        if approved and sources is not None:
+            run["researchEvidence"] = {
+                key: item for key, item in (run.get("researchEvidence") or {}).items()
+                if item.get("origin") in origins
+            }
         if approved and proposed is not None:
             deliverables.apply(run, proposed)
         if feedback:
@@ -526,6 +564,10 @@ def register_control_tools(registry, session, run: dict) -> None:
         "properties": {
             "summary": {"type": "string", "description": "计划总览与目标说明"},
             "deliverables": deliverables.SCHEMA,
+            "researchOrigins": {
+                "type": "array", "minItems": 1, "maxItems": 12, "items": {"type": "string"},
+                "description": "公开网页调研的来源网站，用户确认后才能启动后台调研",
+            },
             "steps": {
                 "type": "array",
                 "minItems": 1,

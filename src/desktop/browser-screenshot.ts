@@ -8,6 +8,9 @@ const MAX_BYTES=10*1024*1024;
 const MAX_MODEL_SIDE=1280;
 const TOTAL_BUDGET_MS=20_000;
 const CAPTURE_STAGE_MS=8_000;
+const PREPARE_STAGE_MS=4_000;
+const CDP_CAPTURE_MS=12_000;
+const SCALE_STAGE_MS=2_000;
 const CLEANUP_TIMEOUT_MS=2_500;
 function isPng(buf:Buffer){
   return buf.length>=24&&buf.subarray(0,8).toString('hex')==='89504e470d0a1a0a';
@@ -35,10 +38,12 @@ export async function captureScreenshot(options:{page:WebContents;directory:stri
     controller.signal.throwIfAborted();
     try{checkPage();}catch(err){throw Object.assign(err instanceof Error?err:new Error(String(err)),{code:(err as any)?.code||'PAGE_CHANGED'});}
   };
-  let attached=false,file:string|undefined,hookRan=false;
+  let attached=false,file:string|undefined,hookRan=false,stage='初始化';
+  const deadline=Date.now()+TOTAL_BUDGET_MS;
+  const remainingMs=()=>Math.max(1,deadline-Date.now());
   try{
     check();
-    if(beforeCapture){hookRan=true;await bounded(beforeCapture(),controller.signal,TOTAL_BUDGET_MS);check();}
+    if(beforeCapture){stage='beforeCapture';hookRan=true;await bounded(beforeCapture(),controller.signal,Math.min(PREPARE_STAGE_MS,remainingMs()));check();}
     let png:Buffer,modelPng:Buffer|undefined;
     const captureViaCdp=async(clip:{x:number;y:number;width:number;height:number}|undefined)=>{
       if(page.isDevToolsOpened()||page.debugger.isAttached()){
@@ -47,7 +52,8 @@ export async function captureScreenshot(options:{page:WebContents;directory:stri
       page.debugger.attach('1.3');attached=true;
       let targetClip=clip;
       if(!targetClip){
-        const {cssContentSize}=await bounded(page.debugger.sendCommand('Page.getLayoutMetrics'),controller.signal,TOTAL_BUDGET_MS);
+        stage='Page.getLayoutMetrics';
+        const {cssContentSize}=await bounded(page.debugger.sendCommand('Page.getLayoutMetrics'),controller.signal,Math.min(PREPARE_STAGE_MS,remainingMs()));
         check();
         targetClip={
           x:cssContentSize.x,
@@ -57,22 +63,24 @@ export async function captureScreenshot(options:{page:WebContents;directory:stri
         };
       }
       checkSize(targetClip.width,targetClip.height);
+      stage='Page.captureScreenshot';
       const result=await bounded(page.debugger.sendCommand('Page.captureScreenshot',{
         format:'png',fromSurface:true,captureBeyondViewport:true,
         clip:{...targetClip,scale:1}
-      }),controller.signal,TOTAL_BUDGET_MS);
+      }),controller.signal,Math.min(CDP_CAPTURE_MS,remainingMs()));
       check();
       if(typeof result.data!=='string'||result.data.length>Math.ceil(MAX_BYTES/3)*4)throw new Error('PNG 截图超过 10 MiB，请改用可见区域');
       const fullBuf=Buffer.from(result.data,'base64');
       let scaledBuf:Buffer|undefined;
-      if(Math.max(targetClip.width,targetClip.height)>MAX_MODEL_SIDE){
+      if(Math.max(targetClip.width,targetClip.height)>MAX_MODEL_SIDE&&remainingMs()>SCALE_STAGE_MS+1_000){
+        stage='Page.captureScreenshot(scaled)';
         const scale=MAX_MODEL_SIDE/Math.max(targetClip.width,targetClip.height);
         const scaled=await bounded(page.debugger.sendCommand('Page.captureScreenshot',{
           format:'png',fromSurface:true,captureBeyondViewport:true,
           clip:{...targetClip,scale}
-        }),controller.signal,TOTAL_BUDGET_MS);
+        }),controller.signal,SCALE_STAGE_MS).catch(()=>undefined);
         check();
-        if(typeof scaled.data==='string'){
+        if(scaled&&typeof scaled.data==='string'){
           const candidate=Buffer.from(scaled.data,'base64');
           if(isPng(candidate))scaledBuf=candidate;
         }
@@ -87,6 +95,7 @@ export async function captureScreenshot(options:{page:WebContents;directory:stri
       let clipRect:{x:number;y:number;width:number;height:number}|undefined;
       let pageClip:{x:number;y:number;width:number;height:number}|undefined;
       if(selector){
+        stage='selector定位';
         const rawRect=await bounded(page.executeJavaScriptInIsolatedWorld(999,[{code:`(async () => {
           const el = document.querySelector(${JSON.stringify(selector)});
           if (!el) return null;
@@ -124,7 +133,8 @@ export async function captureScreenshot(options:{page:WebContents;directory:stri
       }
       try{
         if(selector&&!clipRect&&pageClip)throw new Error('ELEMENT_OUTSIDE_VIEWPORT');
-        const image=await bounded(page.capturePage(clipRect,{stayHidden:true,stayAwake:true}),controller.signal,CAPTURE_STAGE_MS);
+        stage='capturePage';
+        const image=await bounded(page.capturePage(clipRect,{stayHidden:true,stayAwake:true}),controller.signal,Math.min(CAPTURE_STAGE_MS,remainingMs()));
         check();
         const size=image.getSize();checkSize(size.width,size.height);
         png=image.toPNG();
@@ -170,13 +180,17 @@ export async function captureScreenshot(options:{page:WebContents;directory:stri
     const sentPng=modelPng&&isPng(modelPng)?modelPng:png;
     const modelWidth=sentPng.readUInt32BE(16),modelHeight=sentPng.readUInt32BE(20);
     const scale=Number((modelWidth/width).toFixed(4));
+    stage='写入文件';
     await mkdir(directory,{recursive:true});check();
     file=path.join(directory,`${new Date().toISOString().replace(/[:.]/g,'-')}-${randomUUID()}.png`);
     await writeFile(file,png,{flag:'wx',signal:controller.signal});check();
     return {path:file,url,width,height,modelWidth,modelHeight,scale,fullPage,...(selector?{selector}:{}),content:[{type:'image',mimeType:'image/png',data:sentPng.toString('base64')}]};
   }catch(error){
     if(file)await runCleanup(()=>rm(file!,{force:true}));
-    if(controller.signal.aborted)throw Object.assign(new Error(signal.aborted?'截图已停止':'截图超时，请重试'),{code:signal.aborted?'TOOL_CANCELLED':'TOOL_TIMEOUT'});
+    if(controller.signal.aborted||(error as {code?:string})?.code==='TOOL_TIMEOUT'){
+      const timeoutMsg=`截图在「${stage}」阶段超时，${fullPage?'建议改用可见区域截图（fullPage: false）或指定较小 selector':'请缩小 selector 区域或稍后重试'}`;
+      throw Object.assign(new Error(signal.aborted?'截图已停止':timeoutMsg),{code:signal.aborted?'TOOL_CANCELLED':'TOOL_TIMEOUT',stage});
+    }
     throw error;
   }finally{
     clearTimeout(timer);signal.removeEventListener('abort',abort);

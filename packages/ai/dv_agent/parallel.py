@@ -8,10 +8,17 @@ import time
 from types import SimpleNamespace
 from typing import Any
 
-from .browser_state import PAGE_MUTATING_TOOLS
+from .browser_state import PAGE_MUTATING_TOOLS, wrap_untrusted_content
 from .context import now
 from .errors import AppError
 from .execution import BudgetExceeded, ExecutionLedger, SummaryModel, empty_notes, within_budget
+
+WORKER_ISOLATED_BROWSER_TOOLS = frozenset({
+    "browser_navigate",
+    "browser_read",
+    "browser_wait",
+    "browser_screenshot",
+})
 
 WORKER_EXCLUDED_TOOLS = PAGE_MUTATING_TOOLS | {
     "browser_navigate",
@@ -20,6 +27,8 @@ WORKER_EXCLUDED_TOOLS = PAGE_MUTATING_TOOLS | {
     "browser_scroll",
     "browser_search",
     "browser_tabs",
+    "browser_wait",
+    "browser_screenshot",
     "parallel_tasks",
     "task_state_update",
     "task_state_read",
@@ -36,13 +45,24 @@ def build_worker_registry(
     source_registry: Any,
     registry_cls: type | None = None,
     excluded_tools: set[str] | frozenset[str] | None = None,
+    *,
+    allow_isolated_browser: bool = False,
 ) -> Any:
     """Create a read-only/isolated ToolRegistry for parallel worker tasks."""
     cls = registry_cls or type(source_registry)
     excluded = WORKER_EXCLUDED_TOOLS if excluded_tools is None else excluded_tools
     worker_registry = cls()
     for name, (definition, handler, limit_key, legacy_name) in source_registry.entries.items():
-        if name in excluded or source_registry.classifications.get(name) != "readonly":
+        if allow_isolated_browser and name not in WORKER_ISOLATED_BROWSER_TOOLS:
+            continue
+        if not allow_isolated_browser and name in excluded:
+            continue
+        cls_name = source_registry.classifications.get(name)
+        if allow_isolated_browser and name in WORKER_ISOLATED_BROWSER_TOOLS:
+            target_cls = "navigation" if name == "browser_navigate" else "readonly"
+        elif cls_name == "readonly":
+            target_cls = "readonly"
+        else:
             continue
         protocol = source_registry.protocols.get(name, "builtin")
         worker_registry.register(
@@ -51,7 +71,7 @@ def build_worker_registry(
             limit_key,
             legacy_name,
             protocol=protocol,
-            classification="readonly",
+            classification=target_cls,
         )
     return worker_registry
 
@@ -181,6 +201,8 @@ async def run_parallel_tasks(
     """Execute independent read-only/planning subtasks concurrently with bounded concurrency."""
     if not isinstance(args, dict) or not isinstance(args.get("tasks"), list) or not (1 <= len(args["tasks"]) <= 20):
         raise AppError("tasks 必须为包含 1 到 20 个子任务的数组", "INVALID_ARGUMENT")
+    plan = parent_context.run.get("plan") or {}
+    research = plan.get("status") == "approved" and bool(plan.get("researchOrigins"))
     tasks = []
     for item in args["tasks"]:
         if (
@@ -191,7 +213,17 @@ async def run_parallel_tasks(
             or not item["prompt"].strip()
         ):
             raise AppError("每个子任务必须包含非空的 id 和 prompt 字符串", "INVALID_ARGUMENT")
-        tasks.append({"id": item["id"].strip(), "prompt": item["prompt"].strip()})
+        if item.get("tabIsolation", False) and not research:
+            raise AppError("后台网页调研需要先确认包含来源的网站计划", "RESEARCH_SCOPE_REQUIRED")
+        if research and item.get("modelId") not in (None, "", parent_context.model.get("id")):
+            raise AppError("公开调研使用启动本任务时选择的模型", "INVALID_ARGUMENT")
+        tasks.append({
+            "id": item["id"].strip(),
+            "prompt": item["prompt"].strip(),
+            "role": str(item.get("role") or "").strip(),
+            "modelId": str(item.get("modelId") or "").strip(),
+            "tabIsolation": research,
+        })
     if len({item["id"] for item in tasks}) != len(tasks):
         raise AppError("子任务 id 不得重复", "INVALID_ARGUMENT")
     raw_concurrency = args.get("maxConcurrency", 5)
@@ -240,6 +272,8 @@ async def run_parallel_tasks(
     worker_entries = [
         {
             "id": item["id"],
+            "role": item["role"],
+            "tabIsolation": item["tabIsolation"],
             "prompt": item["prompt"],
             "model": parent_context.model.get("model", ""),
             "status": "queued",
@@ -300,6 +334,7 @@ async def run_parallel_tasks(
                 "mode": "ask",
                 "status": "running",
                 "taskState": empty_notes(),
+                **({"researchEvidence": {}} if research else {}),
             }
 
             request_phase = ("", "")
@@ -357,6 +392,10 @@ async def run_parallel_tasks(
                 return changed
 
             async def worker_checkpoint() -> None:
+                if research:
+                    entry["sourceSites"] = list(dict.fromkeys(
+                        item["origin"] for item in worker_run["researchEvidence"].values()
+                    ))
                 await sync_parent(force=update_worker_activity())
 
             async def worker_event(event_name: str, **payload: Any) -> None:
@@ -375,6 +414,26 @@ async def run_parallel_tasks(
                 host=getattr(parent_rt, "host", None),
             )
             worker_model = dict(parent_context.model)
+            worker_key = parent_context.key
+            req_model_id = item.get("modelId") or ""
+            model_error = None
+            if req_model_id and req_model_id != worker_model.get("id"):
+                matched_model = next(
+                    (m for m in (parent_settings.get("models") or []) if isinstance(m, dict) and m.get("id") == req_model_id),
+                    None,
+                )
+                worker_key = ""
+                if not matched_model:
+                    model_error = AppError("子任务指定的模型不存在", "WORKER_MODEL_NOT_FOUND")
+                else:
+                    worker_model = dict(matched_model)
+                    entry["model"] = worker_model.get("model", "")
+                    try:
+                        worker_key = await parent_rt.config.secret("model:" + req_model_id, allow_shared_model_key=False)
+                        if not isinstance(worker_key, str):
+                            raise ValueError("Invalid credential")
+                    except Exception:
+                        model_error = AppError("无法读取子任务模型凭据", "WORKER_CREDENTIAL_UNAVAILABLE")
             if str(worker_model.get("reasoningEffort") or "").strip().lower() in ("medium", "high", "xhigh"):
                 worker_model["reasoningEffort"] = "low"
             worker_ledger = ExecutionLedger(
@@ -392,15 +451,26 @@ async def run_parallel_tasks(
                 plan_decision=None,
                 runtime=parent_rt,
             )
+            allow_isolated = bool(item.get("tabIsolation"))
             if callable(make_tools_fn):
-                worker_registry = build_worker_registry(make_tools_fn(worker_run, worker_session), registry_cls=registry_cls)
+                worker_registry = build_worker_registry(
+                    make_tools_fn(worker_run, worker_session),
+                    registry_cls=registry_cls,
+                    allow_isolated_browser=allow_isolated,
+                )
             else:
-                worker_registry = build_worker_registry(parent_context.tools, registry_cls=registry_cls)
+                if allow_isolated:
+                    raise AppError("调研子任务需要独立工具上下文", "WORKER_TOOLS_UNAVAILABLE")
+                worker_registry = build_worker_registry(
+                    parent_context.tools,
+                    registry_cls=registry_cls,
+                    allow_isolated_browser=allow_isolated,
+                )
             worker_ctx = context_cls(
                 worker_run,
                 worker_chat,
                 worker_model,
-                parent_context.key,
+                worker_key,
                 worker_registry,
                 worker_rt,
                 skill=None,
@@ -408,7 +478,16 @@ async def run_parallel_tasks(
             )
             worker_session.context = worker_ctx
             worker_ctx.runtime = SimpleNamespace(**vars(worker_rt), execution=worker_ledger)
+            isolated_tab_id = ""
             try:
+                if model_error:
+                    raise model_error
+                if allow_isolated:
+                    created = await parent_rt.host("tab.createIsolated", {"runId": worker_run["runId"]})
+                    isolated_tab_id = created.get("tabId") if isinstance(created, dict) else None
+                    if not isinstance(isolated_tab_id, str) or not isolated_tab_id:
+                        raise AppError("无法创建子任务的隔离标签页", "WORKER_TAB_UNAVAILABLE")
+                    worker_run["tabId"] = isolated_tab_id
                 await within_budget(executor_cls().execute(worker_ctx), worker_ctx.runtime.execution)
                 update_worker_activity()
                 last = next(
@@ -422,7 +501,7 @@ async def run_parallel_tasks(
                     return await fallback_incomplete_worker(
                         parent_rt=parent_rt,
                         worker_model=worker_model,
-                        api_key=parent_context.key,
+                        api_key=worker_key,
                         worker_chat=worker_chat,
                         item_id=item["id"],
                         entry=entry,
@@ -450,7 +529,7 @@ async def run_parallel_tasks(
                 return await fallback_incomplete_worker(
                     parent_rt=parent_rt,
                     worker_model=worker_model,
-                    api_key=parent_context.key,
+                    api_key=worker_key,
                     worker_chat=worker_chat,
                     item_id=item["id"],
                     entry=entry,
@@ -473,6 +552,18 @@ async def run_parallel_tasks(
                 await sync_parent(force=True)
                 return {"id": item["id"], "ok": False, "error": msg}
             finally:
+                if research and worker_run["researchEvidence"]:
+                    evidence = worker_run["researchEvidence"]
+                    parent_evidence = parent_context.run.setdefault("researchEvidence", {})
+                    for key, item in evidence.items():
+                        if len(parent_evidence) >= 60:
+                            break
+                        parent_evidence[key] = item
+                if isolated_tab_id and callable(getattr(parent_rt, "host", None)):
+                    try:
+                        await asyncio.shield(parent_rt.host("tab.closeIsolated", {"runId": worker_run["runId"]}))
+                    except Exception:
+                        pass
                 # This finally runs once per started worker. Never charge descendants
                 # to the parent's own request limits or convergence counters.
                 totals = parent_context.run.setdefault("descendantMetrics", {})
@@ -501,6 +592,16 @@ async def run_parallel_tasks(
         raise
     finally:
         await sync_parent(force=True)
+    if research:
+        evidence = parent_context.run.get("researchEvidence") or {}
+        return {
+            "results": [
+                {**item, "output": wrap_untrusted_content(item["output"])}
+                if isinstance(item.get("output"), str) else item
+                for item in results
+            ],
+            "sources": [{**item, "excerpt": wrap_untrusted_content(item["excerpt"])} for item in evidence.values()],
+        }
     return {"results": results}
 
 
@@ -530,6 +631,9 @@ def register_parallel_tool(registry, session, runner) -> None:
                     "properties": {
                         "id": {"type": "string", "description": "子任务唯一标识"},
                         "prompt": {"type": "string", "description": "独立子任务指令与所需上下文"},
+                        "role": {"type": "string", "description": "可选，子任务角色标识"},
+                        "modelId": {"type": "string", "description": "可选，指定轻量或专用模型 ID"},
+                        "tabIsolation": {"type": "boolean", "description": "仅用于已批准来源范围的公开调研；该计划下每个子任务自动获得独立后台标签页"},
                     },
                     "required": ["id", "prompt"],
                     "additionalProperties": False,

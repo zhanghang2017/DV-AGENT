@@ -8,8 +8,9 @@ import base64
 from . import deliverables
 from .doc_tools import read_document, write_document_bytes
 from .errors import AppError
+from .compact import has_active_skill_read
 from .skills import read_skill
-from .tool_registry import NormalizedToolOutcome
+from .tool_registry import NormalizedToolOutcome, activate_skill_tools
 
 
 def register_workspace_tools(registry, session, run: dict, host, config) -> None:
@@ -172,7 +173,30 @@ def register_workspace_tools(registry, session, run: dict, host, config) -> None
                     available = ", ".join(f"{item.get('name', '')}({item['id']})" for item in enabled_skills[:10])
                     hint = f"；当前已启用技能: {available}" if available else ""
                     raise AppError(f"技能不存在或已停用: {skill_ref}{hint}")
-        return await asyncio.to_thread(read_skill, selected["directory"], args.get("file", "SKILL.md"))
+        context = getattr(session, "context", None)
+        allowed = getattr(context, "active_tool_filter", None)
+        if "files" in args:
+            files_arg = args["files"]
+            if "file" in args or not isinstance(files_arg, list) or not 1 <= len(files_arg) <= 10:
+                raise AppError("files 需要 1–10 个文件，且不能与 file 同时传入", "INVALID_TOOL_ARGS")
+            if not all(isinstance(f, str) and f.strip() for f in files_arg):
+                raise AppError("files 每项都需要非空文件路径", "INVALID_TOOL_ARGS")
+            results = {}
+            for rel_path in dict.fromkeys(f.strip() for f in files_arg):
+                if context and any(has_active_skill_read(context.chat, ref, rel_path) for ref in {skill_ref, selected["id"]}):
+                    results[rel_path] = {"deduplicated": True}
+                    continue
+                try:
+                    results[rel_path] = await asyncio.to_thread(read_skill, selected["directory"], rel_path)
+                except AppError as err:
+                    results[rel_path] = {"error": str(err)}
+            activate_skill_tools(run, registry, results.get("SKILL.md"), allowed)
+            return {"id": selected["id"], "files": results}
+        target_file = args.get("file", "SKILL.md")
+        content = await asyncio.to_thread(read_skill, selected["directory"], target_file)
+        if str(target_file or "SKILL.md") == "SKILL.md":
+            activate_skill_tools(run, registry, content, allowed)
+        return content
 
     workspace_exec_schema = {
         "type": "object",
@@ -269,6 +293,13 @@ def register_workspace_tools(registry, session, run: dict, host, config) -> None
         "properties": {
             "id": {"type": "string", "description": "技能 ID 或唯一技能名称（如 skill-dataview）"},
             "file": {"type": "string"},
+            "files": {
+                "type": "array",
+                "items": {"type": "string"},
+                "minItems": 1,
+                "maxItems": 10,
+                "description": "批量读取技能目录内的多个文本资源路径（最多 10 个），减少轮次",
+            },
         },
         "required": ["id"],
         "additionalProperties": False,

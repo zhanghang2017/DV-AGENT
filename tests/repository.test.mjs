@@ -560,11 +560,14 @@ test('envFallback provides model keys when SQLite has none and defers to saved c
     await r.load();
     assert.equal(r.publicSettings().models[0].hasKey,true);
     assert.equal(await r.secret('model','m'),'env-default-key');
+    const service=new DesktopApplication(r,{status:'failed',message:'offline',state:{}},()=>{},()=>{});
+    await assert.rejects(service.host('credential.model',{id:'m',allowSharedModelKey:false}),/独立凭据/);
     process.env.DV_AGENT_MODEL_KEY_M='env-specific-key';
     assert.equal(await r.secret('model','m'),'env-specific-key');
-    const service=new DesktopApplication(r,{status:'failed',message:'offline',state:{}},()=>{},()=>{});
+    assert.equal(await service.host('credential.model',{id:'m',allowSharedModelKey:false}),'env-specific-key');
     await service.request('model.save',{value:{...model,key:'saved-key'}});
     assert.equal(await r.secret('model','m'),'saved-key');
+    assert.equal(await service.host('credential.model',{id:'m',allowSharedModelKey:false}),'saved-key');
   }finally{
     if(prevDefault===undefined)delete process.env.DV_AGENT_API_KEY;else process.env.DV_AGENT_API_KEY=prevDefault;
     if(prevModel===undefined)delete process.env.DV_AGENT_MODEL_KEY_M;else process.env.DV_AGENT_MODEL_KEY_M=prevModel;

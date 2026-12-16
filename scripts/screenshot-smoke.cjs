@@ -5,6 +5,7 @@ const assert=require('node:assert/strict');
 
 // Standalone real Chromium verification; no app profile or user data is opened.
 app.disableHardwareAcceleration();
+app.commandLine.appendSwitch('force-device-scale-factor','1');
 app.on('window-all-closed',()=>{});
 if(!process.env.DV_AGENT_DATA_DIR)throw new Error('Run through scripts/run-smoke.mjs --screenshot to isolate test data');
 const directory=process.env.DV_AGENT_DATA_DIR;

@@ -7,6 +7,7 @@ from typing import Any, Callable
 
 from .browser_state import wrap_untrusted_content
 from .errors import AppError
+from .skills import parse_skill_document
 from .tool_policy import builtin_classification, is_deferred_tool
 
 
@@ -294,15 +295,8 @@ def register_tool_search(registry: ToolRegistry, session, run: dict, host) -> No
             if not status.get("available"):
                 unavailable["workspace_exec"] = status.get("message", "分析沙箱不可用")
                 matched = [item for item in matched if item["function"]["name"] != "workspace_exec"]
-        activated_list = run.setdefault("activatedTools", [])
-        activated_seen = set(activated_list)
-        matched_names = []
-        for definition in matched:
-            tool_name = definition["function"]["name"]
-            matched_names.append(tool_name)
-            if tool_name not in activated_seen:
-                activated_seen.add(tool_name)
-                activated_list.append(tool_name)
+        matched_names = [definition["function"]["name"] for definition in matched]
+        activate_tools(run, registry, matched_names)
         return {
             "activated": matched_names,
             "tools": matched,
@@ -384,34 +378,57 @@ def register_tool_result_read(registry: ToolRegistry, run: dict, host) -> None:
 _DOC_DELIVERABLE_EXTS = (".docx", ".xlsx", ".pptx", ".pdf")
 
 
+def activate_tools(run: dict, registry: ToolRegistry, names) -> list[str]:
+    active = dict.fromkeys(
+        name for name in (run.get("activatedTools") or [])
+        if isinstance(name, str) and registry.is_deferred(name)
+    )
+    for name in names:
+        if registry.is_deferred(name):
+            active.setdefault(name, None)
+    run["activatedTools"] = list(active)
+    return run["activatedTools"]
+
+
+def activate_skill_tools(run: dict, registry: ToolRegistry, text, allowed=None):
+    if not isinstance(text, str) or not text.strip():
+        return
+    try:
+        meta, _ = parse_skill_document(text)
+    except AppError:
+        return
+    names = meta.get("tools")
+    wanted = {name.strip().casefold() for name in names if isinstance(name, str)} if isinstance(names, list) else set()
+    workflow = meta.get("workflow")
+    if isinstance(workflow, dict):
+        for step in (workflow, workflow.get("select"), workflow.get("detail")):
+            if isinstance(step, dict) and isinstance(step.get("tool"), str):
+                wanted.add(step["tool"].strip().casefold())
+    server = workflow.get("server") if isinstance(workflow, dict) else None
+    matches = []
+    for name, entry in registry.entries.items():
+        original = entry[3] or name
+        if name == "workspace_exec" or not registry.is_deferred(name):
+            continue
+        if registry.protocols.get(name) == "mcp" and server and registry.source(name) != f"mcp:{server}":
+            continue
+        if (name.casefold() in wanted or original.casefold() in wanted) and (allowed is None or allowed(name, original)):
+            matches.append(name)
+    activate_tools(run, registry, matches)
+
+
 def seed_activated_tools(run: dict, chat: dict, registry: ToolRegistry) -> list[str]:
     """Restore/seed deferred tools activated in history or implied by deliverables."""
-    existing = run.get("activatedTools")
-    activated: list[str] = (
-        [n for n in existing if isinstance(n, str) and n in registry.entries]
-        if isinstance(existing, list)
-        else []
-    )
-    seen = set(activated)
-
-    def _add(name: str):
-        if name not in seen and name in registry.entries and registry.is_deferred(name):
-            seen.add(name)
-            activated.append(name)
-
-    for message in (chat.get("messages") or []):
-        for call in (message.get("tool_calls") or []):
-            fn_name = ((call.get("function") or {}).get("name") or "").strip()
-            if fn_name and fn_name != "workspace_exec":
-                _add(fn_name)
-
+    names = [
+        trace["name"] for trace in (chat.get("traces") or [])
+        if trace.get("invocationStatus") == "succeeded" and not trace.get("reportedError")
+        and isinstance(trace.get("name"), str) and trace["name"] != "workspace_exec"
+    ]
     for item in (run.get("deliverables") or []):
         if not isinstance(item, dict):
             continue
         target = str(item.get("path") or item.get("name") or "").strip().lower()
         fmt = str(item.get("format") or "").strip().lower()
         if any(target.endswith(ext) for ext in _DOC_DELIVERABLE_EXTS) or fmt in {"docx", "xlsx", "pptx", "pdf"}:
-            _add("doc_write")
-
-    run["activatedTools"] = activated
-    return activated
+            names.append("doc_write")
+    return activate_tools(run, registry, names)

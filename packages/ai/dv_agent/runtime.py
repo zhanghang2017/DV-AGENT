@@ -3,6 +3,7 @@ import asyncio
 import copy
 import json
 import platform
+import re
 from dataclasses import dataclass
 from typing import Protocol
 from uuid import uuid4
@@ -21,7 +22,8 @@ from .skill_workflow import SkillDefinition, SkillWorkflowService
 from .media import RunMediaBuffer
 from .react_loop import ReactLoopRunner
 from .parallel import RunParallelTracker, register_parallel_tool, run_parallel_tasks
-from .tool_registry import ToolRegistry, register_tool_result_read, register_tool_search
+from .research_intent import classify_conversation_intent, draft_research_plan, might_need_research_routing
+from .tool_registry import ToolRegistry, activate_skill_tools, register_tool_result_read, register_tool_search
 from .control_tools import register_control_tools
 from .workspace_tools import register_workspace_tools
 from .browser_tools import register_browser_tools, wait_browser_handoff
@@ -69,6 +71,7 @@ class RunContext:
     tab_url: str | None = None
     tab_context: list[dict] | None = None
     active_tool_filter: object = None
+    deferred_tool_names: frozenset[str] = frozenset()
 
 
 class Executor(Protocol):
@@ -127,9 +130,34 @@ class AgentExecutor:
             if run['executionOutcome'] != 'completed':
                 run['outcomeReason'] = '工作流未产生有效回答'
             return
+        user_text = str(getattr(context, "text", None) or current_user.get("content") or "")
+        tab_url = getattr(context, "tab_url", None) or run.get("tabUrl") or ""
+        if not workflow and not context.skill and not run.get("parentRunId") and run.get("mode") == "craft" and might_need_research_routing(user_text):
+            intent_info = await classify_conversation_intent(rt.model, context.model, context.key, user_text, tab_url)
+            run["intent"] = intent_info["intent"]
+            if intent_info["intent"] == "public_research":
+                run["researchAuto"] = True
+                run["explicitResearchUrls"] = intent_info["explicitUrls"]
+                if hasattr(rt, "host"):
+                    try:
+                        await rt.host("research.lock", {"runId": run["runId"], "locked": True})
+                    except AppError:
+                        pass
+
+        async def _draft_research(feedback: str = "") -> dict:
+            return await draft_research_plan(
+                rt.model,
+                context.model,
+                context.key,
+                user_text,
+                run.get("explicitResearchUrls") or [],
+                feedback=feedback,
+            )
+
         await PlanExecuteStateMachine(
             context,
             runner.run,
+            research_planner=_draft_research,
         ).run()
         summary = deliverables.summary(run)
         if summary and summary["missing"]:
@@ -153,6 +181,36 @@ class AgentExecutor:
             _append_terminal_assistant_notice(chat, run["runId"], "已提交文件，可在成果区查看。")
         if reason := browser_block_reason(run):
             run.update(executionOutcome="incomplete", outcomeReason=reason)
+        plan = run.get("plan") or {}
+        if plan.get("status") == "approved" and plan.get("researchOrigins"):
+            answer = next((
+                msg for msg in reversed(chat["messages"])
+                if msg.get("runId") == run["runId"] and msg.get("role") == "assistant"
+                and msg.get("content") and not msg.get("tool_calls")
+            ), None)
+            evidence = run.get("researchEvidence") or {}
+            used = {}
+            invalid = False
+
+            def render_reference(match):
+                nonlocal invalid
+                source = evidence.get(match[1])
+                if not source:
+                    invalid = True
+                    return "（来源待核实）"
+                return f"〔{used.setdefault(match[1], len(used) + 1)}〕"
+
+            if answer:
+                answer["content"] = re.sub(r"\[来源:([^\]\s]+)\]", render_reference, answer["content"])
+                if used:
+                    links = []
+                    for evidence_id, index in used.items():
+                        item = evidence[evidence_id]
+                        title = re.sub(r"[\[\]<>\r\n]", " ", item["title"]).strip() or item["origin"]
+                        links.append(f"- 〔{index}〕[{title}](<{item['url']}>)")
+                    answer["content"] += "\n\n### 已引用来源\n" + "\n".join(links)
+            if not used or invalid:
+                run.update(executionOutcome="incomplete", outcomeReason="研究结论仍有来源待核实")
 
 
 MAX_CONCURRENT_RUNS = 5
@@ -170,6 +228,8 @@ class RunSession:
         self.checkpoint_lock = asyncio.Lock()
         self.authorization_lock = asyncio.Lock()
         self.handoff_lock = asyncio.Lock()
+        self.plan_confirm_lock = asyncio.Lock()
+        self.plan_decisions: dict[int, dict] = {}
         settings = copy.deepcopy(runtime.config.settings)
         if run_config:
             settings.update(copy.deepcopy(run_config))
@@ -193,10 +253,30 @@ class RunSession:
         self.finalize_task: asyncio.Task | None = None
         self.finalize_errors: list[str] = []
 
-    async def confirm_plan(self, approved: bool, feedback: str = ""):
-        self.plan_decision = {"approved": bool(approved), "feedback": feedback}
-        if self.plan_event and not self.plan_event.is_set():
-            self.plan_event.set()
+    async def confirm_plan(self, approved: bool, feedback: str = "", revision=None):
+        async with self.plan_confirm_lock:
+            plan = (self.running or {}).get("plan") or {}
+            current_rev = plan.get("revision")
+            if revision is not None:
+                if isinstance(revision, bool) or not isinstance(revision, int):
+                    raise AppError("无效计划版本号", "INVALID_ARGUMENT")
+                if current_rev is not None and revision != int(current_rev):
+                    raise AppError("计划版本已过期，请确认最新计划", "STALE_PLAN_REVISION")
+            rev_key = int(current_rev if revision is None else revision) if (current_rev is not None or revision is not None) else 0
+            clean_feedback = str(feedback or "").strip()
+            if rev_key in self.plan_decisions:
+                prev = self.plan_decisions[rev_key]
+                if prev["approved"] == bool(approved) and prev["feedback"] == clean_feedback:
+                    return {**prev, "idempotent": True}
+                raise AppError("该版本计划已做过决定，不能重复提交不同决定", "PLAN_CONFLICT")
+            if plan.get("status") != "pending":
+                raise AppError("当前没有待确认的计划", "INVALID_STATE")
+            decision = {"approved": bool(approved), "feedback": clean_feedback, "revision": rev_key}
+            self.plan_decisions[rev_key] = decision
+            self.plan_decision = decision
+            if self.plan_event and not self.plan_event.is_set():
+                self.plan_event.set()
+            return {**decision, "idempotent": False}
 
     async def wait_interaction(self, kind: str, payload: dict) -> dict:
         if not self.running:
@@ -338,6 +418,9 @@ class RunSession:
     async def run_skill_workflow(self, context, workflow):
         return await self._runtime.run_skill_workflow(context, workflow, session=self)
 
+    def make_tools(self, run, session):
+        return self._runtime.make_tools(run, session)
+
 
 class TaskRuntime:
     def __init__(self, config, model, mcp, host, event, changed, browser_tools, builtin_skills=None):
@@ -414,6 +497,8 @@ class TaskRuntime:
                 raise asyncio.CancelledError()
             key = await self.config.secret("model:" + model["id"])
             tools = ToolRegistry() if skill and (skill.workflow or skill.error) else self.make_tools(run, session)
+            if skill and not skill.error:
+                activate_skill_tools(run, tools, skill.text)
             tab_context = args.get("tabContext") if isinstance(args.get("tabContext"), list) else None
             session.context = RunContext(run, chat, model.copy(), key, tools, session, skill, text, tab_url, tab_context)
             run["status"] = "running"
@@ -499,10 +584,9 @@ class TaskRuntime:
         if session:
             await session.permission(waiting)
 
-    async def confirm_plan(self, approved: bool, feedback: str = "", run_id=None):
-        session = self.resolve_session(run_id)
-        if session:
-            await session.confirm_plan(approved, feedback)
+    async def confirm_plan(self, approved: bool, feedback: str = "", run_id=None, revision=None):
+        session = self.resolve_session(run_id, required=True)
+        return await session.confirm_plan(approved, feedback, revision=revision)
 
     async def respond_interaction(self, interaction_id: str, response: dict, run_id=None):
         session = self.resolve_session(run_id)
@@ -565,6 +649,19 @@ class TaskRuntime:
                 context.skill.require_valid()
                 self.record_skill(context)
             await within_budget(self.executors[run["kind"]].execute(context), session.execution)
+            pending = [
+                str(todo.get("title") or todo.get("id"))
+                for todo in run.get("todos") or []
+                if todo.get("status") in ("pending", "in_progress", "failed")
+            ]
+            missing = (deliverables.summary(run) or {}).get("missing", [])
+            blockers = [
+                *([f"待完成步骤：{'、'.join(pending)}"] if pending else []),
+                *([f"待交付：{'、'.join(missing)}"] if missing else []),
+                *(["仍有操作结果待核实"] if run.get("unresolvedUncertainActions") else []),
+            ]
+            if blockers and run.get("executionOutcome", "completed") == "completed":
+                run.update(executionOutcome="incomplete", outcomeReason="；".join(blockers))
             outcome = run.get("executionOutcome", "completed")
             if outcome == "completed":
                 run["status"] = "succeeded"

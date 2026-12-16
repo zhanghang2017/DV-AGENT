@@ -142,7 +142,7 @@ test('createTurnView respects manual user toggle and hides details for plain sin
   assert.equal(artifactsContainer.children.length,2);
   assert.equal(artifactsContainer.children[0].dataset.artifactName,'dashboard.html');
   assert.equal(artifactsContainer.children[1].dataset.artifactName,'stats-2026.csv');
-  assert.equal(artifactsContainer.children[1].children[1].children[0].dataset.artifactPreview,'artifact://chat/'+'0'.repeat(64)+'/stats-2026.csv?preview=1');
+  assert.equal(artifactsContainer.children[1].children[0].dataset.artifactPreview,'artifact://chat/'+'0'.repeat(64)+'/stats-2026.csv?preview=1');
 });
 
 test('the active reply shows a single output indicator while streaming the answer',()=>{

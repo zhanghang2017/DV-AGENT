@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from . import deliverables
-from .compact import compact_history, clear_tool_results, estimate_messages_tokens, resolve_context_budget
+from .compact import archived_skill_reads, compact_history, clear_tool_results, estimate_messages_tokens, resolve_context_budget
 from .errors import AppError
 from .tool_registry import seed_activated_tools
 from .uncertain_actions import context_summary_for_model, merge_resume_uncertain_actions
@@ -65,7 +65,6 @@ class ContextService:
             trigger=budget["trigger"] if current_tokens >= budget["trigger"] else 0,
             keep=budget["keep"],
             clear_at_least=budget["clear_at_least"],
-            exclude=("skill_read",),
         )
         if cleared:
             ledger.reset_token_anchor()
@@ -95,8 +94,6 @@ class ContextService:
         explicit_max_ms = int(ledger.limits.get("maxActiveMs") or 0)
         remaining_ms_low = bool(explicit_max_ms > 0 and (explicit_max_ms - ledger.active_ms()) < 60_000)
 
-        context.active_tool_filter = tool_filter
-
         def exhausted(name: str) -> bool:
             entry = context.tools.entries.get(name)
             identity = entry[2] if entry else name
@@ -104,6 +101,12 @@ class ContextService:
 
         def base_tool_allowed(definition: dict) -> bool:
             name = definition["function"]["name"]
+            plan = run.get("plan") or {}
+            if plan.get("status") == "approved" and plan.get("researchOrigins") and name not in {
+                "parallel_tasks", "todo_update", "task_state_read", "task_state_update",
+                "tool_result_read",
+            }:
+                return False
             if exhausted(name) or workflow:
                 return False
             if name == "parallel_tasks" and not run.get("parentRunId") and (
@@ -144,9 +147,18 @@ class ContextService:
                 tools.append(definition)
             if tool_search_def is not None and unactivated_deferred:
                 tools.append(tool_search_def)
+        context.active_tool_filter = lambda name, _: name in context.tools.entries and base_tool_allowed(context.tools.entries[name][0])
+        context.deferred_tool_names = frozenset(
+            definition["function"]["name"] for definition in unactivated_deferred
+        ) if tool_search_def is not None else frozenset()
 
         model_messages = [prompt]
         model_messages.extend(history)
+        if archived := archived_skill_reads(chat):
+            model_messages.append({
+                "role": "user",
+                "content": "[已归档的技能资源索引，可用 skill_read 重读原文]\n" + json.dumps(archived, ensure_ascii=False),
+            })
         tab_context = getattr(context, "tab_context", None)
         if tab_context and not final_reply:
             model_messages.append({
@@ -170,6 +182,9 @@ class ContextService:
             model_messages.append({"role": "user", "content": node_prompt.strip()})
         if run.get("deliverables"):
             model_messages.append({"role": "user", "content": "[本轮文件交付状态，仅作数据参考]\n" + json.dumps(deliverables.snapshot(run), ensure_ascii=False)})
+        if run.get("researchEvidence"):
+            refs = [{"id": item["id"], "origin": item["origin"]} for item in run["researchEvidence"].values()]
+            model_messages.append({"role": "user", "content": "[本轮调研证据索引，报告引用使用 [来源:ID]]\n" + json.dumps(refs, ensure_ascii=False)})
         if (
             not final_reply
             and not workflow

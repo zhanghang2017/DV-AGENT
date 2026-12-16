@@ -6,9 +6,11 @@ import {tmpdir} from 'node:os';
 import {ArtifactsStore} from '../dist/desktop/artifacts.js';
 import {DesktopApplication} from '../dist/desktop/application.js';
 import {Repository} from '../dist/desktop/repository.js';
+import {ArtifactRevisions} from '../dist/desktop/artifact-revisions.js';
 import {
   CSV_MAX_CELLS,
   CSV_MAX_COLS,
+  CSV_MAX_HTML_BYTES,
   parseDelimitedTable,
   readBoundedUtf8,
   renderCsvPreviewHTML,
@@ -16,6 +18,59 @@ import {
 } from '../dist/desktop/artifact-preview.js';
 
 const tmpBase=path.join(process.cwd(),'.tmp-artifact-test-'+process.pid);
+
+test('artifact revisions apply only the confirmed range and retain the original delivery',async()=>{
+  const dir=await mkdtemp(path.join(tmpdir(),'dv-artifact-revision-'));
+  const credentials={encrypt:async value=>value,decrypt:async value=>value};
+  let repository=new Repository(dir,credentials);
+  try{
+    await repository.load();
+    const chatId='revision-chat',name='notes.md',profileId='profile-a';
+    await repository.call('newChat',{id:chatId,title:'Notes',profileId,messages:[],traces:[]});
+    const store=new ArtifactsStore(dir);
+    const original='# Notes\r\nrepeat repeat\r\n';
+    const receipt=await store.write(chatId,name,original);
+    let revisions=new ArtifactRevisions(repository,store);
+    const request=(action,args={},profile=profileId)=>revisions.request(action,{chatId,name,...args},profile,async(selection,instruction)=>{
+      assert.equal(selection,'repeat');assert.equal(instruction,'shorten');
+      return 'short';
+    });
+    await assert.rejects(request('open',{},'other-profile'),/当前身份/);
+    const base=await request('open');
+    const start=base.text.lastIndexOf('repeat');
+    const args={version:base.id,start,end:start+6,instruction:'shorten'};
+    const [proposal,stale]=await Promise.all([request('suggest',args),request('suggest',args)]);
+    assert.equal((await request('open')).text,base.text);
+    const commit={version:base.id,proposalId:proposal.id};
+    const [saved,duplicate]=await Promise.all([request('commit',commit),request('commit',commit)]);
+    assert.deepEqual(saved,duplicate);
+    assert.equal(saved.text,'# Notes\nrepeat short\n');
+    assert.equal(saved.versions.length,2);
+    await assert.rejects(request('commit',{version:base.id,proposalId:stale.id}),/已更新/);
+    assert.equal(await readFile((await store.resolvePreviewUrl(receipt.previewUrl)).filePath,'utf8'),original);
+    assert.equal(await readFile((await store.resolvePreviewUrl(saved.previewUrl)).filePath,'utf8'),'# Notes\r\nrepeat short\r\n');
+    await repository.close();
+    repository=new Repository(dir,credentials);
+    await repository.load();
+    revisions=new ArtifactRevisions(repository,store);
+    const reopened=await request('open');
+    assert.equal(reopened.id,saved.id);
+    const restore=await request('restore',{version:saved.id,restoreId:base.id});
+    const restored=await request('commit',{version:saved.id,proposalId:restore.id});
+    assert.equal(restored.text,base.text);
+    assert.equal(restored.versions.length,3);
+  }finally{
+    await repository.close();
+    await rm(dir,{recursive:true,force:true});
+  }
+});
+
+test('CSV preview counts escaped source and headers against the complete HTML budget',()=>{
+  const raw='value\n'+'&'.repeat(1_048_500);
+  const html=renderCsvPreviewHTML('limit.csv',raw);
+  assert.ok(Buffer.byteLength(html)<=CSV_MAX_HTML_BYTES);
+  assert.match(html,/源码预览已截断/);
+});
 
 test('file publication is scoped to the run, idempotent and supports binary bytes',async()=>{
   const dir=path.join(tmpBase,'delivery');
@@ -128,10 +183,15 @@ test('renderCsvPreviewHTML and renderMarkdownPreviewHTML render safe HTML tables
   assert.match(csvHtml,/<th>指标<\/th>/);
   assert.doesNotMatch(csvHtml,/<script>alert\(1\)<\/script>/);
   assert.match(csvHtml,/&lt;script&gt;alert\(1\)&lt;\/script&gt;/);
+  assert.match(csvHtml,/id="m-split"/);
+  assert.match(csvHtml,/<pre class="raw-pane">/);
 
   const mdHtml=renderMarkdownPreviewHTML('notes.md','# 标题\n\n- **重点** [链接](https://example.com)');
   assert.match(mdHtml,/<h1>标题<\/h1>/);
   assert.match(mdHtml,/<strong>重点<\/strong>/);
+  assert.match(mdHtml,/id="v-split"/);
+  assert.match(mdHtml,/script-src 'none'/);
+  assert.match(mdHtml,/<pre class="raw-pane"># 标题/);
 });
 
 test('renderCsvPreviewHTML enforces 64-col, 20000-cell, HTML byte limits and preserves quoted multiline cells', async () => {

@@ -230,7 +230,7 @@ class ToolSearchTests(unittest.IsolatedAsyncioTestCase):
                     {"role": "tool", "tool_call_id": "old1", "content": "{}"},
                     {"role": "user", "content": "生成 Word 报告"},
                 ],
-                "traces": [],
+                "traces": [{"id": "old1", "name": "notion_search", "invocationStatus": "succeeded"}],
                 "context": {"tokens": 0, "limit": 32000},
             },
             "model": {"id": "m1", "model": "m1", "maxContextTokens": 32000},
@@ -240,6 +240,113 @@ class ToolSearchTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertIn("doc_write", seen_tools[0])
         self.assertIn("notion_search", seen_tools[0])
+
+    async def test_unactivated_deferred_tool_returns_self_heal_guidance_and_recovers(self):
+        seen_tools: list[list[str]] = []
+
+        async def handler(turn, messages, tools):
+            seen_tools.append([t["function"]["name"] for t in tools])
+            if turn == 0:
+                return fixtures.tool_call("call_direct", "notion_search", {"input": "Q4"})
+            if turn == 1:
+                tool_msg = next(m for m in messages if m.get("tool_call_id") == "call_direct")
+                self.assertEqual(json.loads(tool_msg["content"])["code"], "TOOL_DEFERRED_NOT_ACTIVATED")
+                self.assertNotIn("notion_search", seen_tools[-1])
+                return fixtures.tool_call("direct_retry", "notion_search", {"input": "Q4"})
+            if turn == 2:
+                tool_msg = next(m for m in messages if m.get("tool_call_id") == "direct_retry")
+                self.assertEqual(json.loads(tool_msg["content"])["code"], "TOOL_DEFERRED_NOT_ACTIVATED")
+                return fixtures.tool_call("ts_fix", "tool_search", {"names": ["notion_search"]})
+            if turn == 3:
+                return fixtures.tool_call("call_ok", "notion_search", {"input": "Q4"})
+            return {"content": "自愈检索成功", "tool_calls": []}
+
+        async def host(method, params=None, timeout=None):
+            if method == "run.checkpoint":
+                return {"sequence": params["sequence"]}
+            return {"ok": True}
+
+        mcp_entries = [
+            _make_mcp_tool("notion_search", server="notion", classification="readonly", description="检索 Notion 页面"),
+        ]
+        cfg = SimpleNamespace(
+            settings={"models": [{"id": "m1", "model": "m1", "maxContextTokens": 32000}], "skills": [], "mcp": [], "executionLimits": {}},
+            secret=lambda _k: asyncio.sleep(0, result=""),
+        )
+
+        async def mcp_call(server, tool, args):
+            return {"ok": True, "hits": ["doc1"]}
+
+        mcp = SimpleNamespace(tools=lambda: mcp_entries, config=lambda s: {"name": s}, call=mcp_call)
+        rt = TaskRuntime(cfg, fixtures.FakeModel(handler), mcp, host, _noop, _noop, [], {})
+        await rt.start({
+            "run": {"runId": "r-ts-heal", "kind": "agent", "mode": "ask", "tabId": "t1", "chatId": "c-ts-heal", "modelId": "m1"},
+            "chat": {"id": "c-ts-heal", "messages": [{"role": "user", "content": "查一下 Notion"}], "traces": [], "context": {"tokens": 0, "limit": 32000}},
+            "model": {"id": "m1", "model": "m1", "maxContextTokens": 32000},
+            "config": {"skills": [], "mcp": []},
+        })
+        session = rt.runs["r-ts-heal"]
+        await session.task
+
+        self.assertNotIn("notion_search", seen_tools[0])
+        self.assertIn("notion_search", seen_tools[3])
+        self.assertEqual(session.context.run["executionOutcome"], "completed")
+
+    async def test_skill_read_batch_files_and_preactivates_declared_tools(self):
+        from tempfile import TemporaryDirectory
+
+        seen_tools: list[list[str]] = []
+        with TemporaryDirectory() as tmpdir:
+            sdir = Path(tmpdir)
+            (sdir / "SKILL.md").write_text(
+                "---\nname: demo-skill\ndescription: demo\ntools:\n  - notion_search\n---\n使用 notion_search 检索。\n",
+                encoding="utf-8",
+            )
+            (sdir / "guide.md").write_text("补充指南", encoding="utf-8")
+
+            async def handler(turn, messages, tools):
+                seen_tools.append([t["function"]["name"] for t in tools])
+                if turn == 0:
+                    return fixtures.tool_call("sr1", "skill_read", {"id": "s-demo", "files": ["SKILL.md", "guide.md"]})
+                if turn == 1:
+                    batch_msg = json.loads(next(m for m in messages if m.get("tool_call_id") == "sr1")["content"])
+                    self.assertIn("SKILL.md", batch_msg["files"])
+                    self.assertIn("补充指南", batch_msg["files"]["guide.md"])
+                    return fixtures.tool_call("ns1", "notion_search", {"input": "hello"})
+                return {"content": "完成", "tool_calls": []}
+
+            async def host(method, params=None, timeout=None):
+                if method == "run.checkpoint":
+                    return {"sequence": params["sequence"]}
+                return {"ok": True}
+
+            mcp_entries = [
+                _make_mcp_tool("notion_search", server="notion", classification="readonly", description="检索 Notion 页面"),
+            ]
+            skills_cfg = [{"id": "s-demo", "name": "demo-skill", "description": "demo", "directory": str(sdir), "enabled": True}]
+            cfg = SimpleNamespace(
+                settings={"models": [{"id": "m1", "model": "m1", "maxContextTokens": 32000}], "skills": skills_cfg, "mcp": [], "executionLimits": {}},
+                secret=lambda _k: asyncio.sleep(0, result=""),
+            )
+
+            async def mcp_call(server, tool, args):
+                return {"ok": True}
+
+            mcp = SimpleNamespace(tools=lambda: mcp_entries, config=lambda s: {"name": s}, call=mcp_call)
+            rt = TaskRuntime(cfg, fixtures.FakeModel(handler), mcp, host, _noop, _noop, [], {})
+            await rt.start({
+                "run": {"runId": "r-sr-batch", "kind": "agent", "mode": "craft", "tabId": "t1", "chatId": "c-sr-batch", "modelId": "m1"},
+                "chat": {"id": "c-sr-batch", "messages": [{"role": "user", "content": "用 demo-skill"}], "traces": [], "context": {"tokens": 0, "limit": 32000}},
+                "model": {"id": "m1", "model": "m1", "maxContextTokens": 32000},
+                "config": {"skills": skills_cfg, "mcp": []},
+            })
+            session = rt.runs["r-sr-batch"]
+            await session.task
+
+            self.assertTrue(seen_tools, f"model not called: {session.context.run}")
+            self.assertNotIn("notion_search", seen_tools[0])
+            self.assertIn("notion_search", seen_tools[1])
+            self.assertEqual(session.context.run["executionOutcome"], "completed")
 
 
 if __name__ == "__main__":

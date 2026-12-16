@@ -72,10 +72,12 @@ class PlanExecuteStateMachine:
         run_react_loop: Callable[..., Awaitable[dict]],
         *,
         artifact_hook: Callable[[object], Awaitable[None]] | None = None,
+        research_planner: Callable[[str], Awaitable[dict]] | None = None,
     ):
         self.context = context
         self.run_react_loop = run_react_loop
         self.artifact_hook = artifact_hook
+        self.research_planner = research_planner
         self.policy = resolve_mode_policy(context.run.get("mode"))
 
     async def _set_node(self, node: str):
@@ -122,7 +124,21 @@ class PlanExecuteStateMachine:
             await self._set_node("end")
             return
 
-        if self.policy.entry == "craft_node":
+        if run.get("researchAuto") and self.research_planner is not None:
+            plan_result = await self._auto_research_planner_node()
+            if run.get("researchNeedsUserSources"):
+                run["executionOutcome"] = "completed"
+                run.pop("outcomeReason", None)
+                await self._sync_artifacts()
+                await self._set_node("end")
+                return
+            plan = run.get("plan") or {}
+            if plan.get("status") != "approved":
+                run["outcomeReason"] = "执行计划未获批准或未有效提交"
+                await self._sync_artifacts()
+                await self._set_node("end")
+                return
+        elif self.policy.entry == "craft_node":
             craft_result = await self._craft_node()
             plan = run.get("plan") or {}
             if plan.get("status") != "approved":
@@ -292,6 +308,36 @@ class PlanExecuteStateMachine:
 
     def _planning_tool_allowed(self, name: str, original_name: str) -> bool:
         return self._is_non_mutating_tool(name, original_name) and name not in ("todo_update", "verification_submit")
+
+    async def _auto_research_planner_node(self) -> dict:
+        run = self.context.run
+        submit_entry = self.context.tools.entries.get("plan_submit")
+        if not submit_entry:
+            return await self._planner_node()
+        submit_fn = submit_entry[1]
+        for rev in range(6):
+            await self._set_node("planner_node")
+            plan = run.get("plan") or {}
+            feedback = str(plan.get("feedback") or "").strip() if plan.get("status") == "rejected" else ""
+            draft = await self.research_planner(feedback)
+            if draft.get("needsUserSources"):
+                run["researchNeedsUserSources"] = True
+                self.context.chat["messages"].append({
+                    "role": "assistant",
+                    "content": str(draft.get("message") or "请补充要查阅的公开网站或页面链接。"),
+                    "runId": run["runId"],
+                })
+                await self.context.runtime.checkpoint()
+                return {}
+            await submit_fn({
+                "summary": draft["summary"],
+                "steps": draft["steps"],
+                "researchOrigins": draft["researchOrigins"],
+            })
+            plan = run.get("plan") or {}
+            if plan.get("status") != "rejected" or not str(plan.get("feedback") or "").strip() or run.get("settled"):
+                break
+        return {}
 
     async def _planner_node(self) -> dict:
         await self._set_node("planner_node")

@@ -236,7 +236,13 @@ def register_browser_tools(registry, session, run: dict, host, browser_tools: li
             run["tabId"] = response["tabId"]
             if session.context and isinstance(response.get("tabContext"), list):
                 session.context.tab_context = response["tabContext"]
-            return response["result"]
+            result = response["result"]
+            evidence = result.get("researchEvidence") if isinstance(result, dict) else None
+            if isinstance(evidence, dict) and isinstance(evidence.get("id"), str) and "researchEvidence" in run:
+                records = run["researchEvidence"]
+                if len(records) < 12:
+                    records[evidence["id"]] = evidence
+            return result
 
         registry.register(
             definition,

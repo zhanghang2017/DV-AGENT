@@ -12,6 +12,9 @@ class ExecutionConfig:
         self.settings = copy.deepcopy(config)
         self.host = host
 
-    async def secret(self, key):
+    async def secret(self, key, *, allow_shared_model_key=True):
         kind, identifier = key.split(":", 1)
-        return await self.host("credential." + kind, {"id": identifier})
+        args = {"id": identifier}
+        if kind == "model" and not allow_shared_model_key:
+            args["allowSharedModelKey"] = False
+        return await self.host("credential." + kind, args)

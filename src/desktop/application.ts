@@ -9,6 +9,7 @@ import {copyImportedSkill,installBuiltinSkills,migrateImportedSkills,removeImpor
 import {ChatImages,MAX_CHAT_IMAGES} from './chat-images.js';
 import type {ToolResults} from './tool-results.js';
 import type {ArtifactsStore} from './artifacts.js';
+import {ArtifactRevisions} from './artifact-revisions.js';
 
 export class DesktopApplication {
   private actives=new Map<string,{runId:string;chatId:string;modelId:string;tabId:string;sequence:number}>();
@@ -32,13 +33,17 @@ export class DesktopApplication {
   private starting?:Promise<void>;
   private incompleteBuiltinSkills=new Set<string>();
   private skillMigrationIssues:Record<string,string>={};
+  private revisions?:ArtifactRevisions;
   profileId='';
   setProfileContext(profileId:string){
+    if(this.profileId!==profileId)this.revisions?.clearProposals();
     this.profileId=profileId;
     this.changed();
   }
   constructor(readonly repository:Repository,readonly backend:BackendBridge,private changed:()=>void,private reset:()=>void,
-    private mcpChanged:(id:string)=>void=()=>{},private builtinSkillRoot=path.join(__dirname,'../defaults/skills'),private images?:ChatImages,private toolResults?:ToolResults,private finishHostRun:(runId:string)=>void=()=>{},private artifacts?:ArtifactsStore,private openArtifact?:(file:string)=>Promise<string>,private revealArtifact?:(file:string)=>void,private saveArtifact?:(file:string)=>Promise<boolean>){}
+    private mcpChanged:(id:string)=>void=()=>{},private builtinSkillRoot=path.join(__dirname,'../defaults/skills'),private images?:ChatImages,private toolResults?:ToolResults,private finishHostRun:(runId:string)=>void=()=>{},private artifacts?:ArtifactsStore,private openArtifact?:(file:string)=>Promise<string>,private revealArtifact?:(file:string)=>void,private saveArtifact?:(file:string)=>Promise<boolean>){
+    if(artifacts)this.revisions=new ArtifactRevisions(repository,artifacts);
+  }
   async snapshot(){
     const settings=this.repository.publicSettings();
     settings.mcp=settings.mcp.map(server=>({...server,package:server.type==='builtin'?builtinServiceDetails(server.id):undefined}));
@@ -153,8 +158,12 @@ export class DesktopApplication {
       return true;
     }
     if(method==='credential.model'){
-      if(!this.repository.publicSettings().models.some(m=>m.id===args.id))throw new Error('模型不存在');
-      return this.repository.secret('model',args.id);
+      const model=this.repository.publicSettings().models.find(m=>m.id===args.id);
+      if(!model)throw new Error('模型不存在');
+      const allowSharedModelKey=args.allowSharedModelKey!==false;
+      const key=await this.repository.secret('model',args.id,{allowSharedModelKey});
+      if(!allowSharedModelKey&&!key&&model.hasKey)throw new Error('子任务模型未配置独立凭据');
+      return key;
     }
     if(method==='credential.mcp'){
       if(!this.repository.publicSettings().mcp.some(m=>m.id===args.id))throw new Error('MCP 配置不存在');
@@ -197,6 +206,19 @@ export class DesktopApplication {
   }
   async request(method:string,args:any={},timeout?:number):Promise<any>{
     if(method==='state')return this.snapshot();
+    if(method==='artifact.revision'){
+      if(!this.revisions)throw new Error('产物修订未配置');
+      this.startPending++;
+      try{
+        return await this.revisions.request(args.action,args,this.profileId,async(selection,instruction)=>{
+          this.ready();
+          const chat=await this.repository.chat(args.chatId);
+          const settings=this.repository.publicSettings();
+          const modelId=chat?.modelId||settings.selectedModel;
+          return this.backend.request('artifact.suggest',{selection,instruction,modelId},60_000);
+        });
+      }finally{this.startPending--;}
+    }
     if(method==='image.stage'||method==='image.preview'){
       if(!this.images)throw new Error('图片功能未配置');
       const exists=await this.repository.call('chatPage',{id:args.chatId});

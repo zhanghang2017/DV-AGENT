@@ -109,7 +109,7 @@ export class BackendBridge {
     }catch(error){
       const source=error as any;
       const data:Record<string,unknown>={};
-      for(const key of ['executionStarted','executionId','executionState','executionPending','tabId','frameId','durationMs','errorName','scriptStack','logs']){
+      for(const key of ['executionStarted','executionId','executionState','executionPending','tabId','frameId','durationMs','errorName','scriptStack','logs','stage']){
         if(source?.[key]!==undefined)data[key]=source[key];
       }
       if(generation===this.generation)await this.send({type:'response',id:message.id,error:{code:typeof source?.code==='string'?source.code:'HOST_ERROR',message:error instanceof Error?error.message:'桌面操作失败',...(Object.keys(data).length?{data}:{})}}).catch(()=>{});

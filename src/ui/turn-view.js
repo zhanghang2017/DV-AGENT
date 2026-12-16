@@ -75,6 +75,15 @@ function renderArtifactCards(container,artifacts,chatId,delivery){
       save.dataset.artifactSave=item.name;
       if(chatId)save.dataset.artifactChat=chatId;
       actions.append(revealBtn,save);
+      if(chatId&&/\.md$/i.test(item.name)){
+        const revise=document.createElement('button');
+        revise.type='button';
+        revise.className='artifact-link-action';
+        revise.textContent='编辑 Markdown';
+        revise.dataset.artifactRevise=item.name;
+        revise.dataset.artifactChat=chatId;
+        actions.prepend(revise);
+      }
     }
     row.append(link,actions);
     return row;

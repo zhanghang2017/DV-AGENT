@@ -140,6 +140,11 @@ class ToolExecutionService:
                     continue
 
                 if tool_name not in allowed_names:
+                    if tool_name in getattr(context, "deferred_tool_names", ()):
+                        raise AppError(
+                            f'工具 {tool_name} 为延迟加载扩展工具，尚未激活；请先调用 tool_search({{"names": ["{tool_name}"]}}) 激活后再调用',
+                            "TOOL_DEFERRED_NOT_ACTIVATED",
+                        )
                     raise AppError("当前模式或执行阶段不允许调用此工具", "TOOL_NOT_ALLOWED")
 
                 if run.get("unresolvedUncertainActions") and tool_cls in ("side_effect", "unknown"):
@@ -160,7 +165,7 @@ class ToolExecutionService:
                     raise AppError(f"工具 {tool_name} 已达到本轮 {limit} 次调用上限")
                 tool_counts[tool_name] = tool_counts.get(tool_name, 0) + 1
                 rt.active_tool_call_id = call["id"]
-                if tool_name == "skill_read" and has_active_skill_read(chat, str(args.get("id") or ""), str(args.get("file") or "SKILL.md")):
+                if tool_name == "skill_read" and "files" not in args and has_active_skill_read(chat, str(args.get("id") or ""), str(args.get("file") or "SKILL.md")):
                     result = {
                         "id": args.get("id"),
                         "file": args.get("file") or "SKILL.md",
@@ -293,7 +298,9 @@ class ToolExecutionService:
                 last_error = detail
                 trace.update(status="失败", detail=detail[:2000])
                 result = {"error": trace["detail"]}
-                if tool_name == "browser_eval" and isinstance(error, AppError):
+                if isinstance(error, AppError) and (tool_name == "browser_eval" or error.code in {
+                    "TOOL_NOT_ALLOWED", "TOOL_DEFERRED_NOT_ACTIVATED", "TOOL_TIMEOUT", "TOOL_CANCELLED"
+                }):
                     result.update(code=error.code, **error_data)
 
             last_failed = failed
@@ -324,11 +331,31 @@ class ToolExecutionService:
             remaining_tokens = max(2000, budget["usable_limit"] - ledger.estimate_with_anchor(model_messages))
             inline_limit = min(24000, max(4000, remaining_tokens * 2))
             max_chars = min(30000, inline_limit + 6000)
+            skill_batch = tool_name == "skill_read" and isinstance(result, dict) and isinstance(result.get("files"), dict) and isinstance(result.get("id"), str)
+            if skill_batch:
+                trace["skillResources"] = [
+                    {"id": result["id"], "file": name}
+                    for name, text in result["files"].items()
+                    if isinstance(text, str)
+                ]
+            elif tool_name == "skill_read" and not failed and isinstance(result, str):
+                trace["skillResources"] = [{"id": args.get("id"), "file": args.get("file") or "SKILL.md"}]
             if len(serialized) > max_chars:
-                message_content = serialized[:max_chars] + f"\n...[内容过长已截断，共 {len(serialized)} 字符]"
+                if skill_batch:
+                    message_content = json.dumps({
+                        "id": result["id"],
+                        "files": {
+                            name: {"truncated": True, "preview": text[:1000]} if isinstance(text, str) else text
+                            for name, text in result["files"].items()
+                        },
+                        "note": "批读输出超过本轮上限，需要原文时可逐个读取文件",
+                    }, ensure_ascii=False)
+                else:
+                    message_content = serialized[:max_chars] + f"\n...[内容过长已截断，共 {len(serialized)} 字符]"
             else:
                 message_content = serialized
-            if not failed and (desc is None or desc.allow_offload) and len(serialized) > inline_limit:
+            if not failed and ((desc is None or desc.allow_offload) and len(serialized) > inline_limit
+                               or tool_name == "skill_read" and len(serialized) > max_chars):
                 host_fn = getattr(rt, "host", None)
                 if callable(host_fn):
                     try:

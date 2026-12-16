@@ -1,8 +1,40 @@
-import { Readability } from '@mozilla/readability';
-import { parseHTML } from 'linkedom';
-import TurndownService from 'turndown';
 import { bounded } from './control.js';
 import { currentSearchEngine, searchURL, type SearchEngineId } from './search-url.js';
+import {
+  decodeHtmlEntities,
+  htmlToReadableMarkdown,
+  htmlToReadableText,
+  looksLikeSpaShell,
+  stripHtmlTags,
+} from './web-extract.js';
+import {
+  extractTargetDomain,
+  filterSearchResults,
+  matchesSearchDomain,
+  parseBaiduSearchResults,
+  parseBingSearchResults,
+  parseDuckDuckGoResults,
+  parseGenericSearchLinks,
+  unwrapSearchRedirect,
+  type WebSearchResultItem,
+} from './web-search-parsers.js';
+
+export {
+  decodeHtmlEntities,
+  extractTargetDomain,
+  filterSearchResults,
+  htmlToReadableMarkdown,
+  htmlToReadableText,
+  looksLikeSpaShell,
+  matchesSearchDomain,
+  parseBaiduSearchResults,
+  parseBingSearchResults,
+  parseDuckDuckGoResults,
+  parseGenericSearchLinks,
+  stripHtmlTags,
+  unwrapSearchRedirect,
+  type WebSearchResultItem,
+};
 
 const USER_AGENT =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
@@ -12,12 +44,6 @@ const DEFAULT_MAX_CHARS = 16_000;
 const MAX_SEARCH_RESULTS = 10;
 const MAX_BATCH_ITEMS = 5;
 const MAX_BATCH_CONCURRENCY = 3;
-
-export interface WebSearchResultItem {
-  title: string;
-  url: string;
-  snippet: string;
-}
 
 export interface WebSearchResponse {
   query: string;
@@ -136,368 +162,6 @@ export function fetchWeb(args: {url?: unknown; urls?: unknown; maxChars?: unknow
   const maxChars = Math.min(requested, 10_000);
   return runBatch(args.urls, signal, url => runWebFetch({url, maxChars}, authorize, signal, fetchImpl), result =>
     result.status >= 400 ? httpFailure(result.status) : undefined);
-}
-
-const NAMED_ENTITIES: Record<string, string> = {
-  amp: '&',
-  lt: '<',
-  gt: '>',
-  quot: '"',
-  apos: "'",
-  nbsp: ' ',
-  ndash: '–',
-  mdash: '—',
-  hellip: '…',
-  copy: '©',
-  reg: '®',
-};
-
-export function decodeHtmlEntities(input: string): string {
-  return input.replace(/&(#x[0-9a-fA-F]+|#\d+|[a-zA-Z]+);/g, (full, entity: string) => {
-    if (entity.startsWith('#x') || entity.startsWith('#X')) {
-      const code = Number.parseInt(entity.slice(2), 16);
-      return Number.isFinite(code) && code > 0 ? String.fromCodePoint(code) : full;
-    }
-    if (entity.startsWith('#')) {
-      const code = Number.parseInt(entity.slice(1), 10);
-      return Number.isFinite(code) && code > 0 ? String.fromCodePoint(code) : full;
-    }
-    return NAMED_ENTITIES[entity] ?? full;
-  });
-}
-
-export function stripHtmlTags(html: string): string {
-  return decodeHtmlEntities(html.replace(/<[^>]+>/g, ' '))
-    .replace(/\s+/g, ' ')
-    .trim();
-}
-
-function stripHtmlFallback(html: string): { title: string; text: string } {
-  const titleMatch = html.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
-  const title = titleMatch ? stripHtmlTags(titleMatch[1]) : '';
-
-  const cleaned = html
-    .replace(/<!--[\s\S]*?-->/g, ' ')
-    .replace(/<(script|style|noscript|svg|template|head)\b[^>]*>[\s\S]*?<\/\1>/gi, ' ')
-    .replace(/<br\s*\/?>/gi, '\n')
-    .replace(/<\/(p|div|section|article|main|aside|header|footer|li|tr|h[1-6]|blockquote|pre)>/gi, '\n')
-    .replace(/<(li|tr|h[1-6]|p|div)\b[^>]*>/gi, '\n')
-    .replace(/<[^>]+>/g, ' ');
-
-  const decoded = decodeHtmlEntities(cleaned);
-  const lines = decoded
-    .split(/\r?\n/)
-    .map((line) => line.replace(/[ \t\f\v\u00a0]+/g, ' ').trim())
-    .filter(Boolean);
-
-  return { title, text: lines.join('\n') };
-}
-
-function createTurndown(): TurndownService {
-  const td = new TurndownService({ headingStyle: 'atx', codeBlockStyle: 'fenced', bulletListMarker: '-' });
-  td.remove(['script', 'style', 'noscript', 'template']);
-  td.addRule('stripSvg', { filter: (node) => node.nodeName === 'SVG', replacement: () => '' });
-  td.addRule('tableCell', {
-    filter: ['th', 'td'],
-    replacement: (content) => ` ${content.replace(/\s+/g, ' ').trim()} |`,
-  });
-  td.addRule('tableRow', {
-    filter: 'tr',
-    replacement: (content, node) => {
-      const trimmed = content.trim();
-      if (!trimmed) return '';
-      const row = `| ${trimmed}\n`;
-      const parent = (node as any)?.parentNode;
-      const isHead = parent?.nodeName === 'THEAD' || (!(node as any)?.previousElementSibling && (node as any)?.querySelector?.('th'));
-      if (isHead) {
-        const cols = Math.max(1, (trimmed.match(/\|/g) || []).length);
-        return row + `|${' --- |'.repeat(cols)}\n`;
-      }
-      return row;
-    },
-  });
-  td.addRule('table', {
-    filter: 'table',
-    replacement: (content) => `\n\n${content.trim()}\n\n`,
-  });
-  return td;
-}
-
-function extractDirectoryLinks(document: Document, baseUrl?: string): string {
-  const scope =
-    document.querySelector('main, article, [role="main"], .list, .news-list, .content, #content') ??
-    document.body;
-  if (!scope) return '';
-  const items: string[] = [];
-  const seen = new Set<string>();
-  const anchors = Array.from(scope.querySelectorAll('li a[href], h2 a[href], h3 a[href], h4 a[href], td a[href], article a[href], a[href]'));
-  for (const a of anchors) {
-    if (a.closest('nav, header, footer, .footer, .header, .nav')) continue;
-    const rawHref = (a.getAttribute('href') || '').trim();
-    if (!rawHref || rawHref.startsWith('#') || rawHref.startsWith('javascript:')) continue;
-    let href = rawHref;
-    if (baseUrl) {
-      try {
-        href = new URL(rawHref, baseUrl).href;
-      } catch {
-        continue;
-      }
-    }
-    if (!/^https?:\/\//i.test(href) || seen.has(href)) continue;
-    const label = (a.textContent || '').replace(/\s+/g, ' ').trim();
-    if (label.length < 4) continue;
-    seen.add(href);
-    items.push(`- [${label}](${href})`);
-    if (items.length >= 60) break;
-  }
-  return items.length >= 5 ? items.join('\n') : '';
-}
-
-export function looksLikeSpaShell(html: string, extractedTextLen: number): boolean {
-  if (html.length < 1200 || extractedTextLen >= 220) return false;
-  return /<script\b|id=["'](?:root|app|__next)["']|__NEXT_DATA__|data-reactroot/i.test(html);
-}
-
-export function htmlToReadableMarkdown(html: string, url?: string): { title: string; text: string } {
-  try {
-    const { document } = parseHTML(html);
-    if (url) {
-      try {
-        Object.defineProperty(document, 'documentURI', { value: url, configurable: true });
-      } catch {
-        /* Ignore read-only documentURI. */
-      }
-    }
-    const pageTitle = (document.title || '').trim();
-    const reader = new Readability(document as unknown as Document);
-    const article = reader.parse();
-    if (article && article.content) {
-      const markdown = createTurndown().turndown(article.content).replace(/\n{3,}/g, '\n\n').trim();
-      if (markdown) {
-        if (markdown.length < 220) {
-          const dirLinks = extractDirectoryLinks(document as unknown as Document, url);
-          if (dirLinks) return { title: pageTitle, text: dirLinks };
-        }
-        return {
-          title: (article.title || pageTitle).trim(),
-          text: markdown,
-        };
-      }
-    }
-    const dirLinks = extractDirectoryLinks(document as unknown as Document, url);
-    if (dirLinks) {
-      return { title: pageTitle, text: dirLinks };
-    }
-  } catch {
-    /* Fall back to lightweight HTML stripping if Readability fails. */
-  }
-  return stripHtmlFallback(html);
-}
-
-export function htmlToReadableText(html: string, url?: string): { title: string; text: string } {
-  try {
-    const { document } = parseHTML(html);
-    if (url) {
-      try {
-        Object.defineProperty(document, 'documentURI', { value: url, configurable: true });
-      } catch {
-        /* Ignore read-only documentURI. */
-      }
-    }
-    const pageTitle = (document.title || '').trim();
-    const reader = new Readability(document as unknown as Document);
-    const article = reader.parse();
-    if (article && article.content) {
-      const plain = stripHtmlFallback(article.content).text;
-      if (plain) {
-        if (plain.length < 220) {
-          const dirLinks = extractDirectoryLinks(document as unknown as Document, url);
-          if (dirLinks) return { title: pageTitle, text: dirLinks };
-        }
-        return {
-          title: (article.title || pageTitle).trim(),
-          text: plain,
-        };
-      }
-    }
-    const dirLinks = extractDirectoryLinks(document as unknown as Document, url);
-    if (dirLinks) {
-      return { title: pageTitle, text: dirLinks };
-    }
-  } catch {
-    /* Fall back to lightweight HTML stripping if Readability fails. */
-  }
-  return stripHtmlFallback(html);
-}
-
-const SEARCH_ENGINE_HOSTS = ['bing.com', 'duckduckgo.com', 'baidu.com', 'google.com', 'so.com', 'sogou.com'];
-
-export function unwrapSearchRedirect(rawUrl: string): string {
-  const normalized = rawUrl.startsWith('//') ? `https:${rawUrl}` : rawUrl;
-  try {
-    const parsed = new URL(normalized);
-    if (parsed.hostname.endsWith('bing.com') && parsed.pathname === '/ck/a') {
-      const u = parsed.searchParams.get('u');
-      if (u && u.startsWith('a1')) {
-        const b64 = u.slice(2).replace(/-/g, '+').replace(/_/g, '/');
-        const decoded = Buffer.from(b64, 'base64').toString('utf8');
-        if (/^https?:\/\//i.test(decoded)) return decoded;
-      }
-    }
-    if (parsed.hostname.endsWith('duckduckgo.com') && parsed.pathname.startsWith('/l/')) {
-      const uddg = parsed.searchParams.get('uddg');
-      if (uddg && /^https?:\/\//i.test(uddg)) return uddg;
-    }
-  } catch {
-    // Keep normalized URL on parse failure
-  }
-  return normalized;
-}
-
-function isSearchEngineUrl(rawUrl: string): boolean {
-  try {
-    const host = new URL(rawUrl).hostname.toLowerCase();
-    return SEARCH_ENGINE_HOSTS.some((d) => host === d || host.endsWith(`.${d}`));
-  } catch {
-    return false;
-  }
-}
-
-export function extractTargetDomain(domain?: string, query?: string): string {
-  const clean = typeof domain === 'string'
-    ? domain.trim().replace(/^https?:\/\//i, '').replace(/\/.*$/, '').toLowerCase()
-    : '';
-  if (clean) return clean;
-  const siteMatch = typeof query === 'string' ? query.match(/(?:^|\s)site:([a-z0-9.-]+\.[a-z]{2,})(?:\s|$)/i) : null;
-  return siteMatch ? siteMatch[1].toLowerCase() : '';
-}
-
-export function matchesSearchDomain(rawUrl: string, targetDomain: string): boolean {
-  if (!targetDomain) return true;
-  try {
-    const host = new URL(rawUrl).hostname.toLowerCase();
-    return host === targetDomain || host.endsWith(`.${targetDomain}`);
-  } catch {
-    return false;
-  }
-}
-
-export function filterSearchResults(
-  items: WebSearchResultItem[],
-  domain?: string,
-  query?: string,
-): WebSearchResultItem[] {
-  const cleaned = items.filter((item) => {
-    if (!item.url || !item.title) return false;
-    if (isSearchEngineUrl(item.url)) return false;
-    if (/^(?:here|continue|next|more)$/i.test(item.title.trim())) return false;
-    return true;
-  });
-  const targetDomain = extractTargetDomain(domain, query);
-  if (!targetDomain) return cleaned;
-  const onDomain = cleaned.filter((item) => matchesSearchDomain(item.url, targetDomain));
-  return onDomain;
-}
-
-export function parseDuckDuckGoResults(html: string, limit = MAX_SEARCH_RESULTS): WebSearchResultItem[] {
-  const items: WebSearchResultItem[] = [];
-  const seen = new Set<string>();
-  const blocks = html.split(/<div\b[^>]*class="[^"]*\bresult\b[^"]*"[^>]*>/i).slice(1);
-  for (const block of blocks) {
-    const linkMatch = block.match(/<a\b[^>]*class="[^"]*\bresult__a\b[^"]*"[^>]*href="([^"]+)"[^>]*>([\s\S]*?)<\/a>/i);
-    if (!linkMatch) continue;
-    const url = unwrapSearchRedirect(decodeHtmlEntities(linkMatch[1]).trim());
-    if (!/^https?:\/\//i.test(url) || isSearchEngineUrl(url) || seen.has(url)) continue;
-    const title = stripHtmlTags(linkMatch[2]);
-    if (!title) continue;
-    const snippetMatch = block.match(/<a\b[^>]*class="[^"]*\bresult__snippet\b[^"]*"[^>]*>([\s\S]*?)<\/a>/i)
-      || block.match(/<div\b[^>]*class="[^"]*\bresult__snippet\b[^"]*"[^>]*>([\s\S]*?)<\/div>/i);
-    seen.add(url);
-    items.push({ title, url, snippet: snippetMatch ? stripHtmlTags(snippetMatch[1]) : '' });
-    if (items.length >= limit) break;
-  }
-  return items;
-}
-
-export function parseBaiduSearchResults(html: string, limit = MAX_SEARCH_RESULTS): WebSearchResultItem[] {
-  const items: WebSearchResultItem[] = [];
-  const seen = new Set<string>();
-  const blocks = html.split(/<div\b[^>]*class="[^"]*\bc-container\b[^"]*"[^>]*>/i).slice(1);
-  for (const block of blocks) {
-    const linkMatch = block.match(/<h3[^>]*>[\s\S]*?<a\b[^>]*href="([^"]+)"[^>]*>([\s\S]*?)<\/a>/i);
-    if (!linkMatch) continue;
-    const url = decodeHtmlEntities(linkMatch[1]).trim();
-    if (!/^https?:\/\//i.test(url) || seen.has(url)) continue;
-    const title = stripHtmlTags(linkMatch[2]);
-    if (!title) continue;
-    const snippetMatch = block.match(/<span\b[^>]*class="[^"]*\bcontent-right_[^"]*"[^>]*>([\s\S]*?)<\/span>/i)
-      || block.match(/<div\b[^>]*class="[^"]*\bc-abstract\b[^"]*"[^>]*>([\s\S]*?)<\/div>/i);
-    seen.add(url);
-    items.push({ title, url, snippet: snippetMatch ? stripHtmlTags(snippetMatch[1]) : '' });
-    if (items.length >= limit) break;
-  }
-  return items;
-}
-
-export function parseBingSearchResults(html: string, limit = MAX_SEARCH_RESULTS): WebSearchResultItem[] {
-  const items: WebSearchResultItem[] = [];
-  const seen = new Set<string>();
-  const blocks = html.split(/<li\b[^>]*class="[^"]*\bb_algo\b[^"]*"[^>]*>/i).slice(1);
-
-  for (const block of blocks) {
-    const endIdx = block.search(/<\/li>\s*(?:<li\b|<\/ol>)/i);
-    const segment = endIdx >= 0 ? block.slice(0, endIdx) : block.slice(0, 6000);
-    const linkMatch = segment.match(/<h2[^>]*>[\s\S]*?<a\b[^>]*href="([^"]+)"[^>]*>([\s\S]*?)<\/a>/i);
-    if (!linkMatch) continue;
-
-    const rawHref = decodeHtmlEntities(linkMatch[1]).trim();
-    const url = unwrapSearchRedirect(rawHref);
-    if (!/^https?:\/\//i.test(url) || isSearchEngineUrl(url) || seen.has(url)) continue;
-    const title = stripHtmlTags(linkMatch[2]);
-    if (!title) continue;
-
-    const snippetMatch =
-      segment.match(/<div\b[^>]*class="[^"]*\bb_caption\b[^"]*"[^>]*>[\s\S]*?<p[^>]*>([\s\S]*?)<\/p>/i) ||
-      segment.match(/<p\b[^>]*class="[^"]*\bb_lineclamp\d*\b[^"]*"[^>]*>([\s\S]*?)<\/p>/i) ||
-      segment.match(/<p[^>]*>([\s\S]*?)<\/p>/i);
-    const snippet = snippetMatch ? stripHtmlTags(snippetMatch[1]) : '';
-
-    seen.add(url);
-    items.push({ title, url, snippet });
-    if (items.length >= limit) break;
-  }
-
-  return items;
-}
-
-export function parseGenericSearchLinks(html: string, baseUrl: string, limit = MAX_SEARCH_RESULTS): WebSearchResultItem[] {
-  const items: WebSearchResultItem[] = [];
-  const seen = new Set<string>();
-  const baseOrigin = new URL(baseUrl).origin;
-  const anchorRegex = /<a\b[^>]*href="([^"]+)"[^>]*>([\s\S]*?)<\/a>/gi;
-  let match: RegExpExecArray | null;
-  while ((match = anchorRegex.exec(html)) !== null) {
-    const rawHref = decodeHtmlEntities(match[1]).trim();
-    if (!rawHref || rawHref.startsWith('#') || rawHref.startsWith('javascript:')) continue;
-    let resolved: string;
-    try {
-      resolved = unwrapSearchRedirect(new URL(rawHref, baseUrl).href);
-    } catch {
-      continue;
-    }
-    if (!/^https?:\/\//i.test(resolved) || isSearchEngineUrl(resolved)) continue;
-    try {
-      if (new URL(resolved).origin === baseOrigin) continue;
-    } catch {
-      continue;
-    }
-    const title = stripHtmlTags(match[2]);
-    if (title.length < 4 || seen.has(resolved)) continue;
-    seen.add(resolved);
-    items.push({ title, url: resolved, snippet: '' });
-    if (items.length >= limit) break;
-  }
-  return items;
 }
 
 async function readBoundedText(response: Response, maxBytes: number, signal: AbortSignal): Promise<string> {

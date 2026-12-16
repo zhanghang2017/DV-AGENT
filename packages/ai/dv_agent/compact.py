@@ -342,19 +342,19 @@ async def compact_history(chat, system, model_client, model_config, api_key, *, 
     return messages, changed
 
 
-def has_active_skill_read(chat: dict, skill_id: str, skill_file: str) -> bool:
-    """Return True if an un-cleared, un-compacted successful `skill_read` exists for `(skill_id, skill_file)`."""
-    if not skill_id:
-        return False
+def skill_history_start(chat: dict) -> int:
     messages = chat.get("messages") or []
     compact_upto = chat.get("compact", {}).get("upto", 0) if isinstance(chat.get("compact"), dict) else 0
     clear_upto = chat.get("toolClear", {}).get("upto", 0) if isinstance(chat.get("toolClear"), dict) else 0
-    start = max(
+    return max(
         compact_upto if isinstance(compact_upto, int) and not isinstance(compact_upto, bool) and 0 <= compact_upto <= len(messages) else 0,
         clear_upto if isinstance(clear_upto, int) and not isinstance(clear_upto, bool) and 0 <= clear_upto <= len(messages) else 0,
     )
-    matched_ids = set()
-    for msg in messages[start:]:
+
+
+def skill_read_entries(messages):
+    calls = {}
+    for msg in messages:
         for tc in msg.get("tool_calls") or []:
             fn = tc.get("function") or {}
             if fn.get("name") != "skill_read":
@@ -363,26 +363,48 @@ def has_active_skill_read(chat: dict, skill_id: str, skill_file: str) -> bool:
                 parsed = json.loads(fn.get("arguments") or "{}")
             except (ValueError, TypeError):
                 continue
-            if isinstance(parsed, dict) and parsed.get("id") == skill_id and (parsed.get("file") or "SKILL.md") == skill_file:
-                matched_ids.add(tc.get("id"))
-        if msg.get("role") == "tool" and msg.get("tool_call_id") in matched_ids:
+            if isinstance(parsed, dict) and isinstance(parsed.get("id"), str) and tc.get("id"):
+                calls[tc["id"]] = parsed
+        if msg.get("role") == "tool" and msg.get("tool_call_id") in calls:
+            call = calls.pop(msg["tool_call_id"])
             raw = msg.get("content") or ""
             if not raw:
                 continue
             try:
                 body = json.loads(raw)
             except (ValueError, TypeError):
-                stripped = raw.lstrip()
-                if stripped.startswith('"') or (
-                    not stripped.startswith('{"error":') and not stripped.startswith('{"deduplicated":')
-                ):
-                    return True
+                if "files" not in call and raw.startswith('"') and "...[内容过长已截断" not in raw:
+                    yield call["id"], call.get("file") or "SKILL.md"
                 continue
-            if isinstance(body, str) and body:
-                return True
-            if isinstance(body, dict) and not body.get("error") and not body.get("deduplicated"):
-                if isinstance(body.get("text"), str) and body["text"]:
-                    return True
-                if body:
-                    return True
-    return False
+            if "files" in call:
+                if isinstance(body, dict) and isinstance(body.get("files"), dict):
+                    for name, value in body["files"].items():
+                        if isinstance(value, str):
+                            yield call["id"], name
+                            if isinstance(body.get("id"), str) and body["id"] != call["id"]:
+                                yield body["id"], name
+            elif isinstance(body, str) or (
+                isinstance(body, dict) and isinstance(body.get("text"), str)
+                and not body.get("error") and not body.get("deduplicated")
+            ):
+                yield call["id"], call.get("file") or "SKILL.md"
+
+
+def has_active_skill_read(chat: dict, skill_id: str, skill_file: str) -> bool:
+    if not skill_id:
+        return False
+    return (skill_id, skill_file) in skill_read_entries((chat.get("messages") or [])[skill_history_start(chat):])
+
+
+def archived_skill_reads(chat: dict) -> list[dict]:
+    messages = chat.get("messages") or []
+    boundary = skill_history_start(chat)
+    archived_ids = {msg.get("tool_call_id") for msg in messages[:boundary] if msg.get("role") == "tool"}
+    entries = dict.fromkeys(skill_read_entries(messages[:boundary]))
+    for trace in chat.get("traces") or []:
+        if trace.get("id") not in archived_ids:
+            continue
+        for resource in trace.get("skillResources") or []:
+            if isinstance(resource, dict) and isinstance(resource.get("id"), str) and isinstance(resource.get("file"), str):
+                entries[(resource["id"], resource["file"])] = None
+    return [{"id": skill_id, "file": file} for skill_id, file in list(entries)[-20:]]

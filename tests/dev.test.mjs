@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {spawn} from 'node:child_process';
 import {createServer} from 'node:http';
+import {createHash} from 'node:crypto';
 import {cp,mkdir,mkdtemp,readFile,writeFile,appendFile,rm,symlink,access} from 'node:fs/promises';
 import path from 'node:path';
 
@@ -20,8 +21,25 @@ test('development supervisor refreshes UI, restarts only changed services and sh
   const request=path.join(fixture,'probe-request.json'),response=path.join(fixture,'probe-response.json');
   let supervisor,output='',requestId=0,release,exited;
   const server=createServer(async(req,res)=>{
-    for await(const chunk of req){}
+    const chunks=[];
+    for await(const chunk of req)chunks.push(chunk);
+    const request=JSON.parse(Buffer.concat(chunks).toString());
+    const revision=request.messages.some(message=>typeof message.content==='string'&&/"selection":\s*"Old"/.test(message.content));
+    const isArtifactPrompt=request.messages.some(message=>message.role==='user'&&message.content==='Create markdown artifact');
+    const hasArtifactResult=request.messages.some(message=>message.role==='tool'&&typeof message.content==='string'&&message.content.includes('notes.md'));
     res.writeHead(200,{'Content-Type':'text/event-stream'});
+    if(revision){
+      res.end('data: '+JSON.stringify({choices:[{delta:{content:'New'}}]})+'\n\ndata: [DONE]\n\n');
+      return;
+    }
+    if(isArtifactPrompt&&!hasArtifactResult){
+      res.end('data: '+JSON.stringify({choices:[{delta:{tool_calls:[{index:0,id:'call_art_1',type:'function',function:{name:'artifact_write',arguments:JSON.stringify({name:'notes.md',content:'# Old\n'})}}]},finish_reason:'tool_calls'}]})+'\n\ndata: [DONE]\n\n');
+      return;
+    }
+    if(isArtifactPrompt&&hasArtifactResult){
+      res.end('data: '+JSON.stringify({choices:[{delta:{content:'已生成笔记'},finish_reason:'stop'}]})+'\n\ndata: [DONE]\n\n');
+      return;
+    }
     res.write('data: '+JSON.stringify({choices:[{delta:{content:'Development fixture'}}]})+'\n\n');
     await new Promise(resolve=>{release=resolve;});
     res.end('data: [DONE]\n\n');
@@ -34,33 +52,33 @@ test('development supervisor refreshes UI, restarts only changed services and sh
     await writeFile(path.join(fixture,'data/models.json'),'[]');
     await symlink(path.join(root,'node_modules'),path.join(fixture,'node_modules'),'junction');
     const mainFile=path.join(fixture,'src/desktop/main.ts');
-    const originalMain=await readFile(mainFile,'utf8');
-    await writeFile(mainFile,"import {attachProbe} from './dev-probe.js';\n"+originalMain.replace("  await win.loadFile(path.join(__dirname,'../ui/index.html'));","  await win.loadFile(path.join(__dirname,'../ui/index.html'));\n  attachProbe(win,()=>backend.child?.pid);"));
-    await writeFile(path.join(fixture,'src/desktop/dev-probe.ts'),`
-import {type BrowserWindow} from 'electron';
+    const probeFile=path.join(fixture,'dev-probe.mjs');
+    await writeFile(probeFile,`
 import {readFile,writeFile} from 'node:fs/promises';
-export function attachProbe(win:BrowserWindow,backend:()=>number|undefined){
+export function attachProbe({win,getBackendPid,getBackendStatus,register}){
   let latest=0,working=false,loads=1;
   win.webContents.on('did-finish-load',()=>loads++);
+  win.webContents.on('console-message',(_e,level,msg)=>{if(level>=2)console.error('[renderer-error]',msg);});
   const timer=setInterval(async()=>{
     if(working||win.isDestroyed())return;working=true;
     try{
-      const request=JSON.parse(await readFile(${JSON.stringify(request)},'utf8'));
-      if(request.id<=latest)return;latest=request.id;
+      const req=JSON.parse(await readFile(${JSON.stringify(request)},'utf8'));
+      if(req.id<=latest)return;latest=req.id;
       let result;
-      try{result=request.script?await win.webContents.executeJavaScript(request.script):{pid:process.pid,backend:backend(),loads,guests:win.contentView.children.map(view=>(view as Electron.WebContentsView).webContents.id)};}
+      try{result=req.script?await win.webContents.executeJavaScript(req.script):{pid:process.pid,backend:getBackendPid(),backendStatus:getBackendStatus(),loads,guests:win.contentView.children.map(view=>view.webContents.id)};}
       catch(error){result={error:String(error)};}
-      await writeFile(${JSON.stringify(response)},JSON.stringify({id:request.id,result}));
+      await writeFile(${JSON.stringify(response)},JSON.stringify({id:req.id,result}));
     }catch{}finally{working=false;}
   },50);
   win.once('closed',()=>clearInterval(timer));
+  register();
 }
 `);
     // Exercise the real signal handler without Windows forcibly terminating Node.
     await appendFile(path.join(fixture,'scripts/dev.mjs'),"\nprocess.on('message',value=>{if(value==='test:interrupt')process.emit('SIGINT');});process.channel?.unref();\n");
     const launch=()=>{
       output='';
-      const env={...process.env,DV_AGENT_DATA_DIR:path.join(fixture,'data'),DV_AGENT_PYTHON:path.join(root,'.venv','Scripts','python.exe')};
+      const env={...process.env,DV_AGENT_DATA_DIR:path.join(fixture,'data'),DV_AGENT_PYTHON:path.join(root,'.venv','Scripts','python.exe'),DV_AGENT_DEV_PROBE:probeFile};
       delete env.ELECTRON_RUN_AS_NODE;delete env.DV_AGENT_SMOKE;
       supervisor=spawn(process.execPath,[path.join(fixture,'scripts/dev.mjs')],{env,cwd:fixture,stdio:['ignore','pipe','pipe','ipc'],windowsHide:true});
       supervisor.stdout.on('data',chunk=>{output+=chunk;});supervisor.stderr.on('data',chunk=>{output+=chunk;});
@@ -79,6 +97,31 @@ export function attachProbe(win:BrowserWindow,backend:()=>number|undefined){
     await evaluate(`window.agentBrowser.invoke('model.save',{value:{name:'Another model',model:'other-fixture',baseURL:'http://127.0.0.1:${server.address().port}/v1'}})`);
     await evaluate("window.agentBrowser.invoke('side',{open:true})");
     await waitFor(async()=>await evaluate("document.querySelectorAll('[data-model-option]').length")===2);
+    await evaluate("document.getElementById('chat-new').click();true");
+    const revisionChat=await waitFor(async()=>await evaluate("window.agentBrowser.invoke('state').then(s=>s.activeTabChatId||false)"));
+    const artifactDir=path.join(fixture,'data','artifacts',createHash('sha256').update(revisionChat).digest('hex'));
+    await evaluate(`(()=>{const p=document.getElementById('prompt');p.value='Create markdown artifact';p.dispatchEvent(new Event('input',{bubbles:true}));document.getElementById('chat-form').requestSubmit();return true;})()`);
+    await waitFor(async()=>await evaluate(`window.agentBrowser.invoke('chat.get',{id:${JSON.stringify(revisionChat)}}).then(c=>c?.turnRuns?.[0]?.status==='succeeded')`));
+    await waitFor(async()=>await evaluate("Boolean(document.querySelector('#messages [data-artifact-revise=\"notes.md\"]'))"),20000).catch(async err=>{
+      const st=await evaluate("window.agentBrowser.invoke('state')").catch(e=>String(e));
+      const ch=await evaluate(`window.agentBrowser.invoke('chat.get',{id:${JSON.stringify(revisionChat)}})`).catch(e=>String(e));
+      const ui=await evaluate("({aiHidden:document.getElementById('ai-panel')?.hidden,historyHidden:document.getElementById('history')?.hidden,welcomeHidden:document.querySelector('.welcome')?.hidden,turns:document.querySelectorAll('.assistant-turn').length,msgList:document.querySelector('.message-list')?.innerHTML?.slice(0,400),toast:document.getElementById('toast')?.textContent})").catch(e=>String(e));
+      console.error('DEBUG_ARTIFACT_WAIT:',JSON.stringify({running:st?.running,activeTabChatId:st?.activeTabChatId,turnRuns:ch?.turnRuns,msgs:ch?.messages?.items?.length,ui},null,2));
+      throw err;
+    });
+    await evaluate("document.querySelector('#messages [data-artifact-revise=\"notes.md\"]').click();true");
+    await waitFor(async()=>await evaluate("document.querySelector('.artifact-workspace-source').value")==='# Old\n');
+    await evaluate(`(()=>{const source=document.querySelector('.artifact-workspace-source');source.focus();source.setSelectionRange(2,5);document.querySelector('.artifact-workspace-instruction textarea').value='Change the heading';document.querySelector('.artifact-workspace [data-action=suggest]').click();return true;})()`);
+    await waitFor(async()=>await evaluate("document.querySelector('.artifact-workspace-after').textContent")==='New');
+    assert.equal(await readFile(path.join(artifactDir,'notes.md'),'utf8'),'# Old\n');
+    await evaluate("document.querySelector('.artifact-workspace [data-action=commit]').click();true");
+    await waitFor(async()=>await evaluate("document.querySelector('.artifact-workspace-source').value")==='# New\n');
+    await waitFor(async()=>await evaluate("Boolean(document.querySelector('.artifact-workspace-versions .ui-picker-trigger'))"));
+    await evaluate("document.querySelector('.artifact-workspace-versions .ui-picker-trigger').click();document.querySelector('.artifact-workspace-versions .ui-picker-menu button').click();true");
+    await waitFor(async()=>await evaluate("document.querySelector('.artifact-workspace-after').textContent")==='# Old\n');
+    await evaluate("document.querySelector('.artifact-workspace [data-action=commit]').click();true");
+    await waitFor(async()=>await evaluate("document.querySelector('.artifact-workspace-source').value")==='# Old\n');
+    await evaluate("document.querySelector('.artifact-workspace-return').click();true");
     await evaluate(`document.getElementById('prompt').value='keep this draft';document.getElementById('chat-model').click();document.querySelector('[data-model-option]').click()`);
     await appendFile(path.join(fixture,'src/ui/style.css'),'\n/* development refresh fixture */\n');
     await waitFor(async()=> (await probe()).loads>initial.loads);

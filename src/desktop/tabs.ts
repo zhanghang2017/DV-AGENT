@@ -4,6 +4,7 @@ import path from 'node:path';
 import type { TabStore } from './tab-store.js';
 import { searchURL, SEARCH_ENGINES, currentSearchEngine } from './search-url.js';
 import { CertificatePolicy, type CertErrorInfo } from './certificate-policy.js';
+import { researchOrigin, startResearchNetwork } from './research-scope.js';
 
 const INTERNAL_PAGES:Record<string,string>={
   'dv://settings':'设置',
@@ -193,7 +194,8 @@ export function buildTabContext(
   return out;
 }
 
-export interface Tab {id:string;view:WebContentsView;title:string;url:string;favicon:string;revision:number;error:string;certError?:CertErrorInfo|null;insecure?:boolean;chatId?:string;sideOpen?:boolean;hidden?:boolean}
+export interface MainResponseInfo {url:string;statusCode:number;revision:number}
+export interface Tab {id:string;view:WebContentsView;title:string;url:string;favicon:string;revision:number;error:string;certError?:CertErrorInfo|null;insecure?:boolean;chatId?:string;sideOpen?:boolean;hidden?:boolean;researchReady?:Promise<void>;lastMainResponse?:MainResponseInfo}
 export class Tabs {
   items:Tab[]=[];active='';settings=false;findOpen=false;sideWidth=DEFAULT_SIDE_WIDTH;
   private faviconCache=new Map<string,string>();
@@ -207,9 +209,10 @@ export class Tabs {
   }
   state(){return this.items.filter(t=>!t.hidden).map(t=>({id:t.id,title:t.title,url:t.url,favicon:t.favicon,error:t.error,certError:t.certError??null,insecure:!!t.insecure,chatId:t.chatId??'',sideOpen:!!t.sideOpen,loading:t.view.webContents.isLoading(),back:t.view.webContents.navigationHistory.canGoBack(),forward:t.view.webContents.navigationHistory.canGoForward()}));}
   get(id=this.active){const t=this.items.find(t=>t.id===id);if(!t)throw new Error('目标标签已关闭');return t;}
-  create(url='',options?:{afterId?:string;chatId?:string;sideOpen?:boolean;activate?:boolean;hidden?:boolean}) {
-    const partition=this.getPartition();
-    const view=new WebContentsView({webPreferences:{partition,preload:path.join(__dirname,'page-preload.js'),contextIsolation:true,nodeIntegration:false,sandbox:true}});
+  create(url='',options?:{afterId?:string;chatId?:string;sideOpen?:boolean;activate?:boolean;hidden?:boolean;researchOrigins?:ReadonlySet<string>}) {
+    const research=options?.researchOrigins;
+    const partition=research?`research-${randomUUID()}`:this.getPartition();
+    const view=new WebContentsView({webPreferences:{partition,...(research?{}:{preload:path.join(__dirname,'page-preload.js')}),contextIsolation:true,nodeIntegration:false,sandbox:true}});
     const isHidden=Boolean(options?.hidden);
     const t:Tab={id:randomUUID(),view,title:'新标签页',url:'',favicon:'',revision:0,error:'',certError:null,insecure:false,chatId:options?.chatId??'',sideOpen:!!options?.sideOpen,...(isHidden?{hidden:true}:{})};
     const afterIndex=options?.afterId?this.items.findIndex(item=>item.id===options.afterId):-1;
@@ -218,16 +221,39 @@ export class Tabs {
     const wc=view.webContents;
     let recordedRevision=-1;
     const recordVisit=()=>{if(!t.hidden&&t.url&&/^https?:/.test(t.url)&&recordedRevision!==t.revision){recordedRevision=t.revision;this.onVisit(t.url,t.title||t.url,t.id);}};
-    wc.on('focus',()=>this.onViewFocus());
+    if(research){
+      const session=wc.session;
+      wc.setWebRTCIPHandlingPolicy('disable_non_proxied_udp');
+      const network=startResearchNetwork(session,research);
+      t.researchReady=network.ready;
+      session.setPermissionRequestHandler((_contents,_permission,answer)=>answer(false));
+      session.setPermissionCheckHandler(()=>false);
+      session.on('will-download',event=>event.preventDefault());
+      session.webRequest.onBeforeRequest((request,answer)=>{
+        let allowed=false;
+        try{allowed=['GET','HEAD'].includes(request.method)&&research.has(researchOrigin(request.url));}catch{}
+        answer({cancel:!allowed});
+      });
+      session.webRequest.onCompleted(details=>{
+        if(details.resourceType==='mainFrame'&&details.webContentsId===wc.id){
+          t.lastMainResponse={url:details.url,statusCode:details.statusCode,revision:t.revision};
+        }
+      });
+      wc.once('destroyed',()=>{
+        network.close();
+        void session.clearStorageData().catch(()=>{});
+        void session.closeAllConnections().catch(()=>{});
+      });
+    }else wc.on('focus',()=>this.onViewFocus());
     wc.on('page-title-updated',(_e,title)=>{t.title=title;recordVisit();this.emit();});
     wc.on('did-start-navigation',(_e,navUrl,_inPlace,main)=>{
       if(!main)return;
-      t.revision++;t.error='';t.certError=null;t.insecure=false;
+      t.revision++;t.error='';t.certError=null;t.insecure=false;t.lastMainResponse=undefined;
       try{if(!t.url||new URL(navUrl).origin!==new URL(t.url).origin)t.favicon='';}catch{t.favicon='';}
       this.emit();
     });
     wc.on('page-favicon-updated',(_e,favicons)=>{
-      if(!Array.isArray(favicons)||!favicons.length)return;
+      if(research||!Array.isArray(favicons)||!favicons.length)return;
       const expectedRevision=t.revision;
       void (async()=>{
         for(const candidate of favicons){
@@ -243,11 +269,12 @@ export class Tabs {
     wc.on('did-navigate',update);wc.on('did-navigate-in-page',update);wc.on('did-stop-loading',update);
     wc.on('found-in-page',(_e,result)=>{if(t.id===this.active)this.onFindEvent({type:'find-result',activeMatchOrdinal:result.activeMatchOrdinal,matches:result.matches});});
     wc.on('context-menu',(_e,params)=>{
-      if(this.onContextMenu)this.onContextMenu(t.id,params);
+      if(!research&&this.onContextMenu)this.onContextMenu(t.id,params);
     });
     wc.on('did-start-loading',()=>this.emit());
     wc.on('did-fail-load',(_e,code,description,failedUrl,main)=>{
       if(main&&code!==-3){
+        t.lastMainResponse=undefined;
         const cert=this.certPolicy.consumePendingError(wc.id,failedUrl||t.url,code,description);
         if(cert){
           t.certError=cert;
@@ -264,8 +291,8 @@ export class Tabs {
     const httpOnly=(raw:string)=>{const href=address(raw);const u=new URL(href);if(u.protocol!=='http:'&&u.protocol!=='https:'&&u.protocol!=='artifact:')throw new Error('仅支持 HTTP(S) 或 artifact:// 链接');return href;};
     wc.on('will-navigate',(event,href)=>{try{httpOnly(href);}catch{event.preventDefault();}});
     wc.on('will-redirect',(event,href)=>{try{httpOnly(href);}catch{event.preventDefault();}});
-    wc.setWindowOpenHandler(({url})=>{try{const href=httpOnly(url);setImmediate(()=>this.create(href));}catch{}return {action:'deny'};});
-    wc.on('before-input-event',(event,input)=>{if(this.shortcut(input)){event.preventDefault();}});
+    wc.setWindowOpenHandler(({url})=>{if(!research){try{const href=httpOnly(url);setImmediate(()=>this.create(href));}catch{}}return {action:'deny'};});
+    if(!research)wc.on('before-input-event',(event,input)=>{if(this.shortcut(input)){event.preventDefault();}});
     if(!t.hidden&&options?.activate!==false)this.select(t.id);
     else if(t.hidden){this.layout();}
     else{this.layout();this.persist();this.emit();}
@@ -273,7 +300,7 @@ export class Tabs {
   }
   selectionChanged?:()=>void;
   reveal(id:string){const t=this.get(id);if(t.hidden){t.hidden=false;}this.select(id);}
-  select(id:string){const t=this.get(id);if(t.hidden)t.hidden=false;if(this.active!==id)this.selectionChanged?.();this.active=id;this.settings=false;this.layout();this.persist();this.emit();}
+  select(id:string){const t=this.get(id);if(t.researchReady)throw new Error('调研标签页在后台运行');if(t.hidden)t.hidden=false;if(this.active!==id)this.selectionChanged?.();this.active=id;this.settings=false;this.layout();this.persist();this.emit();}
   async navigate(id:string,value:string){
     const t=this.get(id);
     if(isSearchInput(value))this.onSearch(value.trim());
@@ -405,7 +432,7 @@ export class Tabs {
     if((k==='-'||input.code==='NumpadSubtract')&&!input.alt&&!input.meta){this.zoom('out');return true;}
     if((k==='0'||input.code==='Numpad0')&&!input.alt&&!input.meta){this.zoom('reset');return true;}
     if(k==='r'&&!input.alt&&!input.meta){if(input.shift)void this.reloadClearCache();else this.reload();return true;}
-    if(k==='t'){this.create();return true;}if(k==='w'){this.close(this.active);return true;}if(k==='l'){this.win.webContents.send('app:event',{type:'focus-address'});this.win.webContents.focus();return true;}if(k==='tab'){const i=this.items.findIndex(t=>t.id===this.active);this.select(this.items[(i+(input.shift?-1:1)+this.items.length)%this.items.length].id);return true;}return false;
+    if(k==='t'){this.create();return true;}if(k==='w'){this.close(this.active);return true;}if(k==='l'){this.win.webContents.send('app:event',{type:'focus-address'});this.win.webContents.focus();return true;}if(k==='tab'){const visible=this.items.filter(t=>!t.researchReady);const i=visible.findIndex(t=>t.id===this.active);if(visible.length)this.select(visible[(i+(input.shift?-1:1)+visible.length)%visible.length].id);return true;}return false;
   }
   resetForProfile(){
     const old=[...this.items];

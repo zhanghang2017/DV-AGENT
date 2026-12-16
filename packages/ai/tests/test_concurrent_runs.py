@@ -75,6 +75,97 @@ class ConcurrentRunsTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("r2", ended)
         self.assertTrue(any(rid == "r2" for rid, _ in checkpoints))
 
+    async def test_parallel_worker_model_routing_keeps_credentials_scoped(self):
+        from dv_agent.parallel import run_parallel_tasks
+        from dv_agent.runtime import AgentExecutor, RunContext
+        from dv_agent.tool_registry import ToolRegistry
+
+        created_tabs = []
+        closed_tabs = []
+        used_models = []
+        used_keys = []
+
+        class _Model:
+            async def complete(self, model, key, messages, tools, on_delta):
+                used_models.append(model.get("id"))
+                used_keys.append(key)
+                tool_names = [t["function"]["name"] for t in tools]
+                if "browser_navigate" in tool_names and len(messages) == 1:
+                    return {
+                        "content": "",
+                        "tool_calls": [
+                            {"id": "nav1", "type": "function", "function": {"name": "browser_navigate", "arguments": '{"url":"https://a.example"}'}}
+                        ],
+                    }
+                return {"content": "调研完成", "tool_calls": []}
+
+        async def host(method, params=None, timeout=None):
+            if method == "credential.model":
+                self.assertIs(params.get("allowSharedModelKey"), False)
+                if params["id"] == "m-lite":
+                    return "sk-lite"
+                raise RuntimeError("credential unavailable")
+            if method == "tab.createIsolated":
+                created_tabs.append(params["runId"])
+                return {"tabId": f"iso-{len(created_tabs)}"}
+            if method == "tab.closeIsolated":
+                closed_tabs.append(params["runId"])
+                return True
+            if method == "browser.run":
+                return {"ok": True, "url": params["args"]["url"], "tabId": "iso-1"}
+            return {"ok": True}
+
+        cfg = ExecutionConfig(
+            {
+                "models": [
+                    {"id": "m-main", "model": "gpt-main", "contextWindow": 128000},
+                    {"id": "m-lite", "model": "gpt-lite", "contextWindow": 32000},
+                    {"id": "m-unavailable", "model": "unavailable", "contextWindow": 32000},
+                ],
+                "skills": [],
+                "mcp": [],
+            },
+            host,
+        )
+        rt = TaskRuntime(cfg, _Model(), FakeMCP(), host, lambda *a, **k: asyncio.sleep(0), lambda: asyncio.sleep(0), [])
+
+        registry = ToolRegistry()
+        registry.register(
+            {
+                "type": "function",
+                "function": {
+                    "name": "browser_navigate",
+                    "description": "navigate",
+                    "parameters": {"type": "object", "properties": {"url": {"type": "string"}}, "required": ["url"]},
+                },
+            },
+            lambda args: host("browser.run", {"name": "browser_navigate", "args": args}),
+            classification="navigation",
+        )
+        parent_run = {"runId": "r-parent", "tabId": "t-main", "metrics": {}}
+        parent_chat = {"id": "c-parent", "messages": [], "traces": [], "context": {"tokens": 0, "limit": 128000}}
+        parent_ctx = RunContext(parent_run, parent_chat, {"id": "m-main", "model": "gpt-main"}, "sk-main", registry, rt)
+
+        res = await run_parallel_tasks(
+            parent_ctx,
+            {
+                "tasks": [
+                    {"id": "w1", "prompt": "汇总公开信息", "role": "researcher", "modelId": "m-lite"},
+                    {"id": "w2", "prompt": "凭据不可用", "modelId": "m-unavailable"},
+                ]
+            },
+            executor_cls=AgentExecutor,
+            registry_cls=ToolRegistry,
+            context_cls=RunContext,
+        )
+        self.assertTrue(res["results"][0]["ok"])
+        self.assertEqual(created_tabs, [])
+        self.assertEqual(closed_tabs, [])
+        self.assertIn("m-lite", used_models)
+        self.assertIn("sk-lite", used_keys)
+        self.assertNotIn("sk-main", used_keys)
+        self.assertFalse(res["results"][1]["ok"])
+
 
 if __name__ == "__main__":
     unittest.main()

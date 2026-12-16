@@ -143,7 +143,56 @@ class ModeTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(any("Visual Verify" in p for p in model.seen_prompts))
         self.assertEqual(session.running["graphNode"], "end")
 
-    async def test_craft_mode_auto_approves_replans_on_error_without_forced_verify(self):
+    async def test_research_plan_requires_confirmation_and_cites_host_evidence(self):
+        calls = []
+        origin = "https://one.example"
+        evidence = {"id": "proof-1", "origin": origin, "url": f"{origin}/report", "title": "Report", "excerpt": "Verified result"}
+
+        async def host_override(method, args):
+            if method in ("tab.createIsolated", "tab.closeIsolated", "browser.run"):
+                calls.append((method, args["runId"]))
+            if method == "tab.createIsolated":
+                return {"tabId": "research-tab"}
+            if method == "browser.run":
+                self.assertEqual(args["name"], "browser_read")
+                return {"tabId": "research-tab", "result": {"text": evidence["excerpt"], "researchEvidence": evidence}}
+            return None
+
+        async def handler(turn, messages, tools):
+            names = {item["function"]["name"] for item in tools}
+            if turn == 0:
+                return tool_call("plan", "plan_submit", {"summary": "查证", "steps": ["读取报告"], "researchOrigins": [origin]})
+            if "browser_read" in names:
+                self.assertEqual(names, {"browser_read", "browser_navigate", "browser_screenshot"})
+                if not any(msg.get("tool_call_id") == "read" for msg in messages):
+                    return tool_call("read", "browser_read", {})
+                return {"content": "Verified result", "tool_calls": []}
+            if "parallel_tasks" in names and not any(msg.get("tool_call_id") == "worker" for msg in messages):
+                return tool_call("worker", "parallel_tasks", {"tasks": [{"id": "one", "prompt": "读取报告"}]})
+            if "todo_update" in names and not any(msg.get("tool_call_id") == "finished" for msg in messages):
+                return tool_call("finished", "todo_update", {"todos": [todo("1", "读取报告", "done")]})
+            return {"content": "Verified result [来源:proof-1]", "tool_calls": []}
+
+        rt = self._make_runtime(FakeModel(handler), host_override=host_override)
+        await rt.start({
+            "run": {"runId": "research", "kind": "agent", "mode": "plan", "tabId": "t1", "chatId": "c1", "modelId": "m1"},
+            "chat": {"id": "c1", "messages": [{"role": "user", "content": "在公开网站查证"}], "traces": [], "context": {"tokens": 0, "limit": 128000}},
+            "model": {"id": "m1", "model": "fixture"}, "config": {"skills": [], "mcp": []},
+        })
+        session = rt.runs["research"]
+        for _ in range(100):
+            if session.plan_event is not None:
+                break
+            await asyncio.sleep(0.01)
+        self.assertIsNotNone(session.plan_event)
+        self.assertEqual(calls, [])
+        await rt.confirm_plan(True, run_id="research")
+        await session.task
+        self.assertEqual(session.running["executionOutcome"], "completed")
+        self.assertEqual(calls, [(method, "research:worker:one") for method in ("tab.createIsolated", "browser.run", "tab.closeIsolated")])
+        self.assertIn("[Report](<https://one.example/report>)", session.context.chat["messages"][-1]["content"])
+
+    async def test_craft_mode_auto_approves_but_unknown_page_write_blocks_completion(self):
         fail_first_click = True
 
         async def host_override(method, args):
@@ -202,7 +251,9 @@ class ModeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(session.running["todos"][0]["status"], "done")
         self.assertFalse(any("Visual Verify" in p for p in model.seen_prompts))
         self.assertTrue(any("禁止调用任何工具" in p for p in model.seen_prompts))
-        self.assertEqual(session.running["status"], "succeeded")
+        self.assertEqual(session.running["executionOutcome"], "incomplete")
+        self.assertTrue(session.running["unresolvedUncertainActions"])
+        self.assertEqual(session.running["status"], "failed")
         self.assertEqual(session.running["graphNode"], "end")
 
     async def test_craft_navigation_and_eval_do_not_force_verify(self):

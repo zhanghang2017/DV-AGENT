@@ -343,6 +343,17 @@ export class ArtifactsStore{
     }
   }
 
+  async publishRevision(chatId:string,id:string,content:string){
+    const filename='revision.md';
+    await this.write(chatId,filename,content,'utf8',id);
+    try{
+      return await this.submit(chatId,id,filename,{extension:'.md'},undefined,new AbortController().signal);
+    }finally{
+      const draft=await this.resolveExisting(chatId,this.draftName(id,filename)).catch(()=>undefined);
+      if(draft)await rm(draft,{force:true}).catch(()=>{});
+    }
+  }
+
   async read(chatId:string,filename:unknown,options:{offset?:unknown;limit?:unknown}={}){
     const {name,dir,target}=this.resolvePath(chatId,filename);
     const realTarget=await this.assertExistingWithin(dir,target);

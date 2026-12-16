@@ -158,13 +158,26 @@ flowchart TB
 
 ---
 
-## 7. 2026-12-15 日志审查待闭环问题清单
+## 7. 2026-12-15 日志审查后的实施与验收（2026-12-16）
 
-基于 `data/dv-agent.sqlite`（会话 `56c971d5`）长程执行日志审查沉淀以下 3 项共性问题：
+基于 `data/dv-agent.sqlite`（会话 `56c971d5`）长程执行日志审查，结合当前 0.4.0 双进程架构评估，下一阶段按 **Track A → Track B → Track C** 顺序推进：
 
-1. **`[待解决]` 通用页面视觉还原度不足、预算软着陆误判成功与截图超时**（`src/desktop/browser-screenshot.ts`、`src/desktop/browser-tools.ts`、`packages/ai/dv_agent/runtime.py`、`packages/ai/dv_agent/state_machine.py`、`src/desktop/storage-worker.ts`、`src/defaults/skills/figma/`）
-   - 缺乏真实运行页分区域 Visual Diff 闭环、预算耗尽软着陆仍将未完成任务收口为成功、独立视觉进度与版本化续跑状态缺失、Figma 工具缺少可回溯精简/矢量聚类建议/CSS 预转译与双模态直出、`browser_screenshot` 30s 超时率偏高。
-2. **`[待解决]` `skill_read` 碎片化读取与压缩后重复读取**（`packages/ai/dv_agent/runtime.py`、`packages/ai/dv_agent/compact.py`）
-   - 单轮调用 `skill_read` 29 次且 `clear_tool_results` 清除后导致 `_has_active_skill_read` 去重失效，缺少批量读取与持久契约保护。
-3. **`[待解决]` 延迟加载工具误报 `TOOL_NOT_ALLOWED`**（`packages/ai/dv_agent/runtime.py`）
-   - 未通过 `tool_search` 激活的延迟工具被笼统报权限错误，缺少自愈引导与 Skill 关联工具预激活。
+### Track A：长程执行闭环与 ToolSearch / 技能契约加固（P0 首选）
+子任务切换模型时使用目标模型自己的凭据。未知模型或读取凭据失败时，该子任务结束并报告原因。
+
+1. **通用页面视觉还原度、预算软着陆与截图超时**（`src/desktop/browser-screenshot.ts`、`packages/ai/dv_agent/runtime.py`、`packages/ai/dv_agent/state_machine.py`）：
+   - 预算耗尽软着陆存在未完成 Todo/未验证产出时固定落盘 `executionOutcome="incomplete"`，禁止误判成功；
+   - `browser_screenshot` 拆分等待就绪与 `Page.captureScreenshot` 阶段超时，超时/超限时返回降级建议（切换可见区域或分段截图）。
+2. **`skill_read` 碎片化读取与压缩后重复读取**（`packages/ai/dv_agent/runtime.py`、`packages/ai/dv_agent/compact.py`、`packages/ai/dv_agent/skills.py`）：
+   - 支持单次 `skill_read` 批量读取目录内多个文档；`clear_tool_results` 清理旧工具输出时保留已读技能轻量索引摘要，防止丢失技能上下文后重复读取。
+3. **延迟加载工具误报 `TOOL_NOT_ALLOWED`**（`packages/ai/dv_agent/runtime.py`、`packages/ai/dv_agent/tool_policy.py`）：
+   - 区分策略禁止与未通过 `tool_search` 激活的延迟工具，后者返回 `TOOL_DEFERRED_NOT_ACTIVATED` 自愈引导；命中 `Skill` 时自动预激活其关联工具。
+
+### Track B：Phase 4D 可核查的公开网页调研（P1）
+- 在 Plan 模式的 `plan_submit.researchOrigins` 列出来源网站，用户在计划卡片确认后，通过 `parallel_tasks` 启动后台调研。子任务使用本次任务选择的模型。
+- 每个子任务使用独立临时会话和后台页。Electron 宿主绑定标签页、来源及工具权限，网络请求限定已确认的网站和公开网络地址。取消与结束后关闭页面、连接及临时会话数据。
+- 浏览器读取返回可核查的来源证据，合成报告引用已有证据 ID。验收使用 `node scripts/run-smoke.mjs --research`。具名业务智能体与统一调度抽象留待第二个执行入口出现时推进。
+
+### Track C：Phase 4C 产物分屏预览与选区编辑
+- 产物卡片的「编辑 Markdown」在 AI 面板打开工作区。选择源码片段、生成修改建议、对比并确认提交。工作区可查看历史版本，恢复会创建新版本。原交付链接仍打开当时发布的文件。
+- CSV / TSV 保持只读源码与表格预览。源码、表头和表格共用 HTML 预览字节预算。工作区首版支持 1 MiB 内的 UTF-8 Markdown。

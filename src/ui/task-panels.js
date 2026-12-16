@@ -142,6 +142,12 @@ export function patchTodoPanel(panel,{run,collapsed=false}){
       setText(summaryEl,plan.summary);
       children.push(summaryEl);
     }
+    if(Array.isArray(plan?.researchOrigins)&&plan.researchOrigins.length){
+      let sites=panel.querySelector(':scope > .research-origins');
+      if(!sites){sites=doc.createElement('p');sites.className='research-origins';}
+      setText(sites,`调研来源 · ${plan.researchOrigins.join(' · ')}`);
+      children.push(sites);
+    }
     if(todos.length){
       let list=panel.querySelector(':scope > .todo-list');
       if(!list){list=doc.createElement('ul');list.className='todo-list';}
@@ -271,14 +277,15 @@ export function patchWorkerPanel(panel,workers){
     slot.hidden=status!=='running';
     setText(promptEl,prompt);
     promptEl.title=prompt;
-    setText(metaEl,['子智能体',w.model,activity].filter(Boolean).join(' · '));
+    setText(metaEl,[w.role||'子智能体',w.model,w.tabIsolation?'后台调研':'',activity].filter(Boolean).join(' · '));
     setText(stateEl,state);
     setText(durationEl,dur);
     durationEl.hidden=!dur;
     setText(fullPrompt,prompt);
     patchWorkerActivity(activityList,recent);
-    setText(result,w.error||w.outputPreview||'');
-    result.hidden=!w.error&&!w.outputPreview;
+    const sites=Array.isArray(w.sourceSites)?w.sourceSites.join(' · '):'';
+    setText(result,[w.error||w.outputPreview,sites].filter(Boolean).join('\n'));
+    result.hidden=!w.error&&!w.outputPreview&&!sites;
     result.className=w.error?'worker-result is-error':'worker-result';
     return li;
   });
