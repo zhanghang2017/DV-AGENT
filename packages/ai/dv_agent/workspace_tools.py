@@ -291,7 +291,7 @@ def register_workspace_tools(registry, session, run: dict, host, config) -> None
     skill_read_schema = {
         "type": "object",
         "properties": {
-            "id": {"type": "string", "description": "技能 ID 或唯一技能名称（如 skill-dataview）"},
+            "id": {"type": "string", "description": "已启用技能的 ID 或唯一技能名称"},
             "file": {"type": "string"},
             "files": {
                 "type": "array",

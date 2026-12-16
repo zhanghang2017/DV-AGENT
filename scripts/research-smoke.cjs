@@ -30,6 +30,7 @@ app.whenReady().then(async()=>{
   const {Tabs}=await import('../dist/desktop/tabs.js');
   const {DesktopHost}=await import('../dist/desktop/host.js');
   const win=new BrowserWindow({show:false});
+  await win.webContents.session.setProxy({mode:'direct'});
   const tabs=new Tabs(win,{tabs:{items:[]},save:async()=>{}},()=>{},()=>{});
   const front=tabs.create();
   const host=new DesktopHost(tabs,()=>{},()=>{},()=>false);

@@ -109,6 +109,8 @@ class ContextService:
                 return False
             if exhausted(name) or workflow:
                 return False
+            if name == "task_state_read" and not (run.get("previousTaskState") or any((run.get("taskState") or {}).values())):
+                return False
             if name == "parallel_tasks" and not run.get("parentRunId") and (
                 ledger.watermark_notified or remaining_reqs <= 4 or remaining_ms_low
             ):
@@ -200,9 +202,12 @@ class ContextService:
         ):
             ledger.watermark_notified = True
             remaining_rounds = max(1, self.max_tool_rounds - total_tool_rounds)
+            budget_state: dict[str, Any] = {"remainingRounds": remaining_rounds}
+            if run.get("deliverables"):
+                budget_state["deliverables"] = deliverables.snapshot(run)
             model_messages.append({
                 "role": "user",
-                "content": f"[执行预算水位] 本轮工具调用已接近上限（剩余约 {remaining_rounds} 轮），且尚未产出正式交付物。请立即停止临时脚本或继续外网抓取，尽快生成最终交付产物（若用户选择直接对话输出，请直接整理现有数据输出结论，并同步更新 todo_update）。",
+                "content": "[执行预算水位，请据此收尾]\n" + json.dumps(budget_state, ensure_ascii=False),
             })
         if final_reply:
             notice = (soft_land_reason or "本轮已进入收尾。") + (

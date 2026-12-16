@@ -148,7 +148,7 @@ class ExecutionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(records[0]['outputToolNames'], ['browser_read', 'browser_read'])
         self.assertEqual(records[0]['outputToolCount'], 2)
         self.assertEqual(records[1]['outputToolCount'], 0)
-        self.assertIn('没有可接续的历史任务笔记', requests[0][0]['content'])
+        self.assertNotIn('没有可接续的历史任务笔记', requests[0][0]['content'])
         self.assertEqual(final['run']['taskState'], empty_notes())
 
     async def test_cancellation_stops_remaining_batch_and_preserves_tool_pairs(self):

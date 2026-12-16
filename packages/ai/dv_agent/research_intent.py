@@ -49,20 +49,26 @@ def extract_explicit_urls(text: str) -> list[str]:
 
 
 _RESEARCH_EXPLICIT_RE = re.compile(
-    r"(?:deep\s*research|附上来源|附来源|附带来源|带引用|注明来源|with\s+sources?|with\s+citations?)",
+    r"(?:deep\s*research|附上来源|附来源|附带来源|带引用|注明来源|附官方出处|官方出处|with\s+sources?|with\s+citations?)",
     re.I,
 )
-_RESEARCH_LOOKUP_RE = re.compile(r"(?:查一下|查阅|调研|深挖|官方文档|公报|research|look\s+up|https?://)", re.I)
-_RESEARCH_SYNTHESIS_RE = re.compile(r"(?:对比|比较|区别|差异|对比表|compare|difference)", re.I)
+_RESEARCH_LOOKUP_RE = re.compile(r"(?:查一下|查阅|调研|深挖|官方|公报|\bresearch\b|\blook\s+up\b|https?://)", re.I)
+_RESEARCH_SYNTHESIS_RE = re.compile(r"(?:对比|比较|区别|差异|变化|对比表|\bcompare\b|\bdifference\b)", re.I)
 
 
-def might_need_research_routing(user_text: str) -> bool:
-    """Cheap pre-filter so plain chat/tool tasks avoid an extra classification round-trip."""
-    if not isinstance(user_text, str) or not user_text.strip():
+def should_classify_intent(user_text: str) -> bool:
+    """Fast structural filter: only invoke the intent classifier when external-research signals are present."""
+    if not isinstance(user_text, str):
         return False
-    if _RESEARCH_EXPLICIT_RE.search(user_text):
+    text = user_text.strip()
+    if not text or text.startswith("/"):
+        return False
+    if _RESEARCH_EXPLICIT_RE.search(text):
         return True
-    return bool(_RESEARCH_LOOKUP_RE.search(user_text) and _RESEARCH_SYNTHESIS_RE.search(user_text))
+    return bool(_RESEARCH_LOOKUP_RE.search(text) and _RESEARCH_SYNTHESIS_RE.search(text))
+
+
+might_need_research_routing = should_classify_intent
 
 
 def _extract_json_object(raw: str) -> dict | None:
@@ -83,6 +89,23 @@ def _extract_json_object(raw: str) -> dict | None:
         return None
 
 
+async def _complete_json(model_client: Any, model: dict, api_key: str, messages: list[dict]) -> Any:
+    async def ignore(_):
+        pass
+
+    try:
+        return await model_client.complete(
+            model,
+            api_key,
+            messages,
+            [],
+            ignore,
+            response_format={"type": "json_object"},
+        )
+    except TypeError:
+        return await model_client.complete(model, api_key, messages, [], ignore)
+
+
 async def classify_conversation_intent(
     model_client: Any,
     model: dict,
@@ -99,8 +122,8 @@ async def classify_conversation_intent(
                 "你是任务路由分类器。请根据用户输入和当前标签页 URL，判断应进入哪种执行路径，仅输出 JSON 对象：\n"
                 '{"intent":"current_page|qa_or_quick|public_research","reason":"简短原因"}\n'
                 "判定规则：\n"
-                "1. current_page：用户明确针对当前打开的网页提问、总结、提取、整理笔记或操作当前页面（例如“这个页面讲什么”“帮我整理成 Markdown 笔记”）。\n"
-                "2. public_research：用户要求查阅外部公开网站/官方文档/多来源资料，并进行对比、综合分析、生成对比表或要求附上来源引用（例如“查一下 MDN，GET 和 HEAD 有什么区别？给我一张对比表，附上来源”）。\n"
+                "1. current_page：用户明确针对当前打开的网页提问、总结、提取、整理笔记或操作当前页面。\n"
+                "2. public_research：用户要求查阅外部公开网站、官方资料或多来源信息，并进行对比、综合分析、整理对照或要求附上来源引用。\n"
                 "3. qa_or_quick：纯知识问答、概念解释、代码编写或无需联网深度调研的快速回答。"
             ),
         },
@@ -117,11 +140,8 @@ async def classify_conversation_intent(
         },
     ]
 
-    async def ignore(_):
-        pass
-
     try:
-        result = await model_client.complete(model, api_key, messages, [], ignore)
+        result = await _complete_json(model_client, model, api_key, messages)
         parsed = _extract_json_object(str(result.get("content") or ""))
         intent = (parsed or {}).get("intent")
         if intent in ("current_page", "qa_or_quick", "public_research"):
@@ -155,10 +175,10 @@ async def draft_research_plan(
             "role": "system",
             "content": (
                 "你是公开网页调研规划器（当前不联网，不可调用任何工具）。"
-                "请根据用户问题提出待确认的调研计划与候选公开网站来源（1 到 12 个标准端口 HTTP(S) 源站，如 https://developer.mozilla.org）。\n"
+                "请根据用户问题提出待确认的调研计划与候选公开网站来源（1 到 12 个标准端口 HTTP(S) 源站）。\n"
                 "若用户已指定具体页面或站点，必须包含对应源站；若无法形成任何有效公开网站来源，请设置 needsUserSources=true。\n"
                 "仅输出 JSON 对象：\n"
-                '{"summary":"调研目标一句话总结","steps":["步骤1","步骤2"],"researchOrigins":["https://example.org"],"needsUserSources":false,"message":""}'
+                '{"summary":"调研目标一句话总结","steps":["步骤1","步骤2"],"researchOrigins":["<https://origin>"],"needsUserSources":false,"message":""}'
             ),
         },
         {
@@ -175,10 +195,7 @@ async def draft_research_plan(
         },
     ]
 
-    async def ignore(_):
-        pass
-
-    result = await model_client.complete(model, api_key, messages, [], ignore)
+    result = await _complete_json(model_client, model, api_key, messages)
     parsed = _extract_json_object(str(result.get("content") or "")) or {}
     if parsed.get("needsUserSources") and not explicit_origins:
         return {

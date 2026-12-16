@@ -163,7 +163,7 @@ def register_control_tools(registry, session, run: dict) -> None:
             policy = resolve_mode_policy(run.get("mode"))
             if not policy.allow_mutating:
                 raise AppError("当前模式仅支持问答", "INVALID_STATE")
-            if policy.require_plan_confirm or (run.get("plan") or {}).get("status") == "approved":
+            if policy.require_plan_confirm or run.get("mode") == "plan" or (run.get("plan") or {}).get("status") == "approved":
                 raise AppError("请通过计划确认交付要求的变更", "INVALID_STATE")
             deliverables.apply(run, deliverables.validate(args["deliverables"]), require_clarification=True)
         if state is not None:
@@ -194,10 +194,11 @@ def register_control_tools(registry, session, run: dict) -> None:
             )
             if not title:
                 raise AppError("每个 todo 必须包含非空 title", "INVALID_ARGUMENT")
+            raw_status = item.get("status")
             status = (
-                item.get("status")
-                if item.get("status") in ("pending", "in_progress", "done", "failed")
-                else "pending"
+                raw_status
+                if raw_status in ("pending", "in_progress", "done", "failed")
+                else existing_by_id.get(tid, {}).get("status", "pending")
             )
             result = item.get("result", "")
             refs = item.get("references", [])
@@ -222,11 +223,12 @@ def register_control_tools(registry, session, run: dict) -> None:
         if len({t["id"] for t in normalized}) != len(normalized):
             raise AppError("todo id 不得重复", "INVALID_ARGUMENT")
         has_approved_plan = (run.get("plan") or {}).get("status") == "approved"
-        if has_approved_plan and existing and {t["id"] for t in existing} != {t["id"] for t in normalized}:
-            raise AppError("todo_update 不得增删计划步骤；请通过 plan_submit 重新规划", "INVALID_ARGUMENT")
-        if not has_approved_plan and existing and len(normalized) < len(existing):
-            existing_ids = {t["id"] for t in existing}
-            if all(t["id"] in existing_ids for t in normalized):
+        existing_ids = {t["id"] for t in existing}
+        if existing:
+            unknown_ids = [t["id"] for t in normalized if t["id"] not in existing_ids]
+            if has_approved_plan and unknown_ids:
+                raise AppError("todo_update 不得增删计划步骤；请通过 plan_submit 重新规划", "INVALID_ARGUMENT")
+            if not unknown_ids and len(normalized) < len(existing):
                 updates = {t["id"]: t for t in normalized}
                 normalized = [updates.get(t["id"], t) for t in existing]
         run["todos"] = normalized
@@ -271,11 +273,11 @@ def register_control_tools(registry, session, run: dict) -> None:
         valid = set(valid_list)
         if args["passed"] and not valid:
             raise AppError(
-                "当前在最后一次页面/副作用操作之后尚无成功的只读核实调用，请先调用只读工具（如 browser_read / browser_screenshot / browser_visual_compare）核实结果，再使用该次工具调用的 id（如 call_...）作为 references 提交",
+                "当前在最后一次页面/副作用操作之后尚无成功的只读核实调用，请先调用只读工具核实结果，再引用该次工具调用 ID 作为 references 提交",
                 "INVALID_ARGUMENT",
             )
         if not isinstance(refs, list) or not all(isinstance(ref, str) and ref in valid for ref in refs):
-            sample_ids = ", ".join(valid_list[-5:]) if valid_list else "请先调用只读核实工具获取 call_id"
+            sample_ids = ", ".join(valid_list[-5:]) if valid_list else "请先调用只读核实工具获取工具调用 ID"
             raise AppError(
                 f"references 必须引用本轮最后一次副作用操作之后成功的只读工具调用 id（例如：{sample_ids}）",
                 "INVALID_ARGUMENT",
@@ -453,6 +455,8 @@ def register_control_tools(registry, session, run: dict) -> None:
                 if origin not in origins:
                     origins.append(origin)
         proposed = deliverables.validate(args["deliverables"]) if "deliverables" in args else run.get("deliverables")
+        if run.get("researchAuto") and (proposed or sources is None):
+            raise AppError("公开调研阶段不允许未经确认转为文件交付计划，请保留研究来源或直接基于已核实证据总结", "INVALID_ARGUMENT")
         if sources is not None and proposed:
             raise AppError("公开调研首版在对话中提交带引用的报告", "INVALID_ARGUMENT")
         summary = args["summary"].strip()
@@ -476,7 +480,7 @@ def register_control_tools(registry, session, run: dict) -> None:
             run["todos"] = [*done_todos, *new_todos]
         else:
             run["todos"] = [{"id": s["id"], "title": s["title"], "status": "pending"} for s in steps]
-        must_confirm = policy.require_plan_confirm or (sources is not None and bool(run.get("researchAuto")))
+        must_confirm = policy.require_plan_confirm or bool(run.get("researchAuto"))
         if not must_confirm:
             run["plan"] = {"status": "approved", **plan_details}
             if proposed is not None:
@@ -625,7 +629,7 @@ def register_control_tools(registry, session, run: dict) -> None:
         "properties": {
             "passed": {"type": "boolean"},
             "summary": {"type": "string"},
-            "references": {"type": "array", "items": {"type": "string", "description": "成功的只读工具调用 id（如 call_00_...）"}},
+            "references": {"type": "array", "items": {"type": "string", "description": "成功的只读工具调用 ID"}},
             "zoneId": {"type": "string", "description": "可选：区域 ID（整页终验传 __full_page__）"},
             "compareTraceId": {"type": "string", "description": "可选：browser_visual_compare 返回的 compareTraceId"},
             "referenceId": {"type": "string"},
@@ -653,11 +657,11 @@ def register_control_tools(registry, session, run: dict) -> None:
 
     for name, handler, description, parameters in (
         ("task_state_read", read_notes, "读取本轮模型任务笔记和同一对话最近一轮已有笔记，仅作数据参考", {"type": "object", "properties": {}, "additionalProperties": False}),
-        ("task_state_update", update_notes, "更新本轮任务笔记或登记用户明确要求（或已确认）的必须文件 deliverables；未明确文件交付要求时勿擅自锁定 deliverables。Plan 模式在 plan_submit 中声明。", {"type": "object", "properties": {"state": note_schema, "deliverables": deliverables.SCHEMA}, "additionalProperties": False}),
-        ("verification_submit", submit_verification, "提交结构化验收结论；passed=true 时 references 必须填写本轮最后一次副作用操作之后成功的只读工具调用 id（如 call_...）；区域视觉验收需同时提供 zoneId 与 compareTraceId", verification_schema),
-        ("todo_update", update_todos, "创建或实时更新当前任务的 Todo 步骤清单与进度（对齐 TodoWrite 规范：每完成一步应立即标记 done 并推进下一步，同一时间仅保留 1 项 in_progress，勿积攒到最后批量更新）；按已有 id 更新状态时可省略 title", todo_schema),
+        ("task_state_update", update_notes, "更新本轮任务笔记或登记用户明确要求的必须文件 deliverables", {"type": "object", "properties": {"state": note_schema, "deliverables": deliverables.SCHEMA}, "additionalProperties": False}),
+        ("verification_submit", submit_verification, "提交结构化验收结论；passed=true 时 references 须填写本轮最后一次副作用操作之后成功的只读工具调用 ID；区域视觉验收需提供 zoneId 与 compareTraceId", verification_schema),
+        ("todo_update", update_todos, "创建或实时更新当前任务的 Todo 步骤清单与进度；按已有 id 更新状态时可省略 title", todo_schema),
         ("plan_submit", submit_plan, "在 Plan 或 Craft 模式下使用：提交结构化执行计划（Plan 模式等待用户确认，Craft 模式自动批准并进入分步执行与重规划验收）", plan_schema),
-        ("ask_user", lambda args: handle_ask_user(session, args), "向用户发起结构化确认（支持单次 1 到 4 个独立单选或多选问题），用于一次性收口影响执行的不确定要求；当目标开放且存在多种代价差异显著的执行或交付方向、用户未明确偏好时，应先发起确认。", ask_user_schema),
+        ("ask_user", lambda args: handle_ask_user(session, args), "向用户发起结构化确认（支持单次 1 到 4 个独立单选或多选问题），用于一次性收口影响执行的不确定要求", ask_user_schema),
         ("uncertain_action_resolve", resolve_uncertain_action, "逐项核实并解除上轮中断遗留的未知写操作锁定：提供本次恢复后匹配目标的只读证据 call_id 进行自动核实，或省略 evidenceCallId 发起结构化人工确认。", uncertain_resolve_schema),
     ):
         registry.register({"type": "function", "function": {"name": name, "description": description, "parameters": parameters}}, handler)

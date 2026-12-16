@@ -79,20 +79,21 @@ def extract_action_target(tool_name: str, args, run: dict | None, *, last_known_
                 "url": url[:300],
             }
         return None
-    if tool_name in _FILE_WRITE_TOOLS:
+    if tool_name in _FILE_WRITE_TOOLS or arg_dict.get("outputPath"):
         path = str(
-            arg_dict.get("path")
+            arg_dict.get("outputPath")
+            or arg_dict.get("path")
             or arg_dict.get("name")
             or arg_dict.get("destination")
             or arg_dict.get("source")
             or ""
         )
-        return {"kind": "file", "path": path[:300]} if path else None
-    if tool_name == "figma_download_image":
-        path = str(arg_dict.get("outputPath") or arg_dict.get("path") or "")
         node_id = str(arg_dict.get("nodeId") or "")
         if path or node_id:
-            return {"kind": "file", "path": path[:300], "nodeId": node_id[:120]}
+            target = {"kind": "file", "path": path[:300]}
+            if node_id:
+                target["nodeId"] = node_id[:120]
+            return target
         return None
     if tool_name == "workspace_exec":
         cmd = str(arg_dict.get("command") or "")

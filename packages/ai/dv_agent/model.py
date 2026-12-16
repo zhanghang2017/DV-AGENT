@@ -54,7 +54,19 @@ class ModelClient:
     async def close(self):
         await self.client.aclose()
 
-    async def complete(self, config, key, messages, tools, delta, *, on_phase=None, on_usage=None, on_reasoning=None):
+    async def complete(
+        self,
+        config,
+        key,
+        messages,
+        tools,
+        delta,
+        *,
+        on_phase=None,
+        on_usage=None,
+        on_reasoning=None,
+        response_format=None,
+    ):
         content, reasoning_text, calls, finish_reason, current_phase = "", "", {}, None, None
         no_stream_opts = getattr(self, "_no_stream_options", None)
         if no_stream_opts is None:
@@ -62,6 +74,9 @@ class ModelClient:
         no_reasoning_effort = getattr(self, "_no_reasoning_effort", None)
         if no_reasoning_effort is None:
             no_reasoning_effort = self._no_reasoning_effort = set()
+        no_response_format = getattr(self, "_no_response_format", None)
+        if no_response_format is None:
+            no_response_format = self._no_response_format = set()
 
         async def emit_usage(raw_usage):
             if not on_usage:
@@ -127,6 +142,8 @@ class ModelClient:
             payload["stream_options"] = {"include_usage": True}
         if tools:
             payload.update(tools=tools, tool_choice="auto")
+        if response_format is not None and model_key not in no_response_format:
+            payload["response_format"] = response_format
         headers = {"Authorization": "Bearer " + key} if key else {}
         try:
             async with asyncio.timeout(600):
@@ -143,6 +160,10 @@ class ModelClient:
                                 if "reasoning_effort" in payload and b"reasoning_effort" in raw:
                                     no_reasoning_effort.add(model_key)
                                     payload.pop("reasoning_effort", None)
+                                    retried = True
+                                if "response_format" in payload and (b"response_format" in raw or b"json_object" in raw or not retried):
+                                    no_response_format.add(model_key)
+                                    payload.pop("response_format", None)
                                     retried = True
                                 if retried:
                                     continue

@@ -41,14 +41,38 @@ async function publicEndpoint(host:string){
   return addresses.find(endpoint=>endpoint.family===4)??addresses[0];
 }
 
-/** Pins the validated address while preserving Chromium's TLS verification. */
-export function startResearchNetwork(session:Session,origins:ReadonlySet<string>){
+export function parseUpstreamProxy(proxySpec:string,selfPort?:number):{host:string;port:number}|null{
+  if(typeof proxySpec!=='string'||!proxySpec.trim())return null;
+  for(const part of proxySpec.split(';')){
+    const trimmed=part.trim();
+    const match=/^(?:PROXY|HTTPS)\s+([^:\s]+):(\d+)$/i.exec(trimmed);
+    if(!match)continue;
+    const host=match[1].replace(/^\[|\]$/g,'');
+    const port=Number(match[2]);
+    if(!Number.isInteger(port)||port<=0||port>65535)continue;
+    if(selfPort&&port===selfPort&&(host==='127.0.0.1'||host==='localhost'||host==='::1'))continue;
+    return {host,port};
+  }
+  return null;
+}
+
+/** Pins the validated address while preserving Chromium's TLS verification and optional upstream proxy. */
+export function startResearchNetwork(
+  session:Session,
+  origins:ReadonlySet<string>,
+  resolveUpstreamProxy?:(url:string)=>Promise<string>,
+){
   const server=createServer();
   const sockets=new Set<ReturnType<typeof connect>>();
+  let listenPort=0;
   const track=(socket:ReturnType<typeof connect>)=>{
     sockets.add(socket);
     socket.on('error',()=>socket.destroy());
     socket.once('close',()=>sockets.delete(socket));
+  };
+  const upstreamProxyFor=async(url:string)=>{
+    if(!resolveUpstreamProxy)return null;
+    try{return parseUpstreamProxy(await resolveUpstreamProxy(url),listenPort);}catch{return null;}
   };
   server.on('connection',track);
   server.on('request',(incoming,outgoing)=>{
@@ -62,10 +86,17 @@ export function startResearchNetwork(session:Session,origins:ReadonlySet<string>
       const headers:IncomingHttpHeaders={...incoming.headers,host:url.host};
       delete headers['proxy-connection'];
       delete headers['proxy-authorization'];
-      const upstream=request({hostname:endpoint.address,family:endpoint.family,port:80,path:url.pathname+url.search,method:incoming.method,headers,agent:false},response=>{
-        outgoing.writeHead(response.statusCode??502,response.headers);
-        response.pipe(outgoing);
-      });
+      const proxy=await upstreamProxyFor(url.href);
+      if(outgoing.destroyed)return;
+      const upstream=proxy
+        ?request({host:proxy.host,port:proxy.port,path:url.href,method:incoming.method,headers,agent:false},response=>{
+          outgoing.writeHead(response.statusCode??502,response.headers);
+          response.pipe(outgoing);
+        })
+        :request({hostname:endpoint.address,family:endpoint.family,port:80,path:url.pathname+url.search,method:incoming.method,headers,agent:false},response=>{
+          outgoing.writeHead(response.statusCode??502,response.headers);
+          response.pipe(outgoing);
+        });
       upstream.setTimeout(15_000,()=>upstream.destroy());
       upstream.on('error',()=>{
         if(!outgoing.headersSent)outgoing.writeHead(502);
@@ -83,6 +114,45 @@ export function startResearchNetwork(session:Session,origins:ReadonlySet<string>
       if(!origins.has(researchOrigin(url.href)))throw new Error('连接超出已确认来源');
       const endpoint=await publicEndpoint(url.hostname);
       if(client.destroyed)return;
+      const proxy=await upstreamProxyFor(url.href);
+      if(client.destroyed)return;
+      if(proxy){
+        const upstream=connect({host:proxy.host,port:proxy.port});
+        track(upstream);
+        upstream.setTimeout(20_000,()=>upstream.destroy());
+        let settled=false;
+        let buffer=Buffer.alloc(0);
+        const onData=(chunk:Buffer)=>{
+          buffer=Buffer.concat([buffer,chunk]);
+          const idx=buffer.indexOf('\r\n\r\n');
+          if(idx<0){
+            if(buffer.length>8192){upstream.destroy();client.end('HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n');}
+            return;
+          }
+          upstream.off('data',onData);
+          const headerText=buffer.slice(0,idx).toString('latin1');
+          const rest=buffer.slice(idx+4);
+          if(!/^HTTP\/1\.[01]\s+200\b/i.test(headerText)){
+            upstream.destroy();
+            if(!client.destroyed)client.end('HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n');
+            return;
+          }
+          settled=true;
+          if(client.destroyed){upstream.destroy();return;}
+          client.write('HTTP/1.1 200 Connection Established\r\n\r\n');
+          if(head.length)upstream.write(head);
+          if(rest.length)client.write(rest);
+          client.pipe(upstream).pipe(client);
+        };
+        upstream.on('data',onData);
+        upstream.once('connect',()=>{
+          if(client.destroyed){upstream.destroy();return;}
+          upstream.write(`CONNECT ${authority} HTTP/1.1\r\nHost: ${authority}\r\n\r\n`);
+        });
+        upstream.once('close',()=>{if(!settled||!client.destroyed)client.destroy();});
+        client.once('close',()=>upstream.destroy());
+        return;
+      }
       const upstream=connect({host:endpoint.address,family:endpoint.family,port:443});
       track(upstream);
       upstream.setTimeout(20_000,()=>upstream.destroy());
@@ -102,6 +172,7 @@ export function startResearchNetwork(session:Session,origins:ReadonlySet<string>
     server.listen(0,'127.0.0.1',()=>{
       const address=server.address();
       if(!address||typeof address==='string'){reject(new Error('无法建立调研网络'));return;}
+      listenPort=address.port;
       void session.setProxy({mode:'fixed_servers',proxyRules:`http://127.0.0.1:${address.port}`,proxyBypassRules:'<-loopback>'}).then(resolve,reject);
     });
   });

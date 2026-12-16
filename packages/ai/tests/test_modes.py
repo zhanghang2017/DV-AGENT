@@ -250,7 +250,7 @@ class ModeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(session.running["plan"]["status"], "approved")
         self.assertEqual(session.running["todos"][0]["status"], "done")
         self.assertFalse(any("Visual Verify" in p for p in model.seen_prompts))
-        self.assertTrue(any("禁止调用任何工具" in p for p in model.seen_prompts))
+        self.assertTrue(any("当前阶段无可用工具" in p for p in model.seen_prompts))
         self.assertEqual(session.running["executionOutcome"], "incomplete")
         self.assertTrue(session.running["unresolvedUncertainActions"])
         self.assertEqual(session.running["status"], "failed")

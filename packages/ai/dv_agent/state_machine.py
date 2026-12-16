@@ -264,9 +264,8 @@ class PlanExecuteStateMachine:
         if isinstance(pending_nav, dict) and pending_nav.get("requestedUrl"):
             return (
                 False,
-                f"此前请求访问 {pending_nav.get('requestedUrl')}，但页面偏离并停留在 {pending_nav.get('landedUrl')}，尚未到达目标页面也未完成用户接管。"
-                "如需用户登录、扫码或验证，请立即调用 browser_handoff 挂起等待用户接管（切勿仅输出文字说明）；"
-                "若确认无需继续访问原目标，请先调用 todo_update 或相应工具明确收尾后再结束。",
+                f"此前请求访问 {pending_nav.get('requestedUrl')}，当前停留在 {pending_nav.get('landedUrl')}；"
+                "如需用户接管可调用 browser_handoff，或通过 todo_update 明确收尾。",
             )
         return True, None
 
@@ -280,16 +279,18 @@ class PlanExecuteStateMachine:
         suffix = f" 等 {len(incomplete)} 项" if len(incomplete) > 4 else ""
         return (
             False,
-            f"仍有未完成的任务步骤（{titles}{suffix}）。请继续调用工具完成剩余步骤并更新 todo_update；"
-            "若确认存在阻塞无法继续，请调用 todo_update 将阻塞步骤标记为 failed 后再向用户说明原因。",
+            f"仍有未完成的任务步骤（{titles}{suffix}），请继续完成或通过 todo_update 更新状态。",
         )
 
     async def _qa_node(self):
         await self._set_node("qa_node")
         return await self.run_react_loop(
             self.context,
-            node_prompt="\n[当前节点：Ask 只读问答] 仅可使用只读与浏览检索工具获取信息并直接回答用户问题，禁止修改网页或本地文件。",
-            tool_filter=lambda name, orig: self._is_non_mutating_tool(name, orig) and name not in ("plan_submit", "todo_update", "verification_submit"),
+            node_prompt="\n[当前节点：Ask 只读问答] 使用只读与浏览检索工具获取信息并直接回答用户问题。",
+            tool_filter=lambda name, orig: (
+                self._is_non_mutating_tool(name, orig)
+                and name not in ("plan_submit", "todo_update", "verification_submit")
+            ),
         )
 
     async def _craft_node(self) -> dict:
@@ -307,7 +308,10 @@ class PlanExecuteStateMachine:
         )
 
     def _planning_tool_allowed(self, name: str, original_name: str) -> bool:
-        return self._is_non_mutating_tool(name, original_name) and name not in ("todo_update", "verification_submit")
+        return (
+            self._is_non_mutating_tool(name, original_name)
+            and name not in ("todo_update", "verification_submit")
+        )
 
     async def _auto_research_planner_node(self) -> dict:
         run = self.context.run
@@ -425,7 +429,7 @@ class PlanExecuteStateMachine:
             step = next((t for t in run.get("todos", []) if t["id"] == original_step["id"]), original_step)
             step["status"] = "failed"
             await self.context.runtime.checkpoint()
-            if self.policy.replan_policy != "off" and run.get("replanCount", 0) < MAX_REPLANS:
+            if not run.get("researchAuto") and self.policy.replan_policy != "off" and run.get("replanCount", 0) < MAX_REPLANS:
                 return {"mutated_page": mutated_page, "needs_replan": True, "error": last_error}
             return {"mutated_page": mutated_page, "needs_replan": False, "error": last_error}
 
@@ -459,12 +463,16 @@ class PlanExecuteStateMachine:
             "\n[当前节点：Visual Verify / Verify 验收] 对照用户目标和当前执行结果，"
             "使用只读工具核实关键结果，然后调用 verification_submit 提交 passed、summary、references。"
             "references 必须使用本轮已成功的工具调用 ID；仅操作调用成功不足以证明业务目标成功。"
-            "没有证据、存在遗漏或结果不明时 passed=false。不要使用 browser_eval。"
+            "没有证据、存在遗漏或结果不明时 passed=false。"
         )
         await self.run_react_loop(
             self.context,
             node_prompt=prompt,
-            tool_filter=lambda name, orig: name == "verification_submit" or (self._is_readonly_tool(name, orig) and self.context.tools.classifications.get(name) == "readonly" and name != "parallel_tasks"),
+            tool_filter=lambda name, orig: name == "verification_submit" or (
+                name not in ("browser_eval", "parallel_tasks")
+                and self._is_readonly_tool(name, orig)
+                and self.context.tools.classifications.get(name) == "readonly"
+            ),
             stop_on_tools={"verification_submit"},
             max_rounds=4,
         )
@@ -486,7 +494,7 @@ class PlanExecuteStateMachine:
             node_prompt="\n[当前节点：Finalize 总结收尾] 请向用户说明实际完成情况。状态："
             + str(self.context.run.get("executionOutcome")) + "；原因："
             + str(self.context.run.get("outcomeReason") or "已满足完成条件")
-            + "。未完成时必须明确说明，不能宣称成功。禁止调用任何工具，也不要输出任何工具调用标签（如 DSML/XML），直接用自然语言说明结果。",
+            + "。当前阶段无可用工具，请直接用自然语言说明实际结果；未完成时需明确说明。",
             tool_filter=lambda _name, _orig: False,
             max_rounds=1,
         )

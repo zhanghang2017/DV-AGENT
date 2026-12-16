@@ -93,7 +93,7 @@ export const browserTools = [
   ),
   tool(
     'browser_search',
-    '用 Bing 搜索关键词并在后台复用单一工作标签页打开结果（不抢占用户焦点），随后用 browser_read 读取结果。纯查公开资料优先用 web_search。',
+    '使用当前配置的搜索引擎搜索关键词并在后台复用单一工作标签页打开结果（不抢占用户焦点），随后用 browser_read 读取结果。纯查公开资料优先用 web_search。',
     { query: str },
     ['query'],
   ),

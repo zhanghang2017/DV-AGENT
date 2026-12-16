@@ -124,7 +124,7 @@ export async function executeWebAndNavigationTool(
       if (typeof args.query !== 'string' || !args.query.trim()) throw new Error('请输入搜索词');
       const query = args.query.trim();
       href = searchURL(query);
-      detail = `Bing 搜索 · ${query}\n${href}`;
+      detail = `网页搜索 · ${query}\n${href}`;
     } else {
       const { address } = await import('./tabs.js');
       href = address(String(args.url));

@@ -224,7 +224,7 @@ export class Tabs {
     if(research){
       const session=wc.session;
       wc.setWebRTCIPHandlingPolicy('disable_non_proxied_udp');
-      const network=startResearchNetwork(session,research);
+      const network=startResearchNetwork(session,research,async targetUrl=>this.win.webContents.session.resolveProxy(targetUrl));
       t.researchReady=network.ready;
       session.setPermissionRequestHandler((_contents,_permission,answer)=>answer(false));
       session.setPermissionCheckHandler(()=>false);

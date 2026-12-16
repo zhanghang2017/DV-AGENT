@@ -153,8 +153,8 @@ class ReactLoopRunner:
                 ):
                     dsml_retries += 1
                     pending_feedback = (
-                        "[执行反馈] 当前收尾阶段所有工具调用已关闭，系统已忽略你输出的工具调用标签，且正文尚未包含完整结果。"
-                        "请不要输出任何工具调用或“开始写入”等过渡语，直接在本回复中输出完整正文分析与未完成项说明。"
+                        "[执行反馈] 当前收尾阶段所有工具调用已关闭，正文尚未包含完整结果。"
+                        "请直接在本回复中输出完整正文分析与未完成项说明。"
                     )
                     continue
                 if final_reply:
@@ -166,12 +166,12 @@ class ReactLoopRunner:
                         if dsml_retries < 2:
                             dsml_retries += 1
                             pending_feedback = (
-                                "[执行反馈] 检测到你以纯文本 DSML 标签形式输出了工具调用但无法解析为有效结构化调用，未执行任何操作。"
-                                "请立即使用标准 function calling（tool_calls）重新调用工具继续执行。"
+                                "[执行反馈] 检测到输出了无法解析为结构化工具调用的文本标记，未执行任何操作。"
+                                "请使用标准 function calling（tool_calls）调用工具继续执行。"
                             )
                             continue
                         last_failed = True
-                        last_error = "模型连续输出无法解析的文本工具调用标签（DSML）且未触发结构化工具调用"
+                        last_error = "模型连续输出无法解析的文本工具调用标记且未触发结构化工具调用"
                         return {"mutated_page": mutated_page, "failed": True, "circuit_broken": circuit_broken, "error": last_error, "stop_reason": "malformed_tool_leak"}
                     delivery = deliverables.summary(run)
                     missing_files = delivery["missing"] if delivery and run.get("graphNode") == "craft_node" else []
@@ -187,7 +187,7 @@ class ReactLoopRunner:
                                 gate_retries += 1
                                 pending_feedback = (
                                     f"[执行反馈] 尚不能结束当前阶段：{nudge_reason or '未满足退出条件'}。"
-                                    "请继续调用相应工具完成或核实，切勿在未满足条件时直接结束。"
+                                    "请继续调用相应工具完成或核实。"
                                 )
                                 continue
                             return {

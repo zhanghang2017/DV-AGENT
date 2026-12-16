@@ -7,6 +7,7 @@ import {DesktopHost} from '../dist/desktop/host.js';
 import {ToolResults} from '../dist/desktop/tool-results.js';
 import {address} from '../dist/desktop/tabs.js';
 import {bounded} from '../dist/desktop/control.js';
+import {parseUpstreamProxy,startResearchNetwork} from '../dist/desktop/research-scope.js';
 import {evalPage} from './helpers/eval-page.mjs';
 
 const tabs=()=>({get:id=>{if(id!=='t')throw new Error('closed');return {id,revision:1,view:{webContents:{getURL:()=> 'https://example.test',executeJavaScriptInIsolatedWorld:async()=>({done:true})}}};}});
@@ -501,4 +502,35 @@ test('host research.lock blocks web tools despite existing session permissions a
   assert.match(staleRead.result.evidenceError,/有效 HTTP 响应/);
 
   host.finish('run-lock');
+});
+
+test('parseUpstreamProxy skips DIRECT and selfPort and startResearchNetwork blocks disallowed CONNECT',async()=>{
+  assert.equal(parseUpstreamProxy('DIRECT'),null);
+  assert.deepEqual(parseUpstreamProxy('PROXY 127.0.0.1:7890; DIRECT'),{host:'127.0.0.1',port:7890});
+  assert.deepEqual(parseUpstreamProxy('PROXY 127.0.0.1:12345; PROXY 127.0.0.1:7890',12345),{host:'127.0.0.1',port:7890});
+  assert.equal(parseUpstreamProxy('SOCKS5 127.0.0.1:1080'),null);
+
+  let proxyRule='';
+  const fakeSession={async setProxy(cfg){proxyRule=cfg.proxyRules;}};
+  const netState=startResearchNetwork(
+    fakeSession,
+    {origins:['https://allowed.example']},
+    async()=>'PROXY 127.0.0.1:7890'
+  );
+  try{
+    await netState.ready;
+    assert.match(proxyRule,/^http:\/\/127\.0\.0\.1:\d+$/);
+    const port=Number(proxyRule.split(':').pop());
+    const netMod=await import('node:net');
+    const status=await new Promise((resolve,reject)=>{
+      const sock=netMod.connect(port,'127.0.0.1',()=>{
+        sock.write('CONNECT blocked.example:443 HTTP/1.1\r\nHost: blocked.example:443\r\n\r\n');
+      });
+      sock.once('data',chunk=>resolve(chunk.toString('utf8').split('\r\n')[0]));
+      sock.once('error',reject);
+    });
+    assert.match(status,/403 Forbidden/);
+  }finally{
+    await netState.close();
+  }
 });
