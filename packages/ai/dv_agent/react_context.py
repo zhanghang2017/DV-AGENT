@@ -9,7 +9,7 @@ from datetime import datetime
 from typing import Any
 
 from . import deliverables
-from .compact import archived_skill_reads, compact_history, clear_tool_results, estimate_messages_tokens, resolve_context_budget
+from .compact import archived_skill_reads, compact_history, clear_tool_results, estimate_messages_tokens, pinned_skill_contents, resolve_context_budget
 from .errors import AppError
 from .tool_registry import seed_activated_tools
 from .reliability import source_index
@@ -165,10 +165,15 @@ class ContextService:
                 "timezone": str(local_now.tzinfo or "local"),
             }, ensure_ascii=False),
         })
+        if pinned_skills := pinned_skill_contents(chat):
+            model_messages.append({
+                "role": "user",
+                "content": "[已加载的技能核心规范（跨压缩保留，无需重复调用 skill_read）]\n" + json.dumps(pinned_skills, ensure_ascii=False),
+            })
         if archived := archived_skill_reads(chat):
             model_messages.append({
                 "role": "user",
-                "content": "[已归档的技能资源索引，可用 skill_read 重读原文]\n" + json.dumps(archived, ensure_ascii=False),
+                "content": "[已归档的技能参考索引，按需用 skill_read 读取]\n" + json.dumps(archived, ensure_ascii=False),
             })
         tab_context = getattr(context, "tab_context", None)
         if tab_context and not final_reply:

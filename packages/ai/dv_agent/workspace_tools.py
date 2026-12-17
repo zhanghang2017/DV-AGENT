@@ -167,14 +167,15 @@ def register_workspace_tools(registry, session, run: dict, host, config) -> None
         parts = [p for p in raw_name.replace("\\", "/").lstrip("/").split("/") if p]
         return any(p.startswith(".") or p in {"__pycache__", "node_modules"} for p in parts)
 
-    async def record_artifact(meta):
+    async def record_artifact(meta, *, mark_written: bool = True):
         if isinstance(meta, dict) and not is_internal_artifact(meta):
             if "deliverables" not in run:
                 run["artifacts"] = [a for a in run.get("artifacts", []) if a.get("name") != meta.get("name")] + [meta]
                 await session.checkpoint()
-            ledger = getattr(session, "execution", None)
-            if ledger is not None and hasattr(ledger, "mark_artifact_written"):
-                ledger.mark_artifact_written()
+            if mark_written:
+                ledger = getattr(session, "execution", None)
+                if ledger is not None and hasattr(ledger, "mark_artifact_written"):
+                    ledger.mark_artifact_written()
         return meta
 
     async def submit_artifact(args):
@@ -301,7 +302,7 @@ def register_workspace_tools(registry, session, run: dict, host, config) -> None
                 payload["timeoutMs"] = min(payload.get("timeoutMs", 30000), remaining)
         result = await host("workspace.exec", payload, timeout=0)
         for artifact in result.get("artifacts", []):
-            await record_artifact(artifact)
+            await record_artifact(artifact, mark_written=False)
         if result.get("artifacts"):
             await refresh_artifacts_index(run, host)
         return result

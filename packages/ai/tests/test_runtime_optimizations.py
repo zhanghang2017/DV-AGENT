@@ -853,6 +853,53 @@ class RuntimeOptimizationsTest(unittest.IsolatedAsyncioTestCase):
         run_cap["metrics"]["modelRequests"] = 20
         self.assertIn("收敛窗口", ledger_cap.should_soft_land())
 
+        # Unfinished todos prevent deliverable_ready soft-landing
+        run_todos = {
+            "runId": "r-todos",
+            "mode": "craft",
+            "todos": [{"id": "t1", "title": "step 1", "status": "in_progress"}],
+        }
+        ledger_todos = ExecutionLedger(run_todos, {"executionLimits": {"maxActiveMs": 0, "maxModelRequests": 0}})
+        run_todos["metrics"]["modelRequests"] = 5
+        ledger_todos.mark_artifact_written()
+        run_todos["metrics"]["modelRequests"] = 12
+        self.assertIsNone(ledger_todos.should_soft_land())
+        run_todos["todos"][0]["status"] = "completed"
+        self.assertIn("收敛窗口", ledger_todos.should_soft_land())
+
+    async def test_workspace_exec_artifacts_do_not_trigger_deliverable_ready(self):
+        from dv_agent.execution import ExecutionLedger
+        from dv_agent.tool_registry import ToolRegistry
+        from dv_agent.workspace_tools import register_workspace_tools
+
+        run = {"runId": "r-exec", "mode": "craft", "artifacts": []}
+        ledger = ExecutionLedger(run, {"executionLimits": {"maxActiveMs": 0, "maxModelRequests": 0}})
+        run["metrics"]["modelRequests"] = 5
+        checkpoints = []
+
+        async def checkpoint():
+            checkpoints.append(len(run["artifacts"]))
+
+        async def host(method, payload, **_kwargs):
+            if method == "workspace.exec":
+                return {"ok": True, "artifacts": [{"id": "a1", "name": "slice.png", "sizeBytes": 100}]}
+            if method == "artifact.list":
+                return {"total": len(run["artifacts"]), "items": run["artifacts"]}
+            return {}
+
+        registry = ToolRegistry()
+        session = SimpleNamespace(execution=ledger, checkpoint=checkpoint, context=None)
+        config = SimpleNamespace(settings={"skills": []})
+        register_workspace_tools(registry, session, run, host, config)
+
+        exec_fn = registry.entries["workspace_exec"][1]
+        res = await exec_fn({"code": "print('ok')"})
+        self.assertTrue(res["ok"])
+        self.assertEqual(len(run["artifacts"]), 1)
+        self.assertIsNone(ledger.post_artifact_request_base)
+        run["metrics"]["modelRequests"] = 15
+        self.assertIsNone(ledger.should_soft_land())
+
     async def test_plan_revision_loop_and_craft_requires_explicit_todo_completion(self):
         from dv_agent.runtime import TaskRuntime
 

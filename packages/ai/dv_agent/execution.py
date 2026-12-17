@@ -248,6 +248,10 @@ class ExecutionLedger:
         summary = deliverables.summary(self.run)
         return bool(summary and summary.get("missing"))
 
+    def _has_unfinished_todos(self) -> bool:
+        todos = self.run.get("todos") or []
+        return any(isinstance(t, dict) and t.get("status") in ("pending", "in_progress") for t in todos)
+
     def mark_artifact_written(self):
         if self._has_missing_deliverables():
             return
@@ -300,6 +304,7 @@ class ExecutionLedger:
             self.post_artifact_request_base is not None
             and not self.run.get("parentRunId")
             and not self._has_missing_deliverables()
+            and not self._has_unfinished_todos()
             and (
                 self.run["metrics"]["modelRequests"] - self.post_artifact_request_base >= self.post_artifact_window
                 or (

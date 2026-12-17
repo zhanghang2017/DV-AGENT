@@ -3,6 +3,7 @@ import copy
 import json
 import math
 from .errors import AppError, BudgetExceeded
+from .model import compaction_model_config
 
 DEFAULT_CONTEXT_WINDOW = 131072
 
@@ -66,11 +67,22 @@ def prune_tool_outputs(messages: list[dict], keep_recent_turns: int = 2) -> list
     return pruned
 
 
+def _extract_result_ref(raw: str) -> str:
+    try:
+        data = json.loads(raw)
+        if isinstance(data, dict) and isinstance(data.get("resultRef"), str) and data["resultRef"]:
+            return data["resultRef"]
+    except (ValueError, TypeError):
+        pass
+    return ""
+
+
 def _mask_tool_observation(raw: str, tool_name: str) -> str:
     if len(raw) <= 300:
         return raw
     status = "调用成功"
     extra = ""
+    result_ref = ""
     try:
         data = json.loads(raw)
         if isinstance(data, dict):
@@ -78,13 +90,18 @@ def _mask_tool_observation(raw: str, tool_name: str) -> str:
                 status = "调用失败"
             url = data.get("url")
             title = data.get("title")
+            ref = data.get("resultRef") or data.get("ref")
+            if isinstance(ref, str) and ref:
+                result_ref = ref
+                extra += f" · ref={ref}"
             if isinstance(url, str) and url:
                 extra += f" · url={url[:120]}"
             if isinstance(title, str) and title:
                 extra += f" · title={title[:80]}"
     except (ValueError, TypeError):
         pass
-    return f"[工具结果已清除] {tool_name} · {len(raw)} 字符 · {status}{extra}；如需原文请重新调用"
+    action_hint = f"；可用 tool_result_read(ref={result_ref}) 读取原文" if result_ref else "；如需原文请重新调用"
+    return f"[工具结果已清除] {tool_name} · {len(raw)} 字符 · {status}{extra}{action_hint}"
 
 
 def clear_tool_results(
@@ -134,31 +151,41 @@ def clear_tool_results(
         return result, False
 
     tool_indices = [i for i in range(prefix_len, len(result)) if result[i].get("role") == "tool"]
-    if keep > 0:
-        candidates = tool_indices[:-keep] if len(tool_indices) > keep else []
-    else:
-        candidates = tool_indices
 
-    freed = 0
-    new_raw_upto = raw_upto
-    for idx in candidates:
-        raw_idx = upto + (idx - prefix_len)
-        if raw_idx < raw_upto:
-            continue
-        msg = result[idx]
-        content = msg.get("content")
-        tname = call_names.get(msg.get("tool_call_id", ""), "tool")
-        if tname in excluded or not isinstance(content, str) or len(content) <= 300:
-            new_raw_upto = max(new_raw_upto, raw_idx + 1)
-            continue
-        masked = _mask_tool_observation(content, tname)
-        saved = max(0, estimate_text_tokens(content) - estimate_text_tokens(masked))
-        msg["content"] = masked
-        freed += saved
-        current_tokens -= saved
-        new_raw_upto = max(new_raw_upto, raw_idx + 1)
-        if freed >= clear_at_least and current_tokens <= trigger:
-            break
+    def _clear_pass(keep_count: int) -> tuple[int, int]:
+        nonlocal current_tokens
+        if keep_count > 0:
+            candidates = tool_indices[:-keep_count] if len(tool_indices) > keep_count else []
+        else:
+            candidates = tool_indices
+        pass_freed = 0
+        pass_upto = raw_upto
+        for idx in candidates:
+            raw_idx = upto + (idx - prefix_len)
+            if raw_idx < pass_upto:
+                continue
+            msg = result[idx]
+            content = msg.get("content")
+            tname = call_names.get(msg.get("tool_call_id", ""), "tool")
+            if tname in excluded or not isinstance(content, str) or len(content) <= 300:
+                pass_upto = max(pass_upto, raw_idx + 1)
+                continue
+            masked = _mask_tool_observation(content, tname)
+            saved = max(0, estimate_text_tokens(content) - estimate_text_tokens(masked))
+            msg["content"] = masked
+            pass_freed += saved
+            current_tokens -= saved
+            pass_upto = max(pass_upto, raw_idx + 1)
+            if pass_freed >= clear_at_least and current_tokens <= trigger:
+                break
+        return pass_freed, pass_upto
+
+    freed, new_raw_upto = _clear_pass(keep)
+    # Fallback when recent tool outputs dominate context and keep=4 cannot bring tokens under trigger.
+    if current_tokens > trigger and keep > 1:
+        extra_freed, fallback_upto = _clear_pass(1)
+        freed += extra_freed
+        new_raw_upto = max(new_raw_upto, fallback_upto)
 
     if freed > 0 and new_raw_upto > raw_upto:
         chat["toolClear"] = {"upto": new_raw_upto}
@@ -183,6 +210,41 @@ def _format_for_summary(previous_summary: str, messages: list[dict]) -> str:
     return "\n\n".join(parts)
 
 
+def _prepare_messages_for_summary(messages: list[dict], *, max_tool_chars: int = 1500) -> list[dict]:
+    """Keep bounded tool excerpts for summarization while replacing redundant skill_read bodies."""
+    call_meta: dict[str, tuple[str, dict]] = {}
+    for msg in messages:
+        for tc in msg.get("tool_calls") or []:
+            if not isinstance(tc, dict) or not tc.get("id"):
+                continue
+            fn = tc.get("function") or {}
+            name = fn.get("name") or "tool"
+            try:
+                args = json.loads(fn.get("arguments") or "{}")
+            except (ValueError, TypeError):
+                args = {}
+            call_meta[tc["id"]] = (name, args if isinstance(args, dict) else {})
+
+    prepared = []
+    for msg in messages:
+        if msg.get("role") == "tool" and isinstance(msg.get("content"), str):
+            content = msg["content"]
+            tname, targs = call_meta.get(msg.get("tool_call_id", ""), ("tool", {}))
+            if tname == "skill_read":
+                skill_id = str(targs.get("id") or "")
+                target = targs.get("files") if "files" in targs else (targs.get("file") or "SKILL.md")
+                prepared.append({**msg, "content": f"[已读取技能文档: {skill_id} / {target}]"})
+                continue
+            if len(content) > max_tool_chars:
+                ref = _extract_result_ref(content)
+                ref_note = f" (resultRef={ref})" if ref else ""
+                excerpt = content[:max_tool_chars] + f"\n...[摘要前截断，原长 {len(content)} 字符{ref_note}]"
+                prepared.append({**msg, "content": excerpt})
+                continue
+        prepared.append(msg)
+    return prepared
+
+
 async def _summarize_slice(model_client, model_config: dict, api_key: str, previous_summary: str, messages: list[dict]) -> str:
     prompt = (
         "请将以下历史对话压缩为简洁、高信息密度的结构化摘要，以便后续继续执行任务。"
@@ -201,7 +263,8 @@ async def _summarize_slice(model_client, model_config: dict, api_key: str, previ
     async def ignore(_):
         pass
 
-    response = await model_client.complete(model_config, api_key, messages, [], ignore)
+    compact_cfg = compaction_model_config(model_config)
+    response = await model_client.complete(compact_cfg, api_key, messages, [], ignore)
     return (response.get("content") or "").strip()
 
 
@@ -286,9 +349,9 @@ async def compact_history(chat, system, model_client, model_config, api_key, *, 
             if manual:
                 raise AppError("没有可压缩的历史，最近交互将保留", "NOTHING_TO_COMPACT")
         else:
-            # Summarize bounded chunks so manual or auto recovery works after overflow.
-            text = _format_for_summary("", tail[:split])
-            budget = max(256, context_limit(model_config) // 2 - estimate_text_tokens(summary))
+            # Summarize bounded chunks after pruning verbose tool payloads so most compactions finish in one pass.
+            text = _format_for_summary("", _prepare_messages_for_summary(tail[:split]))
+            budget = max(256, int(context_limit(model_config) * 0.78) - estimate_text_tokens(summary))
             chunks, chunk = [], ""
             for line in text.splitlines(keepends=True):
                 while line:
@@ -352,7 +415,23 @@ def skill_history_start(chat: dict) -> int:
     )
 
 
-def skill_read_entries(messages):
+def _extract_skill_title(text: str) -> str:
+    lines = text.splitlines()
+    idx = 0
+    if lines and lines[0].strip() == "---":
+        idx = 1
+        while idx < len(lines) and lines[idx].strip() != "---":
+            idx += 1
+        if idx < len(lines):
+            idx += 1
+    for line in lines[idx:]:
+        stripped = line.strip()
+        if stripped:
+            return stripped[:80]
+    return ""
+
+
+def _iter_skill_read_records(messages):
     calls = {}
     for msg in messages:
         for tc in msg.get("tool_calls") or []:
@@ -374,20 +453,28 @@ def skill_read_entries(messages):
                 body = json.loads(raw)
             except (ValueError, TypeError):
                 if "files" not in call and raw.startswith('"') and "...[内容过长已截断" not in raw:
-                    yield call["id"], call.get("file") or "SKILL.md"
+                    yield call["id"], call.get("file") or "SKILL.md", raw.strip('"'), call["id"]
                 continue
             if "files" in call:
                 if isinstance(body, dict) and isinstance(body.get("files"), dict):
+                    resolved_id = body.get("id") if isinstance(body.get("id"), str) else call["id"]
                     for name, value in body["files"].items():
                         if isinstance(value, str):
-                            yield call["id"], name
-                            if isinstance(body.get("id"), str) and body["id"] != call["id"]:
-                                yield body["id"], name
-            elif isinstance(body, str) or (
+                            yield call["id"], name, value, resolved_id
+            elif isinstance(body, str):
+                yield call["id"], call.get("file") or "SKILL.md", body, call["id"]
+            elif (
                 isinstance(body, dict) and isinstance(body.get("text"), str)
                 and not body.get("error") and not body.get("deduplicated")
             ):
-                yield call["id"], call.get("file") or "SKILL.md"
+                yield call["id"], call.get("file") or "SKILL.md", body["text"], call["id"]
+
+
+def skill_read_entries(messages):
+    for call_id, name, _text, resolved_id in _iter_skill_read_records(messages):
+        yield call_id, name
+        if resolved_id != call_id:
+            yield resolved_id, name
 
 
 def has_active_skill_read(chat: dict, skill_id: str, skill_file: str) -> bool:
@@ -396,15 +483,62 @@ def has_active_skill_read(chat: dict, skill_id: str, skill_file: str) -> bool:
     return (skill_id, skill_file) in skill_read_entries((chat.get("messages") or [])[skill_history_start(chat):])
 
 
+def pinned_skill_contents(chat: dict, *, max_total_chars: int = 12000) -> list[dict]:
+    """Preserve loaded entry SKILL.md texts across compaction/clearing within a bounded budget."""
+    messages = chat.get("messages") or []
+    boundary = skill_history_start(chat)
+    if boundary <= 0:
+        return []
+    pinned_by_id: dict[str, dict] = {}
+    for _call_id, name, text, resolved_id in _iter_skill_read_records(messages[:boundary]):
+        if name == "SKILL.md" and isinstance(text, str) and text.strip():
+            pinned_by_id[resolved_id] = {"id": resolved_id, "file": "SKILL.md", "text": text}
+
+    result: list[dict] = []
+    remaining = max_total_chars
+    for item in pinned_by_id.values():
+        if remaining <= 0:
+            break
+        text = item["text"]
+        if len(text) > remaining:
+            if not result:
+                item = {**item, "text": text[:remaining] + "\n...[技能规范已按预算截断]"}
+                result.append(item)
+            break
+        result.append(item)
+        remaining -= len(text)
+    return result
+
+
 def archived_skill_reads(chat: dict) -> list[dict]:
     messages = chat.get("messages") or []
     boundary = skill_history_start(chat)
     archived_ids = {msg.get("tool_call_id") for msg in messages[:boundary] if msg.get("role") == "tool"}
-    entries = dict.fromkeys(skill_read_entries(messages[:boundary]))
+    pinned_ids = {item["id"] for item in pinned_skill_contents(chat)}
+    titles: dict[tuple[str, str], str] = {}
+    entries: dict[tuple[str, str], None] = {}
+    for call_id, name, text, resolved_id in _iter_skill_read_records(messages[:boundary]):
+        if name == "SKILL.md" and resolved_id in pinned_ids:
+            continue
+        entries[(resolved_id, name)] = None
+        if resolved_id != call_id and call_id in pinned_ids and name == "SKILL.md":
+            continue
+        if isinstance(text, str) and text.strip():
+            title = _extract_skill_title(text)
+            if title:
+                titles[(resolved_id, name)] = title
     for trace in chat.get("traces") or []:
         if trace.get("id") not in archived_ids:
             continue
         for resource in trace.get("skillResources") or []:
             if isinstance(resource, dict) and isinstance(resource.get("id"), str) and isinstance(resource.get("file"), str):
+                if resource["file"] == "SKILL.md" and resource["id"] in pinned_ids:
+                    continue
                 entries[(resource["id"], resource["file"])] = None
-    return [{"id": skill_id, "file": file} for skill_id, file in list(entries)[-20:]]
+    output = []
+    for skill_id, file in list(entries)[-20:]:
+        entry = {"id": skill_id, "file": file}
+        if (skill_id, file) in titles:
+            entry["title"] = titles[(skill_id, file)]
+        output.append(entry)
+    return output

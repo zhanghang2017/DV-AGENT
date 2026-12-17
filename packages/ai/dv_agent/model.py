@@ -245,3 +245,13 @@ def resolve_step_model_config(
     if node_rounds == 0 or last_failed or has_repeat_warning:
         return model_config
     return {**model_config, "reasoningEffort": "low"}
+
+
+def compaction_model_config(model_config: dict) -> dict:
+    """Step down reasoningEffort to 'low' for fast, single-pass history compaction."""
+    if not isinstance(model_config, dict) or model_config.get("adaptiveReasoning") is False:
+        return model_config
+    effort = str(model_config.get("reasoningEffort") or "").strip().lower()
+    if effort not in ("medium", "high", "xhigh"):
+        return model_config
+    return {**model_config, "reasoningEffort": "low"}
