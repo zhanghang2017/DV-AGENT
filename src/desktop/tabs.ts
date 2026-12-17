@@ -4,7 +4,7 @@ import path from 'node:path';
 import type { TabStore } from './tab-store.js';
 import { searchURL, SEARCH_ENGINES, currentSearchEngine } from './search-url.js';
 import { CertificatePolicy, type CertErrorInfo } from './certificate-policy.js';
-import { researchOrigin, startResearchNetwork } from './research-scope.js';
+import { researchOrigin, researchUrl, sameSiteNavigation, startResearchNetwork } from './research-scope.js';
 
 const INTERNAL_PAGES:Record<string,string>={
   'dv://settings':'设置',
@@ -196,7 +196,7 @@ export function buildTabContext(
 }
 
 export interface MainResponseInfo {url:string;statusCode:number;revision:number}
-export interface Tab {id:string;view:WebContentsView;title:string;url:string;favicon:string;revision:number;error:string;certError?:CertErrorInfo|null;insecure?:boolean;chatId?:string;sideOpen?:boolean;hidden?:boolean;researchReady?:Promise<void>;lastMainResponse?:MainResponseInfo}
+export interface Tab {id:string;view:WebContentsView;title:string;url:string;favicon:string;revision:number;error:string;certError?:CertErrorInfo|null;insecure?:boolean;chatId?:string;sideOpen?:boolean;hidden?:boolean;agentWork?:boolean;agentWorkOrigin?:string;agentTargetGuard?:(url:string)=>void;transient?:boolean;agentNavigationGuards?:number;researchReady?:Promise<void>;lastMainResponse?:MainResponseInfo}
 export class Tabs {
   items:Tab[]=[];active='';settings=false;findOpen=false;sideWidth=DEFAULT_SIDE_WIDTH;
   private faviconCache=new Map<string,string>();
@@ -210,18 +210,18 @@ export class Tabs {
   }
   state(){return this.items.filter(t=>!t.hidden).map(t=>({id:t.id,title:t.title,url:t.url,favicon:t.favicon,error:t.error,certError:t.certError??null,insecure:!!t.insecure,chatId:t.chatId??'',sideOpen:!!t.sideOpen,loading:t.view.webContents.isLoading(),back:t.view.webContents.navigationHistory.canGoBack(),forward:t.view.webContents.navigationHistory.canGoForward()}));}
   get(id=this.active){const t=this.items.find(t=>t.id===id);if(!t)throw new Error('目标标签已关闭');return t;}
-  create(url='',options?:{afterId?:string;chatId?:string;sideOpen?:boolean;activate?:boolean;hidden?:boolean;researchOrigins?:ReadonlySet<string>}) {
+  create(url='',options?:{afterId?:string;chatId?:string;sideOpen?:boolean;activate?:boolean;hidden?:boolean;agentWork?:boolean;anonymousWork?:boolean;researchOrigins?:ReadonlySet<string>;researchUrls?:ReadonlySet<string>}) {
     const research=options?.researchOrigins;
-    const partition=research?`research-${randomUUID()}`:this.getPartition();
-    const view=new WebContentsView({webPreferences:{partition,...(research?{}:{preload:path.join(__dirname,'page-preload.js')}),contextIsolation:true,nodeIntegration:false,sandbox:true}});
+    const partition=research||options?.anonymousWork?`task-${randomUUID()}`:this.getPartition();
+    const view=new WebContentsView({webPreferences:{partition,...(research||options?.anonymousWork?{}:{preload:path.join(__dirname,'page-preload.js')}),contextIsolation:true,nodeIntegration:false,sandbox:true}});
     const isHidden=Boolean(options?.hidden);
-    const t:Tab={id:randomUUID(),view,title:'新标签页',url:'',favicon:'',revision:0,error:'',certError:null,insecure:false,chatId:options?.chatId??'',sideOpen:!!options?.sideOpen,...(isHidden?{hidden:true}:{})};
+    const t:Tab={id:randomUUID(),view,title:'新标签页',url:'',favicon:'',revision:0,error:'',certError:null,insecure:false,chatId:options?.chatId??'',sideOpen:!!options?.sideOpen,...(isHidden?{hidden:true}:{}),...(options?.agentWork?{agentWork:true}:{}),...(research||options?.anonymousWork?{transient:true}:{})};
     const afterIndex=options?.afterId?this.items.findIndex(item=>item.id===options.afterId):-1;
     if(afterIndex>=0)this.items.splice(afterIndex+1,0,t);else this.items.push(t);
     this.win.contentView.addChildView(view);view.setBackgroundColor('#ffffff');this.onViewCreated();
     const wc=view.webContents;
     let recordedRevision=-1;
-    const recordVisit=()=>{if(!t.hidden&&t.url&&/^https?:/.test(t.url)&&recordedRevision!==t.revision){recordedRevision=t.revision;this.onVisit(t.url,t.title||t.url,t.id);}};
+    const recordVisit=()=>{if(!t.hidden&&!t.transient&&t.url&&/^https?:/.test(t.url)&&recordedRevision!==t.revision){recordedRevision=t.revision;this.onVisit(t.url,t.title||t.url,t.id);}};
     if(research){
       const session=wc.session;
       wc.setWebRTCIPHandlingPolicy('disable_non_proxied_udp');
@@ -232,7 +232,7 @@ export class Tabs {
       session.on('will-download',event=>event.preventDefault());
       session.webRequest.onBeforeRequest((request,answer)=>{
         let allowed=false;
-        try{allowed=['GET','HEAD'].includes(request.method)&&research.has(researchOrigin(request.url));}catch{}
+        try{allowed=['GET','HEAD'].includes(request.method)&&research.has(researchOrigin(request.url))&&(!options?.researchUrls||request.resourceType!=='mainFrame'||options.researchUrls.has(researchUrl(request.url)));}catch{}
         answer({cancel:!allowed});
       });
       session.webRequest.onCompleted(details=>{
@@ -242,6 +242,15 @@ export class Tabs {
       });
       wc.once('destroyed',()=>{
         network.close();
+        void session.clearStorageData().catch(()=>{});
+        void session.closeAllConnections().catch(()=>{});
+      });
+    }else if(options?.anonymousWork){
+      const session=wc.session;
+      session.setPermissionRequestHandler((_contents,_permission,answer)=>answer(false));
+      session.setPermissionCheckHandler(()=>false);
+      session.on('will-download',event=>event.preventDefault());
+      wc.once('destroyed',()=>{
         void session.clearStorageData().catch(()=>{});
         void session.closeAllConnections().catch(()=>{});
       });
@@ -267,7 +276,10 @@ export class Tabs {
       })();
     });
     const update=()=>{t.url=wc.getURL();t.title=wc.getTitle()||t.url||'新标签页';t.insecure=this.certPolicy.isBypassed(wc.session,t.url);recordVisit();this.persist();this.emit();};
-    wc.on('did-navigate',update);wc.on('did-navigate-in-page',update);wc.on('did-stop-loading',update);
+    wc.on('did-navigate',(_event,url,statusCode)=>{
+      if(statusCode>0)t.lastMainResponse={url,statusCode,revision:t.revision};
+      update();
+    });wc.on('did-navigate-in-page',update);wc.on('did-stop-loading',update);
     wc.on('found-in-page',(_e,result)=>{if(t.id===this.active)this.onFindEvent({type:'find-result',activeMatchOrdinal:result.activeMatchOrdinal,matches:result.matches});});
     wc.on('context-menu',(_e,params)=>{
       if(!research&&this.onContextMenu)this.onContextMenu(t.id,params);
@@ -290,9 +302,23 @@ export class Tabs {
     });
     wc.on('render-process-gone',()=>{t.error='页面进程已退出，请刷新';t.revision++;this.emit();});
     const httpOnly=(raw:string)=>{const href=address(raw);const u=new URL(href);if(u.protocol!=='http:'&&u.protocol!=='https:'&&u.protocol!=='artifact:')throw new Error('仅支持 HTTP(S) 或 artifact:// 链接');return href;};
-    wc.on('will-navigate',(event,href)=>{try{httpOnly(href);}catch{event.preventDefault();}});
-    wc.on('will-redirect',(event,href)=>{try{httpOnly(href);}catch{event.preventDefault();}});
-    wc.setWindowOpenHandler(({url})=>{if(!research){try{const href=httpOnly(url);setImmediate(()=>this.create(href));}catch{}}return {action:'deny'};});
+    wc.on('will-navigate',(event,href)=>{
+      try{
+        const url=httpOnly(href);
+        if(t.agentNavigationGuards)event.preventDefault();
+        if(!research&&t.agentWork){
+          if(t.agentWorkOrigin&&!sameSiteNavigation(t.agentWorkOrigin,url))event.preventDefault();
+          t.agentTargetGuard?.(url);
+        }
+      }catch{event.preventDefault();}
+    });
+    wc.on('will-redirect',(event,href,_inPlace,main)=>{
+      try{
+        const url=httpOnly(href);
+        if(main!==false&&t.agentWork)t.agentTargetGuard?.(url);
+      }catch{event.preventDefault();}
+    });
+    wc.setWindowOpenHandler(({url})=>{if(!research&&!t.agentWork&&!t.agentNavigationGuards){try{const href=httpOnly(url);setImmediate(()=>this.create(href));}catch{}}return {action:'deny'};});
     if(!research)wc.on('before-input-event',(event,input)=>{if(this.shortcut(input)){event.preventDefault();}});
     if(!t.hidden&&options?.activate!==false)this.select(t.id);
     else if(t.hidden){this.layout();}
@@ -300,8 +326,17 @@ export class Tabs {
     if(url)void this.navigate(t.id,url).catch(()=>{});return t.id;
   }
   selectionChanged?:()=>void;
+  publishBackground(id:string){
+    const tab=this.get(id);
+    if(tab.researchReady)throw new Error('调研标签页在后台运行');
+    tab.hidden=false;
+    tab.agentWork=false;
+    delete tab.agentTargetGuard;
+    delete tab.agentWorkOrigin;
+    this.layout();this.persist();this.emit();
+  }
   reveal(id:string){const t=this.get(id);if(t.hidden){t.hidden=false;}this.select(id);}
-  select(id:string){const t=this.get(id);if(t.researchReady)throw new Error('调研标签页在后台运行');if(t.hidden)t.hidden=false;if(this.active!==id)this.selectionChanged?.();this.active=id;this.settings=false;this.layout();this.persist();this.emit();}
+  select(id:string){const t=this.get(id);if(t.researchReady)throw new Error('调研标签页在后台运行');if(t.hidden)t.hidden=false;t.agentWork=false;if(this.active!==id)this.selectionChanged?.();this.active=id;this.settings=false;this.layout();this.persist();this.emit();}
   async navigate(id:string,value:string){
     const t=this.get(id);
     if(isSearchInput(value))this.onSearch(value.trim());
@@ -402,7 +437,7 @@ export class Tabs {
     this.win.webContents.send('app:event',{type:'zoom',factor:next});
     return next;
   }
-  persist(){const visible=this.items.filter(t=>!t.hidden);this.store.tabs={urls:visible.map(t=>t.url),items:visible.map(t=>({url:t.url,chatId:t.chatId??'',sideOpen:!!t.sideOpen})),active:visible.findIndex(t=>t.id===this.active)};void this.store.save().catch(error=>this.saveError(error));}
+  persist(){const visible=this.items.filter(t=>!t.hidden&&!t.transient);this.store.tabs={urls:visible.map(t=>t.url),items:visible.map(t=>({url:t.url,chatId:t.chatId??'',sideOpen:!!t.sideOpen})),active:visible.findIndex(t=>t.id===this.active)};void this.store.save().catch(error=>this.saveError(error));}
   /** Toggles DevTools for the visible webpage tab, falling back to the browser shell UI. */
   toggleDevTools(){
     const tab=this.items.find(t=>t.id===this.active);

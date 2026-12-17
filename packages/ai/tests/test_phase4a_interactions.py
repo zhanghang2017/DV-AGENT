@@ -143,6 +143,37 @@ class Phase4AInteractionsTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["answers"][1]["selectedIds"], ["annual"])
         self.assertEqual(result["answers"][1]["customText"], "")
 
+    async def test_ask_user_applies_only_selected_web_source_preference(self):
+        runtime, session, run, _ = _make_session()
+        requests = []
+
+        original_host = runtime.host
+
+        async def host(method, payload, **kwargs):
+            if method == "research.preference":
+                requests.append((method, payload))
+            return await original_host(method, payload, **kwargs)
+
+        runtime.host = host
+        sources = {"mode": "only", "urls": ["https://docs.example.com/guide"]}
+        task = asyncio.create_task(handle_ask_user(session, {
+            "question": "Which source may be used?",
+            "options": [
+                {"id": "preferred", "label": "Prefer vendor docs", "webSources": {
+                    "mode": "prefer", "urls": ["https://docs.example.com"],
+                }},
+                {"id": "only", "label": "Use only the guide", "webSources": sources},
+            ],
+        }))
+        await asyncio.sleep(0.02)
+        pending = run["pendingInteraction"]
+        self.assertIn("https://docs.example.com/guide", pending["questions"][0]["options"][1]["description"])
+        self.assertEqual(requests, [])
+        await runtime.respond_interaction(pending["id"], {"selectedIds": ["only"]}, run_id="run-1")
+        result = await task
+        self.assertEqual(result["webSources"], sources)
+        self.assertIn(("research.preference", {"runId": "run-1", "mode": "only", "sources": sources["urls"]}), requests)
+
     async def test_ask_user_validation_errors(self):
         _, session, _, _ = _make_session()
         with self.assertRaises(AppError):

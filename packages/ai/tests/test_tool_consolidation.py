@@ -175,3 +175,86 @@ class ToolConsolidationTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(AppError) as err3:
             await reg3.entries["doc_write"][1]({"name": "report.pdf", "content": {"title": "T", "sections": []}})
         self.assertEqual(err3.exception.code, "DOC_WRITE_NOT_AUTHORIZED")
+
+        # 4. Multi-question ask_user response with answers[] authorizes matching format
+        reg4 = ToolRegistry()
+        ask_payload = {
+            "answered": True,
+            "cancelled": False,
+            "answers": [
+                {"id": "indicators", "selectedIds": ["gdp"], "selectedLabels": ["GDP 与经济增长"], "customText": ""},
+                {"id": "deliverable", "selectedIds": ["report"], "selectedLabels": ["一份分析报告（Markdown/Word）"], "customText": ""},
+            ],
+        }
+        chat4 = {
+            "id": "c4",
+            "messages": [
+                {"role": "user", "content": "帮我抓取国家统计局数据并分析"},
+                {"role": "tool", "tool_call_id": "ask_1", "content": json.dumps(ask_payload, ensure_ascii=False)},
+            ],
+            "traces": [],
+        }
+        run4 = {"runId": "r4", "tabId": "t1", "deliverables": []}
+        register_workspace_tools(reg4, SimpleNamespace(host=host, config=cfg, checkpoint=noop, context=SimpleNamespace(chat=chat4)), run4, host, cfg)
+        ok_multi = await reg4.entries["doc_write"][1]({"name": "report.docx", "content": {"title": "T", "sections": []}})
+        self.assertEqual(ok_multi["name"], "report.docx")
+
+    async def test_doc_write_pdf_and_docx_support_tables_and_images(self):
+        import base64
+        import tempfile
+        from pathlib import Path
+        from dv_agent.doc_tools import read_document
+
+        png_1x1 = base64.b64decode(
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+        )
+        written: dict[str, bytes] = {}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            img_path = Path(tmp) / "chart.png"
+            img_path.write_bytes(png_1x1)
+
+            async def host(method, args=None, **_kwargs):
+                if method == "doc.resolve" and args.get("artifactName") == "chart.png":
+                    return {"path": str(img_path)}
+                if method == "artifact.write":
+                    written[args["name"]] = base64.b64decode(args["content"])
+                    return {"id": "d1", "name": args["name"], "sizeBytes": len(written[args["name"]]), "previewUrl": "artifact://chat/c/" + args["name"]}
+                if method == "artifact.list":
+                    return {"items": []}
+                return {}
+
+            async def noop(*_, **__):
+                pass
+
+            cfg = SimpleNamespace(settings={"skills": []})
+            reg = ToolRegistry()
+            chat = {"id": "c_img", "messages": [{"role": "user", "content": "请导出 PDF 和 Word 报告"}], "traces": []}
+            run = {"runId": "r_img", "tabId": "t1", "deliverables": []}
+            register_workspace_tools(reg, SimpleNamespace(host=host, config=cfg, checkpoint=noop, context=SimpleNamespace(chat=chat)), run, host, cfg)
+
+            spec = {
+                "title": "季度 GDP 分析",
+                "sections": [{
+                    "heading": "核心指标",
+                    "paragraphs": ["2026Q3 GDP 稳中回升。"],
+                    "images": [{"artifact": "chart.png", "caption": "图1 季度走势", "widthInches": 4.0}],
+                    "table": [["季度", "同比(%)"], ["2026Q3", "4.5"]],
+                }],
+            }
+            await reg.entries["doc_write"][1]({"name": "report.pdf", "content": spec})
+            await reg.entries["doc_write"][1]({"name": "report.docx", "content": spec})
+
+            pdf_path = Path(tmp) / "report.pdf"
+            docx_path = Path(tmp) / "report.docx"
+            pdf_path.write_bytes(written["report.pdf"])
+            docx_path.write_bytes(written["report.docx"])
+
+            self.assertIn(b"/Subtype /Image", written["report.pdf"])
+            pdf_read = read_document(str(pdf_path))
+            self.assertIn("2026Q3", pdf_read["pages"][0]["text"])
+
+            import docx as python_docx
+            doc_obj = python_docx.Document(str(docx_path))
+            self.assertEqual(len(doc_obj.inline_shapes), 1)
+            self.assertEqual(len(doc_obj.tables), 1)

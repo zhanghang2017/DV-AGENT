@@ -39,6 +39,7 @@ const server=createServer(async(req,res)=>{
     const call=(id,name,args={})=>send(res,{tool_calls:[{index:0,id,function:{name,arguments:JSON.stringify(args)}}]});
     if(!find('navigate'))return call('navigate','browser_navigate',{url:base+'/profile'});
     if(!find('tabs'))return call('tabs','browser_tabs');
+    if(!find('first-handoff'))return call('first-handoff','browser_handoff',{reason:'Sign in to the fixture'});
     if(!find('retry'))return call('retry','browser_handoff',{reason:'Finish signing in to the local fixture'});
     if(!find('read'))return call('read','browser_read');
     if(!find('read').content.includes(fixture.bio))return send(res,{content:'The profile cannot be verified.'});
@@ -98,9 +99,12 @@ app.whenReady().then(async()=>{
   assert.equal(first.url,base+'/login');
   const guest=win.contentView.children.find(view=>view.webContents?.getURL().startsWith(base+'/login'))?.webContents;
   assert.ok(guest);
+  const firstState=await invoke('state');
+  assert.notEqual(firstState.active,first.tabId);
   await returnControl(first);
   const second=await waitForHandoff(first.id);
   assert.equal(second.tabId,first.tabId);
+  await evaluate(`document.querySelector('[data-agent-view-tab="${second.tabId}"]').click()`);
   await guest.executeJavaScript(`document.querySelector('[name=username]').value=${JSON.stringify(fixture.account)};document.querySelector('[name=password]').value=${JSON.stringify(fixture.password)};document.querySelector('form').requestSubmit();void 0`);
   await wait(()=>guest.getURL()===base+'/profile','login redirect');
   await returnControl(second);

@@ -8,11 +8,13 @@ export function mergeLinkedTraces(previous=[],latest=[]){
 export function renderToolTrace(node,trace){
   if(!node.firstElementChild){
     node.className='trace tool-step';
-    node.innerHTML='<summary><b></b><span></span></summary><pre></pre>';
+    node.innerHTML='<summary><b></b><span></span></summary><pre></pre><button type="button" hidden>查看页面</button>';
   }
   node.dataset.callId=trace.id;
   node.dataset.status=trace.invocationStatus??trace.status;
-  const header=node.firstElementChild,detail=node.lastElementChild;
+  const header=node.firstElementChild,detail=node.querySelector('pre'),view=node.lastElementChild;
+  view.hidden=!trace.openedTabId;
+  view.dataset.agentViewTab=trace.openedTabId??'';
   const status=traceTiming(trace);
   const result=`调用 ID：${trace.id}\n${trace.startedAt?'开始：'+new Date(trace.startedAt).toLocaleString()+'\n':''}${trace.arguments?'参数：'+JSON.stringify(trace.arguments,null,2)+'\n':''}${trace.detail||trace.target||''}`;
   if(header.firstElementChild.textContent!==trace.name)header.firstElementChild.textContent=trace.name;

@@ -9,7 +9,7 @@ import logging
 import re
 
 from . import deliverables
-from .doc_tools import read_document, write_document_bytes
+from .doc_tools import _iter_section_images, read_document, write_document_bytes
 from .errors import AppError
 from .compact import has_active_skill_read
 from .skills import read_skill
@@ -61,6 +61,28 @@ def _detect_formats_in_text(text: str) -> set[str]:
     return matched
 
 
+def _collect_ask_user_answer_text(ans: dict) -> str:
+    """Collect selected labels, IDs, and custom text across single- and multi-question ask_user payloads."""
+    parts: list[str] = []
+
+    def append_item(item: dict) -> None:
+        custom = item.get("customText")
+        if isinstance(custom, str) and custom.strip():
+            parts.append(custom.strip())
+        for key in ("selectedLabels", "selectedIds"):
+            vals = item.get(key)
+            if isinstance(vals, list):
+                parts.extend(str(x) for x in vals if x is not None)
+
+    append_item(ans)
+    nested = ans.get("answers")
+    if isinstance(nested, list):
+        for item in nested:
+            if isinstance(item, dict):
+                append_item(item)
+    return " ".join(parts)
+
+
 def _authorize_doc_write(run: dict, session, name: str, fmt: str) -> None:
     if fmt not in ("docx", "xlsx", "pptx", "pdf"):
         return  # Let write_document_bytes raise its normal format error
@@ -103,13 +125,7 @@ def _authorize_doc_write(run: dict, session, name: str, fmt: str) -> None:
             except Exception:
                 ans = None
             if isinstance(ans, dict) and ans.get("answered"):
-                joined = " ".join(
-                    str(x) for x in [
-                        ans.get("customText") or "",
-                        *(ans.get("selectedLabels") or []),
-                        *(ans.get("selectedIds") or []),
-                    ]
-                )
+                joined = _collect_ask_user_answer_text(ans)
                 ans_fmts = _detect_formats_in_text(joined)
                 if fmt in ans_fmts:
                     return
@@ -277,7 +293,21 @@ def register_workspace_tools(registry, session, run: dict, host, config) -> None
         name = args["name"].strip()
         fmt = name.rsplit(".", 1)[-1].lower() if "." in name else ""
         _authorize_doc_write(run, session, name, fmt)
-        raw_bytes = await asyncio.to_thread(write_document_bytes, fmt, args["content"])
+        image_cache: dict[str, bytes] = {}
+        content = args["content"]
+        containers = [content, *(s for s in (content.get("sections") or []) if isinstance(s, dict))]
+        for container in containers:
+            for img in _iter_section_images(container):
+                art = img["artifact"]
+                if art in image_cache:
+                    continue
+                resolved = await host("doc.resolve", {**artifact_payload(), "artifactName": art})
+                file_path = resolved["path"] if isinstance(resolved, dict) else None
+                if not isinstance(file_path, str) or not file_path:
+                    raise AppError(f"无法读取工作区图片 {art}", "FILE_NOT_FOUND")
+                from pathlib import Path
+                image_cache[art] = Path(file_path).read_bytes()
+        raw_bytes = await asyncio.to_thread(write_document_bytes, fmt, content, image_resolver=image_cache.get)
         encoded = base64.b64encode(raw_bytes).decode("ascii")
         meta = await host(
             "artifact.write",
@@ -292,7 +322,7 @@ def register_workspace_tools(registry, session, run: dict, host, config) -> None
             raise AppError("workspace_exec 已改用 code、inputs 和 outputs 在离线 Python 沙箱中运行", "WORKSPACE_CONTRACT_CHANGED")
         if not isinstance(args, dict) or not isinstance(args.get("code"), str) or not args["code"].strip():
             raise AppError("workspace_exec 需要非空 Python code", "INVALID_ARGUMENT")
-        payload = artifact_payload(**{k: args[k] for k in ("code", "inputs", "outputs", "timeoutMs") if k in args})
+        payload = artifact_payload(**{k: args[k] for k in ("code", "inputs", "outputs", "packages", "timeoutMs") if k in args})
         ledger = getattr(session, "execution", None)
         if ledger and ledger.limits["maxActiveMs"]:
             remaining = int(ledger.limits["maxActiveMs"] * 0.95) - ledger.active_ms()
@@ -359,7 +389,12 @@ def register_workspace_tools(registry, session, run: dict, host, config) -> None
     workspace_exec_schema = {
         "type": "object",
         "properties": {
-            "code": {"type": "string", "description": "Python 源码。预装 pandas、openpyxl 和 matplotlib。"},
+            "code": {"type": "string", "description": "Python 源码。预装 numpy、pandas、openpyxl、xlrd、tabulate、matplotlib、seaborn、pillow、pymupdf、pdfplumber、python-docx、python-pptx、reportlab、beautifulsoup4、lxml、pyyaml、pydantic、scipy、scikit-learn 及中文字体 fonts-noto-cjk。"},
+            "packages": {
+                "type": "array",
+                "maxItems": 8,
+                "items": {"type": "string", "description": "仅在预装包不满足时按需临时安装的额外 PyPI 包名（可选 ==version）"},
+            },
             "inputs": {
                 "type": "array",
                 "maxItems": 8,
@@ -398,7 +433,7 @@ def register_workspace_tools(registry, session, run: dict, host, config) -> None
             "name": {"type": "string", "description": "输出文件名，后缀须为 .docx、.xlsx、.pptx 或 .pdf"},
             "content": {
                 "type": "object",
-                "description": "结构化文档内容：docx/pdf 支持 {title, sections:[{heading, paragraphs, table}], paragraphs}；xlsx 支持 {sheets:[{name, rows}]}；pptx 支持 {slides:[{title, bullets, notes}]}",
+                "description": "结构化文档内容：docx/pdf 支持 {title, sections:[{heading, paragraphs, images:[{artifact, caption, widthInches}], table}], paragraphs, images}；xlsx 支持 {sheets:[{name, rows}]}；pptx 支持 {slides:[{title, bullets, notes}]}",
             },
         },
         "required": ["name", "content"],

@@ -1063,7 +1063,7 @@ export function registerMainIpcHandlers(ctx: MainIpcContext): void {
             const outcome = await service.request(method, { ...args, runId, revision: args.revision ?? plan.revision }, 30000);
             if (args.approved === true && isResearch) {
               host.setResearchLock(runId, false);
-              host.setResearchScope(runId, plan.researchOrigins);
+              host.setResearchScope(runId, plan.researchOrigins, plan.researchUrls);
             } else if (args.approved === false) {
               host.setResearchScope(runId, undefined);
               if (isResearch) host.setResearchLock(runId, true);

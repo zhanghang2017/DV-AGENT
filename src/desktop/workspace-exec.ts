@@ -9,6 +9,8 @@ const BASE='python:3.12-slim-bookworm@sha256:44cf1793efa7c7a476bb0f2cff81443f4a0
 const MAX_INPUT_BYTES=32*1024*1024;
 const MAX_LOG_BYTES=24_000;
 const MAX_FILES=8;
+const PACKAGE_SPEC_RE=/^[a-z0-9][a-z0-9._-]{0,63}(?:==[0-9]+(?:\.[0-9]+)*(?:\.post[0-9]+)?)?$/i;
+const LOCKED_REQ_RE=/^[a-z0-9_.-]+==[0-9]+(?:\.[0-9]+)*(?:\.post[0-9]+)?$/i;
 const errorWithCode=(code:string,message:string)=>Object.assign(new Error(message),{code});
 
 export type ModalCredentials={tokenId?:string;tokenSecret?:string};
@@ -73,7 +75,13 @@ function parseArgs(args:WorkspaceOptions['args']){
   }
   const timeoutMs=args.timeoutMs??30_000;
   if(typeof timeoutMs!=='number'||!Number.isInteger(timeoutMs)||timeoutMs<1000||timeoutMs>120_000)throw new Error('timeoutMs 须为 1000–120000 之间的整数');
-  return {code:args.code,inputs,outputs,timeoutMs};
+  const rawPackages=args.packages??[];
+  if(!Array.isArray(rawPackages)||rawPackages.length>MAX_FILES)throw new Error('packages 最多指定 8 个额外 Python 包');
+  const packages=rawPackages.map(item=>{
+    if(typeof item!=='string'||!PACKAGE_SPEC_RE.test(item.trim()))throw new Error('packages 仅允许合法的 PyPI 包名（可选 ==version）');
+    return item.trim();
+  });
+  return {code:args.code,inputs,outputs,packages:[...new Set(packages)].sort(),timeoutMs};
 }
 
 // The SDK stages the files before Python runs. The trusted launcher seals inputs
@@ -200,17 +208,36 @@ export class WorkspaceSandbox {
     this.changed();
   }
 
-  private manifest() {
+  manifest() {
     const requirements=readFileSync(this.requirementsPath,'utf8').trim().split(/\s+/);
-    if(!requirements.every(line=>/^[a-z0-9_-]+==[0-9]+(?:\.[0-9]+)*(?:\.post[0-9]+)?$/i.test(line))){
+    if(!requirements.every(line=>LOCKED_REQ_RE.test(line))){
       throw new Error('分析依赖清单格式无效');
     }
     const commands=[
+      'RUN apt-get update && apt-get install -y --no-install-recommends fonts-noto-cjk fontconfig && rm -rf /var/lib/apt/lists/* && fc-cache -f',
       'RUN python -m pip install --no-cache-dir --only-binary=:all: --no-deps '+requirements.join(' ')+' && python -m pip check',
       'RUN mkdir -m 755 /inputs /work',
     ];
     const hash=createHash('sha256').update(JSON.stringify([BASE,commands])).digest('hex').slice(0,16);
-    return {commands,name:`${APP}:dv-agent-analysis-v1-${hash}`};
+    return {commands,name:`${APP}:dv-agent-analysis-v2-${hash}`};
+  }
+
+  private async resolveExecutionImage(app:App,baseImage:Image,packages:string[],signal:AbortSignal):Promise<Image> {
+    if(!packages.length)return baseImage;
+    const client=this.client!;
+    const {name:baseName}=this.manifest();
+    const extHash=createHash('sha256').update(JSON.stringify([baseName,packages])).digest('hex').slice(0,16);
+    const extName=`${APP}:dv-agent-analysis-ext-${extHash}`;
+    try{
+      return await until(client.images.fromName(extName),signal);
+    }catch(error){
+      if(!(error instanceof NotFoundError))throw error;
+      const extended=await until(baseImage.dockerfileCommands([
+        'RUN python -m pip install --no-cache-dir --only-binary=:all: '+packages.join(' ')+' && python -m pip check',
+      ]).build(app),signal);
+      await until(extended.publish(extName),signal);
+      return extended;
+    }
   }
 
   private async ready(signal:AbortSignal):Promise<Ready> {
@@ -291,8 +318,8 @@ export class WorkspaceSandbox {
   }
 
   async execute(options:WorkspaceOptions){
-    const {code,inputs,outputs,timeoutMs}=parseArgs(options.args);
-    const {app,image}=await this.ready(options.signal);
+    const {code,inputs,outputs,packages,timeoutMs}=parseArgs(options.args);
+    const {app,image:baseImage}=await this.ready(options.signal);
     await options.authorize();
     options.signal.throwIfAborted();
     const client=this.client!;
@@ -302,6 +329,7 @@ export class WorkspaceSandbox {
     let sandbox:Sandbox|undefined;
     let creation:Promise<Sandbox>|undefined;
     try{
+      const image=await this.resolveExecutionImage(app,baseImage,packages,signal);
       let total=0;
       const staged=[];
       for(const input of inputs){

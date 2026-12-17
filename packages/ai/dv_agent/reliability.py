@@ -6,6 +6,12 @@ def recovery(code, dispatched, uncertain):
     phase = "dispatched" if dispatched else "before_execution"
     if uncertain:
         category, action = "unknown_effect", "verify_outcome"
+    elif code in {"WEB_TARGET_BLOCKED", "WEB_SOURCE_OUT_OF_SCOPE", "WEB_REDIRECT_OUT_OF_SCOPE"}:
+        category, action = "web_access", "use_authorized_source"
+    elif code == "WEB_TARGET_RATE_LIMITED":
+        category, action = "web_access", "wait"
+    elif code == "BROWSER_TAB_PROTECTED":
+        category, action = "page_control", "use_background_tab"
     elif code in {"TOOL_NOT_ALLOWED", "WEB_AUTH_DENIED", "EVAL_TAB_FORBIDDEN", "PERMISSION_DENIED"}:
         category, action = "permission", "request_access"
     elif code in {"EVAL_STALE_REFERENCE", "EVAL_CROSS_FRAME", "EVAL_STALE_CONTEXT", "STALE_REFERENCE", "EVAL_CONTEXT_LOST"}:

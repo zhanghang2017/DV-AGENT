@@ -26,6 +26,25 @@ LEGACY_TOOL_ALIASES = {
     "task_state_read": "task_state_update",
 }
 
+_PRE_EXECUTION_ERROR_CODES = frozenset({
+    "DOC_WRITE_NOT_AUTHORIZED",
+    "INVALID_ARGUMENT",
+    "TOOL_NOT_ALLOWED",
+    "TOOL_DEFERRED_NOT_ACTIVATED",
+    "UNCERTAIN_ACTION_BLOCKED",
+    "BROWSER_TAB_PROTECTED",
+    "WEB_SOURCE_OUT_OF_SCOPE",
+    "WEB_TARGET_BLOCKED",
+    "WEB_TARGET_RATE_LIMITED",
+    "WEB_UNSUPPORTED_CONTENT",
+})
+
+
+def _is_pre_execution_rejection(error: Exception) -> bool:
+    """Return True when an exception deterministically prevented side-effect execution."""
+    code = getattr(error, "code", None)
+    return isinstance(error, AppError) and isinstance(code, str) and code in _PRE_EXECUTION_ERROR_CODES
+
 
 @dataclass
 class ToolBatchResult:
@@ -239,7 +258,21 @@ class ToolExecutionService:
                 if outcome_obj.error_message:
                     last_error = outcome_obj.error_message
 
-                if not failed and (desc.evidence_eligible if desc else (tool_cls == "readonly" and tool_name not in {"task_state_read", "tool_result_read", "skill_read", "parallel_tasks"})):
+                structured_web_read = canonical_name in ("web_fetch", "web_search", "browser_navigate")
+                value_status = None
+                evidence_available = canonical_name != "web_search"
+                if structured_web_read and isinstance(result, dict):
+                    value_status = result.get("contentStatus")
+                    if value_status:
+                        trace["contentStatus"] = value_status
+                        evidence_available = value_status == "usable"
+                    if isinstance(result.get("items"), list) and canonical_name == "web_fetch":
+                        evidence_available = any(
+                            (item.get("result") or {}).get("contentStatus") == "usable" for item in result["items"]
+                        )
+                    if result.get("userTab") is True and isinstance(result.get("tabId"), str):
+                        trace["openedTabId"] = result["tabId"]
+                if evidence_available and not failed and (desc.evidence_eligible if desc else (tool_cls == "readonly" and tool_name not in {"task_state_read", "tool_result_read", "skill_read", "parallel_tasks"})):
                     trace["verifiedRead"] = True
 
                 record_uncertain_outcome(
@@ -307,7 +340,10 @@ class ToolExecutionService:
             except Exception as error:
                 failed = True
                 error_data = getattr(error, "data", {})
-                not_started = tool_name == "browser_eval" and error_data.get("executionStarted") is False
+                not_started = (
+                    (tool_name == "browser_eval" and error_data.get("executionStarted") is False)
+                    or _is_pre_execution_rejection(error)
+                )
                 # A script exception (EVAL_SCRIPT_ERROR) means JS finished and threw deterministically,
                 # unlike timeouts/cancellations/context loss where execution outcome is genuinely unknown.
                 script_threw_cleanly = tool_name == "browser_eval" and getattr(error, "code", None) == "EVAL_SCRIPT_ERROR"

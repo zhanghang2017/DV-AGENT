@@ -1,5 +1,5 @@
 import { bounded } from './control.js';
-import { fetchWeb, filterSearchResults, htmlToReadableMarkdown, searchWeb, unwrapSearchRedirect } from './web-tools.js';
+import { fetchWeb, fetchResponseState, filterSearchResults, htmlToReadableMarkdown, searchWeb, unwrapSearchRedirect } from './web-tools.js';
 import { handoffPageUrl } from './browser-read.js';
 import type { BrowserRunContext, BrowserToolsHost } from './browser-tools.js';
 
@@ -14,11 +14,11 @@ export async function executeWebAndNavigationTool(
 ): Promise<{ handled: true; result: any } | { handled: false }> {
   if (name === 'web_search') {
     const res = await searchWeb(args, authorize, signal);
-    if ('results' in res && !res.results.length && typeof args?.query === 'string' && host.tabs && typeof host.tabs.create === 'function') {
+    if ('results' in res && !res.httpStatus && !res.results.length && typeof args?.query === 'string' && host.tabs && typeof host.tabs.create === 'function') {
       try {
         const workId = host.ensureWorkTab(context);
         const workTab = host.tabs.get(workId);
-        const nav = await host.navigateWithMetadata(workId, res.searchUrl, signal);
+        const nav = await host.navigateWithMetadata(workId, res.searchUrl, signal, new URL(res.searchUrl).origin);
         const extracted = (await bounded(
           workTab.view.webContents.executeJavaScriptInIsolatedWorld(999, [
             {
@@ -41,28 +41,41 @@ export async function executeWebAndNavigationTool(
         if (Array.isArray(extracted) && extracted.length) {
           const normalized = extracted.map((it) => ({ ...it, url: unwrapSearchRedirect(it.url) }));
           const filtered = filterSearchResults(normalized, typeof args?.domain === 'string' ? args.domain : undefined, res.query);
-          if (filtered.length) return { handled: true, result: { query: res.query, engine: res.engine + ':browser', searchUrl: nav.url, results: filtered } };
+          if (filtered.length) return { handled: true, result: { searchStatus: 'found', query: res.query, engine: res.engine + ':browser', searchUrl: nav.url, results: filtered } };
         }
       } catch {
         /* Return original HTTP search result if background browser fallback fails. */
       }
     }
-    return { handled: true, result: res };
+    return { handled: true, result: 'results' in res ? { ...res, searchStatus: res.httpStatus ? 'failed' : res.results.length ? 'found' : 'empty' } : res };
   }
   if (name === 'web_fetch') {
-    const res: any = await fetchWeb(args, authorize, signal);
-    if (res && !('items' in res) && res.needsBrowserRender && res.url && host.tabs && typeof host.tabs.create === 'function') {
+    const res = await fetchWeb(args, authorize, signal, undefined, {
+      assertTarget: context.assertWebTarget,
+      recordResponse: context.recordWebResponse,
+    });
+    if (res && !('items' in res) && res.contentStatus === 'needs_render' && res.url && host.tabs && typeof host.tabs.create === 'function') {
       try {
         const workId = host.ensureWorkTab(context);
         const workTab = host.tabs.get(workId);
-        const nav = await host.navigateWithMetadata(workId, res.url, signal);
+        const nav = await host.navigateWithMetadata(workId, res.url, signal, new URL(res.url).origin, context.assertWebTarget);
         const html = (await bounded(
           workTab.view.webContents.executeJavaScriptInIsolatedWorld(999, [{ code: 'document.documentElement?document.documentElement.outerHTML:""' }]),
           signal,
         )) as string;
         if (typeof html === 'string' && html.length > 0) {
           const rendered = htmlToReadableMarkdown(html, nav.url || res.url);
-          if (rendered.text.length > (res.text?.length ?? 0)) {
+          const response = workTab.lastMainResponse;
+          const currentResponse = response?.revision === nav.revision ? response : undefined;
+          if (currentResponse) context.recordWebResponse?.(res.url, nav.url, currentResponse.statusCode);
+          if (currentResponse && (currentResponse.statusCode < 200 || currentResponse.statusCode >= 300)) {
+            return {
+              handled: true,
+              result: { ...res, url: nav.url, status: currentResponse.statusCode,
+                ...fetchResponseState(currentResponse.statusCode), text: '', needsBrowserRender: false },
+            };
+          }
+          if (rendered.text.length > res.text.length) {
             const maxChars =
               typeof args?.maxChars === 'number' && Number.isFinite(args.maxChars)
                 ? Math.max(500, Math.min(50_000, Math.floor(args.maxChars)))
@@ -72,7 +85,9 @@ export async function executeWebAndNavigationTool(
               handled: true,
               result: {
                 url: nav.url || res.url,
-                status: res.status,
+                status: currentResponse?.statusCode ?? res.status,
+                contentStatus: 'usable',
+                retryable: false,
                 contentType: res.contentType,
                 title: rendered.title || nav.title || res.title,
                 text: truncated ? rendered.text.slice(0, maxChars) : rendered.text,
@@ -112,106 +127,61 @@ export async function executeWebAndNavigationTool(
     context.claimTab?.(args.tabId);
     if (args.tabId !== target.tabId && host.transfersSize()) await host.clearImages();
     target.tabId = args.tabId;
-    host.tabs.select(args.tabId);
-    return { handled: true, result: { tabId: args.tabId } };
+    return { handled: true, result: { tabId: args.tabId, active: host.tabs.active === args.tabId } };
   }
-  if (name === 'browser_open') {
-    if (host.transfersSize()) await host.clearImages();
+  if (name === 'browser_open' || name === 'browser_navigate') {
     const { address } = await import('./tabs.js');
     const href = address(String(args.url));
-    const detail = href;
     const origin = new URL(href).origin;
-    await authorize('web:' + origin, detail);
-    signal.throwIfAborted();
-    let id: string;
-    const shouldActivate = args.activate === true;
-    if (shouldActivate) {
-      let reuseBlankId: string | undefined;
-      if (host.hasTab(target.tabId)) {
-        const currentTab = host.tabs.get(target.tabId);
-        const curUrl = currentTab.view.webContents.getURL() || currentTab.url || '';
-        if (!curUrl || curUrl === 'dv://newtab') reuseBlankId = currentTab.id;
-      }
-      if (reuseBlankId) {
-        id = reuseBlankId;
-        host.tabs.select(id);
-      } else {
-        id = host.tabs.create('', { activate: true });
-      }
-      context.markAgentTab?.(id);
-      context.claimTab?.(id);
-    } else {
-      id = host.tabs.create('', { activate: false, hidden: true });
-      context.markAgentTab?.(id);
-      if (!host.hasTab(context.workTabId)) context.setWorkTab?.(id);
-      context.claimTab?.(id);
+    const strategy = name === 'browser_open' ? 'new' : args.target ?? 'auto';
+    const canNavigate = (id: string) => Boolean(context.isAgentTab?.(id)) &&
+      !context.protectedTabs?.has(id) && host.tabs.active !== id && host.tabs.get(id).agentWork !== false;
+    const show = Boolean(args?.showInTabBar);
+    if (!show && strategy === 'current' && !canNavigate(target.tabId)) {
+      throw Object.assign(new Error('当前标签页由用户控制，请使用后台工作页'), { code: 'BROWSER_TAB_PROTECTED' });
     }
-    const navigation = await host.navigateWithMetadata(id, href, signal);
-    const finalURL = host.tabs.get(id).view.webContents.getURL();
-    if (/^https?:/.test(finalURL) && new URL(finalURL).origin !== origin) await authorize('web:' + new URL(finalURL).origin, finalURL);
-    signal.throwIfAborted();
-    target.tabId = id;
-    return { handled: true, result: { ...(await host.navigationResult(navigation, signal, context)), active: shouldActivate } };
-  }
-  if (name === 'browser_navigate') {
-    const { address } = await import('./tabs.js');
-    const href = address(String(args.url));
-    const origin = new URL(href).origin;
-    const navTarget = args.target === 'current' || args.target === 'new' ? args.target : 'auto';
-    const shouldActivate = args.activate === true;
+    context.assertWebTarget?.(href);
     await authorize('web:' + origin, href);
     signal.throwIfAborted();
 
-    let navTabId: string;
-    let routedToWorkTab = false;
-    if (navTarget === 'new') {
-      navTabId = host.tabs.create('', shouldActivate ? { activate: true } : { activate: false, hidden: true });
-      context.markAgentTab?.(navTabId);
-      if (!shouldActivate && !host.hasTab(context.workTabId)) context.setWorkTab?.(navTabId);
-      context.claimTab?.(navTabId);
+    const previousTabId = target.tabId;
+    let id: string;
+    if (strategy === 'new' || show) {
+      id = host.tabs.create('', { activate: false, hidden: true, agentWork: true, anonymousWork: !show });
+      context.markAgentTab?.(id);
+      context.claimTab?.(id);
+      if (!show && !host.hasTab(context.workTabId)) context.setWorkTab?.(id);
+    } else if (strategy === 'auto' && !canNavigate(target.tabId)) {
+      id = host.ensureWorkTab(context);
     } else {
-      const t = host.tabs.get(target.tabId);
-      const wc = t.view.webContents;
-      const currentUrl = wc.getURL();
-      const isAgentOwned = context.isAgentTab ? context.isAgentTab(t.id) : true;
-      const isBlank = !currentUrl || currentUrl === 'dv://newtab';
-      const isProtectedUserTab = !isAgentOwned && !isBlank && /^(?:https?|artifact):/.test(currentUrl) && new URL(currentUrl).origin !== origin;
-      if (isProtectedUserTab) {
-        if (navTarget === 'current') {
-          throw new Error('当前标签页为用户受保护页面，拒绝原地覆盖导航；请改用 target="auto" 或 target="new"');
-        }
-        if (host.hasTab(context.workTabId)) {
-          navTabId = context.workTabId!;
-        } else if (shouldActivate) {
-          navTabId = host.tabs.create('', { activate: true });
-          context.markAgentTab?.(navTabId);
-          context.claimTab?.(navTabId);
-        } else {
-          navTabId = host.ensureWorkTab(context);
-        }
-        routedToWorkTab = true;
-      } else {
-        navTabId = t.id;
-        if (isBlank && !isAgentOwned) {
-          context.markAgentTab?.(navTabId);
-          context.claimTab?.(navTabId);
-        }
-      }
-      if (shouldActivate) host.tabs.select(navTabId);
+      id = target.tabId;
     }
-
-    await host.clearImages(navTabId);
-    const navigation = await host.navigateWithMetadata(navTabId, href, signal);
-    const finalURL = navigation.url;
-    if (/^https?:/.test(finalURL) && new URL(finalURL).origin !== origin) await authorize('web:' + new URL(finalURL).origin, finalURL);
+    await host.clearImages(id);
     signal.throwIfAborted();
-    target.tabId = navTabId;
+    if (!canNavigate(id)) {
+      throw Object.assign(new Error('目标标签页已由用户控制'), { code: 'BROWSER_TAB_PROTECTED' });
+    }
+    const navigation = await host.navigateWithMetadata(id, href, signal, origin, context.assertWebTarget);
+    signal.throwIfAborted();
+    const tab = host.tabs.get(id);
+    const response = tab.lastMainResponse;
+    if (response?.revision === navigation.revision) {
+      context.recordWebResponse?.(href, navigation.url, response.statusCode);
+    }
+    const result = await host.navigationResult(navigation, signal, context);
+    if (show) {
+      host.tabs.publishBackground(id);
+      context.releaseAgentTab?.(id);
+    } else {
+      target.tabId = id;
+    }
     return {
       handled: true,
       result: {
-        ...(await host.navigationResult(navigation, signal, context)),
-        active: shouldActivate,
-        ...(routedToWorkTab ? { routedToWorkTab: true } : {}),
+        ...result, active: false,
+        ...(show ? { userTab: true } : {}),
+        ...(!show && id !== previousTabId ? { routedToWorkTab: true } : {}),
+        ...(response?.revision === navigation.revision ? { status: response.statusCode, ...fetchResponseState(response.statusCode) } : {}),
       },
     };
   }

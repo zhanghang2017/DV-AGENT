@@ -10,7 +10,7 @@ import type {ToolResults} from './tool-results.js';
 import {MAX_ARTIFACT_BYTES,type ArtifactsStore} from './artifacts.js';
 import {WorkspaceSandbox} from './workspace-exec.js';
 import {evalError} from './browser-eval.js';
-import {researchOrigin} from './research-scope.js';
+import {researchOrigin,researchUrl,matchesResearchSource} from './research-scope.js';
 
 interface PngDownloads {
   directory():string;
@@ -31,6 +31,9 @@ interface ActiveRun {
   target:{tabId:string};
   workTabId?:string;
   agentTabs:Set<string>;
+  webResponses:Map<string,{status:number;retryAt?:number}>;
+  sourcePreference?:{mode:'prefer'|'only';sources:string[]};
+  researchUrls?:ReadonlySet<string>;
   workerTabs?:Map<string,string>;
   researchOrigins?:ReadonlySet<string>;
   researchLocked?:boolean;
@@ -99,11 +102,42 @@ export class DesktopHost {
       target:{tabId:args.tabId},
       workTabId:undefined,
       agentTabs:new Set(),
+      webResponses:new Map(),
       workerTabs:new Map(),
       sharedTabGrants,
       revokedSharedTabs:new Set(),
       controller:new AbortController(),
     });return true;
+  }
+  private webTargetKey(raw:string){
+    const url=new URL(raw);
+    return ['http:','https:'].includes(url.protocol)?url.host+url.pathname+url.search:undefined;
+  }
+  private webPolicy(active:ActiveRun){
+    return {
+      assertWebTarget:(raw:string)=>{
+        const key=this.webTargetKey(raw);
+        if(!key)return;
+        const preference=active.sourcePreference;
+        if(preference?.mode==='only'&&!matchesResearchSource(raw,preference.sources)){
+          throw Object.assign(new Error('网页超出用户确认的来源范围'),{code:'WEB_SOURCE_OUT_OF_SCOPE'});
+        }
+        const state=active.webResponses.get(key);
+        if(state?.status===401||state?.status===403){
+          throw Object.assign(new Error(`此任务已收到 HTTP ${state.status}，请使用其他授权来源`),{code:'WEB_TARGET_BLOCKED'});
+        }
+        if(state?.status===429&&(state.retryAt??0)>Date.now()){
+          throw Object.assign(new Error('目标站点要求等待后再读取'),{code:'WEB_TARGET_RATE_LIMITED'});
+        }
+      },
+      recordWebResponse:(requested:string,actual:string,status:number,retryAfterMs?:number)=>{
+        if(status!==401&&status!==403&&status!==429)return;
+        for(const raw of [requested,actual]){
+          const key=this.webTargetKey(raw);
+          if(key)active.webResponses.set(key,{status,...(status===429?{retryAt:Date.now()+(retryAfterMs??30_000)}:{})});
+        }
+      },
+    };
   }
   private claimTab(runId:string,tabId:string){
     if(typeof tabId!=='string'||!tabId)throw new Error('无效标签页');
@@ -143,6 +177,10 @@ export class DesktopHost {
     const raw=typeof (this.tabs as any)?.state==='function'?(this.tabs as any).state():undefined;
     if(!Array.isArray(raw))return undefined;
     const grants:SharedTabGrant[]=active?[...active.sharedTabGrants.entries()].map(([id,grantedOrigin])=>({id,grantedOrigin})):[];
+    const target=active?.agentTabs.has(activeTabId)?this.tabs.items?.find(tab=>tab.id===activeTabId):undefined;
+    if(target&&!raw.some(tab=>tab.id===activeTabId)){
+      raw.push({id:target.id,url:target.view.webContents.getURL()||target.url,title:target.title});
+    }
     return buildTabContext(raw,activeTabId,grants);
   }
   private resolveRootRunId(runId:string){const idx=runId.indexOf(':worker:');return idx>=0?runId.slice(0,idx):runId;}
@@ -159,8 +197,14 @@ export class DesktopHost {
   }
   cancel(runId:string){
     const active=this.get(runId);
+    if(active.controller.signal.aborted)return true;
     active.controller.abort();
+    if(active.agentTabs.has(active.target.tabId))active.target.tabId=active.initialTabId;
     for(const workerId of active.workerTabs?.keys()??[])this.closeResearchTab(active,workerId);
+    for(const tabId of active.agentTabs){
+      const tab=this.tabs.items?.find(item=>item.id===tabId);
+      if(tab?.hidden||tab?.transient)this.tabs.close(tabId);
+    }
     const prefix=runId+':worker:';
     for(const p of [...this.permissions])if(p.runId===runId||p.runId.startsWith(prefix))p.resolve('deny');
     return true;
@@ -172,13 +216,17 @@ export class DesktopHost {
     if(locked){
       for(const workerId of active.workerTabs?.keys()??[])this.closeResearchTab(active,workerId);
       active.researchOrigins=undefined;
+      active.researchUrls=undefined;
     }
   }
-  setResearchScope(runId:string,origins:unknown){
+  setResearchScope(runId:string,origins:unknown,urls?:unknown){
     const active=this.get(runId);
     if(active.runId!==runId)throw new Error('只能为父任务确认调研范围');
     const next=Array.isArray(origins)?new Set(origins.map(researchOrigin)):undefined;
     for(const workerId of active.workerTabs?.keys()??[])this.closeResearchTab(active,workerId);
+    const exact=Array.isArray(urls)&&urls.length?new Set(urls.map(researchUrl)):undefined;
+    if(exact&&[...exact].some(url=>!next?.has(researchOrigin(url))))throw new Error('调研网址超出批准的来源');
+    active.researchUrls=exact;
     active.researchOrigins=next?.size?next:undefined;
     if(active.researchOrigins)active.researchLocked=false;
   }
@@ -196,10 +244,6 @@ export class DesktopHost {
     if(active){
       this.cancel(runId);
       this.actives.delete(runId);
-      for(const tabId of active.agentTabs){
-        const tab=(this.tabs.items as any[])?.find?.(t=>t.id===tabId);
-        if(tab?.hidden){try{this.tabs.close(tabId);}catch{}}
-      }
       for(const [tabId,owner] of this.owners)if(owner===runId)this.owners.delete(tabId);
       const prefix=runId+':worker:';
       this.permissions=this.permissions.filter(p=>p.runId!==runId&&!p.runId.startsWith(prefix));
@@ -284,8 +328,11 @@ export class DesktopHost {
           throw Object.assign(new Error('接管标签页已关闭或已不属于当前任务'),{code:'HANDOFF_TAB_UNAVAILABLE'});
         }
         if(!resume&&!active.handoffTab){
-          if(typeof (this.tabs as any).reveal==='function')this.tabs.reveal(tab.id);
-          else{if('hidden' in tab)tab.hidden=false;this.tabs.select(tab.id);}
+          if(tab.hidden&&!tab.researchReady){
+            tab.chatId=active.chatId;
+            tab.sideOpen=this.tabs.items.find(item=>item.id===active.initialTabId)?.sideOpen;
+            this.tabs.publishBackground(tab.id);
+          }
           active.target.tabId=tab.id;
           active.handoffTab=tab;
           active.browserVisibleActive=true;
@@ -406,9 +453,19 @@ export class DesktopHost {
           }finally{await file.close();}
         },
         publish:(name,bytes)=>artifacts.write(active.chatId,name,bytes.toString('base64'),'base64',runId),
-        authorize:()=>this.authorize(active.runId,'workspace:analysis','将本次 Python 代码和选中的输入文件发送到 Modal 运行分析',{critical:true}).then(()=>{}),
+        authorize:()=>{
+          const pkgs=Array.isArray(args.packages)&&args.packages.length?`\n临时安装 Python 包：${args.packages.join(', ')}`:'';
+          return this.authorize(active.runId,'workspace:analysis','将本次 Python 代码和选中的输入文件发送到 Modal 运行分析'+pkgs,{critical:true}).then(()=>{});
+        },
         signal:active.controller.signal,
       });
+    }
+    if(method==='research.preference'){
+      const active=this.get(args.runId);
+      if(active.runId!==args.runId||!['prefer','only'].includes(args.mode)||!Array.isArray(args.sources)||
+        !args.sources.length||args.sources.length>12)throw new Error('无效的调研来源偏好');
+      active.sourcePreference={mode:args.mode,sources:args.sources.map(researchUrl)};
+      return true;
     }
     if(method==='research.lock'){
       if(typeof args.runId!=='string'||args.runId!==active.runId)throw new Error('只能锁定父任务的调研范围');
@@ -420,7 +477,7 @@ export class DesktopHost {
       const existingTabId=active.workerTabs?.get(args.runId);
       if(existingTabId&&this.tabs.items.some(t=>t.id===existingTabId))return {tabId:existingTabId};
       if(existingTabId)throw new Error('子任务的调研标签页已关闭');
-      const tabId=this.tabs.create('',{hidden:true,activate:false,researchOrigins:active.researchOrigins});
+      const tabId=this.tabs.create('',{hidden:true,activate:false,researchOrigins:active.researchOrigins,researchUrls:active.researchUrls,agentWork:true});
       this.claimTab(active.runId,tabId);
       active.agentTabs.add(tabId);
       (active.workerTabs??=new Map()).set(args.runId,tabId);
@@ -432,6 +489,7 @@ export class DesktopHost {
       return true;
     }
     if(method==='browser.run'){
+      if(args.name==='browser_search')throw Object.assign(new Error('请使用 web_search 查找候选来源'),{code:'TOOL_NOT_ALLOWED'});
       this.assertBrowserAvailable(active);
       if(typeof args.name!=='string'||!args.args||typeof args.args!=='object'||Array.isArray(args.args))throw new Error('无效网页工具参数');
       const workerTabId=args.runId!==active.runId?active.workerTabs?.get(args.runId):undefined;
@@ -441,7 +499,7 @@ export class DesktopHost {
         }
         const allowed=active.researchOrigins;
         const guarded=(url:unknown)=>{
-          if(!allowed?.has(researchOrigin(url)))throw new Error('网站超出已确认的调研来源范围');
+          if(!allowed?.has(researchOrigin(url))||(active.researchUrls&&!active.researchUrls.has(researchUrl(url))))throw new Error('网站超出已确认的调研来源范围');
         };
         return this.withTabLock(workerTabId,async()=>{
           active.controller.signal.throwIfAborted();
@@ -458,10 +516,10 @@ export class DesktopHost {
             guarded(args.args.url);
           }
           const input=args.name==='browser_read'?{...args.args,mode:'article',sameOriginOnly:true}:(args.name==='browser_navigate'?{...args.args,target:'current',activate:false}:args.args);
-          const result:any=await this.tools.run(args.name,input,{tabId:workerTabId},async scope=>{
+          const result:any=await this.tools.run(args.name,input,{tabId:workerTabId},async (scope,detail)=>{
             if(!scope.startsWith('web:'))throw new Error('调研不能请求额外权限');
-            guarded(scope.slice(4));
-          },active.controller.signal,{isAgentTab:id=>id===workerTabId,isTabAllowed:id=>id===workerTabId});
+            guarded(detail);
+          },active.controller.signal,{...this.webPolicy(active),isAgentTab:id=>id===workerTabId,isTabAllowed:id=>id===workerTabId});
           active.controller.signal.throwIfAborted();
           if(active.workerTabs?.get(args.runId)!==workerTabId)throw new Error('调研标签页已关闭');
           if(args.name==='browser_read'){
@@ -511,7 +569,10 @@ export class DesktopHost {
         if(args.name==='web_search'||args.name==='web_fetch'){
           let authorization=Promise.resolve();
           const denied=new Map<string,Error>();
-          const result=await this.tools.run(args.name,args.args,runTargetBase,(scope,detail)=>{
+          const preference=active.sourcePreference;
+          const input=args.name==='web_search'&&!args.args.domain&&preference?.mode==='only'&&preference.sources.length===1?
+            {...args.args,domain:new URL(preference.sources[0]).hostname}:args.args;
+          const result=await this.tools.run(args.name,input,runTargetBase,(scope,detail)=>{
             const decision=authorization.then(async()=>{
               if(denied.has(scope))throw denied.get(scope);
               try{await this.authorize(args.runId,scope,detail);}
@@ -522,7 +583,14 @@ export class DesktopHost {
             });
             authorization=decision.catch(()=>{});
             return decision;
-          },active.controller.signal);
+          },active.controller.signal,{
+            ...this.webPolicy(active),
+            workTabId:active.workTabId,
+            setWorkTab:id=>{active.workTabId=id;active.agentTabs.add(id);},
+            isAgentTab:id=>active.agentTabs.has(id),
+            protectedTabs:active.handedOffTabs,
+            claimTab:id=>this.claimTab(active.runId,id),
+          });
           active.controller.signal.throwIfAborted();
           const tabContext=this.liveTabContext(runTargetBase.tabId,active);
           return {result,tabId:runTargetBase.tabId,...(tabContext?{tabContext}:{})};
@@ -544,15 +612,34 @@ export class DesktopHost {
           if(active.revokedSharedTabs.has(args.args.tabId)){
             throw new Error('共享标签页已跳转或关闭，授权已自动失效');
           }
+          if(!this.isTabAllowed(active,args.args.tabId))throw new Error('目标标签页未授权访问');
         }
         const destination=explicitReadTab??explicitEvalTab??(args.name==='browser_select'?args.args.tabId:runTargetBase.tabId);
         if(!explicitReadTab){
           this.claimTab(active.runId,destination);
         }
         const runTarget=explicitReadTab||explicitEvalTab?{tabId:destination}:runTargetBase;
-        const result=await this.withTabLock(destination,()=>{
+        const result=await this.withTabLock(destination,async()=>{
           this.assertBrowserAvailable(active);
-          return this.tools.run(args.name,args.args,runTarget,(scope,detail,options)=>this.authorize(args.runId,scope,detail,options).then(()=>{}),active.controller.signal,{
+          const tab=this.tabs.get(destination);
+          const canDirectlyInteract=/^browser_(?:eval|click|input|mouse|press|drag|hover|upload_file|scroll|select_option)$/.test(args.name);
+          if(canDirectlyInteract&&active.sharedTabGrants.has(destination)&&!active.agentTabs.has(destination)){
+            throw Object.assign(new Error('共享标签页只允许读取'),{code:'BROWSER_TAB_PROTECTED'});
+          }
+          if(active.sourcePreference?.mode==='only'){
+            if(canDirectlyInteract||args.name==='browser_read'){
+              this.webPolicy(active).assertWebTarget(tab.view.webContents.getURL());
+            }
+          }
+          const guard=canDirectlyInteract&&(!active.agentTabs.has(destination)||tab.agentWork===false);
+          if(guard)tab.agentNavigationGuards=(tab.agentNavigationGuards??0)+1;
+          try{
+            return await this.tools.run(args.name,args.args,runTarget,(scope,detail,options)=>this.authorize(args.runId,scope,detail,options).then(()=>{}),active.controller.signal,{
+            ...this.webPolicy(active),
+            releaseAgentTab:id=>{
+              active.agentTabs.delete(id);
+              if(this.owners.get(id)===active.runId)this.owners.delete(id);
+            },
             protectedTabs:active.handedOffTabs,
             claimTab:id=>this.claimTab(active.runId,id),
             workTabId:active.workTabId,
@@ -566,6 +653,9 @@ export class DesktopHost {
               return this.images.original(active.chatId,id);
             },
           });
+          }finally{
+            if(guard)tab.agentNavigationGuards=Math.max(0,(tab.agentNavigationGuards??1)-1);
+          }
         });
         if(args.name!=='browser_tabs'){
           const curTab=(this.tabs.items as any[])?.find?.(t=>t.id===active.target.tabId);

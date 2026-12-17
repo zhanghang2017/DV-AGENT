@@ -537,7 +537,8 @@ function renderInteractionCard(activeRun){
   }
   interactionWizard=null;
   const siteText=interaction.origin||interaction.url||'当前目标网页';
-  card.innerHTML=`<strong>${interaction.userInitiated?'你已接管网页操作':'需要你接管网页操作'}</strong><div class="interaction-sub">${esc(interaction.reason??'请先在网页中完成人工操作后继续')}</div><pre>${esc(siteText)}${interaction.expectedState?`\n预期状态 ${esc(interaction.expectedState)}`:''}</pre><div class="interaction-note">接管期间代理暂停网页操作。归还控制权后，代理会重新核对页面。</div><div class="interaction-actions"><button type="button" data-interaction-stop="${esc(interaction.id)}">取消任务</button>${!interaction.userInitiated?`<button type="button" data-interaction-skip="${esc(interaction.id)}">跳过此步</button>`:''}<button type="button" class="primary" data-handoff-resume="${esc(interaction.id)}">归还控制权</button></div>`;
+  const viewTabBtn=interaction.tabId?`<button type="button" data-agent-view-tab="${esc(interaction.tabId)}">查看页面</button>`:'';
+  card.innerHTML=`<strong>${interaction.userInitiated?'你已接管网页操作':'需要你接管网页操作'}</strong><div class="interaction-sub">${esc(interaction.reason??'请先在网页中完成人工操作后继续')}</div><pre>${esc(siteText)}${interaction.expectedState?`\n预期状态 ${esc(interaction.expectedState)}`:''}</pre><div class="interaction-note">接管期间代理暂停网页操作。归还控制权后，代理会重新核对页面。</div><div class="interaction-actions"><button type="button" data-interaction-stop="${esc(interaction.id)}">取消任务</button>${!interaction.userInitiated?`<button type="button" data-interaction-skip="${esc(interaction.id)}">跳过此步</button>`:''}${viewTabBtn}<button type="button" class="primary" data-handoff-resume="${esc(interaction.id)}">归还控制权</button></div>`;
 }
 const messageNodes=new Map();
 const turnView=createTurnView(messageList);
@@ -664,6 +665,7 @@ document.addEventListener('click',async e=>{const b=e.target.closest('button');i
   if('messagesMore' in d&&currentChat){const id=chatId,selection=selectionRevision,page=await call('chat.get',{id,messageBefore:currentChat.messages.nextCursor});if(selection===selectionRevision&&currentChat?.id===id&&page){currentChat.messages={items:[...page.messages.items,...currentChat.messages.items].filter((v,i,a)=>a.findIndex(n=>n._position===v._position)===i),nextCursor:page.messages.nextCursor};currentChat.turnRuns=[...(page.turnRuns??[]),...(currentChat.turnRuns??[])].filter((r,i,a)=>a.findIndex(x=>x.runId===r.runId)===i);currentChat.linkedTraces=mergeLinkedTraces(currentChat.linkedTraces,page.linkedTraces);scheduleMessages();}}
   if(d.prompt){$('prompt').value=d.prompt;$('prompt').focus();renderComposer();}if('configure'in d)openSettings();
   if(d.permit&&state.permission)await act('permission',{id:state.permission.id,choice:d.permit});
+  if(d.agentViewTab){await act('tab.select',{id:d.agentViewTab});return;}
   if(d.artifactPreview){await act('tab.new',{url:d.artifactPreview});return;}
   if(d.artifactRevise){artifactWorkspace.open(d.artifactChat||chatId,d.artifactRevise,b);return;}
   if(d.artifactOpen){await call('artifact.open',{chatId:d.artifactChat||chatId,name:d.artifactOpen}).catch(()=>{});return;}

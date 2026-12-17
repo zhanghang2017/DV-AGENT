@@ -103,7 +103,7 @@ test('run.handoff.pending blocks browser.run immediately and handoff_state strip
   assert.equal(pending.tabId, 't2');
   assert.equal(pending.currentUrl, 'https://b.example.com/login');
   assert.equal(pending.currentOrigin, 'https://b.example.com');
-  assert.deepEqual(tabs.selectedIds, ['t2']);
+  assert.deepEqual(tabs.selectedIds, []);
 
   await assert.rejects(
     host.execute('browser.run', { runId: 'r1', name: 'browser_read', args: {} }),
@@ -228,7 +228,7 @@ test('browser_navigate reports objective requestedUrl and redirected flag on cro
     { isAgentTab: () => true }
   );
   assert.equal(redirectedRes.requestedUrl, 'https://github.com/settings/profile');
-  assert.equal(redirectedRes.url, 'https://github.com/login?return_to=https%3A%2F%2Fgithub.com%2Fsettings%2Fprofile');
+  assert.equal(redirectedRes.url, 'https://github.com/login');
   assert.equal(redirectedRes.tabId, 't1');
   assert.equal(redirectedRes.revision, 1);
   assert.equal(redirectedRes.redirected, true);
@@ -253,6 +253,8 @@ test('handoff drains the active call, rejects queued calls, and never falls back
   ]);
   const host = new DesktopHost(tabs, () => {}, () => {}, () => false, undefined, undefined, () => true);
   host.register({ runId: 'r1', chatId: 'c1', tabId: 'task' });
+  const active = host.activeRuns[0];
+  active.agentTabs.add('task');
   let inProgress, finishNavigation;
   const started = new Promise(resolve => { inProgress = resolve; });
   const release = new Promise(resolve => { finishNavigation = resolve; });
@@ -273,10 +275,10 @@ test('handoff drains the active call, rejects queued calls, and never falls back
   await running;
   await queued;
   assert.equal((await pending).tabId, 'task');
-  assert.deepEqual(tabs.selectedIds, ['task']);
+  assert.deepEqual(tabs.selectedIds, []);
   tabs.items.pop();
   await assert.rejects(host.execute('browser.handoff_state', { runId: 'r1', tabId: 'task' }), { code: 'HANDOFF_TAB_UNAVAILABLE' });
-  assert.deepEqual(tabs.selectedIds, ['task']);
+  assert.deepEqual(tabs.selectedIds, []);
 });
 
 test('captureScreenshot supports hidden fullPage and falls back to CDP when capturePage throws UnknownVizError', async () => {
@@ -377,10 +379,8 @@ test('hidden worker tab stays off visible tab strip until handoff and closes on 
       items.push({ id, url: '', title: '新标签页', revision: 1, hidden: Boolean(options.hidden), view: { webContents: makeWc('') } });
       return id;
     },
-    reveal: (id) => {
-      const t = tabs.get(id);
-      t.hidden = false;
-      tabs.active = id;
+    publishBackground: (id) => {
+      tabs.get(id).hidden = false;
     },
     select: (id) => {
       const t = tabs.get(id);
@@ -410,6 +410,7 @@ test('hidden worker tab stays off visible tab strip until handoff and closes on 
   assert.equal(handoffInfo.tabId, 't-work-1');
   assert.equal(tabs.state().length, 2);
   assert.equal(activeRun.browserVisibleActive, true);
+  assert.equal(tabs.active, 't-user');
 
   // Create another hidden tab and verify finish() closes hidden tabs
   const hidden2 = tabs.create('', { activate: false, hidden: true });

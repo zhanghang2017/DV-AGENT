@@ -13,7 +13,7 @@ const TOOL_OPERATIONS={
   workspace_exec:{current:'正在运行命令',done:'已运行命令'}
 };
 const UNKNOWN_TOOL={current:'正在调用工具',done:'工具调用已完成'};
-const OUTCOMES={failed:'失败',timeout:'超时',cancelled:'已取消',interrupted:'已中断',circuit_broken:'已熔断'};
+const OUTCOMES={blocked:'访问受限',rate_limited:'访问频率受限',empty:'无可用内容',failed:'失败',timeout:'超时',cancelled:'已取消',interrupted:'已中断',circuit_broken:'已熔断'};
 const LEGACY_OUTCOMES={'调用结束':'succeeded','调用失败':'failed',失败:'failed',超时:'timeout',已取消:'cancelled',已停止:'cancelled',已中断:'interrupted'};
 
 export function toolOperation(name){
@@ -21,6 +21,10 @@ export function toolOperation(name){
 }
 
 export function traceStatus(trace){
+  if(trace.contentStatus==='blocked')return 'blocked';
+  if(trace.contentStatus==='rate_limited')return 'rate_limited';
+  if(trace.contentStatus==='empty')return 'empty';
+  if(trace.contentStatus==='failed')return 'failed';
   if(trace.reportedError&&(!trace.invocationStatus||trace.invocationStatus==='succeeded'))return 'failed';
   return trace.invocationStatus??(trace.status==='执行中'?'running':Object.hasOwn(LEGACY_OUTCOMES,trace.status)?LEGACY_OUTCOMES[trace.status]:'');
 }

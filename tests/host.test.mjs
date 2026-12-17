@@ -132,20 +132,32 @@ test('a second package registers PNG effects and keeps tickets bound to its tool
   host.register({runId:'next',chatId:'chat',tabId:'t'});
   await assert.rejects(host.execute('mcp.effect.complete',{...identity,runId:'next',ticket:cancelled,result}),/尚未授权/);
 });
-test('cross-origin redirect during browser_navigate requires re-authorization',async()=>{
-  const tab={id:'t',url:'https://start.test/page',revision:1,view:{webContents:{getURL:()=>tab.url}}};
+test('cross-origin redirect during browser_navigate stops before an unapproved request',async()=>{
+  const {EventEmitter}=await import('node:events');
+  const wc=new EventEmitter();
+  const user={id:'t',url:'https://start.test/page'};
+  const work={id:'work',url:'',revision:1,view:{webContents:wc}};
+  wc.getURL=()=>work.url;
   const mockTabs={
-    get:()=>tab,
-    navigate:async()=>{tab.url='https://redirected.test/secret';}
+    active:'t',
+    get:id=>id==='t'?user:work,
+    create:()=>work.id,
+    navigate:async(id,url)=>{
+      let stopped=false;
+      wc.emit('will-redirect',{preventDefault(){stopped=true;}},'https://redirected.test/secret',false,true);
+      assert.equal(stopped,true);
+      work.url=url;
+    },
   };
   const scopes=[];
   const host=new DesktopHost(mockTabs,()=>{
     if(host.permission){scopes.push(host.permission.scope);host.answer(host.permission.id,'once');}
   },()=>{},()=>false);
   host.register({runId:'r',chatId:'c',tabId:'t'});
-  const res=await host.execute('browser.run',{runId:'r',name:'browser_navigate',args:{url:'https://start.test/page'}});
-  assert.deepEqual(scopes,['web:https://start.test','web:https://redirected.test']);
-  assert.equal(res.result.url,'https://redirected.test/secret');
+  await assert.rejects(host.execute('browser.run',{runId:'r',name:'browser_navigate',args:{url:'https://start.test/page'}}),
+    {code:'WEB_REDIRECT_OUT_OF_SCOPE'});
+  assert.deepEqual(scopes,['web:https://start.test']);
+  assert.equal(user.url,'https://start.test/page');
 });
 
 test('figma readOutline formats compact tree and filters by query and region',async()=>{
@@ -175,90 +187,21 @@ test('figma readOutline formats compact tree and filters by query and region',as
   assert.doesNotMatch(byRegion.outline,/LoginBtn/);
 });
 
-function searchFixture({landingURL,loadError}={}){
-  const pages=new Map([['original','https://example.test/']]);
-  const navigations=[];
-  const host=new DesktopHost({
-    get(id){
-      assert.ok(pages.has(id));
-      return {id,view:{webContents:{getURL:()=>pages.get(id)}}};
-    },
-    create(){pages.set('results','');return 'results';},
-    async navigate(id,url){
-      navigations.push(url);
-      if(loadError)throw loadError;
-      pages.set(id,landingURL??url);
-    },
-  },()=>{},()=>{},()=>false);
-  host.register({runId:'search-run',chatId:'chat',tabId:'original'});
-  const search=args=>host.execute('browser.run',{runId:'search-run',name:'browser_search',args});
-  return {host,pages,navigations,search};
-}
-
-test('browser_search encodes keywords, opens a new tab only after approval and binds the result',async()=>{
-  const {host,pages,navigations,search}=searchFixture();
-  const query='电子 文档 & API';
-  const href='https://www.bing.com/search?q=%E7%94%B5%E5%AD%90%20%E6%96%87%E6%A1%A3%20%26%20API';
-  assert.equal(address(query),href);
-  const pending=search({query:` ${query} `});
-  assert.equal(host.permission.scope,'web:https://www.bing.com');
-  assert.ok(host.permission.detail.includes(query));
-  assert.deepEqual([...pages.keys()],['original']);
-  assert.deepEqual(navigations,[]);
-  host.answer(host.permission.id,'session');
-  assert.deepEqual(await pending,{result:{tabId:'results',url:href},tabId:'results'});
-  assert.equal(pages.get('original'),'https://example.test/');
-
-  const urlQuery='https://example.test/?a=1&b=2';
-  const result=await search({query:urlQuery});
-  assert.equal(new URL(result.result.url).origin,'https://www.bing.com');
-  assert.equal(new URL(result.result.url).searchParams.get('q'),urlQuery);
+test('address bar search encodes user input',()=>{
+  const url=new URL(address('电子 文档 & API'));
+  assert.equal(url.origin,'https://www.bing.com');
+  assert.equal(url.searchParams.get('q'),'电子 文档 & API');
 });
 
-test('browser_search leaves the original tab on invalid input, denial or cancellation before navigation',async()=>{
-  const {host,pages,navigations,search}=searchFixture();
-  for(const args of [{},{query:42},{query:'  '}])await assert.rejects(search(args),/请输入搜索词/);
+test('retired browser_search cannot prompt for permission or navigate the user tab',async()=>{
+  const tab={id:'original',url:'https://example.test/'};
+  const host=new DesktopHost({get:()=>tab},()=>{},()=>{},()=>false);
+  host.register({runId:'search-run',chatId:'chat',tabId:tab.id});
+  await assert.rejects(host.execute('browser.run',{
+    runId:'search-run',name:'browser_search',args:{query:'Electron'}
+  }),{code:'TOOL_NOT_ALLOWED'});
   assert.equal(host.permission,undefined);
-  const denied=search({query:'Electron'});
-  host.answer(host.permission.id,'deny');
-  await assert.rejects(denied,/拒绝/);
-  const cancelled=search({query:'Electron'});
-  host.cancel('search-run');
-  await assert.rejects(cancelled);
-  assert.equal(host.permission,undefined);
-  assert.equal(host.active.target.tabId,'original');
-  assert.deepEqual([...pages.keys()],['original']);
-  assert.deepEqual(navigations,[]);
-});
-
-test('browser_search binds the redirected result only after the destination is authorized',async()=>{
-  const landingURL='https://redirected.test/results';
-  for(const choice of ['deny','once']){
-    const {host,search}=searchFixture({landingURL});
-    const pending=search({query:'Electron'});
-    host.answer(host.permission.id,'once');
-    await new Promise(resolve=>setImmediate(resolve));
-    assert.equal(host.permission.scope,'web:https://redirected.test');
-    assert.equal(host.active.target.tabId,'original');
-    host.answer(host.permission.id,choice);
-    if(choice==='deny'){
-      await assert.rejects(pending,/拒绝/);
-      assert.equal(host.active.target.tabId,'original');
-    }else{
-      assert.deepEqual(await pending,{result:{tabId:'results',url:landingURL},tabId:'results'});
-    }
-  }
-});
-
-test('browser_search keeps the original target when the results fail to load',async()=>{
-  const loadError=new Error('页面加载失败');
-  for(const options of [{loadError},{landingURL:''}]){
-    const {host,search}=searchFixture(options);
-    const pending=search({query:'Electron'});
-    host.answer(host.permission.id,'once');
-    await assert.rejects(pending,/页面加载失败|搜索结果页未加载/);
-    assert.equal(host.active.target.tabId,'original');
-  }
+  assert.equal(tab.url,'https://example.test/');
 });
 
 test('browser_eval uses CDP with origin authorization, validation and stale-page checks',async()=>{
@@ -370,7 +313,7 @@ test('host permissionFor isolates pending prompts per tab and chat and opens sea
   host.answer(host.permission.id,'once');
   const res=await pending;
   assert.equal(res.tabId,'bg-tab');
-  assert.deepEqual(createCalls,[{url:'',options:{activate:false,hidden:true}}]);
+  assert.deepEqual(createCalls,[{url:'',options:{activate:false,hidden:true,agentWork:true,anonymousWork:true}}]);
   assert.equal(host.permissionFor('tab-1','chat-1'),undefined);
   host.finish('run-1');
 });

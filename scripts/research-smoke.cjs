@@ -54,6 +54,30 @@ app.whenReady().then(async()=>{
     assert.equal(tabs.active,front);
     host.cancel('research');
     assert.equal(tabs.items.length,1);
+    host.finish('research');
+    host.register({runId:'exact',chatId:'exact',tabId:front});
+    host.setResearchScope('exact',['http://one.example'],['http://one.example/public']);
+    const exactWorker='exact:worker:one';
+    await host.execute('tab.createIsolated',{runId:exactWorker});
+    await assert.rejects(run(exactWorker,'browser_navigate',{url:'http://one.example/other'}),/超出已确认/);
+    await run(exactWorker,'browser_navigate',{url:'http://one.example/public'});
+    assert.ok((await run(exactWorker,'browser_read',{})).result.researchEvidence);
+    host.finish('exact');
+
+    const local=`http://127.0.0.1:${fixture.address().port}`;
+    await tabs.navigate(front,local+'/form');
+    const frontPage=tabs.get(front).view.webContents;
+    await frontPage.executeJavaScript("document.body.innerHTML='<input id=draft>';document.querySelector('#draft').value='unsaved';document.querySelector('#draft').focus()");
+    const ordinary=new DesktopHost(tabs,()=>{},()=>{},()=>false,undefined,[],()=>true);
+    ordinary.register({runId:'open',chatId:'open',tabId:front,allowUserTab:true,requestedOpenUrl:local+'/reference'});
+    const opened=await ordinary.execute('browser.run',{runId:'open',name:'browser_navigate',args:{url:local+'/reference'}});
+    assert.equal(opened.result.userTab,true);
+    assert.equal(opened.result.active,false);
+    assert.equal(tabs.active,front);
+    assert.equal(frontPage.getURL(),local+'/form');
+    assert.equal(await frontPage.executeJavaScript('document.activeElement.value'),'unsaved');
+    ordinary.finish('open');
+    assert.ok(tabs.state().some(tab=>tab.id===opened.result.tabId));
     console.log('Research smoke passed: isolated sessions, source evidence, rejected out-of-scope requests and cancellation');
   }finally{
     host.finish('research');

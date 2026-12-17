@@ -127,7 +127,35 @@ def _register_pdf_font() -> str:
     return "Helvetica"
 
 
-def write_document_bytes(fmt: str, spec: dict) -> bytes:
+def _iter_section_images(item: dict) -> list[dict]:
+    imgs = item.get("images")
+    if not isinstance(imgs, list):
+        return []
+    out: list[dict] = []
+    for raw in imgs:
+        if isinstance(raw, str) and raw.strip():
+            out.append({"artifact": raw.strip()})
+        elif isinstance(raw, dict):
+            name = str(raw.get("artifact") or raw.get("path") or raw.get("name") or "").strip()
+            if name:
+                out.append({
+                    "artifact": name,
+                    "caption": str(raw.get("caption") or "").strip(),
+                    "widthInches": raw.get("widthInches"),
+                })
+    return out
+
+
+def _resolve_image_bytes(image_spec: dict, image_resolver) -> bytes:
+    if not callable(image_resolver):
+        raise AppError("当前环境不支持在 doc_write 中读取工作区图片", "INVALID_ARGUMENT")
+    data = image_resolver(image_spec["artifact"])
+    if not isinstance(data, (bytes, bytearray)) or not data:
+        raise AppError(f"无法读取工作区图片 {image_spec['artifact']}", "FILE_NOT_FOUND")
+    return bytes(data)
+
+
+def write_document_bytes(fmt: str, spec: dict, *, image_resolver=None) -> bytes:
     ext = fmt.lower().lstrip(".")
     if ext not in SUPPORTED_DOC_FORMATS:
         raise AppError(f"不支持生成 .{ext} 格式，仅支持 pdf、docx、xlsx、pptx", "INVALID_ARGUMENT")
@@ -148,6 +176,14 @@ def write_document_bytes(fmt: str, spec: dict) -> bytes:
             for para in sec.get("paragraphs") or []:
                 if isinstance(para, str):
                     document.add_paragraph(para)
+            for img in _iter_section_images(sec):
+                from docx.shared import Inches
+
+                raw_w = img.get("widthInches")
+                width_in = float(raw_w) if isinstance(raw_w, (int, float)) and 0.5 <= float(raw_w) <= 6.5 else 6.0
+                document.add_picture(io.BytesIO(_resolve_image_bytes(img, image_resolver)), width=Inches(width_in))
+                if img.get("caption"):
+                    document.add_paragraph(img["caption"])
             table_rows = sec.get("table") or []
             if isinstance(table_rows, list) and table_rows and isinstance(table_rows[0], list) and table_rows[0]:
                 cols = max(len(r) for r in table_rows if isinstance(r, list))
@@ -159,6 +195,14 @@ def write_document_bytes(fmt: str, spec: dict) -> bytes:
         for para in spec.get("paragraphs") or []:
             if isinstance(para, str):
                 document.add_paragraph(para)
+        for img in _iter_section_images(spec):
+            from docx.shared import Inches
+
+            raw_w = img.get("widthInches")
+            width_in = float(raw_w) if isinstance(raw_w, (int, float)) and 0.5 <= float(raw_w) <= 6.5 else 6.0
+            document.add_picture(io.BytesIO(_resolve_image_bytes(img, image_resolver)), width=Inches(width_in))
+            if img.get("caption"):
+                document.add_paragraph(img["caption"])
         document.save(buf)
         return buf.getvalue()
 
@@ -211,17 +255,66 @@ def write_document_bytes(fmt: str, spec: dict) -> bytes:
         return buf.getvalue()
 
     _require_module("reportlab", "reportlab")
+    from reportlab.lib import colors
     from reportlab.lib.pagesizes import A4
     from reportlab.lib.styles import ParagraphStyle
-    from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer
+    from reportlab.lib.utils import ImageReader
+    from reportlab.platypus import Image as RLImage, Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
 
     font_name = _register_pdf_font()
     title_style = ParagraphStyle("DVTitle", fontName=font_name, fontSize=16, leading=22, spaceAfter=12)
     h1_style = ParagraphStyle("DVH1", fontName=font_name, fontSize=13, leading=18, spaceBefore=8, spaceAfter=6)
     body_style = ParagraphStyle("DVBody", fontName=font_name, fontSize=10.5, leading=16, spaceAfter=6)
+    caption_style = ParagraphStyle("DVCaption", fontName=font_name, fontSize=9, leading=13, textColor=colors.HexColor("#57606a"), spaceAfter=8)
+    cell_style = ParagraphStyle("DVCell", fontName=font_name, fontSize=9, leading=12.5)
+    usable_width = A4[0] - 144  # 72pt margins on left and right
 
     def _esc(s: str) -> str:
         return s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+    def _append_pdf_images(story_list: list, container: dict) -> None:
+        for img in _iter_section_images(container):
+            raw_bytes = _resolve_image_bytes(img, image_resolver)
+            reader = ImageReader(io.BytesIO(raw_bytes))
+            iw, ih = reader.getSize()
+            if iw <= 0 or ih <= 0:
+                continue
+            raw_w = img.get("widthInches")
+            target_w = min(float(raw_w) * 72.0, usable_width) if isinstance(raw_w, (int, float)) and 0.5 <= float(raw_w) <= 6.5 else usable_width
+            scale = min(target_w / iw, 480.0 / ih)
+            story_list.append(RLImage(io.BytesIO(raw_bytes), width=iw * scale, height=ih * scale))
+            story_list.append(Spacer(1, 4))
+            if img.get("caption"):
+                story_list.append(Paragraph(_esc(img["caption"]), caption_style))
+
+    def _append_pdf_table(story_list: list, rows: object) -> None:
+        if not isinstance(rows, list) or not rows or not isinstance(rows[0], list) or not rows[0]:
+            return
+        cols = max(len(r) for r in rows if isinstance(r, list))
+        if cols <= 0:
+            return
+        norm_rows = []
+        for r in rows:
+            if not isinstance(r, list):
+                continue
+            norm_rows.append([
+                Paragraph(_esc("" if (c >= len(r) or r[c] is None) else str(r[c])), cell_style)
+                for c in range(cols)
+            ])
+        if not norm_rows:
+            return
+        tbl = Table(norm_rows, colWidths=[usable_width / cols] * cols, repeatRows=1)
+        tbl.setStyle(TableStyle([
+            ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#f2f4f7")),
+            ("GRID", (0, 0), (-1, -1), 0.5, colors.HexColor("#d0d7de")),
+            ("VALIGN", (0, 0), (-1, -1), "TOP"),
+            ("LEFTPADDING", (0, 0), (-1, -1), 5),
+            ("RIGHTPADDING", (0, 0), (-1, -1), 5),
+            ("TOPPADDING", (0, 0), (-1, -1), 4),
+            ("BOTTOMPADDING", (0, 0), (-1, -1), 4),
+        ]))
+        story_list.append(tbl)
+        story_list.append(Spacer(1, 8))
 
     story = []
     if isinstance(spec.get("title"), str) and spec["title"].strip():
@@ -234,9 +327,12 @@ def write_document_bytes(fmt: str, spec: dict) -> bytes:
         for para in sec.get("paragraphs") or []:
             if isinstance(para, str) and para.strip():
                 story.append(Paragraph(_esc(para), body_style))
+        _append_pdf_images(story, sec)
+        _append_pdf_table(story, sec.get("table"))
     for para in spec.get("paragraphs") or []:
         if isinstance(para, str) and para.strip():
             story.append(Paragraph(_esc(para), body_style))
+    _append_pdf_images(story, spec)
     if not story:
         story.append(Spacer(1, 12))
     SimpleDocTemplate(buf, pagesize=A4).build(story)

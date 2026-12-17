@@ -419,9 +419,9 @@ test('Python agent opens and reads an explicit results URL after Bing permission
     const call=(name,args)=>sse(res,{tool_calls:[{index:0,id:name,function:{name,arguments:JSON.stringify(args)}}]});
     if(!results.length){
       assert.ok(!data.tools.some(tool=>tool.function.name==='browser_search'));
-      const definition=data.tools.find(tool=>tool.function.name==='browser_open');
+      const definition=data.tools.find(tool=>tool.function.name==='browser_navigate');
       assert.deepEqual(definition.function.parameters.required,['url']);
-      call('browser_open',{url:'https://www.bing.com/search?q='+encodeURIComponent(query)});
+      call('browser_navigate',{url:'https://www.bing.com/search?q='+encodeURIComponent(query)});
     }else if(results.length===1){
       assert.equal(results[0].tabId,resultTab.id);
       assert.equal(new URL(results[0].url).searchParams.get('q'),query);

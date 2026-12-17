@@ -57,6 +57,7 @@ function createMockTabs(initialTabs) {
   }
   return {
     createdIds: [],
+    publishBackground(id) { this.get(id).hidden = false; },
     selectedIds: [],
     get(id) {
       const t = map.get(id);
@@ -69,7 +70,7 @@ function createMockTabs(initialTabs) {
     create(url = '', _opts = {}) {
       const id = `work-${nextSeq++}`;
       this.createdIds.push(id);
-      const tab = { id, url, title: '', revision: 1, navigations: [] };
+      const tab = { id, url, title: '', revision: 1, navigations: [], hidden: _opts.hidden, agentWork: _opts.agentWork };
       tab.view = {
         webContents: {
           getURL: () => tab.url,
@@ -218,45 +219,61 @@ test('sending code to Modal requires approval even in full access mode',async()=
   assert.equal(uploaded,false);
 });
 
-test('browser_open opens in background by default and supports activate=true (reusing blank newtab)', async () => {
-  // 1. Blank newtab gets reused in foreground when activate=true
-  const blankTabs = createMockTabs([{ id: 'blank-1', url: 'dv://newtab', title: '新标签页' }]);
-  const hostBlank = new DesktopHost(blankTabs, () => {}, () => {}, () => false, undefined, [], () => true);
-  hostBlank.register({ runId: 'run-open-1', chatId: 'chat-open-1', tabId: 'blank-1' });
-  const openReused = await hostBlank.execute('browser.run', {
-    runId: 'run-open-1',
-    name: 'browser_open',
-    args: { url: 'https://www.stats.gov.cn', activate: true },
-  });
-  assert.equal(openReused.result.tabId, 'blank-1');
-  assert.equal(openReused.result.url, 'https://www.stats.gov.cn/');
-  assert.equal(openReused.result.title, 'Title for https://www.stats.gov.cn/');
-  assert.equal(openReused.result.active, true);
-  assert.equal(openReused.tabContext.length, 1);
-  assert.deepEqual(openReused.tabContext[0], { id: 'blank-1', origin: 'https://www.stats.gov.cn', active: true });
-  assert.equal(blankTabs.createdIds.length, 0);
+test('ordinary and explicit opens preserve user focus and never reuse the blank tab', async () => {
+  const tabs = createMockTabs([{ id: 'blank', url: 'dv://newtab' }]);
+  const host = new DesktopHost(tabs, () => {}, () => {}, () => false, undefined, [], () => true);
+  const url = 'https://docs.example/guide';
+  host.register({ runId: 'ordinary', chatId: 'chat', tabId: 'blank' });
+  const open = (runId, args) => host.execute('browser.run', { runId, name: 'browser_open', args });
+  const ordinary = await open('ordinary', { url, activate: true });
+  assert.equal(ordinary.result.active, false);
+  assert.equal(tabs.get(ordinary.result.tabId).hidden, true);
+  assert.equal(tabs.active, 'blank');
+  assert.equal(tabs.get('blank').url, 'dv://newtab');
 
-  // 2. Non-blank user tab opens in background by default without select(); activate=true opens in foreground
-  const busyTabs = createMockTabs([{ id: 'user-gh', url: 'https://github.com/zhanghang2017', title: 'GitHub' }]);
-  const hostBusy = new DesktopHost(busyTabs, () => {}, () => {}, () => false, undefined, [], () => true);
-  hostBusy.register({ runId: 'run-open-2', chatId: 'chat-open-2', tabId: 'user-gh' });
+  host.finish('ordinary');
+  host.register({ runId: 'explicit', chatId: 'chat-2', tabId: 'blank' });
+  const explicit = await open('explicit', { url, showInTabBar: true });
+  assert.equal(explicit.result.userTab, true);
+  assert.equal(explicit.result.active, false);
+  assert.equal(tabs.get(explicit.result.tabId).hidden, false);
+  assert.deepEqual(tabs.selectedIds, []);
+  tabs.select(explicit.result.tabId);
+  assert.equal(tabs.active, explicit.result.tabId);
+});
 
-  const openBg = await hostBusy.execute('browser.run', {
-    runId: 'run-open-2',
-    name: 'browser_open',
-    args: { url: 'https://example.org' },
-  });
-  assert.equal(openBg.result.tabId, 'work-1');
-  assert.equal(openBg.result.active, false);
-  assert.equal(busyTabs.selectedIds.length, 0);
-
-  const openFg = await hostBusy.execute('browser.run', {
-    runId: 'run-open-2',
-    name: 'browser_open',
-    args: { url: 'https://www.stats.gov.cn', activate: true },
-  });
-  assert.equal(openFg.result.tabId, 'work-2');
-  assert.equal(openFg.result.active, true);
+test('blocked resources are not retried by changing protocols and other authorized pages remain usable', async () => {
+  const tabs = createMockTabs([{ id: 'user', url: 'https://portal.example/form' }]);
+  const host = new DesktopHost(tabs, () => {}, () => {}, () => false, undefined, [], () => true);
+  host.register({ runId: 'r', chatId: 'c', tabId: 'user' });
+  const original = globalThis.fetch;
+  const calls = [];
+  globalThis.fetch = async raw => {
+    const url = new URL(raw);
+    calls.push(url.href);
+    return new Response(url.pathname === '/denied' ? 'Forbidden' : 'Reference text', {
+      status: url.pathname === '/denied' ? 403 : 200
+    });
+  };
+  try {
+    const run = (name, args) => host.execute('browser.run', { runId: 'r', name, args });
+    const first = await run('web_fetch', { url: 'https://portal.example/denied' });
+    assert.equal(first.result.contentStatus, 'blocked');
+    assert.equal(first.result.text, '');
+    await assert.rejects(run('web_fetch', { url: 'http://portal.example/denied' }), { code: 'WEB_TARGET_BLOCKED' });
+    await assert.rejects(run('browser_navigate', { url: 'https://portal.example/denied' }), { code: 'WEB_TARGET_BLOCKED' });
+    await assert.rejects(run('browser_navigate', { url: 'https://portal.example/reference', target: 'current' }), { code: 'BROWSER_TAB_PROTECTED' });
+    await host.execute('research.preference', { runId: 'r', mode: 'only', sources: ['https://portal.example/reference'] });
+    assert.equal((await run('web_fetch', { url: 'https://portal.example/reference' })).result.contentStatus, 'usable');
+    await assert.rejects(run('web_fetch', { url: 'https://portal.example/other' }), { code: 'WEB_SOURCE_OUT_OF_SCOPE' });
+    const navRef = await run('browser_navigate', { url: 'https://portal.example/reference' });
+    assert.equal(navRef.result.url, 'https://portal.example/reference');
+    await assert.rejects(run('browser_eval', { script: '1 + 1' }), err => err.code !== 'WEB_SOURCE_OUT_OF_SCOPE');
+    assert.deepEqual(calls, ['https://portal.example/denied', 'https://portal.example/reference']);
+    assert.deepEqual(tabs.get('user').navigations, []);
+  } finally {
+    globalThis.fetch = original;
+  }
 });
 
 test('fetchWithAuthorizedRedirects authorizes every hop before sending requests and enforces 5-hop limit', async () => {
@@ -341,5 +358,23 @@ test('buildTabContext only includes target tab id and HTTP(S) origin; browser_op
   tabs.select('work-1');
   const s2 = await host.execute('browser.run', { runId: 'run-bg-1', name: 'browser_open', args: { url: 'https://docs.example/second' } });
   assert.equal(s2.result.tabId, 'work-2');
+});
+
+test('WorkspaceSandbox manifest includes CJK fonts and rejects unsafe package specs', async () => {
+  const { WorkspaceSandbox } = await import('../dist/desktop/workspace-exec.js');
+  const sandbox = new WorkspaceSandbox(undefined);
+  const { commands, name } = sandbox.manifest();
+  assert.match(name, /^dv-agent-analysis:dv-agent-analysis-v2-/);
+  assert.ok(commands.some(c => c.includes('fonts-noto-cjk')));
+  await assert.rejects(
+    () => sandbox.execute({
+      args: { code: 'print(1)', packages: ['--index-url=https://evil.test/simple'] },
+      readInput: async () => Buffer.alloc(0),
+      publish: async () => ({}),
+      authorize: async () => {},
+      signal: new AbortController().signal,
+    }),
+    /packages 仅允许合法的 PyPI 包名/,
+  );
 });
 

@@ -55,10 +55,34 @@ export interface WebSearchResponse {
   note?: string;
 }
 
+export type WebContentStatus = 'usable' | 'empty' | 'needs_render' | 'blocked' | 'rate_limited' | 'failed';
+
+export function fetchResponseState(status: number, headers?: Headers): {
+  contentStatus: WebContentStatus; retryable: boolean; retryAfterMs?: number;
+} {
+  if (status === 401 || status === 403) return {contentStatus: 'blocked', retryable: false};
+  if (status === 429) {
+    const retryAfter = headers?.get('retry-after');
+    const delay = retryAfter && (/^\d+$/.test(retryAfter) ? Number(retryAfter) * 1000 : Date.parse(retryAfter) - Date.now());
+    return {contentStatus: 'rate_limited', retryable: true,
+      ...(typeof delay === 'number' && Number.isFinite(delay) ? {retryAfterMs: Math.max(0, delay)} : {})};
+  }
+  if (status < 200 || status >= 300) return {contentStatus: 'failed', retryable: status >= 500};
+  return {contentStatus: 'usable', retryable: false};
+}
+
+interface FetchPolicy {
+  assertTarget?: (url: string) => void;
+  recordResponse?: (requested: string, actual: string, status: number, retryAfterMs?: number) => void;
+}
+
 export interface WebFetchResponse {
   url: string;
   status: number;
   contentType: string;
+  contentStatus: WebContentStatus;
+  retryable: boolean;
+  retryAfterMs?: number;
   title: string;
   text: string;
   truncated: boolean;
@@ -74,6 +98,9 @@ function batchFailure(error: unknown) {
   const code = (error as {code?: string} | null)?.code;
   if (code === 'WEB_AUTH_DENIED') return {code: 'permission_denied', message};
   if (code === 'WEB_UNSUPPORTED_CONTENT') return {code: 'unsupported_content', message};
+  if (code === 'WEB_TARGET_BLOCKED') return {code: 'access_blocked', message};
+  if (code === 'WEB_TARGET_RATE_LIMITED') return {code: 'rate_limited', message};
+  if (code === 'WEB_SOURCE_OUT_OF_SCOPE') return {code: 'source_out_of_scope', message};
   if (code === 'WEB_INVALID_URL') return {code: 'invalid_url', message};
   if (code === 'WEB_TIMEOUT' || /超时|timed out/i.test(message)) return {code: 'timeout', message};
   return {code: 'request_failed', message};
@@ -202,8 +229,8 @@ function projectJsonFields(value: unknown, rawPaths: unknown): unknown {
   return Object.keys(tree).length ? projectJsonValue(value, tree) : value;
 }
 
-export function fetchWeb(args: {url?: unknown; urls?: unknown; maxChars?: unknown; offset?: unknown; jsonFields?: unknown}, authorize: AuthorizeFn, signal: AbortSignal, fetchImpl: FetchImpl = fetch) {
-  if (args.urls === undefined) return runWebFetch(args, authorize, signal, fetchImpl);
+export function fetchWeb(args: {url?: unknown; urls?: unknown; maxChars?: unknown; offset?: unknown; jsonFields?: unknown}, authorize: AuthorizeFn, signal: AbortSignal, fetchImpl: FetchImpl = fetch, policy?: FetchPolicy) {
+  if (args.urls === undefined) return runWebFetch(args, authorize, signal, fetchImpl, policy);
   if (args.url !== undefined) throw new Error('url 和 urls 只能指定一个');
   if (typeof args.offset === 'number' && Number.isFinite(args.offset) && args.offset > 0) {
     throw new Error('批量模式不支持 offset，请改用单 url 分段读取');
@@ -211,7 +238,7 @@ export function fetchWeb(args: {url?: unknown; urls?: unknown; maxChars?: unknow
   // Keep the entire batch within the normal single-page response ceiling.
   const requested = typeof args.maxChars === 'number' && Number.isFinite(args.maxChars) ? args.maxChars : DEFAULT_MAX_CHARS;
   const maxChars = Math.min(requested, 10_000);
-  return runBatch(args.urls, signal, url => runWebFetch({url, maxChars, jsonFields: args.jsonFields}, authorize, signal, fetchImpl), result =>
+  return runBatch(args.urls, signal, url => runWebFetch({url, maxChars, jsonFields: args.jsonFields}, authorize, signal, fetchImpl, policy), result =>
     result.status >= 400 ? httpFailure(result.status) : undefined);
 }
 
@@ -276,6 +303,7 @@ export async function fetchWithAuthorizedRedirects(
   initialDetail: string,
   fetchImpl: FetchImpl = fetch,
   maxRedirects = MAX_REDIRECTS,
+  assertTarget?: (url: string) => void,
 ): Promise<{ response: Response; finalUrl: string; reqSignal: AbortSignal; cleanup: () => void }> {
   const { signal: reqSignal, cleanup, pause, start } = combinedSignal(signal);
   let currentUrl = initialUrl;
@@ -290,6 +318,7 @@ export async function fetchWithAuthorizedRedirects(
       if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
         throw new Error('仅支持 HTTP(S) 协议请求');
       }
+      assertTarget?.(parsed.href);
       pause();
       await authorize(`web:${parsed.origin}`, hop === 0 ? initialDetail : parsed.href);
       signal.throwIfAborted();
@@ -539,7 +568,7 @@ export async function runWebSearch(
     engine: primaryEngine,
     searchUrl: engineSearchUrl(primaryEngine, effectiveQuery),
     results: [],
-    note: '后台检索未解析到结构化搜索结果（可能触发站点反爬或需要 JS 渲染），如需继续可改用 browser_search。',
+    note: '后台检索未解析到结构化搜索结果（可能触发站点反爬或需要 JS 渲染）。',
   };
 }
 
@@ -548,6 +577,7 @@ export async function runWebFetch(
   authorize: AuthorizeFn,
   signal: AbortSignal,
   fetchImpl: FetchImpl = fetch,
+  policy?: FetchPolicy,
 ): Promise<WebFetchResponse> {
   if (typeof args?.url !== 'string' || !args.url.trim()) {
     throw new Error('请输入要抓取的 HTTP(S) 网址');
@@ -582,11 +612,19 @@ export async function runWebFetch(
     signal,
     `后台读取网页\n${parsed.href}`,
     fetchImpl,
+    MAX_REDIRECTS,
+    policy?.assertTarget,
   );
   try {
     signal.throwIfAborted();
 
     const contentType = (response.headers.get('content-type') || 'text/plain').split(';')[0].trim().toLowerCase();
+    const responseState = fetchResponseState(response.status, response.headers);
+    policy?.recordResponse?.(parsed.href, finalUrl, response.status, responseState.retryAfterMs);
+    if (!response.ok) {
+      await response.body?.cancel().catch(() => {});
+      return {url: finalUrl, status: response.status, ...responseState, contentType, title: '', text: '', truncated: false};
+    }
     if (
       !contentType.startsWith('text/') &&
       !contentType.includes('json') &&
@@ -594,8 +632,8 @@ export async function runWebFetch(
       !contentType.includes('xhtml') &&
       !contentType.includes('javascript')
     ) {
-      if (!response.ok) return {url: finalUrl, status: response.status, contentType, title: '', text: '', truncated: false};
-      throw Object.assign(new Error(`不支持的内容类型 ${contentType}，如需查看请改用 browser_open`), {code: 'WEB_UNSUPPORTED_CONTENT'});
+      await response.body?.cancel().catch(() => {});
+      throw Object.assign(new Error('不支持的内容类型 '+contentType), {code: 'WEB_UNSUPPORTED_CONTENT'});
     }
 
     const raw = await bounded(readBoundedText(response, MAX_FETCH_BYTES, reqSignal), reqSignal);
@@ -609,13 +647,13 @@ export async function runWebFetch(
       if (response.ok && looksLikeSpaShell(raw, text.length)) {
         needsBrowserRender = true;
       }
-    } else if (contentType.includes('json')) {
+    } else if (contentType.includes('json') && raw.trim()) {
       try {
         const parsedJson = JSON.parse(raw);
         const projected = projectJsonFields(parsedJson, args.jsonFields);
         text = JSON.stringify(projected, null, 2);
       } catch {
-        // Keep raw JSON text if malformed
+        return {url: finalUrl, status: response.status, contentType, contentStatus: 'failed', retryable: false, title: '', text: '', truncated: false};
       }
     }
 
@@ -626,6 +664,8 @@ export async function runWebFetch(
     return {
       url: finalUrl,
       status: response.status,
+      ...responseState,
+      contentStatus: needsBrowserRender ? 'needs_render' : text.slice(start, end).trim() ? 'usable' : 'empty',
       contentType,
       title,
       text: text.slice(start, end),

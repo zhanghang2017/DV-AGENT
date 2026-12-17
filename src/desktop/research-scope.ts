@@ -33,6 +33,33 @@ export function researchOrigin(raw:unknown){
   return url.origin;
 }
 
+export function researchUrl(raw:unknown){
+  researchOrigin(raw);
+  const url=new URL(raw as string);
+  url.hash='';
+  return url.href;
+}
+
+export function matchesResearchSource(raw:string,sources:readonly string[]){
+  const candidate=researchUrl(raw);
+  return sources.some(source=>{
+    const normalized=researchUrl(source);
+    return normalized===researchOrigin(normalized)+'/'?
+      researchOrigin(candidate)===researchOrigin(normalized):candidate===normalized;
+  });
+}
+
+export function sameSiteNavigation(fromOrigin:string,targetUrl:string){
+  try{
+    const base=new URL(fromOrigin);
+    const next=new URL(targetUrl);
+    if(base.origin===next.origin)return true;
+    if(!['http:','https:'].includes(base.protocol)||!['http:','https:'].includes(next.protocol))return false;
+    const stripWww=(host:string)=>host.replace(/^www\./,'').toLowerCase();
+    return stripWww(base.hostname)===stripWww(next.hostname);
+  }catch{return false;}
+}
+
 async function publicEndpoint(host:string){
   const addresses=await lookup(host,{all:true});
   if(!addresses.length||!addresses.every(({address})=>publicResearchAddress(address))){

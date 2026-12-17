@@ -4,6 +4,7 @@ from types import SimpleNamespace
 
 from dv_agent.browser_state import browser_url_key
 from dv_agent.control_tools import register_control_tools
+from dv_agent.errors import AppError
 from dv_agent.runtime import AgentExecutor, RunContext, RunSession, TaskRuntime, ToolRegistry
 from dv_agent.uncertain_actions import (
     MAX_CONTEXT_UNCERTAIN_SUMMARY,
@@ -320,6 +321,39 @@ class TestUncertainActionsBatchA(unittest.IsolatedAsyncioTestCase):
         tool_msgs = "\n".join(m["content"] for m in chat["messages"] if m.get("role") == "tool")
         self.assertIn("当前可用的只读证据调用 ID：c_read", tool_msgs)
         self.assertIn("UNCERTAIN_CONFIRMATION_DECLINED", tool_msgs)
+
+    async def test_pre_execution_auth_rejection_does_not_record_uncertain_action(self):
+        runtime, session, run, chat = _make_runtime()
+        attempted = []
+
+        async def doc_write(args):
+            if args.get("name", "").endswith(".docx"):
+                raise AppError("未授权写入 docx", "DOC_WRITE_NOT_AUTHORIZED")
+            attempted.append(args.get("name"))
+            return {"name": args.get("name"), "ok": True}
+
+        session.context.tools.register(
+            {"type": "function", "function": {"name": "doc_write", "parameters": {"type": "object", "properties": {"name": {"type": "string"}}}}},
+            doc_write,
+            classification="side_effect",
+        )
+
+        round_no = 0
+
+        async def complete(_config, _key, _messages, _tools, _delta):
+            nonlocal round_no
+            round_no += 1
+            if round_no == 1:
+                return {"content": "", "tool_calls": [{"id": "c_doc1", "type": "function", "function": {"name": "doc_write", "arguments": json.dumps({"name": "report.docx"})}}], "reasoning": ""}
+            if round_no == 2:
+                return {"content": "", "tool_calls": [{"id": "c_doc2", "type": "function", "function": {"name": "doc_write", "arguments": json.dumps({"name": "data.xlsx"})}}], "reasoning": ""}
+            return {"content": "完成。", "tool_calls": [], "reasoning": ""}
+
+        runtime.model = SimpleNamespace(complete=complete)
+        await AgentExecutor().execute(session.context)
+
+        self.assertEqual(run.get("unresolvedUncertainActions") or [], [])
+        self.assertEqual(attempted, ["data.xlsx"])
 
 
 if __name__ == "__main__":

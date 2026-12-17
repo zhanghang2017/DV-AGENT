@@ -11,6 +11,7 @@ from .context import now
 from .errors import AppError
 from .execution import empty_notes, validate_notes
 from .state_machine import resolve_mode_policy
+from .research_intent import normalize_public_origin
 from .uncertain_actions import find_candidate_evidence_calls, verify_evidence_for_action
 
 
@@ -49,6 +50,17 @@ def _normalize_ask_questions(args: dict) -> list[dict]:
                 item = {"id": oid, "label": opt["label"].strip()}
                 if isinstance(opt.get("description"), str) and opt["description"].strip():
                     item["description"] = opt["description"].strip()
+                preference = opt.get("webSources")
+                if preference is not None:
+                    sources = preference.get("urls") if isinstance(preference, dict) else None
+                    if (not isinstance(sources, list) or not 1 <= len(sources) <= 12
+                            or preference.get("mode") not in ("prefer", "only")
+                            or not all(normalize_public_origin(source) for source in sources)
+                            or raw_q.get("multiSelect")):
+                        raise AppError("网页来源选项需要单选及有效的来源范围", "INVALID_ARGUMENT")
+                    item["webSources"] = {"mode": preference["mode"], "urls": sources}
+                    scope_label = "仅限" if preference["mode"] == "only" else "优先"
+                    item["description"] = f"{item.get('description', '')} {scope_label} {' · '.join(sources)}".strip()
                 options.append(item)
             else:
                 raise AppError("每个选项必须包含非空 id 与 label", "INVALID_ARGUMENT")
@@ -69,6 +81,8 @@ def _normalize_ask_questions(args: dict) -> list[dict]:
 async def handle_ask_user(session, args):
     """Handle `ask_user` structured single- or multi-question interaction with the user."""
     questions = _normalize_ask_questions(args)
+    if sum(any("webSources" in option for option in q["options"]) for q in questions) > 1:
+        raise AppError("每次问询最多包含一个来源范围问题", "INVALID_ARGUMENT")
     res = await session.wait_interaction("ask_user", {"questions": questions})
     if res.get("cancelled"):
         if not res.get("skipStep"):
@@ -94,6 +108,7 @@ async def handle_ask_user(session, args):
         }
 
     answers = []
+    selected_sources = []
     any_input = False
     for q in questions:
         qid = q["id"]
@@ -106,6 +121,7 @@ async def handle_ask_user(session, args):
         c_text = str(raw_ans.get("customText") or "") if q["allowCustom"] else ""
         if sel_ids or c_text.strip():
             any_input = True
+        selected_sources.extend(o["webSources"] for o in q["options"] if o["id"] in sel_ids and "webSources" in o)
         answers.append({
             "id": qid,
             "question": q["question"],
@@ -124,6 +140,13 @@ async def handle_ask_user(session, args):
         "cancelled": False,
         "answers": answers,
     }
+    if selected_sources and session.running and hasattr(session, "host"):
+        preference = selected_sources[-1]
+        await session.host("research.preference", {
+            "runId": session.running["runId"], "mode": preference["mode"], "sources": preference["urls"],
+        })
+        session.running["webSourcePreference"] = preference
+        result["webSources"] = preference
     if len(answers) == 1:
         result["selectedIds"] = answers[0]["selectedIds"]
         result["selectedLabels"] = answers[0]["selectedLabels"]
@@ -456,9 +479,14 @@ def register_control_tools(registry, session, run: dict) -> None:
         is_replanning = (run.get("plan") or {}).get("status") == "replanning"
         policy = resolve_mode_policy(run.get("mode"))
         sources = args.get("researchOrigins")
+        exact_urls = args.get("researchUrls")
+        if exact_urls is not None:
+            if (sources is None or not isinstance(exact_urls, list) or not 1 <= len(exact_urls) <= 12
+                    or not all(normalize_public_origin(url) for url in exact_urls)):
+                raise AppError("指定网页范围需要 1–12 个公开 URL 和对应来源网站", "INVALID_ARGUMENT")
         if sources is not None:
             from urllib.parse import urlsplit
-            if not (policy.require_plan_confirm or run.get("researchAuto")) or not isinstance(sources, list) or not 1 <= len(sources) <= 12:
+            if not isinstance(sources, list) or not 1 <= len(sources) <= 12:
                 raise AppError("公开调研需要在确认计划中指定 1–12 个来源网站", "INVALID_ARGUMENT")
             origins = []
             for source in sources:
@@ -471,6 +499,8 @@ def register_control_tools(registry, session, run: dict) -> None:
                     raise AppError("调研来源需使用公开网站的 HTTP(S) 地址", "INVALID_ARGUMENT") from None
                 if origin not in origins:
                     origins.append(origin)
+        if exact_urls and any(normalize_public_origin(url) not in origins for url in exact_urls):
+            raise AppError("指定网页不在拟批准来源内", "INVALID_ARGUMENT")
         proposed = deliverables.validate(args["deliverables"]) if "deliverables" in args else run.get("deliverables")
         if run.get("researchAuto") and (proposed or sources is None):
             raise AppError("公开调研阶段不允许未经确认转为文件交付计划，请保留研究来源或直接基于已核实证据总结", "INVALID_ARGUMENT")
@@ -489,6 +519,8 @@ def register_control_tools(registry, session, run: dict) -> None:
         plan_details = {"summary": summary, "steps": steps, "revision": revision}
         if sources is not None:
             plan_details["researchOrigins"] = origins
+        if exact_urls:
+            plan_details["researchUrls"] = list(dict.fromkeys(exact_urls))
         if proposed is not None:
             plan_details["deliverables"] = proposed
         if is_replanning:
@@ -497,7 +529,7 @@ def register_control_tools(registry, session, run: dict) -> None:
             run["todos"] = [*done_todos, *new_todos]
         else:
             run["todos"] = [{"id": s["id"], "title": s["title"], "status": "pending"} for s in steps]
-        must_confirm = policy.require_plan_confirm or bool(run.get("researchAuto"))
+        must_confirm = policy.require_plan_confirm or bool(run.get("researchAuto")) or sources is not None
         if not must_confirm:
             run["plan"] = {"status": "approved", "approvalSource": "auto", **plan_details}
             if proposed is not None:
@@ -591,6 +623,10 @@ def register_control_tools(registry, session, run: dict) -> None:
                 "type": "array", "minItems": 1, "maxItems": 12, "items": {"type": "string"},
                 "description": "公开网页调研的来源网站，用户确认后才能启动后台调研",
             },
+            "researchUrls": {
+                "type": "array", "minItems": 1, "maxItems": 12, "items": {"type": "string"},
+                "description": "仅允许具体页面时列出完整 URL",
+            },
             "steps": {
                 "type": "array",
                 "minItems": 1,
@@ -618,6 +654,16 @@ def register_control_tools(registry, session, run: dict) -> None:
                         "id": {"type": "string"},
                         "label": {"type": "string"},
                         "description": {"type": "string"},
+                        "webSources": {
+                            "type": "object",
+                            "properties": {
+                                "mode": {"enum": ["prefer", "only"]},
+                                "urls": {"type": "array", "minItems": 1, "maxItems": 12, "items": {"type": "string"}},
+                            },
+                            "required": ["mode", "urls"],
+                            "additionalProperties": False,
+                            "description": "仅用于单选来源偏好，prefer 表示优先，only 表示仅限",
+                        },
                     },
                     "required": ["id", "label"],
                     "additionalProperties": False,
