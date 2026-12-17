@@ -133,6 +133,21 @@
   color: #90a69b;
 }
 
+.welcome .welcome-configure-cta {
+  border-color: #2f6f4e;
+  background: #f0f6f2;
+  color: #204f37;
+  font-weight: 500;
+}
+
+.welcome .welcome-configure-cta span {
+  color: #2f6f4e;
+}
+
+.welcome .welcome-configure-cta:hover {
+  background: #e3efe8;
+}
+
 .message {
   margin: 14px 0 22px;
   line-height: 1.8;
@@ -338,7 +353,7 @@
   display: flex;
   flex-direction: column;
   margin: 0 14px;
-  padding: 14px;
+  padding: 12px;
   border: 1px solid var(--line);
   border-radius: 12px;
   background: #fafcfa;
@@ -353,67 +368,67 @@
   justify-content: space-between;
   gap: 8px;
   flex-shrink: 0;
-  margin-bottom: 12px;
+  margin-bottom: 8px;
 }
 .interaction-card strong { font-size: 13px; font-weight: 600; }
 .interaction-card .interaction-body { min-height: 0; overflow: auto; padding: 3px; margin: -3px; }
-.interaction-card .interaction-stepper { display: flex; align-items: center; gap: 5px; }
+.interaction-card .interaction-stepper { display: flex; align-items: center; gap: 4px; }
 .interaction-card .interaction-step-dot {
-  width: 26px;
-  height: 26px;
+  width: 22px;
+  height: 22px;
   padding: 0;
-  border-radius: 7px;
+  border-radius: 6px;
   color: var(--muted);
-  font-size: 12px;
+  font-size: 11px;
 }
 .interaction-card .interaction-step-dot.is-done { color: var(--accent); background: #edf5f2; }
 .interaction-card .interaction-step-dot.is-active { color: #fff; background: var(--accent); border-color: var(--accent); }
-.interaction-card .interaction-step-counter { font-size: 12px; color: var(--muted); margin-left: 4px; }
+.interaction-card .interaction-step-counter { font-size: 11.5px; color: var(--muted); margin-left: 4px; }
 .interaction-card .interaction-question-block { display: block; min-width: 0; }
-.interaction-card .interaction-q-header { font-size: 12px; color: var(--muted); margin-bottom: 5px; }
-.interaction-card .interaction-question { font-size: 14px; font-weight: 500; line-height: 1.6; margin: 0 0 12px; }
+.interaction-card .interaction-q-header { font-size: 11.5px; color: var(--muted); margin-bottom: 3px; }
+.interaction-card .interaction-question { font-size: 13.5px; font-weight: 500; line-height: 1.45; margin: 0 0 8px; }
 .interaction-card .interaction-question:focus { outline: none; }
-.interaction-card .interaction-options { display: flex; flex-direction: column; gap: 7px; }
+.interaction-card .interaction-options { display: flex; flex-direction: column; gap: 4px; }
 .interaction-card .interaction-opt {
   display: flex;
   align-items: flex-start;
   width: 100%;
   min-width: 0;
-  gap: 10px;
-  padding: 11px 12px;
+  gap: 8px;
+  padding: 7px 10px;
   border: 1px solid var(--line);
-  border-radius: 9px;
+  border-radius: 7px;
   background: #fff;
   font-size: 13px;
-  line-height: 1.5;
+  line-height: 1.35;
   cursor: pointer;
 }
-.interaction-card .interaction-opt input { flex: 0 0 auto; margin: 3px 0 0; accent-color: var(--accent); }
+.interaction-card .interaction-opt input { flex: 0 0 auto; margin: 2px 0 0; accent-color: var(--accent); }
 .interaction-card .interaction-opt-copy { min-width: 0; flex: 1; }
 .interaction-card .interaction-opt-label { display: block; }
-.interaction-card .interaction-opt-desc { display: block; font-size: 12px; color: var(--muted); margin-top: 3px; }
+.interaction-card .interaction-opt-desc { display: block; font-size: 11.5px; line-height: 1.35; color: var(--muted); margin-top: 1px; }
 .interaction-card .interaction-opt:hover { border-color: #9eb5af; }
 .interaction-card .interaction-opt:has(input:checked) { border-color: var(--accent); background: #edf5f2; }
 .interaction-card .interaction-opt:has(input:focus-visible),
 .interaction-card .interaction-custom:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
-.interaction-card .interaction-custom-field { display: block; margin-top: 12px; font-size: 12px; color: var(--muted); }
+.interaction-card .interaction-custom-field { display: block; margin-top: 8px; font-size: 11.5px; color: var(--muted); }
 .interaction-card .interaction-custom {
   display: block;
   width: 100%;
-  min-height: 68px;
-  max-height: 180px;
+  min-height: 36px;
+  max-height: 120px;
   resize: vertical;
-  margin-top: 6px;
-  padding: 9px 10px;
+  margin-top: 4px;
+  padding: 6px 9px;
   border: 1px solid var(--line);
-  border-radius: 8px;
+  border-radius: 7px;
   background: #fff;
   color: #273343;
   font-size: 13px;
-  line-height: 1.5;
+  line-height: 1.4;
 }
 .interaction-card .interaction-hint,
-.interaction-card .interaction-error { color: #b4462c; font-size: 12px; margin-top: 8px; }
+.interaction-card .interaction-error { color: #b4462c; font-size: 12px; margin-top: 6px; }
 .interaction-card .is-incomplete .interaction-question { color: #b4462c; }
 .interaction-card .interaction-error { flex-shrink: 0; max-height: 60px; overflow: auto; }
 .interaction-card .interaction-actions {
@@ -422,17 +437,17 @@
   justify-content: space-between;
   gap: 8px;
   flex-shrink: 0;
-  margin-top: 14px;
-  padding-top: 12px;
+  margin-top: 10px;
+  padding-top: 9px;
   border-top: 1px solid var(--line);
 }
 .interaction-card .interaction-secondary,
 .interaction-card .interaction-navigation { display: flex; flex-wrap: wrap; gap: 6px; }
 .interaction-card .interaction-navigation { margin-left: auto; }
-.interaction-card button { font-size: 12px; padding: 7px 9px; }
+.interaction-card button { font-size: 12px; padding: 5px 10px; }
 .interaction-card .interaction-secondary button { border-color: transparent; background: transparent; color: var(--muted); }
-.interaction-card .primary { background: var(--accent); border-color: var(--accent); color: #fff; }
-.interaction-card .primary:hover { background: #205f56; }
+.interaction-card button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+.interaction-card button.primary:hover { background: #205f56; color: #fff; }
 .interaction-card .interaction-sub,
 .interaction-card .interaction-note { font-size: 12px; line-height: 1.6; margin-top: 8px; color: var(--muted); }
 .interaction-card pre { white-space: pre-wrap; overflow-wrap: anywhere; font-size: 12px; }
@@ -476,3 +491,5 @@ body.ai-float .ai-panel-resizer{display:none}
 .ai-panel-resizer:hover::before,.ai-panel-resizer:focus-visible::before,body.ai-resizing .ai-panel-resizer::before{background:var(--accent);border-color:var(--accent)}
 .ai-panel-resizer:focus-visible{outline:none}
 body.ai-resizing{cursor:ew-resize;user-select:none}
+.research-pages{overflow-wrap:anywhere;white-space:pre-line;max-height:160px;overflow:auto;font-size:12px}
+.research-pages summary{cursor:pointer;color:var(--accent)}

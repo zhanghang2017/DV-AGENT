@@ -27,7 +27,7 @@ class ToolPolicyTests(unittest.TestCase):
 
     def test_workers_use_allowlisted_readonly_tools_and_exclude_parent_controls(self):
         registry = ToolRegistry()
-        for name, category in [("custom_read", "readonly"), ("custom_write", "side_effect"), ("custom_unknown", "unknown"), ("browser_search", "side_effect"), ("todo_update", "control"), ("parallel_tasks", "readonly")]:
+        for name, category in [("custom_read", "readonly"), ("custom_write", "side_effect"), ("custom_unknown", "unknown"), ("web_search", "side_effect"), ("todo_update", "control"), ("parallel_tasks", "readonly")]:
             registry.register({"function": {"name": name}}, None, classification=category)
         worker = build_worker_registry(registry)
         self.assertEqual(set(worker.entries), {"custom_read"})

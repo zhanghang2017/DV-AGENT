@@ -1,4 +1,4 @@
-import { BrowserWindow, Menu, clipboard, dialog, ipcMain, session, shell } from 'electron';
+import { BrowserWindow, Menu, clipboard, dialog, ipcMain, safeStorage, session, shell } from 'electron';
 import { constants as fsConstants } from 'node:fs';
 import { access, mkdir, rm } from 'node:fs/promises';
 import path from 'node:path';
@@ -13,9 +13,96 @@ import type { OverlayManager } from './overlay-manager.js';
 import type { PasswordManager } from './password-manager.js';
 import type { Repository } from './repository.js';
 import { configureSearchEngine, searchURL } from './search-url.js';
+import { configureSearchProvider, type SearchProviderConfig } from './web-tools.js';
+import type { ModalCredentials } from './workspace-exec.js';
 import type { TabStore } from './tab-store.js';
 import { address, buildTabContext, clampSideWidth, isInternalUrl, type Tabs } from './tabs.js';
 import type { ToolResults } from './tool-results.js';
+
+function encryptSearchKey(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  if (safeStorage.isEncryptionAvailable()) {
+    return 'enc:' + safeStorage.encryptString(trimmed).toString('base64');
+  }
+  return 'raw:' + Buffer.from(trimmed, 'utf8').toString('base64');
+}
+
+function decryptSearchKey(stored: string): string {
+  if (!stored) return '';
+  try {
+    if (stored.startsWith('enc:') && safeStorage.isEncryptionAvailable()) {
+      return safeStorage.decryptString(Buffer.from(stored.slice(4), 'base64'));
+    }
+    if (stored.startsWith('raw:')) {
+      return Buffer.from(stored.slice(4), 'base64').toString('utf8');
+    }
+  } catch {
+    return '';
+  }
+  return '';
+}
+
+export async function readAiServicePrefs(repository: Repository) {
+  const config = await repository.call('aiCredentialPreviewConfig') as {
+    prefs: {
+      searchProvider: string;
+      searchProviderEnabled: boolean;
+      searchProviderBaseUrl: string;
+      hasSearchProviderKey: boolean;
+      modalEnabled: boolean;
+      hasModalCredentials: boolean;
+    };
+    searchKeys: Record<string, string>;
+    modalTokenId: string;
+    modalTokenSecret: string;
+  };
+  const preview = (stored: string) => {
+    if (!stored) return '';
+    const characters = Array.from(decryptSearchKey(stored));
+    return '••••••••' + (characters.length > 4 ? characters.slice(-4).join('') : '');
+  };
+  return {
+    ...config.prefs,
+    searchProviderKeyPreviews: Object.fromEntries(
+      Object.entries(config.searchKeys).map(([provider, stored]) => [provider, preview(stored)]),
+    ),
+    modalTokenIdPreview: preview(config.modalTokenId),
+    modalTokenSecretPreview: preview(config.modalTokenSecret),
+  };
+}
+
+export async function syncSearchProviderRuntime(repository: Repository): Promise<void> {
+  const cfg = await repository.call('searchProviderRuntimeConfig').catch(() => null);
+  if (!cfg) {
+    configureSearchProvider(null);
+    return;
+  }
+  const provider = cfg.provider as SearchProviderConfig['provider'];
+  configureSearchProvider({
+    enabled: !!cfg.enabled,
+    provider,
+    baseUrl: typeof cfg.baseUrl === 'string' ? cfg.baseUrl : '',
+    apiKey: decryptSearchKey(typeof cfg.apiKeyEnc === 'string' ? cfg.apiKeyEnc : ''),
+  });
+}
+
+export async function syncModalRuntime(
+  repository: Repository,
+  host: DesktopHost,
+  envCredentials: ModalCredentials,
+): Promise<boolean> {
+  const cfg = await repository.call('modalRuntimeConfig').catch(() => null);
+  const enabled = cfg ? cfg.enabled !== false : true;
+  if (process.env.DV_AGENT_SMOKE === '1' && process.env.DV_AGENT_TEST_MODAL !== '1') {
+    host.sandbox.reconfigure({}, enabled);
+    return enabled;
+  }
+  const tokenId = decryptSearchKey(typeof cfg?.tokenIdEnc === 'string' ? cfg.tokenIdEnc : '') || envCredentials.tokenId;
+  const tokenSecret = decryptSearchKey(typeof cfg?.tokenSecretEnc === 'string' ? cfg.tokenSecretEnc : '') || envCredentials.tokenSecret;
+  host.sandbox.reconfigure(tokenId && tokenSecret ? { tokenId, tokenSecret } : {}, enabled);
+  return enabled;
+}
 
 export interface MainIpcContext {
   win: BrowserWindow;
@@ -56,6 +143,8 @@ export interface MainIpcContext {
   changeProfile: <T>(change: () => Promise<T>) => Promise<T>;
   openIncognitoWindow: () => void;
   prepareModal: () => void;
+  modalEnvCredentials: ModalCredentials;
+  syncAiPrefs: () => Promise<unknown>;
   incognitoHandlers: Map<Electron.WebContents, (method: string, args: any, frame: Electron.WebFrameMain | null) => Promise<any>>;
   getAiFloatWin: () => BrowserWindow | undefined;
   setAiFloatWin: (win: BrowserWindow | undefined) => void;
@@ -433,6 +522,36 @@ export function registerMainIpcHandlers(ctx: MainIpcContext): void {
       case 'browser.prefs.setSearchEngine': {
         const saved = await repository.call('searchEngineSet', args);
         configureSearchEngine(saved.engine, saved.customUrl);
+        ctx.emit();
+        return saved;
+      }
+      case 'browser.prefs.setSearchProvider': {
+        const rawKey = typeof args.apiKey === 'string' ? args.apiKey.trim() : '';
+        const payload = {
+          enabled: args.enabled,
+          provider: args.provider,
+          baseUrl: args.baseUrl,
+          clearKey: !!args.clearKey,
+          ...(rawKey && !args.clearKey ? { apiKeyEnc: encryptSearchKey(rawKey) } : {}),
+        };
+        await repository.call('searchProviderSet', payload);
+        await syncSearchProviderRuntime(repository);
+        const saved = await ctx.syncAiPrefs();
+        ctx.emit();
+        return saved;
+      }
+      case 'ai.prefs.setModal': {
+        const rawTokenId = typeof args.tokenId === 'string' ? args.tokenId.trim() : '';
+        const rawTokenSecret = typeof args.tokenSecret === 'string' ? args.tokenSecret.trim() : '';
+        await repository.call('modalSet', {
+          enabled: args.enabled,
+          clearCredentials: !!args.clearCredentials,
+          ...(rawTokenId && !args.clearCredentials ? { tokenIdEnc: encryptSearchKey(rawTokenId) } : {}),
+          ...(rawTokenSecret && !args.clearCredentials ? { tokenSecretEnc: encryptSearchKey(rawTokenSecret) } : {}),
+        });
+        const enabled = await syncModalRuntime(repository, host, ctx.modalEnvCredentials);
+        const saved = await ctx.syncAiPrefs();
+        if (enabled && ctx.tabs.side) ctx.prepareModal();
         ctx.emit();
         return saved;
       }

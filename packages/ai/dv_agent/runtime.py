@@ -16,6 +16,7 @@ from .execution import ExecutionLedger, BudgetExceeded, within_budget, empty_not
 from .execution_context import ExecutionContext
 from .mcp_service import McpInvocationService
 from .visual_compare import resume_visual_state
+from .reliability import completion_record, source_key, source_index
 from .state_machine import PlanExecuteStateMachine
 from .dsml import fill_missing_tool_responses
 from .skill_workflow import SkillDefinition, SkillWorkflowService
@@ -187,6 +188,7 @@ class AgentExecutor:
                 and msg.get("content") and not msg.get("tool_calls")
             ), None)
             evidence = run.get("researchEvidence") or {}
+            canonical = {source_key(item): item["id"] for item in source_index(evidence)}
             used = {}
             invalid = False
 
@@ -196,7 +198,7 @@ class AgentExecutor:
                 if not source:
                     invalid = True
                     return "（来源待核实）"
-                return f"〔{used.setdefault(match[1], len(used) + 1)}〕"
+                return f"〔{used.setdefault(canonical[source_key(source)], len(used) + 1)}〕"
 
             if answer:
                 answer["content"] = re.sub(r"\[来源:([^\]\s]+)\]", render_reference, answer["content"])
@@ -207,6 +209,7 @@ class AgentExecutor:
                         title = re.sub(r"[\[\]<>\r\n]", " ", item["title"]).strip() or item["origin"]
                         links.append(f"- 〔{index}〕[{title}](<{item['url']}>)")
                     answer["content"] += "\n\n### 已引用来源\n" + "\n".join(links)
+            run["citationCheck"] = {"used": list(used), "invalid": invalid, "available": len(canonical)}
             if not used or invalid:
                 run.update(executionOutcome="incomplete", outcomeReason="研究结论仍有来源待核实")
 
@@ -660,6 +663,7 @@ class TaskRuntime:
             ]
             if blockers and run.get("executionOutcome", "completed") == "completed":
                 run.update(executionOutcome="incomplete", outcomeReason="；".join(blockers))
+            run["completionCheck"] = completion_record(run, pending, missing, chat=chat)
             outcome = run.get("executionOutcome", "completed")
             if outcome == "completed":
                 run["status"] = "succeeded"

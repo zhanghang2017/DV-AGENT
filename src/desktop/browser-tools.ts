@@ -76,32 +76,35 @@ export const browserTools = [
   ),
   tool(
     'web_search',
-    '在后台查找公开资料和官方发布。传 query 或 queries（二选一，最多五个），可选传 domain 限定权威官网域名（如 "stats.gov.cn"），批量返回逐项结果。',
+    '搜索公开资料和官方发布（启用 Search Provider 时优先走结构化搜索服务，否则走默认网页解析）。传 query 或 queries（二选一，最多五个），可选传 domain 限定权威官网域名（如 "stats.gov.cn"），批量返回逐项结果。',
     { query: str, queries: webItems, domain: str },
   ),
   tool(
     'web_fetch',
-    '在后台读取公开 HTTP(S) 正文或 JSON。传 url 或 urls（二选一，最多五个）；动态页面和结构化表格可用 browser_open 与 browser_read。',
-    { url: str, urls: webItems, maxChars: num },
+    '在后台无头读取公开 HTTP(S) 网页正文、Raw Markdown 或 JSON API（不占用浏览器标签页，不含登录态）。已知 URL 时优先使用：传 url（单页，maxChars 500–50000，支持 offset 分段续读）或 urls（最多 5 个并发，单页上限 10000 字符）；读取 JSON 可传 jsonFields 按点路径投影。若返回 needsBrowserRender=true 或需登录/交互，再改用 browser_open 与 browser_read。',
+    {
+      url: str,
+      urls: webItems,
+      maxChars: num,
+      offset: num,
+      jsonFields: {
+        type: 'array',
+        items: { type: 'string' },
+        maxItems: 20,
+        description: '可选。仅对 JSON 响应生效，按点路径投影保留所需字段（如 ["total_count", "items.full_name", "items.stargazers_count"]）。',
+      },
+    },
   ),
   tool('browser_tabs', '列出所有标签页和 ID'),
-  tool(
-    'browser_open',
-    '在浏览器打开 HTTP(S) 或 artifact:// 网址并返回最终 URL 与标题；默认在后台标签页静默打开（不抢占用户当前焦点），仅当需要直接展示给用户看时传 activate=true。',
-    { url: str, activate: { type: 'boolean' } },
-    ['url'],
-  ),
-  tool(
-    'browser_search',
-    '使用当前配置的搜索引擎搜索关键词并在后台复用单一工作标签页打开结果（不抢占用户焦点），随后用 browser_read 读取结果。纯查公开资料优先用 web_search。',
-    { query: str },
-    ['query'],
-  ),
   tool('browser_select', '将后续工具目标切换到指定标签', { tabId: str }, ['tabId']),
   tool(
     'browser_navigate',
-    '在当前工作标签页打开 HTTP(S) 或 artifact:// 网址；若当前目标为用户原有外部网页且跨站跳转，将自动改用后台工作标签页以避免覆盖用户页面。',
-    { url: str },
+    '导航到 HTTP(S) 或 artifact:// 网址。target 默认 "auto"（优先复用当前 Agent 标签页或可用后台工作页，否则新建）；"current" 仅在当前可写标签页导航（遇到受保护用户页报错）；"new" 始终新建标签页。activate 默认 false（后台导航不抢占焦点），仅需直接展示给用户时传 true。',
+    {
+      url: str,
+      target: { type: 'string', enum: ['auto', 'current', 'new'], description: '导航目标标签页策略，默认 auto' },
+      activate: { type: 'boolean', description: '是否切换到前台展示，默认 false' },
+    },
     ['url'],
   ),
   tool(
@@ -137,10 +140,9 @@ export const browserTools = [
     ms: num,
   }),
   tool('browser_click', '点击最新快照中的元素（支持 iframe 与 Shadow DOM 内元素）', { ref: str }, ['ref']),
-  tool('browser_hover', '将鼠标悬停到最新快照中的元素中心（触发 :hover 菜单或 Tooltip）', { ref: str }, ['ref']),
   tool(
     'browser_mouse',
-    '通过真实鼠标坐标或元素 ref 执行 move/click/dblclick/rightclick（适用于 Canvas、图表、右键菜单）',
+    '通过真实鼠标执行 move（悬停）、click、dblclick、rightclick。优先传元素 ref（悬停用 action="move", ref=...）；在 Canvas、图表等缺少元素引用时传坐标 (x, y)。常规元素点击请优先用 browser_click。',
     {
       action: { type: 'string', enum: ['move', 'click', 'dblclick', 'rightclick'] },
       x: num,
@@ -202,7 +204,6 @@ const WEB_OR_NAV_TOOLS = new Set([
   'browser_tabs',
   'browser_select',
   'browser_open',
-  'browser_search',
   'browser_navigate',
 ]);
 
@@ -237,9 +238,12 @@ export class BrowserTools implements BrowserToolsHost {
   }
 
   evalIdentity(snapshot: BrowserSnapshot | undefined, ref: string | undefined) {
-    if (!snapshot?.documents || !ref) return undefined;
-    const match = ref.match(/-(f\d+)-\d+$/) ?? ref.match(/^(f\d+)-/);
-    return snapshot.documents.get(match ? match[1] : 'f0');
+    if (!snapshot?.documents?.size || !ref) return undefined;
+    const runner=snapshot.frames.get(ref);
+    if(!runner)return snapshot.documents.get('f0');
+    const identity=[...snapshot.documents.values()].find(frame=>frame.runner===runner);
+    if(!identity)throw evalError('EVAL_STALE_REFERENCE','元素所在文档已失效，请重新读取网页');
+    return identity;
   }
 
   async clearImages(tabId?: string) {

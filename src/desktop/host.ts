@@ -451,8 +451,13 @@ export class DesktopHost {
           active.controller.signal.throwIfAborted();
           const tab=this.tabs.get(workerTabId);
           const expectedRevision=tab.revision;
-          if(args.name==='browser_navigate')guarded(args.args.url);
-          const input=args.name==='browser_read'?{...args.args,mode:'article',sameOriginOnly:true}:args.args;
+          if(args.name==='browser_navigate'){
+            if(args.args.target==='new'||args.args.activate===true){
+              throw new Error('调研子任务只能在自己的后台标签页导航，不能新建或激活前台标签页');
+            }
+            guarded(args.args.url);
+          }
+          const input=args.name==='browser_read'?{...args.args,mode:'article',sameOriginOnly:true}:(args.name==='browser_navigate'?{...args.args,target:'current',activate:false}:args.args);
           const result:any=await this.tools.run(args.name,input,{tabId:workerTabId},async scope=>{
             if(!scope.startsWith('web:'))throw new Error('调研不能请求额外权限');
             guarded(scope.slice(4));
@@ -476,7 +481,7 @@ export class DesktopHost {
                 result.evidenceError='页面未读取到有效正文内容';
               }else{
                 const url=new URL(result.url);url.username='';url.password='';url.hash='';
-                result.researchEvidence={id:randomUUID(),url:url.href,origin:url.origin,statusCode:resp.statusCode,revision:liveTab.revision,title:String(result.title||url.hostname).slice(0,200),excerpt:result.text.trim().slice(0,800)};
+                result.researchEvidence={id:randomUUID(),accessedAt:Date.now(),url:url.href,origin:url.origin,statusCode:resp.statusCode,revision:liveTab.revision,title:String(result.title||url.hostname).slice(0,200),excerpt:result.text.trim().slice(0,800)};
               }
             }
           }

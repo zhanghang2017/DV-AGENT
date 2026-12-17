@@ -12,6 +12,25 @@ const run=(sql:string,...args:any[])=>db.prepare(sql).run(...args);
 function transaction<T>(fn:()=>T):T{db.exec('BEGIN IMMEDIATE');try{const result=fn();db.exec('COMMIT');return result;}catch(error){try{db.exec('ROLLBACK');}catch{}throw error;}}
 function meta(key:string,fallback:any=null){return parse(get('SELECT body FROM metadata WHERE key=?',key))??fallback;}
 function setMeta(key:string,value:any){run('INSERT INTO metadata VALUES (?,?) ON CONFLICT(key) DO UPDATE SET body=excluded.body',key,JSON.stringify(value));}
+const searchKeyProviders=['tavily','bocha','serper'];
+const searchProviders=[...searchKeyProviders,'searxng'];
+function readSearchProviderPrefs(){
+  const storedProvider=String(meta('searchProvider','tavily')||'tavily');
+  const searchProvider=searchProviders.includes(storedProvider)?storedProvider:'tavily';
+  return {
+    searchProvider,
+    searchProviderEnabled:!!meta('searchProviderEnabled',false),
+    searchProviderBaseUrl:String(meta('searchProviderBaseUrl','')??''),
+    hasSearchProviderKey:!!meta(`searchProviderApiKeyEnc:${searchProvider}`,''),
+  };
+}
+function readAiServicePrefs(){
+  return {
+    ...readSearchProviderPrefs(),
+    modalEnabled:meta('modalEnabled',true)!==false,
+    hasModalCredentials:!!(meta('modalTokenIdEnc','')&&meta('modalTokenSecretEnc','')),
+  };
+}
 function loadExecutionLimits(){
   const loaded=meta('executionLimits',null);
   if(!loaded||typeof loaded!=='object')return {...DEFAULT_EXECUTION_LIMITS};
@@ -429,13 +448,72 @@ const methods:Record<string,(args:any)=>any>={
     if(customUrl||engine!=='custom')setMeta('searchEngineCustomUrl',customUrl);
     return {engine,customUrl:meta('searchEngineCustomUrl','')};
   }),
+  searchProviderRuntimeConfig:()=>{
+    const {searchProvider:provider,searchProviderEnabled:enabled,searchProviderBaseUrl:baseUrl}=readSearchProviderPrefs();
+    return {
+      enabled,provider,baseUrl,
+      apiKeyEnc:String(meta(`searchProviderApiKeyEnc:${provider}`,'')??''),
+    };
+  },
+  aiCredentialPreviewConfig:()=>({
+    prefs:readAiServicePrefs(),
+    searchKeys:Object.fromEntries(searchKeyProviders.map(provider=>[
+      provider,String(meta(`searchProviderApiKeyEnc:${provider}`,'')??''),
+    ])),
+    modalTokenId:String(meta('modalTokenIdEnc','')??''),
+    modalTokenSecret:String(meta('modalTokenSecretEnc','')??''),
+  }),
+  searchProviderSet:args=>transaction(()=>{
+    const current=readSearchProviderPrefs();
+    const provider=typeof args?.provider==='string'&&searchProviders.includes(args.provider)?args.provider:current.searchProvider;
+    if(args?.clearKey){
+      if(!searchKeyProviders.includes(provider))return current;
+      setMeta(`searchProviderApiKeyEnc:${provider}`,'');
+      if(provider===current.searchProvider)setMeta('searchProviderEnabled',false);
+      return readSearchProviderPrefs();
+    }
+    const enabled=typeof args?.enabled==='boolean'?args.enabled:current.searchProviderEnabled;
+    const baseUrl=typeof args?.baseUrl==='string'?args.baseUrl.trim().slice(0,500):current.searchProviderBaseUrl;
+    if(provider==='searxng'&&enabled&&(!baseUrl||!/^https?:\/\//i.test(baseUrl)))throw new Error('启用 SearXNG 时必须填写有效的 HTTP(S) 服务地址');
+    setMeta('searchProviderEnabled',enabled);
+    setMeta('searchProvider',provider);
+    if(typeof args?.baseUrl==='string')setMeta('searchProviderBaseUrl',baseUrl);
+    if(typeof args?.apiKeyEnc==='string'&&args.apiKeyEnc&&provider!=='searxng')setMeta(`searchProviderApiKeyEnc:${provider}`,args.apiKeyEnc);
+    const hasKey=!!meta(`searchProviderApiKeyEnc:${provider}`,'');
+    if(enabled&&provider!=='searxng'&&!hasKey)throw new Error('启用该 Search Provider 时必须先填写 API Key');
+    return {
+      searchProviderEnabled:enabled,
+      searchProvider:provider,
+      searchProviderBaseUrl:baseUrl,
+      hasSearchProviderKey:hasKey,
+    };
+  }),
+  modalRuntimeConfig:()=>({
+    enabled:meta('modalEnabled',true)!==false,
+    tokenIdEnc:String(meta('modalTokenIdEnc','')??''),
+    tokenSecretEnc:String(meta('modalTokenSecretEnc','')??''),
+  }),
+  modalSet:args=>transaction(()=>{
+    const enabled=typeof args?.enabled==='boolean'?args.enabled:meta('modalEnabled',true)!==false;
+    setMeta('modalEnabled',enabled);
+    if(args?.clearCredentials){
+      setMeta('modalTokenIdEnc','');
+      setMeta('modalTokenSecretEnc','');
+    }else{
+      if(typeof args?.tokenIdEnc==='string'&&args.tokenIdEnc)setMeta('modalTokenIdEnc',args.tokenIdEnc);
+      if(typeof args?.tokenSecretEnc==='string'&&args.tokenSecretEnc)setMeta('modalTokenSecretEnc',args.tokenSecretEnc);
+    }
+    const hasModalCredentials=!!(meta('modalTokenIdEnc','')&&meta('modalTokenSecretEnc',''));
+    return {modalEnabled:enabled,hasModalCredentials};
+  }),
   browserPrefs:()=>({
     searchEngine:meta('searchEngine','bing'),
     customSearchUrl:meta('searchEngineCustomUrl',''),
+    ...readAiServicePrefs(),
     passwordSavePrompt:meta('passwordSavePrompt',true)!==false,
     passwordAutoFill:meta('passwordAutoFill',true)!==false,
     downloadDir:String(meta('downloadDir','')??''),
-    downloadAskSave:!!meta('downloadAskSave',false)
+    downloadAskSave:!!meta('downloadAskSave',false),
   }),
   autofillPrefsSet:args=>transaction(()=>{
     if(typeof args?.savePrompt==='boolean')setMeta('passwordSavePrompt',args.savePrompt);

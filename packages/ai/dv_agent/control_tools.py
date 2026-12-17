@@ -11,7 +11,7 @@ from .context import now
 from .errors import AppError
 from .execution import empty_notes, validate_notes
 from .state_machine import resolve_mode_policy
-from .uncertain_actions import verify_evidence_for_action
+from .uncertain_actions import find_candidate_evidence_calls, verify_evidence_for_action
 
 
 def _normalize_ask_questions(args: dict) -> list[dict]:
@@ -370,14 +370,29 @@ def register_control_tools(registry, session, run: dict) -> None:
             raise AppError(f"未找到待核实的未知操作 {action_id}", "INVALID_ARGUMENT")
 
         via = "evidence"
+        traces = session.context.chat.get("traces", [])
+        last_url = str((getattr(session.browser_state, "last_known_url", "") if hasattr(session, "browser_state") else "") or "")
         if evidence_call_id:
-            traces = session.context.chat.get("traces", [])
             evidence_trace = next((t for t in traces if isinstance(t, dict) and t.get("id") == evidence_call_id), None)
-            last_url = str((getattr(session.browser_state, "last_known_url", "") if hasattr(session, "browser_state") else "") or "")
             ok, err_msg = verify_evidence_for_action(action, evidence_trace, run, registry, last_known_url=last_url)
             if not ok:
+                candidates = find_candidate_evidence_calls(action, traces, run, registry, last_known_url=last_url)
+                if candidates:
+                    err_msg = f"{err_msg}；当前可用的只读证据调用 ID：{', '.join(candidates)}"
                 raise AppError(err_msg, "INVALID_ARGUMENT")
         else:
+            declined = run.setdefault("_declinedUncertainConfirmations", [])
+            if action_id in declined:
+                candidates = find_candidate_evidence_calls(action, traces, run, registry, last_known_url=last_url)
+                hint = (
+                    f"；若已有匹配的只读核查调用，请传入 evidenceCallId（例如：{', '.join(candidates)}）"
+                    if candidates
+                    else "；请仅使用只读工具或直接向用户说明当前锁定状态后结束本轮"
+                )
+                raise AppError(
+                    f"用户本轮已选择暂不解除操作 {action_id} 的锁定，禁止重复发起人工确认{hint}",
+                    "UNCERTAIN_CONFIRMATION_DECLINED",
+                )
             via = "user_confirmation"
             summary_label = f"{action.get('name') or '未知工具'}"
             if action.get("detail"):
@@ -394,6 +409,8 @@ def register_control_tools(registry, session, run: dict) -> None:
             })
             selected = ask_res.get("selectedIds") or []
             if ask_res.get("cancelled") or not ask_res.get("answered") or len(selected) != 1 or selected[0] not in {"applied", "not_applied"}:
+                if action_id not in declined:
+                    declined.append(action_id)
                 return {"ok": False, "resolved": False, "actionId": action_id, "status": "kept_locked"}
             conclusion = selected[0]
 
@@ -482,7 +499,7 @@ def register_control_tools(registry, session, run: dict) -> None:
             run["todos"] = [{"id": s["id"], "title": s["title"], "status": "pending"} for s in steps]
         must_confirm = policy.require_plan_confirm or bool(run.get("researchAuto"))
         if not must_confirm:
-            run["plan"] = {"status": "approved", **plan_details}
+            run["plan"] = {"status": "approved", "approvalSource": "auto", **plan_details}
             if proposed is not None:
                 deliverables.apply(run, proposed)
             await session.checkpoint()
@@ -509,6 +526,8 @@ def register_control_tools(registry, session, run: dict) -> None:
         approved = bool(decision.get("approved"))
         feedback = str(decision.get("feedback") or "").strip()
         run["plan"]["status"] = "approved" if approved else "rejected"
+        if approved:
+            run["plan"]["approvalSource"] = "user"
         if not approved and sources is not None and hasattr(session, "host"):
             try:
                 await session.host("research.lock", {"runId": run["runId"], "locked": True})
@@ -656,7 +675,6 @@ def register_control_tools(registry, session, run: dict) -> None:
     }
 
     for name, handler, description, parameters in (
-        ("task_state_read", read_notes, "读取本轮模型任务笔记和同一对话最近一轮已有笔记，仅作数据参考", {"type": "object", "properties": {}, "additionalProperties": False}),
         ("task_state_update", update_notes, "更新本轮任务笔记或登记用户明确要求的必须文件 deliverables", {"type": "object", "properties": {"state": note_schema, "deliverables": deliverables.SCHEMA}, "additionalProperties": False}),
         ("verification_submit", submit_verification, "提交结构化验收结论；passed=true 时 references 须填写本轮最后一次副作用操作之后成功的只读工具调用 ID；区域视觉验收需提供 zoneId 与 compareTraceId", verification_schema),
         ("todo_update", update_todos, "创建或实时更新当前任务的 Todo 步骤清单与进度；按已有 id 更新状态时可省略 title", todo_schema),

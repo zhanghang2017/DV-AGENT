@@ -16,6 +16,33 @@ const chat={id:'c',title:'History',modelId:'m',messages:[{role:'user',content:'h
 async function fixture(t,seed={}){const directory=await mkdtemp(path.join(tmpdir(),'dv-sqlite-')),repositories=[];t.after(async()=>{for(const r of repositories)await r.close().catch(()=>{});await rm(directory,{recursive:true,force:true,maxRetries:10});});for(const [name,value] of Object.entries(seed))await writeFile(path.join(directory,name),typeof value==='string'?value:JSON.stringify(value));const open=async(auth=credentials)=>{const repository=new Repository(directory,auth);repositories.push(repository);await repository.load();return repository;};return {directory,open};}
 const seed=()=>({'models.json':[{...model,default:true}],'browser-v2.json':{settings:{},conversations:[structuredClone(chat)]}});
 
+test('clearing AI credentials preserves other providers and Modal preferences across storage reopen',async t=>{
+  const f=await fixture(t),r=await f.open();
+  await r.call('searchProviderSet',{provider:'bocha',apiKeyEnc:'fixture-bocha',enabled:true});
+  await r.call('searchProviderSet',{provider:'tavily',apiKeyEnc:'fixture-tavily',enabled:true});
+  await r.call('searchProviderSet',{provider:'bocha',clearKey:true});
+  assert.deepEqual(await r.call('searchProviderRuntimeConfig'),{
+    provider:'tavily',enabled:true,baseUrl:'',apiKeyEnc:'fixture-tavily',
+  });
+  await r.call('modalSet',{enabled:false,tokenIdEnc:'fixture-id'});
+  await r.call('modalSet',{tokenSecretEnc:'fixture-secret'});
+  await r.close();
+
+  const reopened=await f.open();
+  const {prefs,...previewConfig}=await reopened.call('aiCredentialPreviewConfig');
+  assert.equal(prefs.modalEnabled,false);
+  assert.deepEqual(previewConfig,{
+    searchKeys:{tavily:'fixture-tavily',bocha:'',serper:''},
+    modalTokenId:'fixture-id',modalTokenSecret:'fixture-secret',
+  });
+  await reopened.call('searchProviderSet',{provider:'tavily',clearKey:true});
+  assert.equal((await reopened.call('browserPrefs')).searchProviderEnabled,false);
+  await reopened.call('modalSet',{clearCredentials:true});
+  assert.deepEqual(await reopened.call('modalRuntimeConfig'),{
+    enabled:false,tokenIdEnc:'',tokenSecretEnc:'',
+  });
+});
+
 test('third party tool classifications persist, reject stale definitions and survive metadata edits',async t=>{
   const f=await fixture(t,seed()),r=await f.open();
   const fingerprint='a'.repeat(64),backend={status:'ready',state:{mcp:[{id:'s',tools:[{name:'custom_write',fingerprint}]}]},request:async()=>true};
@@ -540,14 +567,17 @@ test('model reasoningEffort validates, persists, and clears to omitted',async t=
 
 test('fresh repository seeds from defaultModelsPath without deleting seed file',async t=>{
   const {directory}=await fixture(t);
-  const seedPath=path.resolve('dist/defaults/models.json');
+  const distDefaultPath=path.resolve('dist/defaults/models.json');
+  assert.deepEqual(JSON.parse(await readFile(distDefaultPath,'utf8')),[]);
+  const seedPath=path.join(directory,'seed-models.json');
+  await writeFile(seedPath,JSON.stringify([{...model,default:true}]));
   const r=new Repository(directory,credentials,v=>v,seedPath);
   try{
     await r.load();
     const models=r.publicSettings().models;
-    assert.ok(models.length>=1);
+    assert.equal(models.length,1);
     assert.ok(models.every(m=>m.hasKey===false));
-    assert.ok(JSON.parse(await readFile(seedPath,'utf8')).length===models.length);
+    assert.equal(JSON.parse(await readFile(seedPath,'utf8')).length,models.length);
   }finally{await r.close().catch(()=>{});}
 });
 
@@ -840,4 +870,26 @@ test('previousTaskState persists and restores active visualState across runs',as
   assert.ok(prev?.visualState);
   assert.equal(prev.visualState.pageKey,'pk1');
   assert.equal(prev.visualState.verifiedZones.zoneA.implRevision,1);
+});
+
+test('requireModelKey blocks chat.send and chat.compact until local key or envFallback is configured',async t=>{
+  const {directory}=await fixture(t,seed());
+  const prevDefault=process.env.DV_AGENT_API_KEY,prevModel=process.env.DV_AGENT_MODEL_KEY_M;
+  delete process.env.DV_AGENT_API_KEY;
+  delete process.env.DV_AGENT_MODEL_KEY_M;
+  const r=new Repository(directory,credentials,v=>v,undefined,true);
+  try{
+    await r.load();
+    const service=new DesktopApplication(r,{status:'ready',state:{},request:async(_,args)=>({runId:args.run?.runId??'r1',summary:'ok'}),stop:async()=>{}},()=>{},()=>{},undefined,undefined,undefined,undefined,undefined,undefined,undefined,undefined,undefined,true);
+    await assert.rejects(service.request('chat.send',{chatId:'c',modelId:'m',text:'hi'}),/API Key/);
+    await assert.rejects(service.request('chat.compact',{chatId:'c',modelId:'m'}),/API Key/);
+    process.env.DV_AGENT_API_KEY='env-fallback-key';
+    const started=await service.request('chat.send',{chatId:'c',modelId:'m',text:'hi'});
+    assert.ok(started.runId);
+    await service.interrupted();
+  }finally{
+    if(prevDefault===undefined)delete process.env.DV_AGENT_API_KEY;else process.env.DV_AGENT_API_KEY=prevDefault;
+    if(prevModel===undefined)delete process.env.DV_AGENT_MODEL_KEY_M;else process.env.DV_AGENT_MODEL_KEY_M=prevModel;
+    await r.close().catch(()=>{});
+  }
 });

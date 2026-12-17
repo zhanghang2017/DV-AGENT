@@ -66,3 +66,37 @@ class BrowserEvalTests(unittest.IsolatedAsyncioTestCase):
 
     def test_eval_timeout_is_a_timeout_status(self):
         self.assertEqual(exception_status(AppError("fixture", "EVAL_TIMEOUT")), "timeout")
+
+    async def test_script_error_does_not_lock_uncertain_actions(self):
+        runtime, session, run, chat = _make_runtime()
+        calls = 0
+
+        async def evaluate(_args):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                raise AppError(
+                    "TypeError: Failed to fetch",
+                    "EVAL_SCRIPT_ERROR",
+                    {"executionStarted": True, "executionId": "eval-err"},
+                )
+            return {"value": "ok"}
+
+        session.context.tools.register(
+            {"type": "function", "function": {"name": "browser_eval", "parameters": {"type": "object", "properties": {"script": {"type": "string"}}}}},
+            evaluate,
+            classification="side_effect",
+        )
+        round_no = 0
+
+        async def complete(*_args):
+            nonlocal round_no
+            round_no += 1
+            if round_no <= 2:
+                return {"content": "", "tool_calls": [{"id": f"eval-{round_no}", "type": "function", "function": {"name": "browser_eval", "arguments": json.dumps({"script": "1+1"})}}], "reasoning": ""}
+            return {"content": "done", "tool_calls": [], "reasoning": ""}
+
+        runtime.model = SimpleNamespace(complete=complete)
+        await AgentExecutor().execute(session.context)
+        self.assertEqual(calls, 2)
+        self.assertEqual(run.get("unresolvedUncertainActions", []), [])

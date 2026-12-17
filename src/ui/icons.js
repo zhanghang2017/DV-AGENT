@@ -23,6 +23,7 @@ const paths={
   newChat:'<path d="M12 4H6a3 3 0 0 0-3 3v10a3 3 0 0 0 3 3h10a3 3 0 0 0 3-3v-6M14 4l3-3 5 5-3 3-7 7-5 1 1-5Z"/>',
   pin:'<path d="m15 3 6 6-4 1-4 4 1 3-2 2-7-7 2-2 3 1 4-4ZM8 16l-5 5"/>',
   more:'<circle cx="5" cy="12" r=".8"/><circle cx="12" cy="12" r=".8"/><circle cx="19" cy="12" r=".8"/>',
+  trash:'<path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13M10 10v6m4-6v6"/>',
   send:'<path d="m21 3-6.5 18-4-7.5L3 9.5 21 3Zm0 0L10.5 13.5"/>',
   external:'<path d="M13 4h7v7m0-7L9 15M9 4H5a1 1 0 0 0-1 1v14a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-4"/>',
   layers:'<path d="m12 3 10 5-10 5L2 8Zm-9 9 9 5 9-5M3 16l9 5 9-5"/>',

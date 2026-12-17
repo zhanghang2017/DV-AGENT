@@ -61,7 +61,8 @@ test('timed-out execution is not retried and remains quarantined until the targe
   assert.equal(executions,1);
   assert.equal(page.debugger.listenerCount('message'),0);
   page.debugger.sendCommand=send;
-  assert.equal((await service.execute(page,prepared,{...target,revision:2},new AbortController().signal)).value,1);
+  await assert.rejects(service.execute(page,prepared,{...target,revision:2,url:target.url+'#spa'},new AbortController().signal),e=>e.code==='EVAL_BUSY');
+  assert.equal(executions,1);
 });
 
 test('active cancellation produces an unknown outcome and never retries the operation',async()=>{

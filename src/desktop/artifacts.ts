@@ -343,11 +343,11 @@ export class ArtifactsStore{
     }
   }
 
-  async publishRevision(chatId:string,id:string,content:string){
-    const filename='revision.md';
+  async publishRevision(chatId:string,id:string,content:string,extension:'.md'|'.txt'='.md'){
+    const filename='revision'+extension;
     await this.write(chatId,filename,content,'utf8',id);
     try{
-      return await this.submit(chatId,id,filename,{extension:'.md'},undefined,new AbortController().signal);
+      return await this.submit(chatId,id,filename,{extension},undefined,new AbortController().signal);
     }finally{
       const draft=await this.resolveExisting(chatId,this.draftName(id,filename)).catch(()=>undefined);
       if(draft)await rm(draft,{force:true}).catch(()=>{});

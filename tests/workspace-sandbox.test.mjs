@@ -206,3 +206,16 @@ test('Modal times out without exporting and gives concurrent calls separate sand
   assert.equal(calls.filter(call=>call[0]==='terminate').length,2);
   assert.equal(calls.some(call=>call[0]==='publish'),false);
 });
+
+test('WorkspaceSandbox reconfigure toggles Modal availability cleanly',async()=>{
+  const {client,options}=harness();
+  const sandbox=new WorkspaceSandbox(client);
+  assert.equal((await sandbox.status(options.signal)).available,true);
+  sandbox.reconfigure({},false);
+  assert.equal(sandbox.preparationStatus.available,false);
+  assert.match(sandbox.preparationStatus.message,/关闭 Modal 沙箱/);
+  assert.equal((await sandbox.status(options.signal)).available,false);
+  await sandbox.initialize();
+  sandbox.reconfigure({tokenId:'ak-test',tokenSecret:'as-test'},true);
+  assert.notEqual(sandbox.preparationStatus?.message,'已在 AI 设置中关闭 Modal 沙箱，如需使用请先开启。');
+});

@@ -5,7 +5,7 @@
 <nav class="toolbar"><button id="back" class="icon" title="后退"><span data-icon="back"></span></button><button id="forward" class="icon" title="前进"><span data-icon="forward"></span></button><button id="reload" class="icon" title="刷新"><span data-icon="reload"></span></button><form id="navigate" class="address"><span id="site-icon"><span data-icon="globe"></span></span><input id="url" autocomplete="off" spellcheck="false" aria-label="网址或搜索词" placeholder="搜索或输入网址"><button id="bookmark-toggle" class="bookmark-toggle" type="button" title="收藏此页 (Ctrl+D)" aria-label="收藏此页" hidden><span data-icon="star"></span></button></form><div id="downloads-picker" class="downloads-picker"><button id="downloads-toggle" class="icon" title="下载" aria-label="下载" aria-haspopup="menu" aria-expanded="false"><svg id="downloads-ring" class="downloads-ring" viewBox="0 0 28 28" aria-hidden="true" hidden><circle class="downloads-ring-track" cx="14" cy="14" r="12"></circle><circle id="downloads-ring-fill" class="downloads-ring-fill" cx="14" cy="14" r="12"></circle></svg><span data-icon="download"></span><span id="downloads-dot" class="downloads-dot" hidden></span></button></div><button id="ai-toggle" class="ai-button" title="打开 AI 助手"><span><span data-icon="sparkle"></span></span> AI 助手</button><button id="profile-toggle" class="profile-pill" type="button" title="身份与无痕模式"><span id="profile-dot" class="profile-dot"></span><span id="profile-label">本地身份</span></button><button id="settings-toggle" class="icon" title="自定义及控制" aria-label="自定义及控制"><span data-icon="moreVertical"></span></button></nav>
 <main id="workspace"><section id="new-page" class="new-page"><div class="start-content"><div class="wordmark">Agent<span>Browser</span><sup>✦</sup></div><p class="start-subtitle">自由浏览，让想法开始行动。</p><form id="search-form" class="search-box"><span><span data-icon="search"></span></span><input id="search" placeholder="搜索互联网，或输入一个网址" aria-label="搜索互联网"><button type="submit" aria-label="搜索"><span data-icon="forward"></span></button></form><div class="start-links"><button data-open="https://www.bing.com"><span class="quick-icon"><span data-icon="search"></span></span>搜索</button><button data-open="https://github.com"><span class="quick-icon"><span data-icon="github"></span></span>GitHub</button><button data-open="https://www.figma.com"><span class="quick-icon"><span data-icon="figma"></span></span>Figma</button><button id="start-ai"><span class="quick-icon accent"><span data-icon="sparkle"></span></span>问问 AI</button></div><div class="start-note"><span class="dot"></span> 你的浏览器，你的智能助手</div></div></section>
 <section id="page-error" class="page-error" hidden><div id="network-error-view" class="page-error-view"><span><span data-icon="external"></span></span><h2>暂时无法打开这个页面</h2><p id="page-error-text"></p><button id="retry" class="primary">重新加载</button></div><div id="cert-error-view" class="cert-error-view" hidden><div class="cert-error-badge"><span data-icon="shieldAlert"></span></div><h2>您的连接不是私密连接</h2><p id="cert-error-lead" class="cert-error-lead"></p><p id="cert-error-code" class="cert-error-code"></p><div class="cert-error-actions"><button id="cert-advanced" type="button" aria-expanded="false" aria-controls="cert-details">高级</button><button id="cert-back" type="button" class="primary">返回安全页面</button></div><div id="cert-details" class="cert-details" hidden><p id="cert-error-explain"></p><dl id="cert-meta" class="cert-meta"></dl><button id="cert-proceed" type="button" class="cert-proceed-link"></button></div></div></section>
-<section id="settings-page" class="settings-page" hidden><div class="settings-shell"><aside class="settings-nav"><span class="eyebrow">PREFERENCES</span><h1>设置</h1><div class="settings-group-label">AI 设置</div><button data-section="models" class="selected"><span data-icon="layers"></span> <span>模型</span></button><button data-section="skills"><span data-icon="skill"></span> <span>技能</span></button><button data-section="mcp"><span data-icon="plug"></span> <span>MCP 服务</span></button><button data-section="tools"><span data-icon="tool"></span> <span>工具</span></button><div class="settings-group-label">浏览器设置</div><button data-section="browser"><span data-icon="globe"></span> <span>通用与隐私</span></button><button data-section="autofill"><span data-icon="key"></span> <span>自动填充和密码</span></button><button data-section="downloads"><span data-icon="download"></span> <span>下载设置</span></button><button data-section="profiles"><span data-icon="shield"></span> <span>身份管理</span></button><small>DV-AGENT · 0.4.0</small></aside><div class="settings-content">
+<section id="settings-page" class="settings-page" hidden><div class="settings-shell"><aside class="settings-nav"><span class="eyebrow">PREFERENCES</span><h1>设置</h1><div class="settings-group-label">AI 设置</div><button data-section="models" class="selected"><span data-icon="layers"></span> <span>模型</span></button><button data-section="skills"><span data-icon="skill"></span> <span>技能</span></button><button data-section="mcp"><span data-icon="plug"></span> <span>MCP 服务</span></button><button data-section="tools"><span data-icon="tool"></span> <span>工具</span></button><button data-section="ai-general"><span data-icon="shield"></span> <span>外部服务</span></button><div class="settings-group-label">浏览器设置</div><button data-section="browser"><span data-icon="globe"></span> <span>通用与隐私</span></button><button data-section="autofill"><span data-icon="key"></span> <span>自动填充和密码</span></button><button data-section="downloads"><span data-icon="download"></span> <span>下载设置</span></button><button data-section="profiles"><span data-icon="shield"></span> <span>身份管理</span></button><small>DV-AGENT · 0.4.0</small></aside><div class="settings-content">
 <section id="section-models"><div class="settings-heading"><div><h2>模型连接</h2><p>连接你自己的模型，在对话中自由切换。</p></div><button id="model-add" class="primary"><span data-icon="plus"></span> 添加模型</button></div><div id="model-list" class="config-list"></div><form id="model-form" class="editor" hidden><h3 id="model-form-title">添加模型</h3><input id="model-id" type="hidden">
 <fieldset class="config-fieldset"><legend>连接</legend><div class="config-field-pair config-field-pair--endpoint"><label>名称<input id="model-name" placeholder="例如：我的 Agent" required></label><label>Base URL<input id="model-base" placeholder="https://api.example.com/v1" required></label></div></fieldset>
 
@@ -50,6 +50,78 @@
 <button type="button" role="menuitemradio" aria-checked="false" tabindex="-1" data-page-size="20"><span class="source-label">20 项 / 页</span><span class="source-check"></span></button>
 </div></div>
 <button id="tools-prev" type="button" disabled><span data-icon="chevronLeft"></span>上一页</button><button id="tools-next" type="button" disabled>下一页<span data-icon="chevronRight"></span></button></div></nav>
+</section>
+<section id="section-ai-general" hidden>
+<div class="settings-heading"><div><h2>外部服务</h2><p>管理 AI 联网搜索服务与云端 Python 分析沙箱开关及凭据。</p></div></div>
+<article class="config-card service-credential-card">
+  <div class="config-top">
+    <h3 id="search-provider-title">AI 搜索服务（Search Provider）</h3>
+    <div class="service-credential-status">
+      <span id="search-provider-badge" class="badge">默认网页解析</span>
+      <label class="switch"><input id="search-provider-enabled" type="checkbox" aria-labelledby="search-provider-title"><span class="switch-slider"></span></label>
+    </div>
+  </div>
+  <p>开启后，<code>web_search</code> 优先走所选结构化搜索服务；关闭时保留配置并走默认免费网页解析。</p>
+  <div class="service-credential-field service-provider-field">
+    <label id="search-provider-choice">搜索提供商</label>
+    <div class="ui-picker editor-picker search-engine-picker">
+      <button id="search-provider-trigger" type="button" class="ui-picker-trigger" aria-labelledby="search-provider-choice search-provider-label" aria-haspopup="menu" aria-controls="search-provider-menu" aria-expanded="false">
+        <span id="search-provider-label" class="source-label">Tavily（AI 检索推荐）</span><span data-icon="chevronDown"></span>
+      </button>
+      <div id="search-provider-menu" class="ui-picker-menu" role="menu" aria-label="AI 搜索服务提供商" hidden>
+        <button type="button" role="menuitemradio" aria-checked="true" tabindex="-1" data-value="tavily"><span class="source-label">Tavily（AI 检索推荐）</span><span class="source-check"><span data-icon="check"></span></span></button>
+        <button type="button" role="menuitemradio" aria-checked="false" tabindex="-1" data-value="bocha"><span class="source-label">Bocha（博查 · 含摘要）</span><span class="source-check"></span></button>
+        <button type="button" role="menuitemradio" aria-checked="false" tabindex="-1" data-value="serper"><span class="source-label">Serper（Google 结果）</span><span class="source-check"></span></button>
+        <button type="button" role="menuitemradio" aria-checked="false" tabindex="-1" data-value="searxng"><span class="source-label">SearXNG（自建实例）</span><span class="source-check"></span></button>
+      </div>
+    </div>
+  </div>
+  <div id="search-provider-key-editor" class="service-credential-field">
+    <label for="search-provider-apikey">API Key</label>
+    <input id="search-provider-apikey" type="password" placeholder="输入 API Key" autocomplete="off">
+  </div>
+  <div id="search-provider-url-editor" class="service-credential-field" hidden>
+    <label for="search-provider-baseurl">SearXNG 服务地址</label>
+    <input id="search-provider-baseurl" type="url" placeholder="https://searx.example.com">
+  </div>
+  <div id="search-provider-preview" class="service-credential-preview" hidden>
+    <dl class="service-credential-grid"><div><dt>API Key</dt><dd><code id="search-provider-key-preview"></code></dd></div></dl>
+    <button id="search-provider-more" type="button" class="service-credential-more" aria-label="搜索服务凭据操作" aria-haspopup="menu" aria-controls="service-credential-menu" aria-expanded="false"><span data-icon="more"></span></button>
+  </div>
+  <div id="search-provider-actions" class="service-credential-actions">
+    <button id="search-provider-cancel" type="button" hidden>取消</button>
+    <button id="search-provider-save" type="button" class="primary">保存</button>
+  </div>
+</article>
+<article class="config-card service-credential-card">
+  <div class="config-top">
+    <h3 id="modal-sandbox-title">云端 Python 沙箱（Modal）</h3>
+    <div class="service-credential-status">
+      <span id="modal-sandbox-badge" class="badge">默认开启</span>
+      <label class="switch"><input id="modal-enabled" type="checkbox" aria-labelledby="modal-sandbox-title" checked><span class="switch-slider"></span></label>
+    </div>
+  </div>
+  <p>用于 <code>workspace_exec</code> 在隔离的云端无网沙箱中执行 Python 数据清洗与图表分析；未填写下方凭据时自动回退 <code>.env</code> 环境变量。</p>
+  <div id="modal-preview" class="service-credential-preview" hidden>
+    <dl class="service-credential-grid">
+      <div><dt>MODAL_TOKEN_ID</dt><dd><code id="modal-token-id-preview"></code></dd></div>
+      <div><dt>MODAL_TOKEN_SECRET</dt><dd><code id="modal-token-secret-preview"></code></dd></div>
+    </dl>
+    <button id="modal-more" type="button" class="service-credential-more" aria-label="Modal 凭据操作" aria-haspopup="menu" aria-controls="service-credential-menu" aria-expanded="false"><span data-icon="more"></span></button>
+  </div>
+  <div id="modal-credential-editor" class="service-credential-grid service-credential-editor">
+    <label class="service-credential-field">MODAL_TOKEN_ID
+      <input id="modal-token-id" type="password" placeholder="ak-…" autocomplete="off">
+    </label>
+    <label class="service-credential-field">MODAL_TOKEN_SECRET
+      <input id="modal-token-secret" type="password" placeholder="as-…" autocomplete="off">
+    </label>
+  </div>
+  <div id="modal-credential-actions" class="service-credential-actions">
+    <button id="modal-cancel" type="button" hidden>取消</button>
+    <button id="modal-save" type="button" class="primary">保存</button>
+  </div>
+</article>
 </section>
 <section id="section-browser" hidden><div class="settings-heading"><div><h2>通用与隐私</h2><p>管理默认搜索引擎、清理浏览数据及安全沙盒策略。</p></div></div>
 <article class="config-card">
@@ -177,6 +249,7 @@
 </dialog>
 <template id="name-editor-template"><form class="name-editor"><input name="name" type="text" autocomplete="off" aria-describedby="name-editor-error"><div class="name-editor-actions"><button type="button">取消</button><button type="submit" class="primary">保存</button></div><p id="name-editor-error" class="form-error" role="alert" hidden></p></form></template>
 <div id="record-menu" class="record-menu" popover="manual" role="menu" aria-label="记录操作"></div>
+<div id="service-credential-menu" class="record-menu service-credential-menu" popover="manual" role="menu" aria-label="凭据操作"></div>
 <dialog id="clear-data-dialog" class="confirmation-dialog clear-data-dialog" aria-labelledby="clear-data-title" aria-describedby="clear-data-detail">
   <form id="clear-data-form">
     <h3 id="clear-data-title">清除浏览数据</h3>

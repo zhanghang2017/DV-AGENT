@@ -158,6 +158,107 @@
   overflow-wrap: anywhere;
 }
 
+.service-credential-card .config-top,
+.service-credential-status {
+  flex-wrap: wrap;
+}
+
+.service-credential-status {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.service-credential-card > :is(.service-credential-field,.service-credential-editor,.service-credential-preview) {
+  margin-top: 12px;
+}
+
+.service-credential-field {
+  display: grid;
+  gap: 5px;
+  min-width: 0;
+  color: #54655e;
+  font-size: 12px;
+}
+
+.service-provider-field {
+  max-width: 280px;
+}
+
+.service-credential-field input {
+  box-sizing: border-box;
+  width: 100%;
+  min-width: 0;
+  height: 36px;
+  padding: 0 10px;
+  border: 1px solid #d5dcd7;
+  border-radius: 8px;
+  background: #fff;
+  color: #273630;
+  font-size: 13px;
+}
+
+.service-credential-field input:focus-visible,
+.service-credential-more:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.service-credential-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit,minmax(min(100%,220px),1fr));
+  gap: 12px 16px;
+  min-width: 0;
+  margin: 0;
+}
+
+.service-credential-preview {
+  display: grid;
+  grid-template-columns: minmax(0,1fr) auto;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 11px;
+  border: 1px solid #e1e7e5;
+  border-radius: 8px;
+  background: #f6f8f7;
+}
+
+.service-credential-preview dt {
+  color: #54655e;
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+.service-credential-preview dd {
+  margin: 4px 0 0;
+  color: #273630;
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+
+.service-credential-more {
+  display: grid;
+  width: 32px;
+  height: 32px;
+  padding: 0;
+  place-items: center;
+  border-color: transparent;
+  background: transparent;
+}
+
+.service-credential-more:hover,
+.service-credential-more[aria-expanded="true"] {
+  background: #e7eeea;
+}
+
+.service-credential-actions {
+  display: flex;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 10px;
+}
+
 .config-card p {
   color: #54655e;
   font-size: 12px;

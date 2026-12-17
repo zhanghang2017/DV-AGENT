@@ -1,5 +1,6 @@
 import { escapeHTML as esc } from './html.js';
 import { bindDropdown } from './dropdown.js';
+import { createRecordMenu } from './browser-controls.js';
 import { createCredentialEditor } from './credential-editor.js';
 import { builtinSkillStatus } from './skill-picker.js';
 import { DEFAULT_CONTEXT_WINDOW, formatTokens } from './context-meter.js';
@@ -273,6 +274,251 @@ export function createSettingsView({ $, getState, setSection, call, act, api, re
       button.disabled = searchEngineTrigger.disabled = searchEngineCustom.disabled = false;
     }
   };
+
+  const credentialMenu = createRecordMenu($('service-credential-menu'));
+
+  function bindCredentialMenu(trigger, edit, clear) {
+    const items = [
+      { text: '编辑凭据', iconName: 'settings', action: edit },
+      { text: '清空凭据', iconName: 'trash', danger: true, action: clear },
+    ];
+    const label = trigger.getAttribute('aria-label');
+    trigger.onclick = () => credentialMenu.toggle(trigger, items, { label });
+    trigger.onkeydown = (event) => {
+      if (!['ArrowDown', 'ArrowUp'].includes(event.key)) return;
+      event.preventDefault();
+      credentialMenu.open(trigger, items, { label, edge: event.key === 'ArrowDown' ? 'first' : 'last' });
+    };
+  }
+
+  const searchProviderEnabledEl = $('search-provider-enabled');
+  const searchProviderTrigger = $('search-provider-trigger');
+  const searchProviderApiKey = $('search-provider-apikey');
+  const searchProviderBaseUrl = $('search-provider-baseurl');
+  const searchProviderMore = $('search-provider-more');
+  const searchProviderCancel = $('search-provider-cancel');
+  const searchProviderSave = $('search-provider-save');
+  const searchProviderNames = { tavily: 'Tavily', bocha: 'Bocha', serper: 'Serper', searxng: 'SearXNG' };
+  let searchProviderDraft = null;
+  let searchProviderEditing = false;
+  let searchProviderBusy = false;
+  function selectedSearchProvider(prefs) {
+    return searchProviderDraft?.provider ?? prefs?.searchProvider ?? 'tavily';
+  }
+
+  const searchProviderPicker = bindDropdown(searchProviderTrigger, $('search-provider-menu'), (option) => {
+    const prefs = getState()?.browserPrefs;
+    const provider = option.dataset.value;
+    if (provider === selectedSearchProvider(prefs)) return;
+    searchProviderApiKey.value = '';
+    searchProviderEditing = false;
+    searchProviderDraft = { ...searchProviderDraft, provider };
+    renderSearchProvider(prefs);
+  });
+
+  function renderSearchProvider(prefs) {
+    if (!prefs || !searchProviderEnabledEl) return;
+    const provider = selectedSearchProvider(prefs);
+    const enabled = searchProviderDraft?.enableOnSave || !!prefs.searchProviderEnabled;
+    const baseUrl = searchProviderDraft?.baseUrl ?? prefs.searchProviderBaseUrl ?? '';
+    const preview = prefs.searchProviderKeyPreviews?.[provider] || '';
+    const isSearx = provider === 'searxng';
+    const showPreview = !isSearx && !!preview && !searchProviderEditing;
+    searchProviderEnabledEl.checked = enabled;
+    $('search-provider-badge').textContent = prefs.searchProviderEnabled
+      ? `${searchProviderNames[prefs.searchProvider] || 'Tavily'} 已开启`
+      : '默认网页解析';
+    searchProviderPicker.setValue(provider);
+    if (searchProviderBaseUrl.value !== baseUrl) searchProviderBaseUrl.value = baseUrl;
+    $('search-provider-url-editor').hidden = !isSearx;
+    $('search-provider-key-editor').hidden = isSearx || showPreview;
+    $('search-provider-preview').hidden = !showPreview;
+    $('search-provider-key-preview').textContent = preview;
+    searchProviderApiKey.placeholder = preview ? '留空保留已保存的 API Key' : '输入 API Key';
+    $('search-provider-actions').hidden = showPreview && provider === prefs.searchProvider && !searchProviderDraft?.enableOnSave;
+    searchProviderCancel.hidden = !searchProviderEditing && !searchProviderDraft && !searchProviderApiKey.value;
+    credentialMenu.sync();
+  }
+
+  function cancelSearchProviderEdit() {
+    const prefs = getState()?.browserPrefs;
+    const wasEditing = searchProviderEditing;
+    searchProviderEditing = false;
+    searchProviderApiKey.value = '';
+    if (!wasEditing) searchProviderDraft = null;
+    renderSearchProvider(prefs);
+    (wasEditing ? searchProviderMore : searchProviderTrigger).focus();
+  }
+
+  async function saveSearchProvider({ enabled, clearProvider, toggle, focus } = {}) {
+    if (searchProviderBusy) return;
+    const prefs = getState()?.browserPrefs;
+    const provider = selectedSearchProvider(prefs);
+    const apiKey = provider !== 'searxng' && !toggle ? searchProviderApiKey.value.trim() : '';
+    const payload = clearProvider
+      ? { provider: clearProvider, clearKey: true }
+      : toggle
+        ? { enabled }
+        : {
+            enabled: enabled ?? searchProviderEnabledEl.checked,
+            provider,
+            ...(provider === 'searxng' ? { baseUrl: searchProviderBaseUrl.value.trim() } : {}),
+            ...(apiKey ? { apiKey } : {}),
+          };
+    searchProviderPicker.close();
+    const controls = [searchProviderSave, searchProviderCancel, searchProviderMore, searchProviderTrigger, searchProviderEnabledEl, searchProviderApiKey, searchProviderBaseUrl];
+    searchProviderBusy = true;
+    controls.forEach(control => { control.disabled = true; });
+    let saved;
+    try {
+      saved = await call('browser.prefs.setSearchProvider', payload);
+      if (!toggle) {
+        if (!clearProvider || clearProvider === prefs.searchProvider) searchProviderDraft = null;
+        searchProviderEditing = false;
+        searchProviderApiKey.value = '';
+      } else if (searchProviderDraft) {
+        delete searchProviderDraft.enableOnSave;
+      }
+      await refresh();
+      toast(clearProvider ? '已清空凭据' : toggle && !enabled ? '已切换为默认网页解析' : '搜索服务配置已保存');
+    } catch {
+      // call() reports the error.
+    } finally {
+      searchProviderBusy = false;
+      controls.forEach(control => { control.disabled = false; });
+      renderSearchProvider(saved ?? getState()?.browserPrefs);
+      if (focus) {
+        const target = !saved ? (clearProvider ? searchProviderMore : searchProviderSave)
+          : !$('search-provider-preview').hidden ? searchProviderMore
+          : provider === 'searxng' ? searchProviderBaseUrl : searchProviderApiKey;
+        target.focus();
+      }
+    }
+  }
+
+  searchProviderBaseUrl.oninput = () => {
+    searchProviderDraft = { ...searchProviderDraft, baseUrl: searchProviderBaseUrl.value };
+    searchProviderCancel.hidden = false;
+  };
+  searchProviderApiKey.oninput = () => renderSearchProvider(getState()?.browserPrefs);
+  searchProviderEnabledEl.onchange = () => {
+    const prefs = getState()?.browserPrefs;
+    const nextEnabled = searchProviderEnabledEl.checked;
+    const provider = selectedSearchProvider(prefs);
+    const hasSavedConfig = provider === 'searxng' ? !!prefs?.searchProviderBaseUrl : !!prefs?.searchProviderKeyPreviews?.[provider];
+    if (nextEnabled && (provider !== prefs?.searchProvider || !hasSavedConfig || searchProviderDraft?.baseUrl !== undefined || searchProviderEditing)) {
+      searchProviderDraft = { ...searchProviderDraft, enableOnSave: true };
+      renderSearchProvider(prefs);
+      (provider === 'searxng' ? searchProviderBaseUrl : $('search-provider-preview').hidden ? searchProviderApiKey : searchProviderSave).focus();
+      toast('请先保存搜索服务配置');
+      return;
+    }
+    void saveSearchProvider({ enabled: nextEnabled, toggle: true });
+  };
+  searchProviderSave.onclick = () => { void saveSearchProvider({ focus: true }); };
+  searchProviderCancel.onclick = cancelSearchProviderEdit;
+  bindCredentialMenu(searchProviderMore, () => {
+    searchProviderEditing = true;
+    renderSearchProvider(getState()?.browserPrefs);
+    searchProviderApiKey.focus();
+  }, () => {
+    const prefs = getState()?.browserPrefs;
+    const provider = selectedSearchProvider(prefs);
+    const name = searchProviderNames[provider];
+    const effect = provider === prefs?.searchProvider && prefs.searchProviderEnabled ? '搜索将切回默认网页解析。' : '';
+    void confirmSettingsChange('清空凭据？', `将删除本地保存的 ${name} API Key。${effect}`, '清空凭据', () => saveSearchProvider({ clearProvider: provider, focus: true }));
+  });
+
+  const modalEnabledEl = $('modal-enabled');
+  const modalTokenIdEl = $('modal-token-id');
+  const modalTokenSecretEl = $('modal-token-secret');
+  const modalMore = $('modal-more');
+  const modalCancel = $('modal-cancel');
+  const modalSaveEl = $('modal-save');
+  let modalEditing = false;
+  let modalBusy = false;
+
+  function renderModalPrefs(prefs) {
+    if (!prefs || !modalEnabledEl) return;
+    const enabled = prefs.modalEnabled !== false;
+    const idPreview = prefs.modalTokenIdPreview;
+    const secretPreview = prefs.modalTokenSecretPreview;
+    const hasSaved = !!(idPreview || secretPreview);
+    const hasEnv = !!prefs.hasEnvModalCredentials;
+    const showPreview = hasSaved && !modalEditing;
+    modalEnabledEl.checked = enabled;
+    let status = '未配凭据';
+    if (idPreview && secretPreview) status = '本地密钥';
+    else if (hasEnv) status = hasSaved ? '本地密钥与 .env' : '.env';
+    else if (hasSaved) status = '凭据未填齐';
+    $('modal-sandbox-badge').textContent = enabled ? `已开启（${status}）` : '已关闭';
+    const missing = hasEnv ? '来自 .env' : '未填写';
+    $('modal-token-id-preview').textContent = idPreview || missing;
+    $('modal-token-secret-preview').textContent = secretPreview || missing;
+    $('modal-preview').hidden = !showPreview;
+    $('modal-credential-editor').hidden = showPreview;
+    $('modal-credential-actions').hidden = showPreview;
+    modalCancel.hidden = !modalEditing && !modalTokenIdEl.value && !modalTokenSecretEl.value;
+    modalTokenIdEl.placeholder = idPreview ? '留空保留已保存的 Token ID' : hasEnv ? '来自 .env，可填写覆盖' : 'ak-…';
+    modalTokenSecretEl.placeholder = secretPreview ? '留空保留已保存的 Token Secret' : hasEnv ? '来自 .env，可填写覆盖' : 'as-…';
+    credentialMenu.sync();
+  }
+
+  function resetModalEditor() {
+    modalEditing = false;
+    modalTokenIdEl.value = '';
+    modalTokenSecretEl.value = '';
+  }
+
+  async function saveModalPrefs({ enabled, clearCredentials, toggle, focus } = {}) {
+    if (modalBusy) return;
+    const tokenId = !toggle && !clearCredentials ? modalTokenIdEl.value.trim() : '';
+    const tokenSecret = !toggle && !clearCredentials ? modalTokenSecretEl.value.trim() : '';
+    const controls = [modalSaveEl, modalCancel, modalMore, modalEnabledEl, modalTokenIdEl, modalTokenSecretEl];
+    modalBusy = true;
+    controls.forEach(control => { control.disabled = true; });
+    let saved;
+    try {
+      saved = await call('ai.prefs.setModal', {
+        ...(toggle ? { enabled } : {}),
+        ...(tokenId ? { tokenId } : {}),
+        ...(tokenSecret ? { tokenSecret } : {}),
+        ...(clearCredentials ? { clearCredentials: true } : {}),
+      });
+      if (!toggle) resetModalEditor();
+      await refresh();
+      toast(clearCredentials ? '已清空凭据' : toggle && !enabled ? '已关闭 Modal 沙箱' : 'Modal 沙箱配置已保存');
+    } catch {
+      // call() reports the error.
+    } finally {
+      modalBusy = false;
+      controls.forEach(control => { control.disabled = false; });
+      renderModalPrefs(saved ?? getState()?.browserPrefs);
+      if (focus) {
+        const target = !saved ? (clearCredentials ? modalMore : modalSaveEl)
+          : $('modal-preview').hidden ? modalTokenIdEl : modalMore;
+        target.focus();
+      }
+    }
+  }
+
+  modalEnabledEl.onchange = () => { void saveModalPrefs({ enabled: modalEnabledEl.checked, toggle: true }); };
+  modalTokenIdEl.oninput = modalTokenSecretEl.oninput = () => renderModalPrefs(getState()?.browserPrefs);
+  modalSaveEl.onclick = () => { void saveModalPrefs({ focus: true }); };
+  modalCancel.onclick = () => {
+    resetModalEditor();
+    renderModalPrefs(getState()?.browserPrefs);
+    ($('modal-preview').hidden ? modalTokenIdEl : modalMore).focus();
+  };
+  bindCredentialMenu(modalMore, () => {
+    modalEditing = true;
+    renderModalPrefs(getState()?.browserPrefs);
+    modalTokenIdEl.focus();
+  }, () => {
+    const hasEnv = getState()?.browserPrefs?.hasEnvModalCredentials;
+    const detail = hasEnv ? '将删除本地保存的 Modal 凭据，沙箱将使用 .env 中的凭据。' : '将删除本地保存的 Modal 凭据。重新配置后才能使用云端沙箱。';
+    void confirmSettingsChange('清空凭据？', detail, '清空凭据', () => saveModalPrefs({ clearCredentials: true, focus: true }));
+  });
 
   function renderAutofillAndDownloadPrefs(prefs) {
     if (!prefs) return;
@@ -766,10 +1012,16 @@ export function createSettingsView({ $, getState, setSection, call, act, api, re
     editBuiltinCredential,
     renderSettings,
     renderSearchEngine,
+    renderSearchProvider,
+    renderModalPrefs,
     renderAutofillAndDownloadPrefs,
     refreshAutofillCount,
     loadPasswords,
     handleClick,
     closeSearchEnginePicker: () => searchEnginePicker.close(),
+    closeSearchProviderPicker: () => {
+      searchProviderPicker.close();
+      credentialMenu.close();
+    },
   };
 }

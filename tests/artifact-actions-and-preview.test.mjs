@@ -46,6 +46,9 @@ test('artifact revisions apply only the confirmed range and retain the original 
     assert.deepEqual(saved,duplicate);
     assert.equal(saved.text,'# Notes\nrepeat short\n');
     assert.equal(saved.versions.length,2);
+    assert.equal((await revisions.exportVersion(chatId,name,saved.id,profileId)).toString(),'# Notes\r\nrepeat short\r\n');
+    await assert.rejects(revisions.exportVersion(chatId,name,saved.id,'other'));
+    await assert.rejects(revisions.exportVersion(chatId,name,'missing',profileId));
     await assert.rejects(request('commit',{version:base.id,proposalId:stale.id}),/已更新/);
     assert.equal(await readFile((await store.resolvePreviewUrl(receipt.previewUrl)).filePath,'utf8'),original);
     assert.equal(await readFile((await store.resolvePreviewUrl(saved.previewUrl)).filePath,'utf8'),'# Notes\r\nrepeat short\r\n');
@@ -55,6 +58,10 @@ test('artifact revisions apply only the confirmed range and retain the original 
     revisions=new ArtifactRevisions(repository,store);
     const reopened=await request('open');
     assert.equal(reopened.id,saved.id);
+    await store.write(chatId,'notes.txt','a < b');
+    const txt=await revisions.request('open',{chatId,name:'notes.txt'},profileId,async()=> '');
+    assert.equal(txt.text,'a < b');
+    assert.match(txt.previewUrl,/revision\.txt/);
     const restore=await request('restore',{version:saved.id,restoreId:base.id});
     const restored=await request('commit',{version:saved.id,proposalId:restore.id});
     assert.equal(restored.text,base.text);

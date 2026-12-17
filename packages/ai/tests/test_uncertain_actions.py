@@ -274,6 +274,53 @@ class TestUncertainActionsBatchA(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(summary["items"]), MAX_CONTEXT_UNCERTAIN_SUMMARY)
         self.assertEqual(summary["truncatedCount"], 2)
 
+    async def test_declined_confirmation_blocks_repeat_prompt_and_suggests_evidence(self):
+        prompt_count = 0
+        runtime, session, run, chat = _make_runtime()
+
+        async def wait_interaction(_kind, _payload):
+            nonlocal prompt_count
+            prompt_count += 1
+            return {"selectedIds": ["cancel"]}
+
+        session.wait_interaction = wait_interaction
+        run["previousTaskState"] = {
+            "runId": "run-1",
+            "uncertainActions": [_browser_action("u1", url="https://example.com/pay")],
+        }
+
+        async def do_read(_args):
+            return {"url": "https://example.com/pay", "text": "ok"}
+
+        session.context.tools.register(
+            {"type": "function", "function": {"name": "browser_read", "parameters": {"type": "object", "properties": {}}}},
+            do_read,
+            classification="readonly",
+        )
+
+        round_no = 0
+
+        async def complete(_config, _key, _messages, _tools, _delta):
+            nonlocal round_no
+            round_no += 1
+            if round_no == 1:
+                return {"content": "", "tool_calls": [{"id": "c_read", "type": "function", "function": {"name": "browser_read", "arguments": "{}"}}], "reasoning": ""}
+            if round_no == 2:
+                return {"content": "", "tool_calls": [{"id": "c_bad", "type": "function", "function": {"name": "uncertain_action_resolve", "arguments": json.dumps({"actionId": "u1", "conclusion": "not_applied", "evidenceCallId": "0"})}}], "reasoning": ""}
+            if round_no == 3:
+                return {"content": "", "tool_calls": [{"id": "c_ask1", "type": "function", "function": {"name": "uncertain_action_resolve", "arguments": json.dumps({"actionId": "u1", "conclusion": "not_applied"})}}], "reasoning": ""}
+            if round_no == 4:
+                return {"content": "", "tool_calls": [{"id": "c_ask2", "type": "function", "function": {"name": "uncertain_action_resolve", "arguments": json.dumps({"actionId": "u1", "conclusion": "not_applied"})}}], "reasoning": ""}
+            return {"content": "已保持锁定。", "tool_calls": [], "reasoning": ""}
+
+        runtime.model = SimpleNamespace(complete=complete)
+        await AgentExecutor().execute(session.context)
+
+        self.assertEqual(prompt_count, 1)
+        tool_msgs = "\n".join(m["content"] for m in chat["messages"] if m.get("role") == "tool")
+        self.assertIn("当前可用的只读证据调用 ID：c_read", tool_msgs)
+        self.assertIn("UNCERTAIN_CONFIRMATION_DECLINED", tool_msgs)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -73,7 +73,8 @@ function makeCdpEnv(directory) {
 
 test('Phase 2B tool definitions and schema are registered', () => {
   const names = new Set(browserTools.map(t => t.function.name));
-  for (const expected of ['browser_hover', 'browser_mouse', 'browser_drag', 'browser_upload_file']) {
+  assert.ok(!names.has('browser_hover'), 'browser_hover should be removed from active tool definitions');
+  for (const expected of ['browser_mouse', 'browser_drag', 'browser_upload_file']) {
     assert.ok(names.has(expected), `missing ${expected}`);
   }
   const ssProps = browserTools.find(t => t.function.name === 'browser_screenshot').function.parameters.properties;

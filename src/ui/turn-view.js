@@ -71,15 +71,15 @@ function renderArtifactCards(container,artifacts,chatId,delivery){
       const save=document.createElement('button');
       save.type='button';
       save.className='artifact-link-action';
-      save.textContent='保存副本';
+      save.textContent=/\.(md|txt)$/i.test(item.name)?'保存原始副本':'保存副本';
       save.dataset.artifactSave=item.name;
       if(chatId)save.dataset.artifactChat=chatId;
       actions.append(revealBtn,save);
-      if(chatId&&/\.md$/i.test(item.name)){
+      if(chatId&&/\.(md|txt)$/i.test(item.name)){
         const revise=document.createElement('button');
         revise.type='button';
         revise.className='artifact-link-action';
-        revise.textContent='编辑 Markdown';
+        revise.textContent=/\.txt$/i.test(item.name)?'编辑文本':'编辑 Markdown';
         revise.dataset.artifactRevise=item.name;
         revise.dataset.artifactChat=chatId;
         actions.prepend(revise);

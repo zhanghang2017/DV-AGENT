@@ -50,6 +50,7 @@ export interface WebSearchResponse {
   engine: string;
   searchUrl: string;
   results: WebSearchResultItem[];
+  answer?: string;
   httpStatus?: number;
   note?: string;
 }
@@ -61,6 +62,8 @@ export interface WebFetchResponse {
   title: string;
   text: string;
   truncated: boolean;
+  totalChars?: number;
+  offset?: number;
   needsBrowserRender?: boolean;
 }
 
@@ -110,6 +113,7 @@ async function runBatch<T>(
 }
 
 export interface SearchProviderConfig {
+  enabled?: boolean;
   provider: 'bocha' | 'tavily' | 'serper' | 'searxng';
   apiKey?: string;
   baseUrl?: string;
@@ -122,7 +126,13 @@ export function configureSearchProvider(config: SearchProviderConfig | null) {
 }
 
 function activeSearchProvider(): SearchProviderConfig | null {
-  if (configuredSearchProvider) return configuredSearchProvider;
+  if (configuredSearchProvider) {
+    if (configuredSearchProvider.enabled === false) return null;
+    if (configuredSearchProvider.provider === 'searxng') {
+      return configuredSearchProvider.baseUrl?.trim() ? configuredSearchProvider : null;
+    }
+    return configuredSearchProvider.apiKey?.trim() ? configuredSearchProvider : null;
+  }
   const rawProvider = (process.env.DV_SEARCH_PROVIDER || '').trim().toLowerCase();
   const apiKey = (process.env.DV_SEARCH_API_KEY || '').trim();
   const searxUrl = (process.env.DV_SEARXNG_URL || '').trim();
@@ -154,13 +164,54 @@ export function searchWeb(
       {code: 'no_results', message: result.note ?? '没有搜索结果'});
 }
 
-export function fetchWeb(args: {url?: unknown; urls?: unknown; maxChars?: unknown}, authorize: AuthorizeFn, signal: AbortSignal, fetchImpl: FetchImpl = fetch) {
+function projectJsonValue(value: unknown, tree: Record<string, any>): unknown {
+  if (Array.isArray(value)) {
+    return value.map(item => projectJsonValue(item, tree));
+  }
+  if (!value || typeof value !== 'object') {
+    return value;
+  }
+  const src = value as Record<string, unknown>;
+  const out: Record<string, unknown> = {};
+  for (const [key, sub] of Object.entries(tree)) {
+    if (!Object.prototype.hasOwnProperty.call(src, key)) continue;
+    out[key] = sub === true ? src[key] : projectJsonValue(src[key], sub);
+  }
+  return out;
+}
+
+function projectJsonFields(value: unknown, rawPaths: unknown): unknown {
+  if (!Array.isArray(rawPaths)) return value;
+  const paths = rawPaths.filter((p): p is string => typeof p === 'string' && p.trim().length > 0).slice(0, 20);
+  if (!paths.length) return value;
+  const tree: Record<string, any> = {};
+  for (const path of paths) {
+    const parts = path.trim().split('.').filter(Boolean);
+    if (!parts.length) continue;
+    let node = tree;
+    for (let i = 0; i < parts.length; i++) {
+      const part = parts[i];
+      if (i === parts.length - 1) {
+        node[part] = true;
+      } else {
+        if (!node[part] || node[part] === true) node[part] = {};
+        node = node[part];
+      }
+    }
+  }
+  return Object.keys(tree).length ? projectJsonValue(value, tree) : value;
+}
+
+export function fetchWeb(args: {url?: unknown; urls?: unknown; maxChars?: unknown; offset?: unknown; jsonFields?: unknown}, authorize: AuthorizeFn, signal: AbortSignal, fetchImpl: FetchImpl = fetch) {
   if (args.urls === undefined) return runWebFetch(args, authorize, signal, fetchImpl);
   if (args.url !== undefined) throw new Error('url 和 urls 只能指定一个');
+  if (typeof args.offset === 'number' && Number.isFinite(args.offset) && args.offset > 0) {
+    throw new Error('批量模式不支持 offset，请改用单 url 分段读取');
+  }
   // Keep the entire batch within the normal single-page response ceiling.
   const requested = typeof args.maxChars === 'number' && Number.isFinite(args.maxChars) ? args.maxChars : DEFAULT_MAX_CHARS;
   const maxChars = Math.min(requested, 10_000);
-  return runBatch(args.urls, signal, url => runWebFetch({url, maxChars}, authorize, signal, fetchImpl), result =>
+  return runBatch(args.urls, signal, url => runWebFetch({url, maxChars, jsonFields: args.jsonFields}, authorize, signal, fetchImpl), result =>
     result.status >= 400 ? httpFailure(result.status) : undefined);
 }
 
@@ -290,7 +341,7 @@ async function searchViaProvider(
   authorize: AuthorizeFn,
   signal: AbortSignal,
   fetchImpl: FetchImpl,
-): Promise<WebSearchResponse | null> {
+): Promise<{ result: WebSearchResponse | null; errorNote?: string }> {
   const scopedQuery = applyDomainToQuery(query, domain);
   const cleanDomain = domain?.replace(/^https?:\/\//i, '').replace(/\/.*$/, '').trim();
   let endpoint = '';
@@ -312,7 +363,7 @@ async function searchViaProvider(
         api_key: providerCfg.apiKey,
         query,
         max_results: MAX_SEARCH_RESULTS,
-        include_answer: false,
+        include_answer: true,
         ...(cleanDomain ? { include_domains: [cleanDomain] } : {}),
       }),
     };
@@ -328,16 +379,19 @@ async function searchViaProvider(
     endpoint = `${base}/search?q=${encodeURIComponent(scopedQuery)}&format=json`;
     init = { method: 'GET', headers: { Accept: 'application/json' } };
   } else {
-    return null;
+    return { result: null };
   }
 
   await authorize(`web:${new URL(endpoint).origin}`, `结构化搜索 (${providerCfg.provider}) · ${scopedQuery}`);
   const { signal: reqSignal, cleanup } = combinedSignal(signal);
   try {
     const response = await bounded(fetchImpl(endpoint, { ...init, signal: reqSignal }), reqSignal);
-    if (!response.ok) return null;
+    if (!response.ok) {
+      return { result: null, errorNote: `Search Provider (${providerCfg.provider}) 返回 HTTP ${response.status}，已回退默认网页解析。` };
+    }
     const data = await bounded(response.json(), reqSignal) as any;
     let items: WebSearchResultItem[] = [];
+    let answer = '';
     if (providerCfg.provider === 'bocha') {
       const list = data?.data?.webPages?.value ?? data?.webPages?.value ?? [];
       items = (Array.isArray(list) ? list : []).slice(0, MAX_SEARCH_RESULTS).map((x: any) => ({
@@ -346,6 +400,7 @@ async function searchViaProvider(
         snippet: String(x?.summary || x?.snippet || '').trim(),
       })).filter((x: WebSearchResultItem) => x.url && x.title);
     } else if (providerCfg.provider === 'tavily') {
+      answer = typeof data?.answer === 'string' ? data.answer.trim() : '';
       const list = data?.results ?? [];
       items = (Array.isArray(list) ? list : []).slice(0, MAX_SEARCH_RESULTS).map((x: any) => ({
         title: String(x?.title || '').trim(),
@@ -367,10 +422,21 @@ async function searchViaProvider(
         snippet: String(x?.content || '').trim(),
       })).filter((x: WebSearchResultItem) => x.url && x.title);
     }
-    if (!items.length) return null;
-    return { query: scopedQuery, engine: providerCfg.provider, searchUrl: endpoint, results: items };
-  } catch {
-    return null;
+    if (!items.length && !answer) return { result: null, errorNote: `Search Provider (${providerCfg.provider}) 未返回有效结果，已回退默认网页解析。` };
+    return {
+      result: {
+        query: scopedQuery,
+        engine: providerCfg.provider,
+        searchUrl: endpoint,
+        results: items,
+        ...(answer ? { answer } : {}),
+      },
+    };
+  } catch (error) {
+    return {
+      result: null,
+      errorNote: `Search Provider (${providerCfg.provider}) 请求失败（${error instanceof Error ? error.message : String(error)}），已回退默认网页解析。`,
+    };
   } finally {
     cleanup();
   }
@@ -401,9 +467,11 @@ export async function runWebSearch(
   }
   const query = rawQuery.trim();
   const providerCfg = activeSearchProvider();
+  let providerNote = '';
   if (providerCfg) {
     const providerRes = await searchViaProvider(providerCfg, query, domain, authorize, signal, fetchImpl);
-    if (providerRes) return providerRes;
+    if (providerRes.result) return providerRes.result;
+    if (providerRes.errorNote) providerNote = providerRes.errorNote;
   }
 
   const effectiveQuery = applyDomainToQuery(query, domain);
@@ -438,7 +506,7 @@ export async function runWebSearch(
           searchUrl: finalUrl,
           results: [],
           httpStatus: response.status,
-          note: `搜索引擎返回 HTTP ${response.status}（可能触发限流或反爬拦截），如需继续可改用 browser_search 或直接抓取目标官网。`,
+          note: `${providerNote ? providerNote + ' ' : ''}搜索引擎返回 HTTP ${response.status}（可能触发限流或反爬拦截），如需继续可用 browser_open 打开 searchUrl 并用 browser_read 读取。`,
         };
         continue;
       }
@@ -460,7 +528,7 @@ export async function runWebSearch(
         engine,
         searchUrl: finalUrl,
         results: [],
-        note: '后台检索未解析到结构化搜索结果（可能触发站点反爬或需要 JS 渲染），如需继续可改用 browser_search。',
+        note: `${providerNote ? providerNote + ' ' : ''}后台检索未解析到结构化搜索结果（可能触发站点反爬或需要 JS 渲染），如需继续可用 browser_open 打开 searchUrl 并用 browser_read 读取。`,
       };
     } finally {
       cleanup();
@@ -476,7 +544,7 @@ export async function runWebSearch(
 }
 
 export async function runWebFetch(
-  args: { url?: unknown; maxChars?: unknown },
+  args: { url?: unknown; maxChars?: unknown; offset?: unknown; jsonFields?: unknown },
   authorize: AuthorizeFn,
   signal: AbortSignal,
   fetchImpl: FetchImpl = fetch,
@@ -498,6 +566,10 @@ export async function runWebFetch(
     typeof args.maxChars === 'number' && Number.isFinite(args.maxChars)
       ? Math.max(500, Math.min(50_000, Math.floor(args.maxChars)))
       : DEFAULT_MAX_CHARS;
+  const offset =
+    typeof args.offset === 'number' && Number.isFinite(args.offset) && args.offset > 0
+      ? Math.floor(args.offset)
+      : 0;
 
   const { response, finalUrl, reqSignal, cleanup } = await fetchWithAuthorizedRedirects(
     parsed.href,
@@ -539,20 +611,27 @@ export async function runWebFetch(
       }
     } else if (contentType.includes('json')) {
       try {
-        text = JSON.stringify(JSON.parse(raw), null, 2);
+        const parsedJson = JSON.parse(raw);
+        const projected = projectJsonFields(parsedJson, args.jsonFields);
+        text = JSON.stringify(projected, null, 2);
       } catch {
         // Keep raw JSON text if malformed
       }
     }
 
-    const truncated = text.length > maxChars;
+    const totalChars = text.length;
+    const start = Math.min(offset, totalChars);
+    const end = Math.min(start + maxChars, totalChars);
+    const truncated = end < totalChars;
     return {
       url: finalUrl,
       status: response.status,
       contentType,
       title,
-      text: truncated ? text.slice(0, maxChars) : text,
+      text: text.slice(start, end),
       truncated,
+      totalChars,
+      offset: start,
       ...(needsBrowserRender ? { needsBrowserRender: true } : {}),
     };
   } finally {

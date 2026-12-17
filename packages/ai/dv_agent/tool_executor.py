@@ -12,11 +12,19 @@ from typing import Any
 from .browser_state import StateIntegrityError, wrap_untrusted_content
 from .compact import has_active_skill_read
 from .errors import AppError
+from .reliability import recovery
 from .execution import exception_status
+from .tool_policy import builtin_classification
 from .tool_registry import default_normalize_outcome
 from .uncertain_actions import action_fingerprint, build_uncertain_record, record_uncertain_outcome
 
 logger = logging.getLogger(__name__)
+
+LEGACY_TOOL_ALIASES = {
+    "browser_hover": "browser_mouse",
+    "browser_open": "browser_navigate",
+    "task_state_read": "task_state_update",
+}
 
 
 @dataclass
@@ -91,13 +99,21 @@ class ToolExecutionService:
 
             ledger.begin(trace, "tool")
             tool_name = call["function"]["name"]
+            canonical_name = LEGACY_TOOL_ALIASES.get(tool_name, tool_name)
             args: Any = call["function"].get("arguments") or "{}"
             failed = False
+            effect_unknown = False
+            not_started = False
             dispatched = False
             result: Any = None
-            desc = context.tools.descriptor(tool_name) if hasattr(context.tools, "descriptor") else None
-            tool_cls = context.tools.classifications.get(tool_name)
-            tool_protocol = getattr(context.tools, "protocols", {}).get(tool_name)
+            desc = context.tools.descriptor(tool_name if tool_name in context.tools.entries else canonical_name) if hasattr(context.tools, "descriptor") else None
+            if tool_name == "task_state_read":
+                tool_cls = "readonly"
+            elif tool_name in LEGACY_TOOL_ALIASES:
+                tool_cls = context.tools.classifications.get(canonical_name) or builtin_classification(canonical_name)
+            else:
+                tool_cls = context.tools.classifications.get(tool_name)
+            tool_protocol = getattr(context.tools, "protocols", {}).get(tool_name if tool_name in context.tools.entries else canonical_name)
             tool_source = tool_protocol or "builtin"
             try:
                 await rt.checkpoint()
@@ -112,12 +128,20 @@ class ToolExecutionService:
                 if not isinstance(args, dict):
                     raise AppError("工具参数必须为对象", "INVALID_TOOL_ARGS")
                 trace["arguments"] = copy.deepcopy(args)
+                if tool_name.startswith("artifact_") and isinstance(args.get("name"), str):
+                    trace["target"] = f"artifact:{args['name']}"
+                elif tool_name == "tool_result_read" and isinstance(args.get("ref"), str):
+                    trace["target"] = f"ref:{args['ref']}"
+                elif tool_name == "skill_read" and isinstance(args.get("id"), str):
+                    trace["target"] = f"skill:{args['id']}"
+                elif tool_name.startswith(("task_state_", "todo_", "plan_", "verification_", "workspace_")) or tool_name in {"ask_user", "parallel_tasks", "artifact_list", "doc_read", "doc_write"}:
+                    trace["target"] = f"internal:{tool_name}"
                 if desc and desc.pre_dispatch:
-                    desc.pre_dispatch(run=run, chat=chat, args=args, tool_name=tool_name, classification=tool_cls)
-                identity = context.tools.entries.get(tool_name, (None, None, tool_name))[2]
+                    desc.pre_dispatch(run=run, chat=chat, args=args, tool_name=canonical_name, classification=tool_cls)
+                identity = context.tools.entries.get(canonical_name, (None, None, canonical_name))[2]
                 circuit_reason = ledger.check_call_circuit(identity, args)
                 if not circuit_reason and desc and desc.streak_scoped:
-                    action_sig = (last_known_url, tool_name, json.dumps(args, sort_keys=True, ensure_ascii=False))
+                    action_sig = (last_known_url, canonical_name, json.dumps(args, sort_keys=True, ensure_ascii=False))
                     if action_sig == last_action_sig:
                         same_action_streak += 1
                     else:
@@ -139,10 +163,10 @@ class ToolExecutionService:
                     await rt.checkpoint()
                     continue
 
-                if tool_name not in allowed_names:
-                    if tool_name in getattr(context, "deferred_tool_names", ()):
+                if tool_name not in allowed_names and canonical_name not in allowed_names:
+                    if canonical_name in getattr(context, "deferred_tool_names", ()):
                         raise AppError(
-                            f'工具 {tool_name} 为延迟加载扩展工具，尚未激活；请先调用 tool_search({{"names": ["{tool_name}"]}}) 激活后再调用',
+                            f'工具 {canonical_name} 为延迟加载扩展工具，尚未激活；请先调用 tool_search({{"names": ["{canonical_name}"]}}) 激活后再调用',
                             "TOOL_DEFERRED_NOT_ACTIVATED",
                         )
                     raise AppError("当前模式或执行阶段不允许调用此工具", "TOOL_NOT_ALLOWED")
@@ -153,17 +177,17 @@ class ToolExecutionService:
                         "UNCERTAIN_ACTION_BLOCKED",
                     )
                 if tool_cls in ("side_effect", "unknown"):
-                    fp = action_fingerprint(run.get("profileId") or "", tool_name, args, source=tool_source)
+                    fp = action_fingerprint(run.get("profileId") or "", canonical_name, args, source=tool_source)
                     if fp in set(run.get("appliedActionFingerprints") or []) and fp not in set(run.get("reauthorizedFingerprints") or []):
                         raise AppError(
                             f"操作 {tool_name} 与此前已确认生效的操作相同，已被防重复提交保护拦截；如确需再次执行，请先通过 uncertain_action_resolve（conclusion='reauthorize'）获取用户授权",
                             "DUPLICATE_APPLIED_ACTION_BLOCKED",
                         )
 
-                limit = context.tools.limit(rt.config.settings, tool_name)
-                if tool_counts.get(tool_name, 0) >= limit:
-                    raise AppError(f"工具 {tool_name} 已达到本轮 {limit} 次调用上限")
-                tool_counts[tool_name] = tool_counts.get(tool_name, 0) + 1
+                limit = context.tools.limit(rt.config.settings, canonical_name)
+                if tool_counts.get(canonical_name, 0) >= limit:
+                    raise AppError(f"工具 {canonical_name} 已达到本轮 {limit} 次调用上限")
+                tool_counts[canonical_name] = tool_counts.get(canonical_name, 0) + 1
                 rt.active_tool_call_id = call["id"]
                 if tool_name == "skill_read" and "files" not in args and has_active_skill_read(chat, str(args.get("id") or ""), str(args.get("file") or "SKILL.md")):
                     result = {
@@ -177,7 +201,7 @@ class ToolExecutionService:
                         trace["uncertainRecord"] = build_uncertain_record(
                             call["id"],
                             run,
-                            tool_name,
+                            canonical_name,
                             args,
                             source=tool_source,
                             classification=tool_cls,
@@ -185,9 +209,20 @@ class ToolExecutionService:
                         )
                         trace["effectCertainty"] = "unknown"
                     dispatched = True
-                    result = await context.tools.call(tool_name, args)
+                    if tool_name == "task_state_read" and tool_name not in context.tools.entries:
+                        result = {
+                            "current": copy.deepcopy(run.get("taskState") or {}),
+                            "previous": copy.deepcopy(run.get("previousTaskState")),
+                        }
+                    elif tool_name in ("browser_hover", "browser_open") and tool_name not in context.tools.entries and callable(getattr(rt, "host", None)):
+                        resp = await rt.host("browser.run", {"runId": run["runId"], "name": tool_name, "args": args}, timeout=0)
+                        if isinstance(resp, dict) and "tabContext" in resp:
+                            context.tab_context = resp["tabContext"]
+                        result = resp.get("result") if isinstance(resp, dict) and "result" in resp else resp
+                    else:
+                        result = await context.tools.call(tool_name if tool_name in context.tools.entries else canonical_name, args)
                     if hasattr(ledger, "record_scratch_activity"):
-                        ledger.record_scratch_activity(tool_name, args)
+                        ledger.record_scratch_activity(canonical_name, args)
 
                 outcome_obj = (
                     desc.normalize_result(tool_name, result)
@@ -198,6 +233,7 @@ class ToolExecutionService:
                 reported_error = outcome_obj.reported_error
                 trace["reportedError"] = reported_error
                 failed = reported_error
+                effect_unknown = outcome_obj.effect_certainty == "unknown" and tool_cls in ("side_effect", "unknown")
                 if outcome_obj.diagnostic_status == "timeout":
                     trace["resultState"] = "none" if outcome_obj.effect_certainty == "not_applied" else "unknown"
                 if outcome_obj.error_message:
@@ -271,7 +307,11 @@ class ToolExecutionService:
             except Exception as error:
                 failed = True
                 error_data = getattr(error, "data", {})
-                eval_not_started = tool_name == "browser_eval" and error_data.get("executionStarted") is False
+                not_started = tool_name == "browser_eval" and error_data.get("executionStarted") is False
+                # A script exception (EVAL_SCRIPT_ERROR) means JS finished and threw deterministically,
+                # unlike timeouts/cancellations/context loss where execution outcome is genuinely unknown.
+                script_threw_cleanly = tool_name == "browser_eval" and getattr(error, "code", None) == "EVAL_SCRIPT_ERROR"
+                effect_unknown = dispatched and not not_started and not script_threw_cleanly and tool_cls in ("side_effect", "unknown")
                 if getattr(error, "code", None) == "TOOL_NOT_ALLOWED":
                     policy_blocked = True
                 outcome = exception_status(error)
@@ -284,12 +324,12 @@ class ToolExecutionService:
                             tool_name=tool_name,
                             args=args,
                             result=None,
-                            status="unknown" if dispatched and not eval_not_started else "failed",
+                            status="unknown" if dispatched and not not_started else "failed",
                             has_new_images=False,
                             media=media,
                         )
                 finally:
-                    if dispatched and not eval_not_started and tool_cls in ("side_effect", "unknown"):
+                    if effect_unknown:
                         record_uncertain_outcome(run, trace, status="unknown", effect_certainty="unknown", detail=str(error))
                     else:
                         record_uncertain_outcome(run, trace, status="failed", effect_certainty="not_applied", detail=str(error))
@@ -298,11 +338,17 @@ class ToolExecutionService:
                 last_error = detail
                 trace.update(status="失败", detail=detail[:2000])
                 result = {"error": trace["detail"]}
+                if isinstance(error, AppError):
+                    result["code"] = error.code
                 if isinstance(error, AppError) and (tool_name == "browser_eval" or error.code in {
                     "TOOL_NOT_ALLOWED", "TOOL_DEFERRED_NOT_ACTIVATED", "TOOL_TIMEOUT", "TOOL_CANCELLED"
                 }):
                     result.update(code=error.code, **error_data)
 
+            if failed and isinstance(result, dict):
+                advice = recovery(str(result.get("code") or "").upper(), dispatched and not not_started, effect_unknown)
+                trace["recovery"] = advice
+                result["recovery"] = advice
             last_failed = failed
             if not failed:
                 last_error = ""
@@ -361,14 +407,25 @@ class ToolExecutionService:
                     try:
                         saved = await host_fn("toolResult.save", {"runId": run.get("parentRunId") or run["runId"], "tool": tool_name, "content": serialized})
                         if isinstance(saved, dict) and isinstance(saved.get("ref"), str):
-                            message_content = json.dumps({
+                            offload_payload: dict[str, Any] = {
                                 "resultRef": saved["ref"],
                                 "tool": tool_name,
                                 "totalChars": saved.get("totalChars", len(serialized)),
                                 "previewChars": 4000,
                                 "preview": serialized[:4000],
                                 "note": f"结果超过 {inline_limit} 字符已外存，如需查看后续片段或按关键词检索请调用 tool_result_read",
-                            }, ensure_ascii=False)
+                            }
+                            if isinstance(result, dict):
+                                index_source = result.get("value") if isinstance(result.get("value"), dict) else result
+                                if isinstance(index_source, dict) and len(index_source) > 1:
+                                    offload_payload["keyIndex"] = [
+                                        {
+                                            "key": str(k),
+                                            "chars": len(v) if isinstance(v, str) else len(json.dumps(v, ensure_ascii=False)),
+                                        }
+                                        for k, v in list(index_source.items())[:50]
+                                    ]
+                            message_content = json.dumps(offload_payload, ensure_ascii=False)
                     except Exception as save_err:
                         logger.warning("toolResult.save failed for %s: %s", tool_name, save_err)
             if desc and desc.untrusted_output and (not failed or tool_name == "browser_eval"):

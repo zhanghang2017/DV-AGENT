@@ -12,6 +12,7 @@ const INTERNAL_PAGES:Record<string,string>={
   'dv://settings/skills':'设置 - 技能',
   'dv://settings/mcp':'设置 - MCP 服务',
   'dv://settings/tools':'设置 - 工具',
+  'dv://settings/ai-general':'设置 - 外部服务',
   'dv://settings/browser':'设置 - 通用与隐私',
   'dv://settings/autofill':'设置 - 自动填充和密码',
   'dv://settings/downloads':'设置 - 下载设置',

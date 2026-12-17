@@ -147,6 +147,26 @@ export function patchTodoPanel(panel,{run,collapsed=false}){
       if(!sites){sites=doc.createElement('p');sites.className='research-origins';}
       setText(sites,`调研来源 · ${plan.researchOrigins.join(' · ')}`);
       children.push(sites);
+      const pages=new Map();
+      for(const source of Object.values(run.researchEvidence??{})){
+        const url=source.url.split('#')[0];
+        if(!pages.has(url))pages.set(url,new Set());
+        pages.get(url).add(source.excerpt.trim().replace(/\s+/g,' '));
+      }
+      if(pages.size){
+        const details=panel.querySelector(':scope > .research-pages')??doc.createElement('details');
+        details.className='research-pages';
+        const summary=doc.createElement('summary');
+        summary.textContent='已读取 '+pages.size+' 个页面';
+        const rows=[summary];
+        for(const [url,variants] of pages){
+          const row=doc.createElement('p');
+          row.textContent=url+(variants.size>1?' · 内容有变化，待核对':'')+'\n'+[...variants].map(v=>v.slice(0,160)).join('\n');
+          rows.push(row);
+        }
+        details.replaceChildren(...rows);
+        children.push(details);
+      }
     }
     if(todos.length){
       let list=panel.querySelector(':scope > .todo-list');

@@ -126,19 +126,19 @@ test('htmlToReadableText strips scripts/styles and preserves paragraphs', () => 
   assert.equal(text, 'Header\nFirst paragraph.\nSecond line.');
 });
 
-test('DesktopHost reuses single workTabId for repeated browser_search and protects user tab on cross-origin browser_navigate', async () => {
+test('DesktopHost reuses single workTabId for repeated background navigation and protects user tab on cross-origin browser_navigate', async () => {
   const tabs = createMockTabs([{ id: 'user-gh', url: 'https://github.com/zhanghang2017', title: 'GitHub' }]);
   const host = new DesktopHost(tabs, () => {}, () => {}, () => false, undefined, [], () => true);
 
   host.register({ runId: 'run-1', chatId: 'chat-1', tabId: 'user-gh' });
 
-  // 1st browser_search creates 1 background work tab
-  const s1 = await host.execute('browser.run', { runId: 'run-1', name: 'browser_search', args: { query: 'github session' } });
+  // browser_open creates 1 background work tab
+  const s1 = await host.execute('browser.run', { runId: 'run-1', name: 'browser_open', args: { url: 'https://docs.example/session' } });
   assert.equal(s1.result.tabId, 'work-1');
   assert.equal(tabs.createdIds.length, 1);
 
-  // 2nd browser_search reuses work-1 without creating another tab
-  const s2 = await host.execute('browser.run', { runId: 'run-1', name: 'browser_search', args: { query: 'github user_session' } });
+  // browser_navigate reuses work-1 without creating another tab
+  const s2 = await host.execute('browser.run', { runId: 'run-1', name: 'browser_navigate', args: { url: 'https://docs.example/user-session' } });
   assert.equal(s2.result.tabId, 'work-1');
   assert.equal(tabs.createdIds.length, 1);
 
@@ -315,7 +315,7 @@ test('fetchWithAuthorizedRedirects authorizes every hop before sending requests 
   );
 });
 
-test('buildTabContext only includes target tab id and HTTP(S) origin; browser_search preserves blank foreground tab and recreates workTab if activated', async () => {
+test('buildTabContext only includes target tab id and HTTP(S) origin; browser_open preserves blank foreground tab and recreates workTab if activated', async () => {
   const ctx = buildTabContext(
     [
       { id: 't1', url: 'https://mail.example.com/inbox?token=secret#hash', title: 'Private Inbox' },
@@ -332,14 +332,14 @@ test('buildTabContext only includes target tab id and HTTP(S) origin; browser_se
   const host = new DesktopHost(tabs, () => {}, () => {}, () => false, undefined, [], () => true);
   host.register({ runId: 'run-bg-1', chatId: 'chat-bg-1', tabId: 'blank-fg' });
 
-  // browser_search must NOT hijack blank-fg
-  const s1 = await host.execute('browser.run', { runId: 'run-bg-1', name: 'browser_search', args: { query: 'test' } });
+  // browser_open must NOT hijack blank-fg
+  const s1 = await host.execute('browser.run', { runId: 'run-bg-1', name: 'browser_open', args: { url: 'https://docs.example/first' } });
   assert.equal(s1.result.tabId, 'work-1');
   assert.equal(tabs.get('blank-fg').url, 'dv://newtab');
 
-  // If user activates work-1 to foreground, next browser_search must create a new background tab work-2
+  // If user activates work-1 to foreground, next browser_open must create a new background tab work-2
   tabs.select('work-1');
-  const s2 = await host.execute('browser.run', { runId: 'run-bg-1', name: 'browser_search', args: { query: 'test 2' } });
+  const s2 = await host.execute('browser.run', { runId: 'run-bg-1', name: 'browser_open', args: { url: 'https://docs.example/second' } });
   assert.equal(s2.result.tabId, 'work-2');
 });
 

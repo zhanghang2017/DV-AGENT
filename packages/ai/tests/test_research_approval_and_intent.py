@@ -284,7 +284,8 @@ class ResearchApprovalAndIntentTests(unittest.IsolatedAsyncioTestCase):
             tool_counts={},
             pending_feedback=None,
         )
-        self.assertIn("task_state_read", [t["function"]["name"] for t in ctx_with_prev.tools])
+        self.assertNotIn("task_state_read", [t["function"]["name"] for t in ctx_with_prev.tools])
+        self.assertTrue(any("[模型记录的任务笔记" in str(m.get("content") or "") and "resume" in str(m.get("content") or "") for m in ctx_with_prev.model_messages))
 
         update_notes = registry.entries["task_state_update"][1]
         with self.assertRaises(AppError) as plan_err:

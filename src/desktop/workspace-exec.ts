@@ -173,9 +173,11 @@ type Ready={app:App;image:Image};
 type ModalServices=Pick<ModalClient,'apps'|'images'|'sandboxes'>;
 const modalReady={available:true,message:'Modal 分析环境已就绪'};
 const modalPreparing={available:false,message:'Modal 分析环境正在初始化'};
-const modalUnconfigured={available:false,message:'请配置 MODAL_TOKEN_ID 和 MODAL_TOKEN_SECRET，并重新启动 DV-AGENT。'};
+const modalUnconfigured={available:false,message:'请配置 MODAL_TOKEN_ID 和 MODAL_TOKEN_SECRET。'};
+const modalDisabled={available:false,message:'已在 AI 设置中关闭 Modal 沙箱，如需使用请先开启。'};
 
 export class WorkspaceSandbox {
+  private enabled=true;
   private setup?:Promise<void>;
   private cached?:{value:Ready;expires:number};
   private lookup?:Promise<Ready>;
@@ -184,8 +186,18 @@ export class WorkspaceSandbox {
   constructor(private client?:ModalServices,private requirementsPath=DEFAULT_REQUIREMENTS,private changed=()=>{}){}
 
   get preparationStatus(){
+    if(!this.enabled)return modalDisabled;
     if(!this.client)return modalUnconfigured;
     return this.setup?modalPreparing:this.prepared;
+  }
+
+  reconfigure(credentials:ModalCredentials,enabled=true){
+    this.enabled=enabled;
+    this.cached=undefined;
+    this.lookup=undefined;
+    this.prepared=undefined;
+    this.client=enabled?connect(credentials):undefined;
+    this.changed();
   }
 
   private manifest() {
@@ -203,6 +215,7 @@ export class WorkspaceSandbox {
 
   private async ready(signal:AbortSignal):Promise<Ready> {
     signal.throwIfAborted();
+    if(!this.enabled)throw sandboxError(modalDisabled.message);
     const client=this.client;
     if(!client)throw sandboxError(modalUnconfigured.message);
     if(this.setup)throw sandboxError(modalPreparing.message);
@@ -238,6 +251,7 @@ export class WorkspaceSandbox {
   }
 
   initialize():Promise<void>{
+    if(!this.enabled)return Promise.resolve();
     if(this.setup)return this.setup;
     const client=this.client;
     if(!client)return Promise.reject(sandboxError(modalUnconfigured.message));

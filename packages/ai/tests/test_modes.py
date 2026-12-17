@@ -53,7 +53,7 @@ class ModeTests(unittest.IsolatedAsyncioTestCase):
         mcp = SimpleNamespace(tools=lambda: [])
         browser_tools = [
             {"type": "function", "function": {"name": "browser_read", "description": "read", "parameters": {"type": "object", "properties": {"include": {"type": "array", "items": {"type": "string"}}, "limit": {"type": "number"}}}}},
-            {"type": "function", "function": {"name": "browser_search", "description": "search", "parameters": {"type": "object", "properties": {"query": {"type": "string"}}}}},
+            {"type": "function", "function": {"name": "web_search", "description": "search", "parameters": {"type": "object", "properties": {"query": {"type": "string"}}}}},
             {"type": "function", "function": {"name": "browser_open", "description": "open", "parameters": {"type": "object", "properties": {"url": {"type": "string"}}}}},
             {"type": "function", "function": {"name": "browser_navigate", "description": "navigate", "parameters": {"type": "object", "properties": {"url": {"type": "string"}}}}},
             {"type": "function", "function": {"name": "browser_click", "description": "click", "parameters": {"type": "object", "properties": {"ref": {"type": "string"}}}}},
@@ -78,8 +78,8 @@ class ModeTests(unittest.IsolatedAsyncioTestCase):
         await session.task
         tools = model.seen_tools[0]
         self.assertIn("browser_read", tools)
-        self.assertIn("browser_search", tools)
-        self.assertIn("browser_open", tools)
+        self.assertIn("web_search", tools)
+        self.assertNotIn("browser_open", tools)
         self.assertIn("browser_navigate", tools)
         self.assertNotIn("browser_click", tools)
         self.assertNotIn("plan_submit", tools)
@@ -390,7 +390,7 @@ class ModeTests(unittest.IsolatedAsyncioTestCase):
         await session.task
 
         first_tools = model.seen_tools[0]
-        self.assertIn("browser_search", first_tools)
+        self.assertIn("web_search", first_tools)
         self.assertIn("browser_open", first_tools)
         self.assertIn("browser_navigate", first_tools)
         self.assertIn("browser_click", first_tools)

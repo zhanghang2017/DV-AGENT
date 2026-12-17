@@ -131,7 +131,7 @@ async function serializeRemote(remote: any, send: SendCommand, sessionId?: strin
   return { value: await visit(remote, 0), ...(truncated ? { truncated: true } : {}) };
 }
 
-interface PendingExecution { revision: number; url: string; uniqueId: string; done: boolean }
+interface PendingExecution { uniqueId: string; done: boolean }
 export class BrowserEvalService {
   private pending = new WeakMap<object, PendingExecution>();
 
@@ -153,7 +153,7 @@ export class BrowserEvalService {
         page.debugger.on('message', consoleListener);
         try {
           const blocked=this.pending.get(page);
-          if(blocked&&!blocked.done&&blocked.revision===target.revision&&blocked.url===target.url&&connection.contexts.some(c=>c.uniqueId===blocked.uniqueId))throw evalError('EVAL_BUSY','上次脚本尚未确认结束，请等待或重新加载目标文档');
+          if(blocked&&!blocked.done&&connection.contexts.some(c=>c.uniqueId===blocked.uniqueId))throw evalError('EVAL_BUSY','上次脚本尚未确认结束，请等待或重新加载目标文档');
           const document = prepared.identity ? await connection.forDocument(prepared.identity) : undefined;
           context = document?.main ?? await connection.main();
           const callArgs: any[] = [{ value: prepared.args }];
@@ -177,7 +177,7 @@ export class BrowserEvalService {
           const source = prepared.script.source;
           const userBody = prepared.script.format === 'function' ? `return await (\n${source}\n)({args,el,refs});` : prepared.script.format === 'expression' ? `return (\n${source}\n);` : source;
           const functionDeclaration = `async function(args,...__elements){const el=${prepared.single ? '__elements[0]' : 'undefined'};const refs={${prepared.single ? '' : refs}};return await(async()=>{\n${userBody}\n})();\n}\n//# sourceURL=dv-browser-eval-${executionId}.js\n`;
-          const state: PendingExecution = { revision: target.revision, url: target.url, uniqueId:context.uniqueId, done: false };
+          const state: PendingExecution = { uniqueId:context.uniqueId, done: false };
           this.pending.set(page, state);
           executionStarted = true;
           const deadline=Date.now()+prepared.timeoutMs;

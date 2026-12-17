@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import json
+import logging
+import re
 
 from . import deliverables
 from .doc_tools import read_document, write_document_bytes
@@ -11,6 +14,142 @@ from .errors import AppError
 from .compact import has_active_skill_read
 from .skills import read_skill
 from .tool_registry import NormalizedToolOutcome, activate_skill_tools
+
+logger = logging.getLogger(__name__)
+
+_DOC_FORMAT_KEYWORDS = {
+    "docx": ("docx", "word文档", "word 文档", "word"),
+    "xlsx": ("xlsx", "excel", "电子表格"),
+    "pptx": ("pptx", "powerpoint", "ppt", "演示文稿"),
+    "pdf": ("pdf",),
+}
+_EXPLICIT_DOC_FILE_RE = re.compile(r"([A-Za-z0-9_.\-\u4e00-\u9fff]+\.(?:docx|xlsx|pptx|pdf))", re.IGNORECASE)
+
+
+async def refresh_artifacts_index(run: dict, host) -> dict | None:
+    """Refresh visible workspace artifact index (max 10 names) without failing writes on list errors."""
+    if not callable(host):
+        return run.get("_artifactsIndex")
+    try:
+        res = await host("artifact.list", {"runId": run["runId"], "scoped": "deliverables" in run})
+        raw_items = res.get("items") if isinstance(res, dict) else (res if isinstance(res, list) else [])
+        names: list[str] = []
+        for item in raw_items or []:
+            if isinstance(item, dict) and isinstance(item.get("name"), str):
+                names.append(item["name"])
+            elif isinstance(item, str) and item:
+                names.append(item)
+        index = {
+            "names": names[:10],
+            "total": len(names),
+            "truncated": len(names) > 10,
+        }
+        run["_artifactsIndex"] = index
+        run["_artifactsIndexLoaded"] = True
+        return index
+    except Exception as err:
+        logger.warning("artifact.list index refresh failed: %s", err)
+        return run.get("_artifactsIndex")
+
+
+def _detect_formats_in_text(text: str) -> set[str]:
+    lowered = text.lower()
+    matched: set[str] = set()
+    for fmt, keywords in _DOC_FORMAT_KEYWORDS.items():
+        if any(kw in lowered for kw in keywords):
+            matched.add(fmt)
+    return matched
+
+
+def _authorize_doc_write(run: dict, session, name: str, fmt: str) -> None:
+    if fmt not in ("docx", "xlsx", "pptx", "pdf"):
+        return  # Let write_document_bytes raise its normal format error
+    target_ext = f".{fmt}"
+    norm_name = name.strip().replace("\\", "/").lstrip("/").casefold()
+    plan = run.get("plan") or {}
+    delivs = run.get("deliverables") or []
+
+    # 1. Human-confirmed plan deliverables
+    if plan.get("status") == "approved" and plan.get("approvalSource") == "user" and delivs:
+        doc_delivs = [
+            d for d in delivs
+            if isinstance(d, dict) and (
+                str(d.get("extension") or "").strip().lower().lstrip(".") in ("docx", "xlsx", "pptx", "pdf")
+                or any(str(d.get("filename") or d.get("path") or "").strip().lower().endswith(f".{ext}") for ext in ("docx", "xlsx", "pptx", "pdf"))
+            )
+        ]
+        if doc_delivs:
+            for d in doc_delivs:
+                d_ext = str(d.get("extension") or "").strip().lower().lstrip(".")
+                d_file = str(d.get("filename") or d.get("path") or "").strip().replace("\\", "/").lstrip("/").casefold()
+                if d_file and d_file.endswith(target_ext) and (d_file == norm_name or d_file.rsplit("/", 1)[-1] == norm_name.rsplit("/", 1)[-1]):
+                    return
+                if not d_file and d_ext == fmt:
+                    return
+            raise AppError(
+                f"已人工确认的交付项格式或文件名与 {name} 不匹配，禁止越权写入；如需变更格式请先通过 ask_user 确认",
+                "DOC_WRITE_NOT_AUTHORIZED",
+            )
+
+    # 2. Structured ask_user confirmation in this run
+    chat = getattr(getattr(session, "context", None), "chat", None)
+    msgs = chat.get("messages") if isinstance(chat, dict) else []
+    run_id = run.get("runId")
+    start_idx = run.get("messageStartIndex") if isinstance(run.get("messageStartIndex"), int) else 0
+    for msg in msgs[start_idx:]:
+        if msg.get("role") == "tool" and isinstance(msg.get("content"), str) and '"answered": true' in msg["content"]:
+            try:
+                ans = json.loads(msg["content"])
+            except Exception:
+                ans = None
+            if isinstance(ans, dict) and ans.get("answered"):
+                joined = " ".join(
+                    str(x) for x in [
+                        ans.get("customText") or "",
+                        *(ans.get("selectedLabels") or []),
+                        *(ans.get("selectedIds") or []),
+                    ]
+                )
+                ans_fmts = _detect_formats_in_text(joined)
+                if fmt in ans_fmts:
+                    return
+                if ans_fmts:
+                    raise AppError(
+                        f"用户已结构化确认的文档格式（{', '.join(sorted(ans_fmts))}）与 {name} 不匹配",
+                        "DOC_WRITE_NOT_AUTHORIZED",
+                    )
+
+    # 3. Explicit filename or unambiguous format in current user prompt
+    user_texts = [
+        str(m.get("content") or "")
+        for m in msgs[start_idx:]
+        if m.get("role") == "user" and (not run_id or not m.get("runId") or m.get("runId") == run_id)
+    ]
+    if user_texts:
+        combined = "\n".join(user_texts)
+        explicit_files = _EXPLICIT_DOC_FILE_RE.findall(combined)
+        if explicit_files:
+            for ef in explicit_files:
+                ef_norm = ef.strip().casefold()
+                if ef_norm.endswith(target_ext) and (ef_norm == norm_name or ef_norm == norm_name.rsplit("/", 1)[-1]):
+                    return
+            raise AppError(
+                f"用户已指定目标文档文件名（{', '.join(explicit_files)}），与 {name} 不匹配",
+                "DOC_WRITE_NOT_AUTHORIZED",
+            )
+        prompt_fmts = _detect_formats_in_text(combined)
+        if fmt in prompt_fmts:
+            return
+        if prompt_fmts:
+            raise AppError(
+                f"当前用户请求明确要求导出 {', '.join(sorted(prompt_fmts))}，与 {name} 不匹配",
+                "DOC_WRITE_NOT_AUTHORIZED",
+            )
+
+    raise AppError(
+        "doc_write 需要用户已确认的交付项、ask_user 结构化确认，或用户请求中明确的文档格式/文件名；请先调用 ask_user 确认具体交付项",
+        "DOC_WRITE_NOT_AUTHORIZED",
+    )
 
 
 def register_workspace_tools(registry, session, run: dict, host, config) -> None:
@@ -65,6 +204,7 @@ def register_workspace_tools(registry, session, run: dict, host, config) -> None
         ledger = getattr(session, "execution", None)
         if ledger is not None and hasattr(ledger, "mark_artifact_written"):
             ledger.mark_artifact_written()
+        await refresh_artifacts_index(run, host)
         await session.checkpoint()
         return receipt
 
@@ -75,13 +215,25 @@ def register_workspace_tools(registry, session, run: dict, host, config) -> None
         if encoding not in ("utf8", "base64"):
             raise AppError("encoding 仅支持 utf8 或 base64", "INVALID_ARGUMENT")
         meta = await host("artifact.write", artifact_payload(name=args["name"], content=args["content"], encoding=encoding))
-        return await record_artifact(meta)
+        recorded = await record_artifact(meta)
+        await refresh_artifacts_index(run, host)
+        if isinstance(recorded, dict):
+            receipt = {**recorded, "verifiedWrite": True}
+            if encoding == "utf8":
+                receipt["lineCount"] = args["content"].count("\n") + 1
+                receipt["headPreview"] = "\n".join(args["content"].splitlines()[:3])[:200]
+            return receipt
+        return recorded
 
     async def edit_artifact(args):
         if not isinstance(args, dict) or not isinstance(args.get("name"), str) or not isinstance(args.get("edits"), list):
             raise AppError("artifact_edit 需要 name 字符串与 edits 数组参数", "INVALID_ARGUMENT")
         meta = await host("artifact.edit", artifact_payload(name=args["name"], edits=args["edits"]))
-        return await record_artifact(meta)
+        recorded = await record_artifact(meta)
+        await refresh_artifacts_index(run, host)
+        if isinstance(recorded, dict):
+            return {**recorded, "verifiedWrite": True, "editsApplied": len(args["edits"])}
+        return recorded
 
     async def read_artifact(args):
         if not isinstance(args, dict) or not isinstance(args.get("name"), str):
@@ -123,13 +275,16 @@ def register_workspace_tools(registry, session, run: dict, host, config) -> None
             raise AppError("doc_write 需要 name 字符串与结构化 content 对象", "INVALID_ARGUMENT")
         name = args["name"].strip()
         fmt = name.rsplit(".", 1)[-1].lower() if "." in name else ""
+        _authorize_doc_write(run, session, name, fmt)
         raw_bytes = await asyncio.to_thread(write_document_bytes, fmt, args["content"])
         encoded = base64.b64encode(raw_bytes).decode("ascii")
         meta = await host(
             "artifact.write",
             {**artifact_payload(), "name": name, "content": encoded, "encoding": "base64"},
         )
-        return await record_artifact(meta)
+        recorded = await record_artifact(meta)
+        await refresh_artifacts_index(run, host)
+        return recorded
 
     async def exec_workspace(args):
         if isinstance(args, dict) and ("command" in args or "cwd" in args):
@@ -147,6 +302,8 @@ def register_workspace_tools(registry, session, run: dict, host, config) -> None
         result = await host("workspace.exec", payload, timeout=0)
         for artifact in result.get("artifacts", []):
             await record_artifact(artifact)
+        if result.get("artifacts"):
+            await refresh_artifacts_index(run, host)
         return result
 
     async def skill(args):
@@ -333,7 +490,7 @@ def register_workspace_tools(registry, session, run: dict, host, config) -> None
         return NormalizedToolOutcome(status="succeeded", effect_certainty="certain", reported_error=False, result=result)
 
     for name, handler, description, parameters in (
-        ("artifact_write", write_artifact, "向当前会话受控工作区写入文本文件（支持 utf8/base64）；临时脚本请放 .scratch/ 子目录", artifact_write_schema),
+        ("artifact_write", write_artifact, "向当前会话受控工作区写入文本文件（支持 utf8/base64）并返回已核实的写入回执（含 sizeBytes、lineCount、headPreview），写入后无需再调用 artifact_read 自证；临时脚本请放 .scratch/ 子目录", artifact_write_schema),
         ("artifact_edit", edit_artifact, "对已有文本文件执行精确局部字符串替换，无需全量重写", artifact_edit_schema),
         ("artifact_submit", submit_artifact, "将本轮产物目录中的文件提交给已登记的交付项，返回宿主核验回执。name 为工具输出文件的相对路径。", {"type": "object", "required": ["id", "name"], "additionalProperties": False, "properties": {"id": {"type": "string"}, "name": {"type": "string"}}}),
         ("artifact_read", read_artifact, "分段读取当前会话工作区中的文本文件", artifact_read_schema),

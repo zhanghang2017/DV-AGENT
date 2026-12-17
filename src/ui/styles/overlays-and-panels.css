@@ -580,6 +580,10 @@ html.image-preview-overlay,html.image-preview-overlay body{background:transparen
 .record-menu button{min-height:31px;width:100%;border:0;border-radius:4px;background:transparent;padding:5px 9px;text-align:left;overflow-wrap:anywhere}
 .record-menu button:hover,.record-menu button:focus-visible{background:#edf2f0;outline-offset:-2px}
 .record-menu button[aria-checked=true]{color:var(--accent)}
+.service-credential-menu button{display:flex;align-items:center;gap:8px}
+.service-credential-menu .svg-icon{width:15px;height:15px;flex:none}
+.service-credential-menu .menu-danger{color:#a92d36}
+.service-credential-menu .menu-danger:is(:hover,:focus-visible){background:#fdf0f0}
 @container (max-width:620px){
   .chrome-page-shell{flex-direction:column;gap:16px;padding:18px 14px}
   .bookmarks-sidebar{width:100%;gap:8px}

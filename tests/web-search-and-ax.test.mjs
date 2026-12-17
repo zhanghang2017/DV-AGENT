@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { htmlToReadableMarkdown, runWebFetch, runWebSearch, unwrapSearchRedirect } from '../dist/desktop/web-tools.js';
+import { configureSearchProvider, fetchWeb, htmlToReadableMarkdown, runWebFetch, runWebSearch, unwrapSearchRedirect } from '../dist/desktop/web-tools.js';
 import { captureAXSnapshot } from '../dist/desktop/browser-cdp.js';
 
 test('htmlToReadableMarkdown extracts article title, markdown, and table via Readability + Turndown', () => {
@@ -192,4 +192,90 @@ test('captureAXSnapshot skips redundant StaticText children already covered by p
   assert.match(snap.text, /link "AI Agents Article" \[ref=rev2-ax-1\]/);
   assert.doesNotMatch(snap.text, /StaticText "AI Agents Article"/);
   assert.match(snap.text, /StaticText "Standalone summary paragraph"/);
+});
+
+test('runWebSearch routes through Search Provider only when enabled toggle is on', async () => {
+  const seenUrls = [];
+  const fakeFetch = async (url) => {
+    seenUrls.push(String(url));
+    if (String(url).startsWith('https://api.tavily.com/search')) {
+      return new Response(
+        JSON.stringify({
+          answer: 'TypeScript leads GitHub in 2026.',
+          results: [{ title: 'Octoverse 2026', url: 'https://github.blog/octoverse-2026', content: 'Summary snippet' }],
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      );
+    }
+    return new Response(
+      '<ol id="b_results"><li class="b_algo"><h2><a href="https://example.com/fallback">Fallback Result</a></h2><p>Default parser snippet</p></li></ol>',
+      { status: 200, headers: { 'content-type': 'text/html' } },
+    );
+  };
+  try {
+    configureSearchProvider({ enabled: true, provider: 'tavily', apiKey: 'tvly-test' });
+    const enabledRes = await runWebSearch('github 2026', async () => {}, new AbortController().signal, fakeFetch);
+    assert.equal(enabledRes.engine, 'tavily');
+    assert.equal(enabledRes.answer, 'TypeScript leads GitHub in 2026.');
+    assert.equal(enabledRes.results[0].url, 'https://github.blog/octoverse-2026');
+
+    configureSearchProvider({ enabled: false, provider: 'tavily', apiKey: 'tvly-test' });
+    const disabledRes = await runWebSearch('github 2026', async () => {}, new AbortController().signal, fakeFetch);
+    assert.notEqual(disabledRes.engine, 'tavily');
+    assert.equal(disabledRes.results[0].url, 'https://example.com/fallback');
+    assert.equal(seenUrls.filter((u) => u.startsWith('https://api.tavily.com')).length, 1);
+  } finally {
+    configureSearchProvider(null);
+  }
+});
+
+test('runWebFetch supports offset pagination, totalChars, and jsonFields projection', async () => {
+  const longText = 'A'.repeat(600) + 'B'.repeat(400);
+  const textFetch = async () =>
+    new Response(longText, { status: 200, headers: { 'content-type': 'text/plain' } });
+
+  const page1 = await runWebFetch(
+    { url: 'https://example.com/long.txt', maxChars: 600, offset: 0 },
+    async () => {},
+    new AbortController().signal,
+    textFetch,
+  );
+  assert.equal(page1.totalChars, 1000);
+  assert.equal(page1.offset, 0);
+  assert.equal(page1.truncated, true);
+  assert.equal(page1.text, 'A'.repeat(600));
+
+  const page2 = await runWebFetch(
+    { url: 'https://example.com/long.txt', maxChars: 600, offset: 600 },
+    async () => {},
+    new AbortController().signal,
+    textFetch,
+  );
+  assert.equal(page2.totalChars, 1000);
+  assert.equal(page2.offset, 600);
+  assert.equal(page2.truncated, false);
+  assert.equal(page2.text, 'B'.repeat(400));
+
+  const jsonFetch = async () =>
+    new Response(
+      JSON.stringify({
+        total_count: 42,
+        incomplete_results: false,
+        items: [{ full_name: 'a/b', stargazers_count: 100, owner: { avatar_url: 'https://x' } }],
+      }),
+      { status: 200, headers: { 'content-type': 'application/json' } },
+    );
+  const jsonRes = await runWebFetch(
+    { url: 'https://api.github.com/search/repositories', jsonFields: ['total_count', 'items.full_name'] },
+    async () => {},
+    new AbortController().signal,
+    jsonFetch,
+  );
+  const parsed = JSON.parse(jsonRes.text);
+  assert.deepEqual(parsed, { total_count: 42, items: [{ full_name: 'a/b' }] });
+
+  assert.throws(
+    () => fetchWeb({ urls: ['https://example.com/a', 'https://example.com/b'], offset: 10 }, async () => {}, new AbortController().signal, textFetch),
+    /批量模式不支持 offset/,
+  );
 });

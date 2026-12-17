@@ -41,7 +41,7 @@ export class DesktopApplication {
     this.changed();
   }
   constructor(readonly repository:Repository,readonly backend:BackendBridge,private changed:()=>void,private reset:()=>void,
-    private mcpChanged:(id:string)=>void=()=>{},private builtinSkillRoot=path.join(__dirname,'../defaults/skills'),private images?:ChatImages,private toolResults?:ToolResults,private finishHostRun:(runId:string)=>void=()=>{},private artifacts?:ArtifactsStore,private openArtifact?:(file:string)=>Promise<string>,private revealArtifact?:(file:string)=>void,private saveArtifact?:(file:string)=>Promise<boolean>){
+    private mcpChanged:(id:string)=>void=()=>{},private builtinSkillRoot=path.join(__dirname,'../defaults/skills'),private images?:ChatImages,private toolResults?:ToolResults,private finishHostRun:(runId:string)=>void=()=>{},private artifacts?:ArtifactsStore,private openArtifact?:(file:string)=>Promise<string>,private revealArtifact?:(file:string)=>void,private saveArtifact?:(file:string,bytes?:Buffer)=>Promise<boolean>,private requireModelKey=false){
     if(artifacts)this.revisions=new ArtifactRevisions(repository,artifacts);
   }
   async snapshot(){
@@ -210,6 +210,11 @@ export class DesktopApplication {
       if(!this.revisions)throw new Error('产物修订未配置');
       this.startPending++;
       try{
+        if(args.action==='export'){
+          if(!this.saveArtifact)throw new Error('保存副本功能未配置');
+          const bytes=await this.revisions.exportVersion(args.chatId,args.name,args.version,this.profileId);
+          return await this.saveArtifact(args.name,bytes);
+        }
         return await this.revisions.request(args.action,args,this.profileId,async(selection,instruction)=>{
           this.ready();
           const chat=await this.repository.chat(args.chatId);
@@ -252,6 +257,7 @@ export class DesktopApplication {
         if(!chat)throw new Error('对话不存在');
         const model=this.repository.publicSettings().models.find(m=>m.id===(args.modelId??chat.modelId));
         if(!model)throw new Error('请先配置模型');
+        if(this.requireModelKey&&!(await this.repository.secret('model',model.id)))throw new Error('请先在“设置 → 模型”中配置该模型的 API Key');
         const result=await this.backend.request('chat.compact',{chat,model},100000);
         await this.repository.call('compactChat',{id:chat.id,...result});
         this.changed();return result;
@@ -291,6 +297,7 @@ export class DesktopApplication {
         const settings=this.repository.publicSettings();
         const model=settings.models.find(m=>m.id===args.modelId);
         if(!model)throw new Error('模型不存在');
+        if(this.requireModelKey&&!(await this.repository.secret('model',model.id)))throw new Error('请先在“设置 → 模型”中配置该模型的 API Key');
         let selectedSkill:{id:string;text:string}|undefined;
         if(args.skillId!==undefined){
           selectedSkill=await this.backend.request('skill.prepare',{id:args.skillId});

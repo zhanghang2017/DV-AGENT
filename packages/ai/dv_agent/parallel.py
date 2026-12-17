@@ -25,7 +25,6 @@ WORKER_EXCLUDED_TOOLS = PAGE_MUTATING_TOOLS | {
     "browser_open",
     "browser_read",
     "browser_scroll",
-    "browser_search",
     "browser_tabs",
     "browser_wait",
     "browser_screenshot",

@@ -1,5 +1,4 @@
 import { bounded } from './control.js';
-import { searchURL } from './search-url.js';
 import { fetchWeb, filterSearchResults, htmlToReadableMarkdown, searchWeb, unwrapSearchRedirect } from './web-tools.js';
 import { handoffPageUrl } from './browser-read.js';
 import type { BrowserRunContext, BrowserToolsHost } from './browser-tools.js';
@@ -116,29 +115,17 @@ export async function executeWebAndNavigationTool(
     host.tabs.select(args.tabId);
     return { handled: true, result: { tabId: args.tabId } };
   }
-  if (name === 'browser_open' || name === 'browser_search') {
+  if (name === 'browser_open') {
     if (host.transfersSize()) await host.clearImages();
-    let href: string;
-    let detail: string;
-    if (name === 'browser_search') {
-      if (typeof args.query !== 'string' || !args.query.trim()) throw new Error('请输入搜索词');
-      const query = args.query.trim();
-      href = searchURL(query);
-      detail = `网页搜索 · ${query}\n${href}`;
-    } else {
-      const { address } = await import('./tabs.js');
-      href = address(String(args.url));
-      detail = href;
-    }
+    const { address } = await import('./tabs.js');
+    const href = address(String(args.url));
+    const detail = href;
     const origin = new URL(href).origin;
     await authorize('web:' + origin, detail);
     signal.throwIfAborted();
     let id: string;
-    const shouldActivate = name === 'browser_open' && args.activate === true;
-    if (name === 'browser_search') {
-      id = host.ensureWorkTab(context);
-      await host.clearImages(id);
-    } else if (shouldActivate) {
+    const shouldActivate = args.activate === true;
+    if (shouldActivate) {
       let reuseBlankId: string | undefined;
       if (host.hasTab(target.tabId)) {
         const currentTab = host.tabs.get(target.tabId);
@@ -163,38 +150,70 @@ export async function executeWebAndNavigationTool(
     const finalURL = host.tabs.get(id).view.webContents.getURL();
     if (/^https?:/.test(finalURL) && new URL(finalURL).origin !== origin) await authorize('web:' + new URL(finalURL).origin, finalURL);
     signal.throwIfAborted();
-    if (name === 'browser_search' && !/^https?:/.test(finalURL)) throw new Error('搜索结果页未加载');
     target.tabId = id;
-    if (name === 'browser_search') return { handled: true, result: { tabId: id, url: finalURL } };
     return { handled: true, result: { ...(await host.navigationResult(navigation, signal, context)), active: shouldActivate } };
   }
   if (name === 'browser_navigate') {
-    const t = host.tabs.get(target.tabId);
-    const wc = t.view.webContents;
     const { address } = await import('./tabs.js');
     const href = address(String(args.url));
     const origin = new URL(href).origin;
-    const currentUrl = wc.getURL();
-    const isAgentOwned = context.isAgentTab ? context.isAgentTab(t.id) : true;
-    const isProtectedUserTab = !isAgentOwned && /^(?:https?|artifact):/.test(currentUrl) && new URL(currentUrl).origin !== origin;
+    const navTarget = args.target === 'current' || args.target === 'new' ? args.target : 'auto';
+    const shouldActivate = args.activate === true;
     await authorize('web:' + origin, href);
     signal.throwIfAborted();
-    if (isProtectedUserTab) {
-      const workId = host.ensureWorkTab(context);
-      await host.clearImages(workId);
-      const navigation = await host.navigateWithMetadata(workId, href, signal);
-      const finalURL = navigation.url;
-      if (/^https?:/.test(finalURL) && new URL(finalURL).origin !== origin) await authorize('web:' + new URL(finalURL).origin, finalURL);
-      signal.throwIfAborted();
-      target.tabId = workId;
-      return { handled: true, result: { ...(await host.navigationResult(navigation, signal, context)), routedToWorkTab: true } };
+
+    let navTabId: string;
+    let routedToWorkTab = false;
+    if (navTarget === 'new') {
+      navTabId = host.tabs.create('', shouldActivate ? { activate: true } : { activate: false, hidden: true });
+      context.markAgentTab?.(navTabId);
+      if (!shouldActivate && !host.hasTab(context.workTabId)) context.setWorkTab?.(navTabId);
+      context.claimTab?.(navTabId);
+    } else {
+      const t = host.tabs.get(target.tabId);
+      const wc = t.view.webContents;
+      const currentUrl = wc.getURL();
+      const isAgentOwned = context.isAgentTab ? context.isAgentTab(t.id) : true;
+      const isBlank = !currentUrl || currentUrl === 'dv://newtab';
+      const isProtectedUserTab = !isAgentOwned && !isBlank && /^(?:https?|artifact):/.test(currentUrl) && new URL(currentUrl).origin !== origin;
+      if (isProtectedUserTab) {
+        if (navTarget === 'current') {
+          throw new Error('当前标签页为用户受保护页面，拒绝原地覆盖导航；请改用 target="auto" 或 target="new"');
+        }
+        if (host.hasTab(context.workTabId)) {
+          navTabId = context.workTabId!;
+        } else if (shouldActivate) {
+          navTabId = host.tabs.create('', { activate: true });
+          context.markAgentTab?.(navTabId);
+          context.claimTab?.(navTabId);
+        } else {
+          navTabId = host.ensureWorkTab(context);
+        }
+        routedToWorkTab = true;
+      } else {
+        navTabId = t.id;
+        if (isBlank && !isAgentOwned) {
+          context.markAgentTab?.(navTabId);
+          context.claimTab?.(navTabId);
+        }
+      }
+      if (shouldActivate) host.tabs.select(navTabId);
     }
-    await host.clearImages(t.id);
-    const navigation = await host.navigateWithMetadata(t.id, href, signal);
+
+    await host.clearImages(navTabId);
+    const navigation = await host.navigateWithMetadata(navTabId, href, signal);
     const finalURL = navigation.url;
     if (/^https?:/.test(finalURL) && new URL(finalURL).origin !== origin) await authorize('web:' + new URL(finalURL).origin, finalURL);
     signal.throwIfAborted();
-    return { handled: true, result: await host.navigationResult(navigation, signal, context) };
+    target.tabId = navTabId;
+    return {
+      handled: true,
+      result: {
+        ...(await host.navigationResult(navigation, signal, context)),
+        active: shouldActivate,
+        ...(routedToWorkTab ? { routedToWorkTab: true } : {}),
+      },
+    };
   }
   return { handled: false };
 }

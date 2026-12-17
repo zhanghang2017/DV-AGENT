@@ -422,7 +422,7 @@ def seed_activated_tools(run: dict, chat: dict, registry: ToolRegistry) -> list[
     names = [
         trace["name"] for trace in (chat.get("traces") or [])
         if trace.get("invocationStatus") == "succeeded" and not trace.get("reportedError")
-        and isinstance(trace.get("name"), str) and trace["name"] != "workspace_exec"
+        and isinstance(trace.get("name"), str) and trace["name"] not in {"workspace_exec", "browser_tabs", "artifact_list"}
     ]
     for item in (run.get("deliverables") or []):
         if not isinstance(item, dict):

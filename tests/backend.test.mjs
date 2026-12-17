@@ -397,7 +397,7 @@ test('an incomplete model stream saves the partial reply without running its too
   assert.equal(f.mutations(),0);
 });
 
-test('Python agent can search and read the results tab after Bing permission',async t=>{
+test('Python agent opens and reads an explicit results URL after Bing permission',async t=>{
   const f=await fixture(t);
   const getOriginal=f.tabs.get;
   const resultTab={id:'results',revision:1,url:'',view:{webContents:{
@@ -418,9 +418,10 @@ test('Python agent can search and read the results tab after Bing permission',as
     const results=data.messages.filter(message=>message.role==='tool').map(message=>JSON.parse(unwrapTool(message.content)));
     const call=(name,args)=>sse(res,{tool_calls:[{index:0,id:name,function:{name,arguments:JSON.stringify(args)}}]});
     if(!results.length){
-      const definition=data.tools.find(tool=>tool.function.name==='browser_search');
-      assert.deepEqual(definition.function.parameters.required,['query']);
-      call('browser_search',{query});
+      assert.ok(!data.tools.some(tool=>tool.function.name==='browser_search'));
+      const definition=data.tools.find(tool=>tool.function.name==='browser_open');
+      assert.deepEqual(definition.function.parameters.required,['url']);
+      call('browser_open',{url:'https://www.bing.com/search?q='+encodeURIComponent(query)});
     }else if(results.length===1){
       assert.equal(results[0].tabId,resultTab.id);
       assert.equal(new URL(results[0].url).searchParams.get('q'),query);
@@ -432,7 +433,7 @@ test('Python agent can search and read the results tab after Bing permission',as
     }
   });
   const ids=await configure(f.bridge,base);
-  await f.bridge.request('chat.send',{...ids,text:'帮我查 Electron 的官方文档',tabId:'first'});
+  await f.bridge.request('chat.send',{...ids,text:'打开指定的 Bing 搜索结果页面并读取正文',tabId:'first'});
   await wait(()=>f.host.permission);
   assert.equal(f.host.permission.scope,'web:https://www.bing.com');
   assert.equal(tabCreated,false);

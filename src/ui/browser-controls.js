@@ -1,3 +1,5 @@
+import {icon} from './icons.js';
+
 export function createRecordMenu(menu) {
   let trigger;
 
@@ -18,13 +20,15 @@ export function createRecordMenu(menu) {
       menu.showPopover();
     }
     menu.setAttribute('aria-label', label);
-    const buttons = items.map(({text, action, current, keepOpen}) => {
+    const buttons = items.map(({text, action, current, keepOpen, iconName, danger}) => {
       const button = document.createElement('button');
       button.type = 'button';
       button.tabIndex = -1;
       button.setAttribute('role', current === undefined ? 'menuitem' : 'menuitemradio');
       if (current !== undefined) button.setAttribute('aria-checked', String(current));
-      button.textContent = text;
+      if (iconName) button.innerHTML = icon(iconName);
+      if (danger) button.classList.add('menu-danger');
+      button.append(text);
       button.onclick = () => {
         if (!keepOpen) close(true);
         action();

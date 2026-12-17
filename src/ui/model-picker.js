@@ -56,15 +56,15 @@ export function createModelPicker({button,menu,select,configure}){
       button.disabled=disabled;
       const model=models.find(value=>value.id===choice);
       button.dataset.modelId=model?.id??'';
-      const title=model?`${model.name} · ${model.model}`:'配置模型';
+      const title=model?`${model.name} · ${model.model}${model.hasKey?'':'（未配置密钥）'}`:'配置模型';
       button.title=title;button.setAttribute('aria-label',model?`切换模型，当前为 ${model.name}`:title);
       const name=model?.name??'配置模型';
       if(button.querySelector('.model-label')?.textContent!==name){button.innerHTML=`<span class="model-label">${escape(name)}</span>${icon('chevronDown')}`;}
-      const nextSignature=JSON.stringify([models.map(({id,name,model})=>[id,name,model]),choice]);
+      const nextSignature=JSON.stringify([models.map(({id,name,model,hasKey})=>[id,name,model,!!hasKey]),choice]);
       if(signature!==nextSignature){
         const focused=menu.contains(document.activeElement)?document.activeElement.dataset.modelOption:undefined;
         signature=nextSignature;
-        list.innerHTML=models.map(value=>`<button type="button" class="model-option" role="menuitemradio" aria-checked="${value.id===choice}" tabindex="-1" data-model-option="${escape(value.id)}" title="${escape(value.name)} · ${escape(value.model)}"><span class="model-option-text"><span class="model-option-name">${escape(value.name)}</span><span class="model-option-id">${escape(value.model)}</span></span><span class="model-option-check">${value.id===choice?icon('check'):''}</span></button>`).join('');
+        list.innerHTML=models.map(value=>`<button type="button" class="model-option" role="menuitemradio" aria-checked="${value.id===choice}" tabindex="-1" data-model-option="${escape(value.id)}" title="${escape(value.name)} · ${escape(value.model)}${value.hasKey?'':'（未配置密钥）'}"><span class="model-option-text"><span class="model-option-name">${escape(value.name)}</span><span class="model-option-id">${escape(value.model)}${value.hasKey?'':' · 未配置密钥'}</span></span><span class="model-option-check">${value.id===choice?icon('check'):''}</span></button>`).join('');
         if(open&&focused)items().find(item=>item.dataset.modelOption===(models.some(value=>value.id===focused)?focused:choice))?.focus();
       }
       if(disabled||!models.length)close(false);

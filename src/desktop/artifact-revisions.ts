@@ -33,16 +33,26 @@ export class ArtifactRevisions {
         if(!bytesRead)break;
         offset+=bytesRead;
       }
-      if(offset>TEXT_LIMIT)throw new Error('Markdown 编辑支持最多 1 MiB');
+      if(offset>TEXT_LIMIT)throw new Error('文本编辑支持最多 1 MiB');
       const data=bytes.subarray(0,offset);
       if(expected&&digest(data)!==expected)throw new Error('修订文件已发生外部更改');
       return new TextDecoder('utf-8',{fatal:true,ignoreBOM:true}).decode(data);
     }finally{await file.close();}
   }
 
+  async exportVersion(chatId:string,name:string,id:string,profileId:string){
+    name=normalizeArtifactName(name);
+    const chat=await this.repository.chat(chatId);
+    if(!chat||(chat.profileId??'')!==profileId)throw new Error('产物不属于当前身份');
+    const versions:Revision[]=await this.repository.call('artifactRevisions',{chatId,name});
+    const version=versions.find(v=>v.id===id);
+    if(!version)throw new Error('修订版本不存在');
+    return Buffer.from(await this.read(chatId,version.path,version.digest));
+  }
+
   private async publish(chatId:string,name:string,id:string,expectedVersion:string|null,content:string){
-    if(Buffer.byteLength(content)>TEXT_LIMIT)throw new Error('修改后的 Markdown 超过 1 MiB');
-    const published=await this.artifacts.publishRevision(chatId,id,content);
+    if(Buffer.byteLength(content)>TEXT_LIMIT)throw new Error('修改后的文本 超过 1 MiB');
+    const published=await this.artifacts.publishRevision(chatId,id,content,/\.txt$/i.test(name)?'.txt':'.md');
     const committed=await this.repository.call('artifactRevisionCommit',{chatId,name,id,expectedVersion,path:published.name,digest:published.digest});
     if(!committed){
       const orphan=await this.artifacts.resolveExisting(chatId,published.name).catch(()=>undefined);
@@ -64,8 +74,8 @@ export class ArtifactRevisions {
   private async operate(action:string,args:any,profileId:string,suggest:(selection:string,instruction:string)=>Promise<string>){
     const {chatId}=args;
     const name:string=args.name;
-    if(path.extname(name).toLowerCase()!=='.md'||(name.startsWith('.')&&!/^\.deliveries\/[a-f0-9]{24}\/[^.]/.test(name))){
-      throw new Error('只能编辑已交付的 Markdown 产物');
+    if(!['.md','.txt'].includes(path.extname(name).toLowerCase())||(name.startsWith('.')&&!/^\.deliveries\/[a-f0-9]{24}\/[^.]/.test(name))){
+      throw new Error('只能编辑已交付的 Markdown 或 TXT 产物');
     }
     const chat=await this.repository.chat(chatId);
     if(!chat||(chat.profileId??'')!==profileId)throw new Error('产物不属于当前身份');

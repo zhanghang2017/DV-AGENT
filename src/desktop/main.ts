@@ -8,7 +8,7 @@ import { pathToFileURL } from 'node:url';
 import { decodeChatImage } from './image-codec.js';
 import path from 'node:path';
 import { mkdirSync, existsSync, readFileSync } from 'node:fs';
-import { copyFile } from 'node:fs/promises';
+import { copyFile, writeFile } from 'node:fs/promises';
 import { Repository } from './repository.js';
 import { DesktopApplication } from './application.js';
 import { Tabs, isInternalUrl } from './tabs.js';
@@ -16,6 +16,7 @@ import { CertificatePolicy } from './certificate-policy.js';
 import { createIncognitoWindow } from './incognito-window.js';
 import { PasswordManager } from './password-manager.js';
 import { configureSearchEngine, currentSearchEngine } from './search-url.js';
+import { readAiServicePrefs, syncModalRuntime, syncSearchProviderRuntime } from './ipc-router.js';
 import { TabStore } from './tab-store.js';
 import { BackendBridge } from './backend.js';
 import { DesktopHost } from './host.js';
@@ -179,6 +180,17 @@ app
       downloadAskSave: false,
     }));
     configureSearchEngine(prefs?.searchEngine || 'bing', prefs?.customSearchUrl || '');
+    await syncSearchProviderRuntime(repository);
+    const hasEnvModalCredentials = !!(modalCredentials.tokenId && modalCredentials.tokenSecret);
+    const buildAiPrefs = async () => ({
+      ...await readAiServicePrefs(repository),
+      hasEnvModalCredentials,
+    });
+    let aiPrefs = await buildAiPrefs();
+    const syncAiPrefs = async () => {
+      aiPrefs = await buildAiPrefs();
+      return aiPrefs;
+    };
     const autofillAndDownloadPrefs = {
       passwordSavePrompt: prefs?.passwordSavePrompt !== false,
       passwordAutoFill: prefs?.passwordAutoFill !== false,
@@ -354,7 +366,9 @@ app
       artifacts,
       createWorkspaceSandbox(process.env.DV_AGENT_SMOKE === '1' && process.env.DV_AGENT_TEST_MODAL !== '1' ? {} : modalCredentials, () => emit()),
     );
+    await syncModalRuntime(repository, host, modalCredentials);
     const prepareModal = () => {
+      if (!aiPrefs.modalEnabled) return;
       void host.sandbox.initialize().catch(() => {});
     };
     tabs.selectionChanged = () => {
@@ -408,12 +422,14 @@ app
         return '';
       },
       (file) => shell.showItemInFolder(path.normalize(file)),
-      async (file) => {
+      async (file, bytes) => {
         const choice = await dialog.showSaveDialog(win, { title: '保存文件副本', defaultPath: path.basename(file) });
         if (choice.canceled || !choice.filePath) return false;
-        await copyFile(file, choice.filePath);
+        if(bytes)await writeFile(choice.filePath,bytes);
+        else await copyFile(file, choice.filePath);
         return true;
       },
+      true,
     );
     service.setProfileContext(currentProfile?.id ?? '');
 
@@ -475,7 +491,7 @@ app
         profiles,
         incognito: false,
         needsProfileOnboarding,
-        browserPrefs: { ...currentSearchEngine(), ...autofillAndDownloadPrefs, defaultDownloadDir: app.getPath('downloads') },
+        browserPrefs: { ...currentSearchEngine(), ...autofillAndDownloadPrefs, ...aiPrefs, defaultDownloadDir: app.getPath('downloads') },
         backend: { status: backend.status, message: service.message },
       };
     };
@@ -541,6 +557,8 @@ app
       changeProfile,
       openIncognitoWindow,
       prepareModal,
+      modalEnvCredentials: modalCredentials,
+      syncAiPrefs,
       incognitoHandlers,
       getAiFloatWin: () => aiFloatWin,
       setAiFloatWin: (w) => { aiFloatWin = w; },

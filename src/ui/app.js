@@ -1,4 +1,4 @@
-import {askUserHTML,isAnswerFilled,saveAnswer,submitAnswer} from './ask-user.js';
+import {askUserHTML,isAnswerFilled,saveAnswer,submitAnswer,createDrafts,updateSubmission} from './ask-user.js';
 import {escapeHTML as esc} from './html.js';
 import { marked } from './vendor/marked.esm.js';
 import DOMPurify from './vendor/purify.es.mjs';
@@ -219,12 +219,14 @@ const slashPicker=createSlashPicker({
   },
   onVisibilityChange:renderComposer,
 });
+function selectedModelEntry(){return state?.settings?.models?.find(m=>m.id===modelChoice)??null;}
+function hasUsableModelKey(){return Boolean(selectedModelEntry()?.hasKey);}
 const composer=createComposer({
-  status:()=>({ready:state?.backend?.status==='ready'&&!contextMeter.isCompacting()&&!chatImages.busy(),running:!!runningChat(),hasModel:!!modelChoice}),
+  status:()=>({ready:state?.backend?.status==='ready'&&!contextMeter.isCompacting()&&!chatImages.busy(),running:!!runningChat(),hasModel:hasUsableModelKey()}),
   hasAttachments:()=>chatImages.ids().length>0,
   getText:()=>$('prompt').value,setText:text=>{$('prompt').value=text;},
   getFallbackText:()=>selectedSkill?.command??'',
-  configure:()=>{openSettings();toast('请先添加模型连接');},changed:renderComposer,
+  configure:()=>{openSettings('models');toast(state?.settings?.models?.length?'请先为模型配置 API Key':'请先添加模型连接');},changed:renderComposer,
   submit:async text=>{
     if(text.trim()==='/compact'){if(chatImages.ids().length){const msg='压缩命令不能附带图片，请移除图片后重试';toast(msg);throw new Error(msg);}await contextMeter.compact();return;}
     const skill=selectedSkill,draft=$('prompt').value;
@@ -250,6 +252,8 @@ function renderComposer(){
   $('selected-skill').hidden=!selectedSkill;
   $('selected-skill-name').textContent=selectedSkill?.label??'';
   if(state){
+    const usable=hasUsableModelKey();
+    $('prompt').placeholder=usable?'问个问题，或让我帮你操作网页…':'请先在“设置 → 模型”中配置 API Key';
     reconcileSharedTabs();
     approvalPicker.render(state.settings.approvalMode??'approval');
     modePicker.render(execMode,!!runningChat()||contextMeter.isCompacting()||phase==='submitting');
@@ -368,10 +372,11 @@ function render(){
     siteIcon.innerHTML=icon(insecure?'shieldAlert':'globe');
     siteIcon.title=insecure?'连接不安全（已忽略证书警告）':'';
   }
+  const SETTINGS_SECTIONS=['models','skills','mcp','tools','ai-general','browser','autofill','downloads','profiles'];
   const pageKind=active?.url==='dv://bookmarks'?'bookmarks':active?.url==='dv://history'?'history':active?.url==='dv://passwords'?'passwords':isInternal?'settings':'';
   if(pageKind==='settings'){
     const mapped=active.url.startsWith('dv://settings/')?active.url.slice('dv://settings/'.length):section;
-    section=['models','skills','mcp','tools','browser','autofill','downloads','profiles'].includes(mapped)?mapped:'models';
+    section=SETTINGS_SECTIONS.includes(mapped)?mapped:'models';
   }
   $('bookmark-toggle').hidden=!active?.url||isInternal;
   $('bookmark-toggle').classList.toggle('active',!!state.bookmarked);
@@ -431,7 +436,7 @@ function render(){
   if(enteredBookmarks)void browserPopovers.loadBookmarks();
   if(enteredHistory)void browserPopovers.loadBrowserHistory();
   if(enteredPasswords)void settingsView.loadPasswords();
-  for(const id of ['models','skills','mcp','tools','browser','autofill','downloads','profiles'])$('section-'+id).hidden=id!==section;
+  for(const id of SETTINGS_SECTIONS)$('section-'+id).hidden=id!==section;
   document.querySelectorAll('[data-section]').forEach(e=>e.classList.toggle('selected',e.dataset.section===section));
   const isIncognitoWin=!!state.incognito||new URLSearchParams(location.search).get('incognito')==='1';
   document.body.classList.toggle('incognito-window',isIncognitoWin);
@@ -448,13 +453,18 @@ function render(){
     pLabel.textContent=isIncognitoWin?'无痕模式':(state.profile?.name||'本地身份');
   }
   settingsView.renderSearchEngine(state.browserPrefs);
+  settingsView.renderSearchProvider(state.browserPrefs);
+  settingsView.renderModalPrefs(state.browserPrefs);
   settingsView.renderAutofillAndDownloadPrefs(state.browserPrefs);
   if(pageKind==='settings'&&section==='autofill')void settingsView.refreshAutofillCount();
   if(pageKind!=='settings'||section!=='browser')settingsView.closeSearchEnginePicker();
+  if(pageKind!=='settings'||section!=='ai-general')settingsView.closeSearchProviderPicker();
   browserPopovers.renderProfiles();
   settingsView.renderSettings(renderTools);
   const chat=currentChat;
-  if(!state.settings.models.some(m=>m.id===modelChoice))modelChoice=state.settings.models.some(m=>m.id===chat?.modelId)?chat.modelId:state.settings.selectedModel;
+  const models=state.settings.models??[];
+  if(!models.some(m=>m.id===modelChoice))modelChoice=models.some(m=>m.id===chat?.modelId)?chat.modelId:state.settings.selectedModel;
+  if(!models.find(m=>m.id===modelChoice)?.hasKey){const usable=models.find(m=>m.hasKey);if(usable)modelChoice=usable.id;}
   historySidebar.render();
   scheduleMessages();
   if(slashPicker.isOpen())slashPicker.update();
@@ -479,17 +489,31 @@ function render(){
   $('permission-detail').textContent=permission?(permTabTitle?`[来自后台标签页: ${permTabTitle}]\n${permission.detail??''}`:(permission.detail??'')):'';
   renderInteractionCard(permission?null:activeRun);
 }
-messageBox.innerHTML=`<div class="welcome"><div class="welcome-icon">${icon('sparkle')}</div><h2>你好，今天想探索什么？</h2><p>我可以和你聊聊，也可以阅读网页、<br>查找信息，或帮你完成页面上的操作。</p><button class="suggestion" data-prompt="总结当前网页的主要内容">总结当前网页<span>${icon('external')}</span></button><button class="suggestion" data-prompt="告诉我你能帮我做什么">看看你能做什么<span>${icon('external')}</span></button><button class="suggestion" data-configure>连接模型，开始对话<span>${icon('plus')}</span></button></div>
+messageBox.innerHTML=`<div class="welcome"></div>
   <button data-messages-more hidden>加载更早消息</button><button data-traces-more hidden>加载更早执行记录</button>
   <div class="message-list"></div>`;
 const welcome=messageBox.querySelector('.welcome'),messageList=messageBox.querySelector('.message-list');
+let renderedWelcomeMode='';
+function renderWelcome(){
+  const usable=hasUsableModelKey(),mode=usable?'ready':'missing-key';
+  if(renderedWelcomeMode===mode)return;
+  renderedWelcomeMode=mode;
+  if(!usable){
+    welcome.innerHTML=`<div class="welcome-icon">${icon('sparkle')}</div><h2>尚未配置 AI 模型密钥</h2><p>当前未检测到可用的模型 API Key，暂无法使用 AI 对话与智能任务。<br>请先前往“设置 → 模型”填写 API Key 后即可开始。</p><button class="suggestion welcome-configure-cta" data-configure>前往配置模型<span>${icon('plus')}</span></button>`;
+    return;
+  }
+  welcome.innerHTML=`<div class="welcome-icon">${icon('sparkle')}</div><h2>你好，今天想探索什么？</h2><p>我可以和你聊聊，也可以阅读网页、<br>查找信息，或帮你完成页面上的操作。</p><button class="suggestion" data-prompt="总结当前网页的主要内容">总结当前网页<span>${icon('external')}</span></button><button class="suggestion" data-prompt="告诉我你能帮我做什么">看看你能做什么<span>${icon('external')}</span></button><button class="suggestion" data-configure>连接模型，开始对话<span>${icon('plus')}</span></button>`;
+}
+renderWelcome();
 const moreMessages=messageBox.querySelector('[data-messages-more]');
+const drafts=createDrafts();
 let renderedChatId,renderedInteractionId='',interactionWizard=null;
 function saveWizardStep(card){saveAnswer(card,interactionWizard);}
 function isWizardAnswerFilled(answer){return isAnswerFilled(answer);}
 function renderAskUserStep(card,highlightIncomplete=false){
   if(!interactionWizard||!card)return;
   card.innerHTML=askUserHTML(interactionWizard,highlightIncomplete);
+  updateSubmission(card,interactionWizard);
   const target=highlightIncomplete?card.querySelector('.interaction-opt input, .interaction-custom'):card.querySelector('.interaction-question');
   target?.focus({preventScroll:!highlightIncomplete});
 }
@@ -497,6 +521,9 @@ function renderInteractionCard(activeRun){
   const card=$('interaction-card');
   if(!card)return;
   const interaction=activeRun?.status==='waiting_user'?activeRun.pendingInteraction:null;
+  const profile=state.activeProfileId??state.profile?.id??'';
+  drafts.prune(profile,state.runs??(state.running?[state.running]:[]));
+  if(interactionWizard&&interactionWizard.id!==interaction?.id)saveWizardStep(card);
   if(!interaction){card.hidden=true;card.innerHTML='';renderedInteractionId='';interactionWizard=null;return;}
   card.hidden=false;
   card.classList.toggle('is-ask-user',interaction.kind==='ask_user');
@@ -504,12 +531,7 @@ function renderInteractionCard(activeRun){
   renderedInteractionId=interaction.id;
   if(interaction.kind==='ask_user'){
     const questions=Array.isArray(interaction.questions)&&interaction.questions.length?interaction.questions:[{id:'q_1',question:interaction.question??'',options:interaction.options??[],multiSelect:interaction.multiSelect,allowCustom:interaction.allowCustom}];
-    interactionWizard={
-      id:interaction.id,
-      step:0,
-      questions,
-      answers:questions.map((q,idx)=>({questionId:String(q.id||`q_${idx+1}`),selectedIds:[],customText:''})),
-    };
+    interactionWizard=drafts.get(profile,activeRun,questions);
     renderAskUserStep(card);
     return;
   }
@@ -555,6 +577,7 @@ function renderMessages(){
     messageList.replaceChildren();
     messageNodes.clear();
   }
+  renderWelcome();
   welcome.hidden=!!(messages.length||run);
   moreMessages.hidden=chat?.messages.nextCursor==null;
   const visiblePositions=new Set();
@@ -669,6 +692,7 @@ document.addEventListener('click',async e=>{const b=e.target.closest('button');i
     }catch{}finally{for(const button of actions.children)button.disabled=false;}
     return;
   }
+  if(d.interactionRefresh){await refresh();return;}
   if(d.interactionStep!==undefined){
     const card=$('interaction-card');const targetStep=Number(d.interactionStep);
     if(interactionWizard&&card&&Number.isInteger(targetStep)&&targetStep>=0&&targetStep<interactionWizard.questions.length){
@@ -724,7 +748,11 @@ document.addEventListener('click',async e=>{const b=e.target.closest('button');i
         }));
       }
       const response=answers.length===1?{answers,selectedIds:answers[0].selectedIds,customText:answers[0].customText}:{answers};
-      await submitAnswer(card,async()=>{await call('run.interaction.respond',{runId:run.runId,interactionId:d.interactionSubmit,response});await refresh();});
+      const draft=interactionWizard;
+      if(!draft||run.pendingInteraction?.id!==draft.id)return;
+      const accepted=await submitAnswer(card,()=>api.invoke('run.interaction.respond',{runId:run.runId,interactionId:d.interactionSubmit,response}),draft);
+      if(draft===interactionWizard)updateSubmission(card,draft);
+      if(accepted)await refresh();
     }
   }
   if(d.handoffResume){
@@ -765,7 +793,7 @@ $('remove-selected-skill').onclick=()=>{selectedSkill=null;renderComposer();$('p
 $('chat-form').onsubmit=async e=>{
   e.preventDefault();if(slashPicker.isOpen()||tabPicker.isOpen())return;
   const mode=modeCommand($('prompt').value);
-  if(mode){if(!runningChat()&&!compacting&&composer.phase()!=='submitting'){$('prompt').value='';selectExecMode(mode);}return;}
+  if(mode){if(!runningChat()&&!contextMeter.isCompacting()&&composer.phase()!=='submitting'){$('prompt').value='';selectExecMode(mode);}return;}
   try{await composer.send();}catch{}
 };
 $('prompt').onkeydown=e=>{

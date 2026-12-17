@@ -9,13 +9,14 @@ export function createArtifactWorkspace(panel,{request,renderMarkdown}){
     <header><strong class="artifact-workspace-name"></strong><button type="button" class="artifact-workspace-return">返回对话</button></header>
     <div class="artifact-workspace-status" role="status"></div>
     <div class="artifact-workspace-panes">
-      <article class="artifact-workspace-preview markdown" aria-label="Markdown 预览"></article>
-      <textarea readonly aria-label="选择要修改的 Markdown 源码" class="artifact-workspace-source" spellcheck="false"></textarea>
+      <article class="artifact-workspace-preview markdown" aria-label="内容预览"></article>
+      <textarea readonly aria-label="选择要修改的原文" class="artifact-workspace-source" spellcheck="false"></textarea>
     </div>
     <label class="artifact-workspace-instruction">修改选区<textarea rows="2" maxlength="2000" placeholder="说明要怎么改"></textarea></label>
     <div class="artifact-workspace-actions">
       <button type="button" class="primary" data-action="suggest">生成建议</button>
       <button type="button" data-action="open">刷新版本</button>
+      <button type="button" data-action="export">保存当前版本副本</button>
     </div>
     <div class="artifact-workspace-versions"></div>
     <div class="artifact-workspace-diff" hidden>
@@ -76,7 +77,11 @@ export function createArtifactWorkspace(panel,{request,renderMarkdown}){
   function showCurrent(value){
     current=value;proposal=null;diff.hidden=true;
     source.value=value.text;
-    query('.artifact-workspace-preview').innerHTML=renderMarkdown(value.text);
+    const preview=query('.artifact-workspace-preview');
+    if(/\.txt$/i.test(target.name)){
+      const pre=document.createElement('pre');
+      pre.textContent=value.text;preview.replaceChildren(pre);
+    }else preview.innerHTML=renderMarkdown(value.text);
     status.textContent=`版本 ${value.versions[0].position}`;
     showVersionMenu();
   }
@@ -89,7 +94,8 @@ export function createArtifactWorkspace(panel,{request,renderMarkdown}){
     try{
       const value=await request('artifact.revision',{...active,action,version:current?.id,proposalId:proposal?.id,...fields});
       if(target!==active)return;
-      if(action==='open'||action==='commit')showCurrent(value);
+      if(action==='export'){if(value)status.textContent='已保存版本 '+current.versions[0].position;}
+      else if(action==='open'||action==='commit')showCurrent(value);
       else if(action==='discard'){proposal=null;diff.hidden=true;}
       else{
         proposal=value;

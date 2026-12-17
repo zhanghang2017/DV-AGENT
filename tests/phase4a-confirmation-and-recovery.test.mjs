@@ -401,7 +401,7 @@ test('hidden worker tab stays off visible tab strip until handoff and closes on 
 
   const host = new DesktopHost(tabs, () => {}, () => {}, () => false, undefined, undefined, () => true);
   host.register({ runId: 'r-hidden', chatId: 'c-hidden', tabId: 't-user' });
-  await host.execute('browser.run', { runId: 'r-hidden', name: 'browser_search', args: { query: 'frontend' } });
+  await host.execute('browser.run', { runId: 'r-hidden', name: 'browser_open', args: { url: 'https://docs.example/frontend' } });
   const activeRun = host.activeRuns.find(r => r.runId === 'r-hidden');
   assert.equal(tabs.state().length, 1);
   assert.equal(activeRun.browserVisibleActive, undefined);

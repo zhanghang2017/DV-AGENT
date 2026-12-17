@@ -449,7 +449,7 @@ class RuntimeOptimizationsTest(unittest.IsolatedAsyncioTestCase):
                 ctx_msgs = [m["content"] for m in messages if "[当前浏览器标签页状态" in str(m.get("content") or "")]
                 observed_tab_contexts.append(ctx_msgs[-1] if ctx_msgs else "")
                 if self.turn == 1:
-                    return {"content": "", "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "browser_open", "arguments": '{"url":"https://www.baidu.com"}'}}]}
+                    return {"content": "", "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "browser_navigate", "arguments": '{"url":"https://www.baidu.com"}'}}]}
                 return {"content": "已为您打开百度。", "tool_calls": []}
 
         async def host(method, args, timeout=0):
@@ -468,7 +468,7 @@ class RuntimeOptimizationsTest(unittest.IsolatedAsyncioTestCase):
 
         cfg = SimpleNamespace(settings={"models": [{"id": "m1", "model": "m1", "maxContextTokens": 32000}], "skills": [], "mcp": [], "executionLimits": {}}, secret=lambda _k: asyncio.sleep(0, result=""))
         mcp = SimpleNamespace(tools=lambda: [])
-        browser_tools = [{"type": "function", "function": {"name": "browser_open", "description": "open", "parameters": {"type": "object", "properties": {"url": {"type": "string"}}, "required": ["url"]}}}]
+        browser_tools = [{"type": "function", "function": {"name": "browser_navigate", "description": "navigate", "parameters": {"type": "object", "properties": {"url": {"type": "string"}}, "required": ["url"]}}}]
         rt = TaskRuntime(cfg, LiveTabModel(), mcp, host, noop, noop, browser_tools, {})
         await rt.start({
             "run": {"runId": "live-tab-1", "kind": "agent", "mode": "ask", "tabId": "t1", "chatId": "c-live", "modelId": "m1"},

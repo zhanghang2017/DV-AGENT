@@ -81,6 +81,9 @@ async function run(){
   assert.equal((await run({script:'"x".repeat(100000)'})).truncated,true);
   await assert.rejects(run({script:'window.evalCount=(window.evalCount||0)+1; await new Promise(()=>{});',timeoutMs:500}),e=>e.code==='EVAL_TIMEOUT'&&e.executionStarted);
   try{assert.equal((await run({script:'window.evalCount'})).value,1);}catch(error){assert.equal(error.code,'EVAL_BUSY');}
+  await page.executeJavaScript("history.pushState({}, '', '#spa')");
+  revision++;
+  await assert.rejects(run({script:'1'}),e=>e.code==='EVAL_BUSY');
   const reload=async()=>{const loaded=new Promise(r=>page.once('did-finish-load',r));page.reload();await loaded;};
   await reload();
   assert.equal((await run({script:'1+1'})).value,2);

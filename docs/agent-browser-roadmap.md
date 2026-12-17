@@ -96,7 +96,7 @@ flowchart TB
    - **统一子智能体执行底座（`SubagentRunner`）与业务智能体导入**（对标 Claude Code Subagents / OpenAI Agents SDK，详见 [multi-subagent-architecture.md](file:///d:/DV-AGENT/docs/multi-subagent-architecture.md)）：
      - **正交边界**：`todo_update`（进度/状态）与 Subagent（隔离执行）保持正交不合并；无需独立上下文或专属权限的业务流程优先使用 `Skill`。
      - **统一底座双入口**：将现有 `parallel_tasks` 抽象为共享 `SubagentRunner`（隔离 `worker_chat`/`worker_run`、预算熔断、后台独立只读标签页 `tabIsolation`、前端 `#worker-panel` 实时观测），同时支撑**临时并发调研（`parallel_tasks`）**与**具名/导入业务子智能体（`invoke_subagent` + `Agent Profile`）**；子智能体权限严格受限于当前会话 Profile 与工具白名单，不可越权绕过父级授权。
-   - **三层记忆、任务审计与云端同步边界**：长期记忆（`memories` 表）与同步体系需明确**写入来源、用户关闭与删除入口、无痕模式不落盘约束，以及可跨设备同步的数据范围**；将已退役产品 [ChatGPT Atlas](https://help.openai.com/en/articles/20001371-chatgpt-atlas-retirement) 作为安全边界与数据迁移的历史反面/经验案例。
+   - **全自动后台提炼记忆、任务审计与云端同步边界**（详见 [memory-architecture.md](memory-architecture.md)）：废弃手动维护大文本框方案，采用 SQLite `memories` 原子条目表 + 对话后异步提炼与覆盖（`ADD/UPDATE/DELETE/NOOP`）+ 相关性有界注入；明确无痕模式不落盘约束、用户查看/删除/关闭入口、防网页间接提示注入边界，以及可跨设备同步的数据范围；将已退役产品 [ChatGPT Atlas](https://help.openai.com/en/articles/20001371-chatgpt-atlas-retirement) 作为安全边界与数据迁移的历史反面/经验案例。
 
 ---
 
@@ -117,6 +117,7 @@ flowchart TB
 - **架构与工程原则（Benchmark-First 与机制优先）**：详见 [architecture-principles.md](file:///d:/DV-AGENT/docs/architecture-principles.md)
 - **Harness 运行时架构（四层熔断、自适应上下文与并发隔离）**：详见 [harness-architecture.md](file:///d:/DV-AGENT/docs/harness-architecture.md)
 - **多子智能体（Multi-Subagent）与任务分发规划**：详见 [multi-subagent-architecture.md](file:///d:/DV-AGENT/docs/multi-subagent-architecture.md)
+- **全自动后台提炼与覆盖式记忆架构**：详见 [memory-architecture.md](memory-architecture.md)
 
 ---
 
@@ -181,3 +182,9 @@ flowchart TB
 ### Track C：Phase 4C 产物分屏预览与选区编辑
 - 产物卡片的「编辑 Markdown」在 AI 面板打开工作区。选择源码片段、生成修改建议、对比并确认提交。工作区可查看历史版本，恢复会创建新版本。原交付链接仍打开当时发布的文件。
 - CSV / TSV 保持只读源码与表格预览。源码、表头和表格共用 HTML 预览字节预算。工作区首版支持 1 MiB 内的 UTF-8 Markdown。
+
+### Track D：Phase 4D 全自动后台提炼与覆盖式偏好记忆（P1 - `[待实现]`）
+- **定位与方案**：详见 [memory-architecture.md](memory-architecture.md)。对标 ChatGPT Memory、Claude Memory/Projects 与 Dia，采用**零打扰全自动后台提炼 + 同主题自动覆盖 + 按需有界注入**，替代早期手动大文本框方案，适配多身份（Profile）、多爱好及高频变更场景。
+- **M1（底座与提炼闭环）**：新增 SQLite `memories` 表（`profile_id` / `scope` / `category` / `topic_key` / `status`），在任务正常收尾后异步提炼用户原始输入（严格剥离网页/MCP 不可信内容以防间接提示注入），输出 `ADD/UPDATE/DELETE/NOOP` 并经代码层校验落盘；`run.start` 按预算（≤ 1200 字）快照注入。
+- **M2（相关性筛选与管理 UI）**：按当前任务与 `tabUrl` 相关性筛选注入条目并执行 LRU 容量淘汰（单 Profile 上限 100 条）；设置页提供「自动记忆」总开关、分类查看、单条删除与一键清空入口。
+- **M3（安全对抗与同步边界）**：补齐网页间接提示注入诱导写入记忆的红队自动化测试，并定义云端同步白名单（仅同步 `scope='profile'` 脱敏条目，无痕模式绝不落盘）。

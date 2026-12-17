@@ -21,7 +21,6 @@ BROWSER_EVIDENCE_TOOLS = {
     "browser_read",
     "browser_screenshot",
     "browser_tabs",
-    "browser_search",
     "browser_visual_compare",
     "web_fetch",
 }
@@ -246,14 +245,46 @@ def record_uncertain_outcome(
         trace.pop("uncertainRecord", None)
 
 
-def context_summary_for_model(run: dict) -> dict | None:
+def find_candidate_evidence_calls(
+    action: dict,
+    traces: list | None,
+    run: dict,
+    registry,
+    *,
+    last_known_url: str = "",
+) -> list[str]:
+    """Return matching readonly evidence call IDs from the current run."""
+    if not isinstance(traces, list) or registry is None:
+        return []
+    candidates: list[str] = []
+    for trace in traces:
+        if not isinstance(trace, dict):
+            continue
+        call_id = str(trace.get("id") or "").strip()
+        if not call_id:
+            continue
+        ok, _ = verify_evidence_for_action(action, trace, run, registry, last_known_url=last_known_url)
+        if ok:
+            candidates.append(call_id)
+    return candidates[-5:]
+
+
+def context_summary_for_model(
+    run: dict,
+    *,
+    traces: list | None = None,
+    registry=None,
+    last_known_url: str = "",
+) -> dict | None:
     """Return a bounded summary of unresolved uncertain actions for prompt injection."""
     items = run.get("unresolvedUncertainActions") or []
     if not items:
         return None
+    declined = set(run.get("_declinedUncertainConfirmations") or [])
     shown = []
     for item in items[:MAX_CONTEXT_UNCERTAIN_SUMMARY]:
-        shown.append({
+        action_id = str(item.get("id") or "")
+        entry = {
             "id": item.get("id"),
             "runId": item.get("runId") or "",
             "name": item.get("name"),
@@ -262,7 +293,13 @@ def context_summary_for_model(run: dict) -> dict | None:
             "status": item.get("status"),
             "detail": str(item.get("detail") or "")[:200],
             "legacy": bool(item.get("legacy")),
-        })
+        }
+        candidates = find_candidate_evidence_calls(item, traces, run, registry, last_known_url=last_known_url)
+        if candidates:
+            entry["candidateEvidenceIds"] = candidates
+        if action_id and action_id in declined:
+            entry["confirmationDeclined"] = True
+        shown.append(entry)
     return {
         "totalCount": len(items),
         "truncatedCount": max(0, len(items) - len(shown)),
