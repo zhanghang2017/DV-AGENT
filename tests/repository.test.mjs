@@ -746,11 +746,11 @@ test('execution.limits persists custom tool-clear thresholds, omits default valu
   const service=new DesktopApplication(repository,backend,()=>{},()=>{},()=>{},undefined,undefined,toolResults);
 
   await assert.rejects(service.request('execution.limits',{value:{maxActiveMs:60000,maxModelRequests:50,toolClearTriggerTokens:1000}}),/清理阈值/);
-  await service.request('execution.limits',{value:{maxActiveMs:60000,maxModelRequests:50,toolClearTriggerTokens:60000,toolClearKeepRecent:6,toolClearMinTokens:20000}});
+  await service.request('execution.limits',{value:{maxActiveMs:60000,maxModelRequests:50,toolClearTriggerTokens:60000,toolClearKeepRecent:4,toolClearMinTokens:20000}});
   assert.deepEqual(repository.publicSettings().executionLimits,{
-    maxActiveMs:60000,maxModelRequests:50,toolClearTriggerTokens:60000,toolClearKeepRecent:6,toolClearMinTokens:20000
+    maxActiveMs:60000,maxModelRequests:50,toolClearTriggerTokens:60000,toolClearKeepRecent:4,toolClearMinTokens:20000
   });
-  await service.request('execution.limits',{value:{maxActiveMs:60000,maxModelRequests:50,toolClearTriggerTokens:72000,toolClearKeepRecent:4,toolClearMinTokens:16000}});
+  await service.request('execution.limits',{value:{maxActiveMs:60000,maxModelRequests:50,toolClearTriggerTokens:72000,toolClearKeepRecent:6,toolClearMinTokens:16000}});
   assert.deepEqual(repository.publicSettings().executionLimits,{maxActiveMs:60000,maxModelRequests:50});
 
   const chatId=await service.request('chat.new',{});

@@ -114,7 +114,9 @@ async function readBoundedLocalFile(realPath: string, signal: AbortSignal): Prom
 async function resolveEvalFiles(
   bindings: EvalFileBinding[],
   opts: {
-    currentURL: string;
+    targetURL: string;
+    topURL: string;
+    frameId: string;
     pageTitle: string;
     authorize: (scope: string, detail: string, options?: { critical?: boolean }) => Promise<void>;
     resolveAttachment?: (id: string) => Promise<OriginalImage>;
@@ -122,7 +124,9 @@ async function resolveEvalFiles(
   },
 ): Promise<ResolvedEvalFile[]> {
   if (!bindings.length) return [];
-  const targetOrigin = new URL(opts.currentURL).origin;
+  const targetOrigin = new URL(opts.targetURL).origin;
+  const topOrigin = new URL(opts.topURL).origin;
+  const crossOriginNote = targetOrigin !== topOrigin ? `\n顶层页面: ${topOrigin}` : '';
   const resolved: ResolvedEvalFile[] = [];
   let totalBytes = 0;
 
@@ -174,8 +178,8 @@ async function resolveEvalFiles(
     opts.signal.throwIfAborted();
     if (entry.kind === 'file') {
       await opts.authorize(
-        'file:' + entry.realPath,
-        `[关键文件注入确认] 目标站点: ${targetOrigin}\n页面: ${opts.pageTitle}\n文件: ${entry.filename} (${formatByteSize(entry.bytes.length)})\n路径: ${entry.realPath}`,
+        'file:' + targetOrigin + ':' + entry.realPath,
+        `[关键文件注入确认] 目标站点: ${targetOrigin} (frame: ${opts.frameId})${crossOriginNote}\n页面: ${opts.pageTitle}\n文件: ${entry.filename} (${formatByteSize(entry.bytes.length)})\n路径: ${entry.realPath}`,
         { critical: true },
       );
       resolved.push({
@@ -244,8 +248,8 @@ export const browserTools = [
   ),
   tool(
     'browser_screenshot',
-    '截取任务标签页并保存 PNG，同时提供图片用于视觉核对。核对局部画布或组件时可传 selector（CSS 选择器）仅截取目标元素区域；传 annotate=true 可在可见区域截图上叠加元素序号标注（Set-of-Mark，对应最近一次 browser_read 的元素顺序）；未传时默认截取可见区域，fullPage=true 截取当前已加载整页（支持后台标签页、不触发懒加载）。元素操作仍需 browser_read。',
-    { fullPage: { type: 'boolean' }, selector: { type: 'string' }, annotate: { type: 'boolean' } },
+    '截取任务标签页并保存 PNG，同时提供图片用于视觉核对。核对局部画布或组件时可传 selector（CSS 选择器）仅截取目标元素区域；传 annotate=true 可在可见区域截图上叠加元素序号标注（Set-of-Mark，对应最近一次 browser_read 的元素顺序）；可传 tabId 直接截取指定任务可控标签页而无需切换当前页；未传时默认截取可见区域，fullPage=true 截取当前已加载整页（支持后台标签页、不触发懒加载）。元素操作仍需 browser_read。',
+    { fullPage: { type: 'boolean' }, selector: { type: 'string' }, annotate: { type: 'boolean' }, tabId: str },
   ),
   tool(
     'web_search',
@@ -633,9 +637,15 @@ export class BrowserTools implements BrowserToolsHost {
         }
         const prepared = prepareBrowserEval(args, revision, this.snapshots.get(t.id));
         const hasFiles = prepared.fileBindings.length > 0;
+        const targetFrameURL =
+          prepared.identity && /^https?:/.test(prepared.identity.url)
+            ? prepared.identity.url
+            : currentURL;
         const resolvedFiles = hasFiles
           ? await resolveEvalFiles(prepared.fileBindings, {
-              currentURL,
+              targetURL: targetFrameURL,
+              topURL: currentURL,
+              frameId: prepared.identity?.frameId ?? 'f0',
               pageTitle: wc.getTitle?.() || t.title || currentURL,
               authorize,
               resolveAttachment: context.resolveAttachment,
@@ -673,10 +683,11 @@ export class BrowserTools implements BrowserToolsHost {
         !args ||
         typeof args !== 'object' ||
         Array.isArray(args) ||
-        Object.keys(args).some((key) => key !== 'fullPage' && key !== 'selector' && key !== 'annotate') ||
+        Object.keys(args).some((key) => key !== 'fullPage' && key !== 'selector' && key !== 'annotate' && key !== 'tabId') ||
         (args.fullPage !== undefined && typeof args.fullPage !== 'boolean') ||
         (args.annotate !== undefined && typeof args.annotate !== 'boolean') ||
-        (args.selector !== undefined && (typeof args.selector !== 'string' || !args.selector.trim() || args.selector.length > 500))
+        (args.selector !== undefined && (typeof args.selector !== 'string' || !args.selector.trim() || args.selector.length > 500)) ||
+        (args.tabId !== undefined && (typeof args.tabId !== 'string' || !args.tabId.trim()))
       ) {
         throw precheckError('无效截图参数');
       }
@@ -778,6 +789,7 @@ export class BrowserTools implements BrowserToolsHost {
       ).catch(() => null);
       return {
         ...shot,
+        tabId: t.id,
         pageKey: createHash('sha256').update(currentURL.split('#')[0]).digest('hex'),
         revision,
         ...(health &&

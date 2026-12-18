@@ -200,6 +200,140 @@ class TestMediaPipeline(unittest.IsolatedAsyncioTestCase):
         self.assertIn("figma-bg.png (1920x1080)", joined)
         self.assertIn("figma-center.png (920x690)", joined)
 
+    def test_file_read_of_screenshot_coalesces_and_invalidates_with_live_viewport(self):
+        buf = RunMediaBuffer()
+        shot1 = {
+            **_img_result("c2hvdDE="),
+            "attachmentId": "att-shot-1",
+            "path": r"D:\project15\DV-AGENT\data\screenshots\2026-12-18T10-30-00Z-shot1.png",
+        }
+        buf.ingest_tool_result("browser_screenshot", "c_s1", shot1, round_idx=1)
+        buf.build_visual_context_message()  # mark seen
+
+        # Reading the same screenshot via file path (new random meta.id) must coalesce into inspected slot
+        file_read = {
+            "meta": {
+                "id": "random-file-meta-id",
+                "name": "2026-12-18T10-30-00Z-shot1.png",
+                "path": r"D:\project15\DV-AGENT\data\screenshots\2026-12-18T10-30-00Z-shot1.png",
+            },
+            "content": [{"type": "image", "data": "c2hvdDE=", "mimeType": "image/png"}],
+        }
+        buf.ingest_tool_result("readImage", "c_r1", file_read, round_idx=2)
+        self.assertIn("browser_screenshot:inspected", buf.transient_images)
+        self.assertNotIn("random-file-meta-id", buf.transient_images)
+        buf.build_visual_context_message()
+
+        # Page mutation invalidates both latest and inspected slots
+        buf.invalidate_latest_screenshot(round_idx=3)
+        self.assertNotIn("browser_screenshot:latest", buf.transient_images)
+        self.assertNotIn("browser_screenshot:inspected", buf.transient_images)
+
+        # A fresh screenshot supersedes any existing inspected screenshot
+        buf.ingest_tool_result("readImage", "c_r2", file_read, round_idx=4)
+        self.assertIn("browser_screenshot:inspected", buf.transient_images)
+        shot2 = {
+            **_img_result("c2hvdDI="),
+            "attachmentId": "att-shot-2",
+            "path": r"D:\project15\DV-AGENT\data\screenshots\2026-12-18T10-35-00Z-shot2.png",
+        }
+        buf.ingest_tool_result("browser_screenshot", "c_s2", shot2, round_idx=5)
+        self.assertIn("browser_screenshot:latest", buf.transient_images)
+        self.assertNotIn("browser_screenshot:inspected", buf.transient_images)
+
+    def test_multi_tab_screenshots_are_isolated_and_lru_capped_at_two_tabs(self):
+        buf = RunMediaBuffer()
+        shot_a = {
+            **_img_result("dGFiQQ=="),
+            "tabId": "tab-ref",
+            "attachmentId": "att-ref",
+            "path": "/tmp/screenshots/ref.png",
+        }
+        shot_b = {
+            **_img_result("dGFiQg=="),
+            "tabId": "tab-work",
+            "attachmentId": "att-work",
+            "path": "/tmp/screenshots/work.png",
+        }
+        buf.ingest_tool_result("browser_screenshot", "c_a", shot_a, round_idx=1)
+        buf.ingest_tool_result("browser_screenshot", "c_b", shot_b, round_idx=2)
+        buf.build_visual_context_message()  # mark seen
+
+        self.assertIn("browser_screenshot:tab:tab-ref", buf.transient_images)
+        self.assertIn("browser_screenshot:tab:tab-work", buf.transient_images)
+
+        # Mutating tab-work only invalidates tab-work; tab-ref remains intact
+        buf.invalidate_latest_screenshot(round_idx=3, tab_id="tab-work")
+        self.assertNotIn("browser_screenshot:tab:tab-work", buf.transient_images)
+        self.assertIn("browser_screenshot:tab:tab-ref", buf.transient_images)
+
+        # Third tab screenshot evicts oldest live tab (LRU cap = 2)
+        buf.ingest_tool_result("browser_screenshot", "c_b2", shot_b, round_idx=4)
+        shot_c = {**_img_result("dGFiQw=="), "tabId": "tab-third", "attachmentId": "att-c"}
+        buf.ingest_tool_result("browser_screenshot", "c_c", shot_c, round_idx=5)
+        live_tabs = [k for k in buf.transient_images if k.startswith("browser_screenshot:tab:")]
+        self.assertEqual(len(live_tabs), 2)
+        self.assertNotIn("browser_screenshot:tab:tab-ref", buf.transient_images)
+        self.assertIn("browser_screenshot:tab:tab-work", buf.transient_images)
+        self.assertIn("browser_screenshot:tab:tab-third", buf.transient_images)
+
+    def test_same_basename_reference_image_in_other_directory_is_not_treated_as_screenshot(self):
+        buf = RunMediaBuffer()
+        shot = {
+            **_img_result("c2hvdA=="),
+            "tabId": "tab-1",
+            "attachmentId": "att-shot",
+            "path": r"D:\project15\DV-AGENT\data\screenshots\design.png",
+        }
+        buf.ingest_tool_result("browser_screenshot", "c_s", shot, round_idx=1)
+        buf.build_visual_context_message()
+
+        # Different directory with identical basename must stay as an independent reference/readImage entry
+        ref_file = {
+            "meta": {
+                "id": "att-ref-other-dir",
+                "name": "design.png",
+                "path": r"C:\Users\linghang\Downloads\design.png",
+            },
+            "content": [{"type": "image", "data": "cmVm", "mimeType": "image/png"}],
+        }
+        buf.ingest_tool_result("readImage", "c_ref", ref_file, round_idx=2)
+        self.assertIn("att-ref-other-dir", buf.transient_images)
+        self.assertNotIn("browser_screenshot:inspected:tab-1", buf.transient_images)
+
+        # Page mutation on tab-1 invalidates tab-1 screenshot but keeps unrelated reference image
+        buf.invalidate_latest_screenshot(round_idx=3, tab_id="tab-1")
+        self.assertNotIn("browser_screenshot:tab:tab-1", buf.transient_images)
+        self.assertIn("att-ref-other-dir", buf.transient_images)
+
+    def test_five_tab_screenshots_evict_both_transient_and_image_store_and_release_stale(self):
+        buf = RunMediaBuffer()
+        for idx in range(1, 6):
+            shot = {
+                **_img_result(f"c2hvdC0{idx}"),
+                "tabId": f"tab-{idx}",
+                "attachmentId": f"att-{idx}",
+            }
+            buf.ingest_tool_result("browser_screenshot", f"c_{idx}", shot, round_idx=idx)
+            buf.build_visual_context_message()
+
+        live_transient = [k for k in buf.transient_images if k.startswith("browser_screenshot:tab:")]
+        live_store = [k for k in buf.image_store if k.startswith("browser_screenshot:tab:")]
+        self.assertEqual(len(live_transient), 2)
+        self.assertEqual(len(live_store), 2)
+        self.assertEqual(set(live_transient), {"browser_screenshot:tab:tab-4", "browser_screenshot:tab:tab-5"})
+        self.assertEqual(set(live_store), {"browser_screenshot:tab:tab-4", "browser_screenshot:tab:tab-5"})
+
+        # Same-round capture then mutation: shown once with stale note, then auto-dropped from both buffers
+        shot6 = {**_img_result("c2hvdC02"), "tabId": "tab-6", "attachmentId": "att-6"}
+        buf.ingest_tool_result("browser_screenshot", "c_6", shot6, round_idx=6)
+        buf.invalidate_latest_screenshot(round_idx=6, tab_id="tab-6")
+        self.assertIn("browser_screenshot:tab:tab-6", buf.transient_images)
+        msg = buf.build_visual_context_message()
+        self.assertIsNotNone(msg)
+        self.assertNotIn("browser_screenshot:tab:tab-6", buf.transient_images)
+        self.assertNotIn("browser_screenshot:tab:tab-6", buf.image_store)
+
 
 if __name__ == "__main__":
     unittest.main()

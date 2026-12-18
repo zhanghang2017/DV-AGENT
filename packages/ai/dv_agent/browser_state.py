@@ -7,7 +7,7 @@ from typing import Any
 from urllib.parse import urlsplit
 from uuid import uuid4
 
-from .visual_compare import invalidate_visual_state
+from .visual_compare import get_visual_state, invalidate_visual_state, iter_visual_states, sync_visual_target
 from .errors import AppError
 
 
@@ -26,7 +26,6 @@ PAGE_MUTATING_TOOLS = {
     "browser_upload_file",
     "browser_select_option",
     "browser_press",
-    "browser_select",
 }
 
 
@@ -91,15 +90,24 @@ class RunBrowserState:
             return self._apply_tool_outcome(run, trace, tool_name, args, result, **kwargs)
         except Exception as error:
             # Independent fallback: do not invoke the failed invalidation hook again.
-            vs = run.get("visualState")
-            if isinstance(vs, dict):
+            for vs in iter_visual_states(run):
                 vs["verifiedZones"] = {}
                 vs["fullPageVerifiedRevision"] = None
                 revision = vs.get("implRevision", 0)
                 vs["implRevision"] = (revision if isinstance(revision, int) else 0) + 1
             media = kwargs.get("media")
             if media is not None:
-                media.transient_images.pop("browser_screenshot:latest", None)
+                if hasattr(media, "clear_all_screenshots"):
+                    media.clear_all_screenshots()
+                else:
+                    transient = getattr(media, "transient_images", None)
+                    if isinstance(transient, dict):
+                        for k in [k for k in list(transient.keys()) if isinstance(k, str) and k.startswith("browser_screenshot:")]:
+                            transient.pop(k, None)
+                    store = getattr(media, "image_store", None)
+                    if isinstance(store, dict):
+                        for k in [k for k in list(store.keys()) if isinstance(k, str) and k.startswith("browser_screenshot:")]:
+                            store.pop(k, None)
             run.update(executionOutcome="incomplete", stopReason="state_integrity_error",
                        outcomeReason="关键浏览器状态更新失败，需重新验收", stateIntegrityError=str(error))
             raise StateIntegrityError() from error
@@ -125,14 +133,35 @@ class RunBrowserState:
         """
         is_mutating = tool_name in PAGE_MUTATING_TOOLS
         is_navigation = tool_name in ("browser_open", "browser_navigate")
+        is_tab_select = tool_name == "browser_select"
         may_have_side_effect = (
             status == "succeeded"
             or status in ("cancelled", "unknown")
         )
+        target_tab_id = None
+        if isinstance(result, dict) and isinstance(result.get("tabId"), str) and result["tabId"].strip():
+            target_tab_id = result["tabId"].strip()
+        elif isinstance(args, dict) and isinstance(args.get("tabId"), str) and args["tabId"].strip():
+            target_tab_id = args["tabId"].strip()
+        elif isinstance(run.get("tabId"), str) and run["tabId"].strip():
+            target_tab_id = run["tabId"].strip()
+
+        if is_tab_select and status == "succeeded":
+            # Switch active visualState view to the selected tab without clearing
+            # other tabs' verified visualStates or multi-tab screenshot caches.
+            selected_vs = get_visual_state(run, target_tab_id, create=True, set_current=True)
+            if isinstance(selected_vs, dict) and isinstance(result, dict):
+                sel_page_key = str(result.get("pageKey") or browser_url_key(result.get("url") or ""))
+                sel_rev = int(result["revision"]) if isinstance(result.get("revision"), int) else None
+                sync_visual_target(selected_vs, tab_id=target_tab_id, page_key=sel_page_key or None, page_revision=sel_rev)
+
         if (is_mutating or is_navigation) and may_have_side_effect:
             if media is not None:
-                media.invalidate_latest_screenshot(round_idx=round_idx)
-            vs = run.get("visualState")
+                try:
+                    media.invalidate_latest_screenshot(round_idx=round_idx, tab_id=target_tab_id)
+                except TypeError:
+                    media.invalidate_latest_screenshot(round_idx=round_idx)
+            vs = get_visual_state(run, target_tab_id, create=False, set_current=is_navigation)
             if isinstance(vs, dict) and vs.get("active"):
                 # Only allow zone-scoped invalidation when the tool succeeded cleanly;
                 # cancelled/unknown outcomes conservatively invalidate all zones.
@@ -141,7 +170,19 @@ class RunBrowserState:
                     raw_zone = args.get("zoneId")
                     if isinstance(raw_zone, str) and raw_zone.strip():
                         attr_zone = raw_zone.strip()
-                invalidate_visual_state(vs, zone_id=attr_zone)
+                nav_page_key = None
+                nav_page_rev = None
+                if is_navigation and status == "succeeded" and isinstance(result, dict):
+                    nav_page_key = str(result.get("pageKey") or browser_url_key(result.get("url") or "")) or None
+                    if isinstance(result.get("revision"), int):
+                        nav_page_rev = int(result["revision"])
+                invalidate_visual_state(
+                    vs,
+                    zone_id=attr_zone,
+                    tab_id=target_tab_id,
+                    page_key=nav_page_key,
+                    page_revision=nav_page_rev,
+                )
 
         mutated_page = status == "succeeded" and is_mutating
         reset_streak = False
@@ -149,6 +190,12 @@ class RunBrowserState:
 
         if status == "succeeded" and isinstance(result, dict):
             read_page_key = result.pop("pageKey", None) if tool_name == "browser_read" else None
+            if tool_name == "browser_read":
+                read_vs = get_visual_state(run, target_tab_id, create=False)
+                if isinstance(read_vs, dict) and read_vs.get("active"):
+                    r_key = str(read_page_key or browser_url_key(result.get("url") or ""))
+                    r_rev = int(result["revision"]) if isinstance(result.get("revision"), int) else None
+                    sync_visual_target(read_vs, tab_id=target_tab_id, page_key=r_key or None, page_revision=r_rev)
             if isinstance(result.get("url"), str) and result["url"]:
                 last_url = result["url"]
             if is_navigation and result.get("requestedUrl"):

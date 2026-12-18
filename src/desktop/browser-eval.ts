@@ -216,24 +216,35 @@ export class BrowserEvalService {
             callArgs.push({ objectId });
           }
           for (const file of resolvedFiles) {
-            if (!target.check() || signal.aborted) throw evalError('EVAL_STALE_CONTEXT', '页面已变化或任务已停止，脚本未执行');
+            if (!target.check() || signal.aborted || !connection.contexts.some(c => c.uniqueId === context!.uniqueId)) {
+              throw evalError('EVAL_STALE_CONTEXT', '页面已变化或任务已停止，脚本未执行');
+            }
             const partsRes = await send('Runtime.callFunctionOn', {
               functionDeclaration: 'function(){return [];}',
               uniqueContextId: context.uniqueId,
               returnByValue: false,
               objectGroup: group,
             }, context.sessionId);
-            const partsId = partsRes.result?.objectId;
-            if (!partsId) throw evalError('EVAL_CONTEXT_ERROR', `无法为文件 ${file.name} 初始化页面缓冲区`);
+            if (partsRes.exceptionDetails || !partsRes.result?.objectId) {
+              const reason = String(partsRes.exceptionDetails?.exception?.description ?? partsRes.exceptionDetails?.text ?? '').split('\n')[0];
+              throw evalError('EVAL_CONTEXT_ERROR', `无法为文件 ${file.name} 初始化页面缓冲区${reason ? `: ${reason}` : ''}`);
+            }
+            const partsId = partsRes.result.objectId;
             for (let offset = 0; offset < file.bytes.length; offset += FILE_CHUNK_BYTES) {
-              if (!target.check() || signal.aborted) throw evalError('EVAL_STALE_CONTEXT', '页面已变化或任务已停止，脚本未执行');
+              if (!target.check() || signal.aborted || !connection.contexts.some(c => c.uniqueId === context!.uniqueId)) {
+                throw evalError('EVAL_STALE_CONTEXT', '页面已变化或任务已停止，脚本未执行');
+              }
               const chunk = file.bytes.subarray(offset, offset + FILE_CHUNK_BYTES).toString('base64');
-              await send('Runtime.callFunctionOn', {
+              const chunkRes = await send('Runtime.callFunctionOn', {
                 objectId: partsId,
                 functionDeclaration: 'function(b64){const raw=atob(b64);const buf=new Uint8Array(raw.length);for(let i=0;i<raw.length;i++)buf[i]=raw.charCodeAt(i);this.push(buf);return true;}',
                 arguments: [{ value: chunk }],
                 returnByValue: true,
               }, context.sessionId);
+              if (chunkRes.exceptionDetails || chunkRes.result?.value !== true) {
+                const reason = String(chunkRes.exceptionDetails?.exception?.description ?? chunkRes.exceptionDetails?.text ?? '').split('\n')[0];
+                throw evalError('EVAL_CONTEXT_ERROR', `文件 ${file.name} 分片注入失败${reason ? `: ${reason}` : ''}`);
+              }
             }
             const fileRes = await send('Runtime.callFunctionOn', {
               objectId: partsId,
@@ -242,8 +253,20 @@ export class BrowserEvalService {
               returnByValue: false,
               objectGroup: group,
             }, context.sessionId);
-            const fileObjectId = fileRes.result?.objectId;
-            if (!fileObjectId) throw evalError('EVAL_CONTEXT_ERROR', `无法在页面上下文中构造 File 对象: ${file.name}`);
+            if (fileRes.exceptionDetails || !fileRes.result?.objectId) {
+              const reason = String(fileRes.exceptionDetails?.exception?.description ?? fileRes.exceptionDetails?.text ?? '').split('\n')[0];
+              throw evalError('EVAL_CONTEXT_ERROR', `无法在页面上下文中构造 File 对象: ${file.name}${reason ? `: ${reason}` : ''}`);
+            }
+            const fileObjectId = fileRes.result.objectId;
+            const sizeCheck = await send('Runtime.callFunctionOn', {
+              objectId: fileObjectId,
+              functionDeclaration: 'function(expected){return this instanceof File && this.size === expected;}',
+              arguments: [{ value: file.bytes.length }],
+              returnByValue: true,
+            }, context.sessionId);
+            if (sizeCheck.exceptionDetails || sizeCheck.result?.value !== true) {
+              throw evalError('EVAL_CONTEXT_ERROR', `文件 ${file.name} 注入完整性校验失败`);
+            }
             callArgs.push({ objectId: fileObjectId });
           }
           if (!target.check() || signal.aborted) throw evalError('EVAL_STALE_CONTEXT', '页面已变化或任务已停止，脚本未执行');

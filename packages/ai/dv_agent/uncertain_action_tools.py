@@ -5,6 +5,7 @@ from __future__ import annotations
 from .context import now
 from .errors import AppError
 from .uncertain_actions import find_candidate_evidence_calls, verify_evidence_for_action
+from .visual_compare import get_visual_state
 
 _VERIFICATION_SCHEMA = {
     "type": "object",
@@ -13,6 +14,7 @@ _VERIFICATION_SCHEMA = {
         "summary": {"type": "string"},
         "references": {"type": "array", "items": {"type": "string", "description": "成功的只读工具调用 ID"}},
         "zoneId": {"type": "string", "description": "可选：区域 ID（整页终验传 __full_page__）"},
+        "tabId": {"type": "string", "description": "可选：验收目标标签页 ID（默认使用当前任务标签页）"},
         "compareTraceId": {"type": "string", "description": "可选：browser_visual_compare 返回的 compareTraceId"},
         "referenceId": {"type": "string"},
         "referenceVersion": {"type": "string"},
@@ -92,9 +94,15 @@ def register_uncertain_action_tools(registry, session, run: dict, *, ask_user_ha
                 raise AppError("未找到对应的视觉对比证据 compareTraceId，请先调用 browser_visual_compare", "INVALID_ARGUMENT")
             if ev.get("status") != "compared":
                 raise AppError("不可使用 unverified 或失败的比较证据提交验收", "INVALID_ARGUMENT")
-            vs = run.get("visualState")
+            req_tab_id = args.get("tabId").strip() if isinstance(args.get("tabId"), str) and args["tabId"].strip() else ""
+            target_tab_id = req_tab_id or (str(run.get("tabId") or "").strip())
+            vs = get_visual_state(run, target_tab_id or None, create=False)
             if not isinstance(vs, dict):
                 raise AppError("当前缺少活跃的 visualState", "INVALID_STATE")
+            ev_tab_id = str(ev.get("tabId") or "").strip()
+            vs_tab_id = str(vs.get("tabId") or "").strip()
+            if (target_tab_id and ev_tab_id and ev_tab_id != target_tab_id) or (ev_tab_id != vs_tab_id):
+                raise AppError("视觉对比证据来自其他标签页，请重新对比", "INVALID_ARGUMENT")
             if ev.get("pageKey") != vs.get("pageKey") or ev.get("pageRevision") != vs.get("pageRevision"):
                 raise AppError("视觉对比证据来自其他页面或已过期的页面版本，请重新对比", "INVALID_ARGUMENT")
             if ev.get("implRevision") != vs.get("implRevision"):
@@ -115,6 +123,8 @@ def register_uncertain_action_tools(registry, session, run: dict, *, ask_user_ha
                         "compareTraceId": compare_trace_id,
                         "verifiedAt": now(),
                     }
+                else:
+                    vs["fullPageVerifiedRevision"] = ev.get("implRevision", vs.get("implRevision", 0))
         verification_record = {
             "passed": args["passed"],
             "summary": args["summary"].strip(),

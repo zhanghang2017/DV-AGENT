@@ -10,7 +10,7 @@ from uuid import uuid4
 from .browser_state import browser_url_key, safe_browser_url, set_browser_block
 from .errors import AppError
 from .tool_registry import default_browser_domain_update
-from .visual_compare import compare_pngs, default_visual_state, invalidate_visual_state
+from .visual_compare import compare_pngs, get_visual_state, sync_visual_target
 
 
 async def handle_browser_handoff(host, session, run, args):
@@ -116,14 +116,24 @@ def register_browser_tools(registry, session, run: dict, host, browser_tools: li
         shot_args = {}
         if isinstance(args.get("selector"), str) and args["selector"].strip():
             shot_args["selector"] = args["selector"].strip()
+        req_tab_id = args.get("tabId").strip() if isinstance(args.get("tabId"), str) and args["tabId"].strip() else ""
+        if req_tab_id:
+            shot_args["tabId"] = req_tab_id
         shot_req = {"runId": run["runId"], "name": "browser_screenshot", "args": shot_args}
-        if isinstance(args.get("tabId"), str) and args["tabId"].strip():
-            shot_req["tabId"] = args["tabId"].strip()
         try:
             shot_resp = await host("browser.run", shot_req)
             shot = shot_resp.get("result") if isinstance(shot_resp, dict) and isinstance(shot_resp.get("result"), dict) else shot_resp
         except Exception as err:
             ev = {"status": "unverified", "reason": f"无法截取真实渲染页：{err}", "compareTraceId": compare_id}
+            session.visual_compares[compare_id] = ev
+            return ev
+        shot_tab_id = str((shot.get("tabId") if isinstance(shot, dict) else "") or "").strip()
+        if req_tab_id and shot_tab_id and shot_tab_id != req_tab_id:
+            ev = {
+                "status": "unverified",
+                "reason": f"截图返回标签页 {shot_tab_id} 与请求目标 {req_tab_id} 不一致，已拒绝作为视觉验收依据",
+                "compareTraceId": compare_id,
+            }
             session.visual_compares[compare_id] = ev
             return ev
         cur_parts = shot.get("content") if isinstance(shot, dict) else None
@@ -132,17 +142,26 @@ def register_browser_tools(registry, session, run: dict, host, browser_tools: li
             ev = {"status": "unverified", "reason": "截图未返回有效图像数据", "compareTraceId": compare_id}
             session.visual_compares[compare_id] = ev
             return ev
-        vs = run.setdefault("visualState", default_visual_state())
+        cur_tab_id = shot_tab_id or req_tab_id or str(
+            (shot_resp.get("tabId") if isinstance(shot_resp, dict) else "") or run.get("tabId") or ""
+        ).strip()
+        vs = get_visual_state(
+            run,
+            cur_tab_id or None,
+            create=True,
+            set_current=(not req_tab_id or cur_tab_id == str(run.get("tabId") or "").strip()),
+        )
         vs["active"] = True
         cur_page_key = str(shot.get("pageKey") or browser_url_key(shot.get("url") or ""))
         cur_page_rev = int(shot.get("revision") or 0)
-        invalidate_visual_state(vs, page_key=cur_page_key or None, page_revision=cur_page_rev)
+        sync_visual_target(vs, tab_id=cur_tab_id or None, page_key=cur_page_key or None, page_revision=cur_page_rev)
         zone_id = str(args.get("zoneId") or "__full_page__").strip() or "__full_page__"
         zone_rev = int((vs.get("zoneRevisions") or {}).get(zone_id, 0))
         diff = compare_pngs(base64.b64decode(ref_entry["b64"]), base64.b64decode(cur_b64))
         ev = {
             "status": "compared",
             "compareTraceId": compare_id,
+            "tabId": cur_tab_id,
             "zoneId": zone_id,
             "referenceId": ref_id,
             "referenceVersion": ref_entry["version"],

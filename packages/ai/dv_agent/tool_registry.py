@@ -283,17 +283,31 @@ def register_tool_search(registry: ToolRegistry, session, run: dict, host) -> No
                     matched.append(definition)
         elif query:
             tokens = [tok for tok in query.split() if tok]
-            for definition in candidates:
+            scored: list[tuple[tuple[int, int, int, int], int, dict]] = []
+            for idx, definition in enumerate(candidates):
                 tool_name = definition["function"]["name"]
+                tool_name_lower = tool_name.lower()
                 haystack = " ".join([
                     tool_name,
                     registry.source(tool_name),
                     str(definition["function"].get("description") or ""),
                 ]).lower()
-                if all(tok in haystack for tok in tokens):
-                    matched.append(definition)
-                    if len(matched) >= 8:
-                        break
+                exact_name_hit = int(any(tok == tool_name_lower for tok in tokens))
+                name_substr_hit = int(any(tok in tool_name_lower for tok in tokens))
+                matched_count = sum(1 for tok in tokens if tok in haystack)
+                if matched_count > 0:
+                    all_hit = int(matched_count == len(tokens))
+                    scored.append(((exact_name_hit, all_hit, matched_count, name_substr_hit), -idx, definition))
+            high_conf = [item for item in scored if item[0][0] or item[0][1]]
+            if high_conf:
+                pool = high_conf
+            elif len(tokens) >= 2:
+                min_hits = max(2, (len(tokens) + 1) // 2)
+                pool = [item for item in scored if item[0][2] >= min_hits]
+            else:
+                pool = scored
+            pool.sort(key=lambda item: (item[0], item[1]), reverse=True)
+            matched = [item[2] for item in pool[:8]]
         else:
             matched = candidates[:8]
 

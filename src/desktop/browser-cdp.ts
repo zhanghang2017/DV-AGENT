@@ -65,7 +65,35 @@ const SPECIAL_KEYS: Record<string, { key: string; code: string; keyCode: number 
   pageup: { key: 'PageUp', code: 'PageUp', keyCode: 33 },
   pagedown: { key: 'PageDown', code: 'PageDown', keyCode: 34 },
   space: { key: ' ', code: 'Space', keyCode: 32 },
+  equal: { key: '=', code: 'Equal', keyCode: 187 },
+  '=': { key: '=', code: 'Equal', keyCode: 187 },
+  plus: { key: '+', code: 'Equal', keyCode: 187 },
+  '+': { key: '+', code: 'Equal', keyCode: 187 },
+  minus: { key: '-', code: 'Minus', keyCode: 189 },
+  '-': { key: '-', code: 'Minus', keyCode: 189 },
+  bracketleft: { key: '[', code: 'BracketLeft', keyCode: 219 },
+  '[': { key: '[', code: 'BracketLeft', keyCode: 219 },
+  bracketright: { key: ']', code: 'BracketRight', keyCode: 221 },
+  ']': { key: ']', code: 'BracketRight', keyCode: 221 },
+  slash: { key: '/', code: 'Slash', keyCode: 191 },
+  '/': { key: '/', code: 'Slash', keyCode: 191 },
+  backslash: { key: '\\', code: 'Backslash', keyCode: 220 },
+  '\\': { key: '\\', code: 'Backslash', keyCode: 220 },
+  period: { key: '.', code: 'Period', keyCode: 190 },
+  '.': { key: '.', code: 'Period', keyCode: 190 },
+  comma: { key: ',', code: 'Comma', keyCode: 188 },
+  ',': { key: ',', code: 'Comma', keyCode: 188 },
+  semicolon: { key: ';', code: 'Semicolon', keyCode: 186 },
+  ';': { key: ';', code: 'Semicolon', keyCode: 186 },
+  quote: { key: "'", code: 'Quote', keyCode: 222 },
+  "'": { key: "'", code: 'Quote', keyCode: 222 },
+  backquote: { key: '`', code: 'Backquote', keyCode: 192 },
+  '`': { key: '`', code: 'Backquote', keyCode: 192 },
 };
+
+function keyPrecheckError(message: string) {
+  return Object.assign(new Error(message), { code: 'INVALID_ARGUMENT', executionStarted: false });
+}
 
 const MODIFIER_BITS: Record<string, number> = {
   alt: 1,
@@ -79,8 +107,17 @@ const MODIFIER_BITS: Record<string, number> = {
 };
 
 export function parseKeyCombo(combo: string): { modifiers: number; key: string; code: string; keyCode: number } {
-  const parts = String(combo ?? '').split('+').map((p) => p.trim()).filter(Boolean);
-  if (!parts.length) throw new Error('请提供按键名称');
+  const trimmed = String(combo ?? '').trim();
+  if (!trimmed) throw keyPrecheckError('请提供按键名称');
+  let parts: string[];
+  if (trimmed === '+') {
+    parts = ['+'];
+  } else if (trimmed.endsWith('++')) {
+    parts = [...trimmed.slice(0, -2).split('+').map((p) => p.trim()).filter(Boolean), '+'];
+  } else {
+    parts = trimmed.split('+').map((p) => p.trim()).filter(Boolean);
+  }
+  if (!parts.length) throw keyPrecheckError('请提供按键名称');
   let modifiers = 0;
   let mainPart = '';
   for (const part of parts) {
@@ -90,10 +127,10 @@ export function parseKeyCombo(combo: string): { modifiers: number; key: string; 
     } else if (!mainPart) {
       mainPart = part;
     } else {
-      throw new Error(`不支持的组合键格式: ${combo}`);
+      throw keyPrecheckError(`不支持的组合键格式: ${combo}`);
     }
   }
-  if (!mainPart) throw new Error(`组合键缺少主键: ${combo}`);
+  if (!mainPart) throw keyPrecheckError(`组合键缺少主键: ${combo}`);
   const special = SPECIAL_KEYS[mainPart.toLowerCase()];
   if (special) return { modifiers, ...special };
   if (/^[a-zA-Z]$/.test(mainPart)) {
@@ -103,7 +140,7 @@ export function parseKeyCombo(combo: string): { modifiers: number; key: string; 
   if (/^[0-9]$/.test(mainPart)) {
     return { modifiers, key: mainPart, code: `Digit${mainPart}`, keyCode: mainPart.charCodeAt(0) };
   }
-  throw new Error(`不支持的按键: ${combo}`);
+  throw keyPrecheckError(`不支持的按键: ${combo}`);
 }
 
 export async function dispatchKeyCombo(page: WebContents, combo: string, signal: AbortSignal) {

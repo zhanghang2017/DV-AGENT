@@ -15,7 +15,7 @@ from .compact import estimate_messages_tokens, estimate_text_tokens
 DEFAULT_LIMITS = {"maxActiveMs": 0, "maxModelRequests": 0}
 DEFAULT_SAFETY_MAX_REQUESTS = 80
 DEFAULT_SAFETY_MAX_ACTIVE_MS = 0
-DEFAULT_TOOL_CLEAR = {"toolClearTriggerTokens": 72000, "toolClearKeepRecent": 4, "toolClearMinTokens": 16000}
+DEFAULT_TOOL_CLEAR = {"toolClearTriggerTokens": 72000, "toolClearKeepRecent": 6, "toolClearMinTokens": 16000}
 NOTE_FIELDS = {"goal", "currentStep", "completed", "pending", "blockers", "references"}
 
 
@@ -140,6 +140,7 @@ class ExecutionLedger:
         self.read_only_rounds = 0
         self.read_only_pacing_notified = False
         self.read_only_pacing_level = 0
+        self.post_mutation_stall_notified = False
 
     def waiting_ms(self):
         inherited = max(0, self.waiting_source() - self.waiting_origin) if self.waiting_source else 0
@@ -338,7 +339,8 @@ class ExecutionLedger:
         if mutated:
             self.has_mutated = True
             self.read_only_rounds = 0
-        elif not self.has_mutated:
+            self.post_mutation_stall_notified = False
+        else:
             self.read_only_rounds += 1
 
     def check_budget_watermark(self):

@@ -85,6 +85,80 @@ class TestBrowserState(unittest.TestCase):
         self.assertEqual(run_err["stopReason"], "state_integrity_error")
         self.assertEqual(len(unaffected["visualState"]["verifiedZones"]), 2)
 
+    def test_browser_select_does_not_invalidate_and_eval_only_invalidates_target_tab(self):
+        bs = RunBrowserState()
+        media = RunMediaBuffer()
+        media.ingest_tool_result(
+            "browser_screenshot",
+            "c1",
+            {"tabId": "tab-ref", "attachmentId": "a1", "content": [{"type": "image", "mimeType": "image/png", "data": "QUFB"}]},
+            round_idx=1,
+        )
+        media.ingest_tool_result(
+            "browser_screenshot",
+            "c2",
+            {"tabId": "tab-work", "attachmentId": "a2", "content": [{"type": "image", "mimeType": "image/png", "data": "QkJC"}]},
+            round_idx=2,
+        )
+        media.build_visual_context_message()
+
+        run = {"runId": "r3", "tabId": "tab-work", "visualState": _active_visual_state()}
+        info = bs.on_tool_outcome(
+            run,
+            {},
+            "browser_select",
+            {"tabId": "tab-work"},
+            {"tabId": "tab-work", "active": True},
+            status="succeeded",
+            media=media,
+            round_idx=3,
+        )
+        self.assertFalse(info["mutated_page"])
+        self.assertIn("browser_screenshot:tab:tab-ref", media.transient_images)
+        self.assertIn("browser_screenshot:tab:tab-work", media.transient_images)
+
+        # browser_eval on tab-work only invalidates tab-work, keeping tab-ref
+        bs.on_tool_outcome(
+            run,
+            {},
+            "browser_eval",
+            {"script": "() => 1"},
+            {"value": 1, "tabId": "tab-work"},
+            status="succeeded",
+            media=media,
+            round_idx=4,
+        )
+        self.assertIn("browser_screenshot:tab:tab-ref", media.transient_images)
+        self.assertNotIn("browser_screenshot:tab:tab-work", media.transient_images)
+
+    def test_state_integrity_fallback_clears_all_tab_screenshots_and_image_store(self):
+        bs = RunBrowserState()
+        media = RunMediaBuffer()
+        media.ingest_tool_result(
+            "browser_screenshot",
+            "c1",
+            {"tabId": "tab-a", "attachmentId": "a1", "content": [{"type": "image", "mimeType": "image/png", "data": "QUFB"}]},
+            round_idx=1,
+        )
+        media.ingest_tool_result(
+            "browser_screenshot",
+            "c2",
+            {"tabId": "tab-b", "attachmentId": "a2", "content": [{"type": "image", "mimeType": "image/png", "data": "QkJC"}]},
+            round_idx=2,
+        )
+        media.build_visual_context_message()
+
+        def _boom(**_kwargs):
+            raise RuntimeError("broken media hook")
+
+        media.invalidate_latest_screenshot = _boom
+        run = {"runId": "r_err", "tabId": "tab-a", "visualState": _active_visual_state()}
+        with self.assertRaises(StateIntegrityError):
+            bs.on_tool_outcome(run, {}, "browser_click", {}, {}, status="succeeded", media=media, round_idx=3)
+
+        self.assertEqual([k for k in media.transient_images if k.startswith("browser_screenshot:")], [])
+        self.assertEqual([k for k in media.image_store if k.startswith("browser_screenshot:")], [])
+
 
 if __name__ == "__main__":
     unittest.main()

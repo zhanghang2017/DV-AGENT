@@ -79,6 +79,32 @@ def _extract_markdown_headings(text: str, limit: int = 8) -> list[str]:
     return headings
 
 
+def _extract_offload_text(result: Any, serialized: str) -> tuple[str, Any]:
+    """Unwrap pure-text MCP envelopes before offloading to avoid nested JSON escaping bloat."""
+    if (
+        isinstance(result, dict)
+        and isinstance(result.get("content"), list)
+        and result["content"]
+        and set(result.keys()).issubset({"content", "isError"})
+        and not result.get("isError")
+        and all(
+            isinstance(part, dict) and part.get("type") == "text" and isinstance(part.get("text"), str)
+            for part in result["content"]
+        )
+    ):
+        unwrapped = "\n".join(part["text"] for part in result["content"])
+        parsed_inner: Any = None
+        if unwrapped.startswith("{") and unwrapped.endswith("}"):
+            try:
+                candidate = json.loads(unwrapped)
+                if isinstance(candidate, dict):
+                    parsed_inner = candidate
+            except (ValueError, TypeError):
+                pass
+        return unwrapped, parsed_inner
+    return serialized, result
+
+
 def _is_pre_execution_rejection(error: Exception) -> bool:
     """Return True when an exception deterministically prevented side-effect execution."""
     error_data = getattr(error, "data", None)
@@ -107,6 +133,7 @@ _NON_DELIVERABLE_STATE_TOOLS = frozenset({
     "uncertain_action_resolve",
     "tool_search",
     "browser_wait",
+    "browser_select",
     "figma_download_image",
 })
 
@@ -163,6 +190,7 @@ class ToolExecutionService:
         trace: dict,
         media: Any,
         ledger: Any,
+        round_idx: int | None = None,
     ) -> tuple[dict[str, Any], bool, bool, bool]:
         """Classify an exception, update trace/ledger/domain state, and return (result, not_started, effect_unknown, policy_blocked)."""
         raw_data = getattr(error, "data", {})
@@ -185,6 +213,7 @@ class ToolExecutionService:
                     status="unknown" if dispatched and not not_started else "failed",
                     has_new_images=False,
                     media=media,
+                    round_idx=round_idx,
                 )
         finally:
             if effect_unknown:
@@ -270,9 +299,12 @@ class ToolExecutionService:
             host_fn = getattr(rt, "host", None)
             if callable(host_fn):
                 try:
+                    offload_text, index_candidate = (
+                        (serialized, result) if skill_batch else _extract_offload_text(result, serialized)
+                    )
                     saved = await host_fn(
                         "toolResult.save",
-                        {"runId": run.get("parentRunId") or run["runId"], "tool": tool_name, "content": serialized},
+                        {"runId": run.get("parentRunId") or run["runId"], "tool": tool_name, "content": offload_text},
                     )
                     if isinstance(saved, dict) and isinstance(saved.get("ref"), str):
                         if skill_batch:
@@ -280,7 +312,7 @@ class ToolExecutionService:
                                 "resultRef": saved["ref"],
                                 "tool": tool_name,
                                 "id": result["id"],
-                                "totalChars": saved.get("totalChars", len(serialized)),
+                                "totalChars": saved.get("totalChars", len(offload_text)),
                                 "fileIndex": [
                                     {
                                         "file": name,
@@ -298,13 +330,17 @@ class ToolExecutionService:
                             offload_payload = {
                                 "resultRef": saved["ref"],
                                 "tool": tool_name,
-                                "totalChars": saved.get("totalChars", len(serialized)),
+                                "totalChars": saved.get("totalChars", len(offload_text)),
                                 "previewChars": 4000,
-                                "preview": serialized[:4000],
+                                "preview": offload_text[:4000],
                                 "note": f"结果超过 {inline_limit} 字符已外存，如需查看后续片段或按关键词检索请调用 tool_result_read",
                             }
-                            if isinstance(result, dict):
-                                index_source = result.get("value") if isinstance(result.get("value"), dict) else result
+                            if isinstance(index_candidate, dict):
+                                index_source = (
+                                    index_candidate.get("value")
+                                    if isinstance(index_candidate.get("value"), dict)
+                                    else index_candidate
+                                )
                                 if isinstance(index_source, dict) and len(index_source) > 1:
                                     offload_payload["keyIndex"] = [
                                         {
@@ -587,6 +623,7 @@ class ToolExecutionService:
                             status="cancelled" if dispatched else "failed",
                             has_new_images=False,
                             media=media,
+                            round_idx=total_tool_rounds,
                         )
                     except StateIntegrityError:
                         pass
@@ -617,6 +654,7 @@ class ToolExecutionService:
                     trace=trace,
                     media=media,
                     ledger=ledger,
+                    round_idx=total_tool_rounds,
                 )
                 if hit_policy_block:
                     policy_blocked = True

@@ -411,9 +411,10 @@ def clear_tool_results(
         already_freed=0,
     )
     new_skill_ref_upto = prev_skill_ref_upto
-    # Pass 1.5 (Skill LRU): if context still lacks comfortable headroom, evict oldest references/*.md
-    # until reaching headroom_target while keeping entry SKILL.md and recent references live.
-    if tokens_now > headroom_target:
+    # Pass 1.5 (Skill LRU): evict oldest references/*.md only when context remains
+    # close to trigger after clearing non-skill outputs, avoiding cache/reread thrashing.
+    skill_ref_trigger = int(trigger * 0.88)
+    if tokens_now > skill_ref_trigger:
         ref_freed, ref_upto = _clear_pass(
             keep,
             skill_scope="entry",
@@ -570,7 +571,7 @@ def resolve_context_budget(model_config: dict, tool_clear_overrides: dict | None
     trigger = int(usable_limit * 0.75)
     auto_compact_trigger = int(usable_limit * 0.90)
     clear_at_least = max(4000, int(usable_limit * 0.30))
-    keep = 4
+    keep = 6
     if isinstance(tool_clear_overrides, dict):
         if "trigger" in tool_clear_overrides and tool_clear_overrides.get("explicit_trigger"):
             trigger = min(tool_clear_overrides["trigger"], usable_limit) if tool_clear_overrides["trigger"] else 0

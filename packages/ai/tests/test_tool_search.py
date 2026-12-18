@@ -365,6 +365,51 @@ class ToolSearchTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("notion_search", seen_tools[1])
             self.assertEqual(session.context.run["executionOutcome"], "completed")
 
+    async def test_tool_search_query_ranks_mixed_language_and_exact_name_hits(self):
+        from dv_agent.tool_registry import ToolRegistry, register_tool_search
+
+        registry = ToolRegistry()
+        registry.register(
+            {
+                "type": "function",
+                "function": {
+                    "name": "workspace_exec",
+                    "description": "在按需启用的隔离 Modal 沙箱运行 Python。",
+                    "parameters": {"type": "object", "properties": {}},
+                },
+            },
+            lambda _a: asyncio.sleep(0, result={}),
+            deferred=True,
+        )
+        registry.register(
+            {
+                "type": "function",
+                "function": {
+                    "name": "mcp_demo_list",
+                    "description": "列出远程项目列表",
+                    "parameters": {"type": "object", "properties": {}},
+                },
+            },
+            lambda _a: asyncio.sleep(0, result={}),
+            deferred=True,
+        )
+        run = {"runId": "r-q"}
+
+        async def host(method, params=None):
+            if method == "workspace.status":
+                return {"available": True}
+            return {"ok": True}
+
+        register_tool_search(registry, None, run, host)
+        res = await registry.call("tool_search", {"query": "workspace_exec python sandbox"})
+        self.assertEqual(res["activated"], ["workspace_exec"])
+        self.assertEqual(res["totalMatched"], 1)
+
+        # High-confidence cutoff: unrelated multi-word query with only 1 weak word match must not over-activate
+        res_empty = await registry.call("tool_search", {"query": "image ocr analyze python"})
+        self.assertEqual(res_empty["activated"], [])
+        self.assertEqual(res_empty["totalMatched"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()

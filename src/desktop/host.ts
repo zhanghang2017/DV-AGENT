@@ -164,6 +164,9 @@ export class DesktopHost {
   private assertSharedTabAccess(active:ActiveRun,tabId:string){
     if(!tabId||typeof tabId!=='string')throw new Error('无效标签页 ID');
     this.pruneSharedGrants(active);
+    if(active.revokedSharedTabs.has(tabId)&&!active.agentTabs.has(tabId)&&tabId!==active.initialTabId){
+      throw new Error('共享标签页未授权，或因页面跳转/关闭已自动失效');
+    }
     if(tabId===active.initialTabId||tabId===active.target.tabId||active.agentTabs.has(tabId))return;
     if(active.sharedTabGrants.has(tabId)){
       const owner=this.owners.get(tabId);

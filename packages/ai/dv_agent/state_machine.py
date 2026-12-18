@@ -5,6 +5,7 @@ from typing import Awaitable, Callable, Literal
 
 from . import deliverables
 from .errors import AppError
+from .visual_compare import iter_visual_states
 
 ExecutionMode = Literal["ask", "plan", "craft"]
 ReplanPolicy = Literal["off", "on_error", "active"]
@@ -95,14 +96,15 @@ class PlanExecuteStateMachine:
 
     @staticmethod
     def _has_incomplete_visual_state(run: dict) -> bool:
-        vs = run.get("visualState")
-        if not isinstance(vs, dict):
-            return False
-        impl_rev = vs.get("implRevision", 0)
-        if vs.get("fullPageVerifiedRevision") == impl_rev and impl_rev > 0:
-            return False
-        zones = vs.get("verifiedZones")
-        return bool(vs.get("active") or (isinstance(zones, dict) and len(zones) > 0))
+        for vs in iter_visual_states(run):
+            impl_rev = vs.get("implRevision", 0)
+            full_rev = vs.get("fullPageVerifiedRevision")
+            if full_rev is not None and full_rev == impl_rev:
+                continue
+            zones = vs.get("verifiedZones")
+            if bool(vs.get("active") or (isinstance(zones, dict) and len(zones) > 0)):
+                return True
+        return False
 
     def _is_readonly_tool(self, name: str, original_name: str) -> bool:
         return self.context.tools.classifications.get(name) in {"readonly", "control"}
@@ -145,9 +147,13 @@ class PlanExecuteStateMachine:
                 mutated_page = bool(craft_result.get("mutated_page"))
                 deliverable_missing = bool(run.get("deliverables")) and bool(deliverables.summary(run).get("missing"))
                 requirements_pending = deliverable_missing or self._has_unfinished_todos()
-                budget_incomplete = self._is_budget_soft_land(run) and (
-                    requirements_pending or self._has_incomplete_visual_state(run)
+                all_deliverables_fulfilled = (
+                    bool(run.get("deliverables"))
+                    and not deliverable_missing
+                    and not self._has_unfinished_todos()
+                    and not self._has_incomplete_visual_state(run)
                 )
+                budget_incomplete = self._is_budget_soft_land(run) and not all_deliverables_fulfilled
                 if mutated_page and self.policy.visual_verify and not craft_result.get("failed") and not requirements_pending and not budget_incomplete:
                     passed, feedback = await self._verify_node(mutated_page=True)
                     if passed:

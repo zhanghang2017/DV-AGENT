@@ -482,3 +482,96 @@ test('parseUpstreamProxy skips DIRECT and selfPort and startResearchNetwork bloc
     await netState.close();
   }
 });
+
+test('host routes browser_screenshot(tabId) to explicit target tab and normalizeExecutionLimits preserves explicit keep=4',async()=>{
+  const {normalizeExecutionLimits,DEFAULT_TOOL_CLEAR_LIMITS}=await import('../dist/desktop/data-validation.js');
+  assert.equal(DEFAULT_TOOL_CLEAR_LIMITS.toolClearKeepRecent,6);
+  const explicitFour=normalizeExecutionLimits({maxActiveMs:0,maxModelRequests:0,toolClearKeepRecent:4});
+  assert.equal(explicitFour.toolClearKeepRecent,4);
+  const defaultSix=normalizeExecutionLimits({maxActiveMs:0,maxModelRequests:0,toolClearKeepRecent:6});
+  assert.equal(defaultSix.toolClearKeepRecent,undefined);
+
+  // P1-1: browser_screenshot with explicit tabId routes lock and execution to tab-b, not active tab-a
+  const capturedTargets=[];
+  const tabMap=new Map([
+    ['tab-a',{id:'tab-a',revision:1,view:{webContents:{getURL:()=>'https://a.example/'}}}],
+    ['tab-b',{id:'tab-b',revision:1,view:{webContents:{getURL:()=>'https://b.example/'}}}],
+  ]);
+  const fakeTabs={
+    items:[...tabMap.values()],
+    active:'tab-a',
+    get:id=>{const t=tabMap.get(id);if(!t)throw new Error('no tab');return t;},
+  };
+  const host=new DesktopHost(fakeTabs,()=>{},()=>{},()=>false,undefined,undefined,()=>true);
+  host.tools={
+    run:async(name,toolArgs,target)=>{
+      capturedTargets.push({name,tabId:target.tabId,argTabId:toolArgs.tabId});
+      return {path:'/tmp/shot-b.png',url:'https://b.example/',tabId:target.tabId,content:[]};
+    },
+  };
+  host.register({runId:'r-shot-route',chatId:'c-shot',tabId:'tab-a'});
+  host.actives.get('r-shot-route').sharedTabGrants.set('tab-b','https://b.example');
+  const res=await host.execute('browser.run',{runId:'r-shot-route',name:'browser_screenshot',args:{tabId:'tab-b'}});
+  assert.equal(capturedTargets.length,1);
+  assert.equal(capturedTargets[0].tabId,'tab-b');
+  assert.equal(res.result.tabId,'tab-b');
+
+  // Unshared tab-c must be rejected
+  tabMap.set('tab-c',{id:'tab-c',revision:1,view:{webContents:{getURL:()=>'https://c.example/'}}});
+  await assert.rejects(
+    host.execute('browser.run',{runId:'r-shot-route',name:'browser_screenshot',args:{tabId:'tab-c'}}),
+    /未授权|只允许|共享/
+  );
+  host.finish('r-shot-route');
+});
+
+test('host revalidates shared tab grant inside tab lock to prevent navigation race in full-access mode',async()=>{
+  let tabBUrl='https://b.example/start';
+  const tabMap=new Map([
+    ['tab-a',{id:'tab-a',revision:1,view:{webContents:{getURL:()=>'https://a.example/'}}}],
+    ['tab-b',{id:'tab-b',revision:1,view:{webContents:{getURL:()=>tabBUrl}}}],
+  ]);
+  const fakeTabs={
+    items:[...tabMap.values()],
+    active:'tab-a',
+    get:id=>{const t=tabMap.get(id);if(!t)throw new Error('no tab');return t;},
+  };
+  let releaseFirst;
+  const firstEntered=new Promise(resolve=>{releaseFirst=resolve;});
+  let continueFirst;
+  const firstGate=new Promise(resolve=>{continueFirst=resolve;});
+  let shotCount=0;
+  // fullAccess = () => true
+  const host=new DesktopHost(fakeTabs,()=>{},()=>{},()=>true,undefined,undefined,()=>true);
+  host.tools={
+    run:async(name,toolArgs,target)=>{
+      if(name==='browser_read'){
+        releaseFirst();
+        await firstGate;
+        return {url:tabBUrl,text:'ok'};
+      }
+      shotCount++;
+      return {path:'/tmp/shot-b.png',url:tabBUrl,tabId:target.tabId,content:[]};
+    },
+  };
+  host.register({runId:'r-race',chatId:'c-race',tabId:'tab-a'});
+  host.actives.get('r-race').sharedTabGrants.set('tab-b','https://b.example');
+
+  // 1. First request acquires tab-b lock
+  const p1=host.execute('browser.run',{runId:'r-race',name:'browser_read',args:{tabId:'tab-b'}});
+  await firstEntered;
+
+  // 2. Second request passes pre-lock check and queues on tab-b lock
+  const p2=host.execute('browser.run',{runId:'r-race',name:'browser_screenshot',args:{tabId:'tab-b'}});
+
+  // 3. While p2 waits on the lock, tab-b navigates to another origin
+  tabBUrl='https://evil.other/secret';
+  continueFirst();
+
+  // p1 also fails post-run recheck (tab navigated away before returning)
+  await assert.rejects(p1,/共享标签页|未授权|失效/);
+  // p2 must be rejected after acquiring lock; screenshot must never execute
+  await assert.rejects(p2,/共享标签页|未授权|失效/);
+  assert.equal(shotCount,0);
+  host.finish('r-race');
+});

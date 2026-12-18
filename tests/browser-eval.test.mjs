@@ -176,3 +176,61 @@ test('browser_eval injects local files and chat attachments as scoped File objec
     await fs.rm(tmpDir,{recursive:true,force:true});
   }
 });
+
+test('browser_eval file injection fails fast on CDP chunk exceptionDetails and binds cross-origin iframe file auth',async()=>{
+  const tmpDir=await fs.mkdtemp(path.join(os.tmpdir(),'dv-eval-p1-'));
+  const filePath=path.join(tmpDir,'doc.txt');
+  await fs.writeFile(filePath,Buffer.from('hello-world'));
+  try{
+    // 1. P1-2: CDP chunk injection exception must abort before script execution
+    const {page:badPage}=evalPage('https://designer.test/app');
+    const origSend=badPage.debugger.sendCommand.bind(badPage.debugger);
+    badPage.debugger.sendCommand=async(method,params,sessionId)=>{
+      if(method==='Runtime.callFunctionOn'&&typeof params?.functionDeclaration==='string'&&params.functionDeclaration.includes('atob(b64)')){
+        return {result:{type:'object',subtype:'error'},exceptionDetails:{text:'Uncaught Error: chunk decode failed'}};
+      }
+      return origSend(method,params,sessionId);
+    };
+    const badTools=new BrowserTools({get:()=>({id:'t',revision:1,view:{webContents:badPage}})});
+    await assert.rejects(
+      badTools.run('browser_eval',{script:'({files})=>files.f.size',files:{f:filePath}},{tabId:'t'},async()=>{},new AbortController().signal),
+      e=>e.code==='EVAL_CONTEXT_ERROR'&&e.executionStarted===false&&/分片注入失败/.test(e.message),
+    );
+
+    // 2. P1-3: Cross-origin iframe file authorization must bind to iframe origin rather than top-level URL
+    const {page:topPage}=evalPage('https://designer.test/host');
+    const tools=new BrowserTools({get:()=>({id:'t',revision:1,title:'Host Page',view:{webContents:topPage}})});
+    tools.snapshots.set('t',{
+      revision:1,
+      prefix:'s1',
+      frames:new Map(),
+      documents:new Map([
+        ['f0',{frameId:'f0',url:'https://designer.test/host',token:'tok-top',cdpFrameId:'frame-1'}],
+        ['f1',{frameId:'f1',url:'https://iframe.vendor.test/upload',token:'tok-child',cdpFrameId:'frame-2'}],
+      ]),
+      elements:new Map(),
+      boxes:[],
+    });
+    const grants=[];
+    await assert.rejects(
+      tools.run(
+        'browser_eval',
+        {script:'({files})=>files.f.name',frameId:'f1',files:{f:filePath}},
+        {tabId:'t'},
+        async(scope,detail,options)=>{
+          grants.push({scope,detail,options});
+          throw Object.assign(new Error('denied'),{code:'WEB_AUTH_DENIED'});
+        },
+        new AbortController().signal,
+      ),
+      /denied/,
+    );
+    assert.equal(grants.length,1);
+    assert.ok(grants[0].scope.startsWith('file:https://iframe.vendor.test:'),`unexpected scope: ${grants[0].scope}`);
+    assert.equal(grants[0].options?.critical,true);
+    assert.match(grants[0].detail,/目标站点: https:\/\/iframe\.vendor\.test \(frame: f1\)/);
+    assert.match(grants[0].detail,/顶层页面: https:\/\/designer\.test/);
+  }finally{
+    await fs.rm(tmpDir,{recursive:true,force:true});
+  }
+});

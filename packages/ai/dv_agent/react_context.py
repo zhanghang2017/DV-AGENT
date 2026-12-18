@@ -357,28 +357,38 @@ class ContextService:
             not final_reply
             and not workflow
             and str(run.get("graphNode") or "") in ("craft_node", "executor_node")
-            and not getattr(ledger, "has_mutated", False)
         ):
             ro_rounds = getattr(ledger, "read_only_rounds", 0)
-            pacing_level = getattr(ledger, "read_only_pacing_level", 0)
-            if ro_rounds >= 12 and pacing_level < 2:
-                ledger.read_only_pacing_level = 2
-                ledger.read_only_pacing_notified = True
+            if not getattr(ledger, "has_mutated", False):
+                pacing_level = getattr(ledger, "read_only_pacing_level", 0)
+                if ro_rounds >= 12 and pacing_level < 2:
+                    ledger.read_only_pacing_level = 2
+                    ledger.read_only_pacing_notified = True
+                    model_messages.append({
+                        "role": "user",
+                        "content": (
+                            f"[执行进度反馈] 当前已连续进行 {ro_rounds} 轮只读勘察，尚未产生任何页面或文件写入。"
+                            "请本轮立即执行首个实际写入动作（如应用布局/背景或落位首个核心模块），其余细节在写入后按需增量补充。"
+                        ),
+                    })
+                elif ro_rounds >= 6 and pacing_level < 1:
+                    ledger.read_only_pacing_level = 1
+                    ledger.read_only_pacing_notified = True
+                    model_messages.append({
+                        "role": "user",
+                        "content": (
+                            f"[执行进度反馈] 当前已连续进行 {ro_rounds} 轮只读探索，尚未产生任何页面或文件写入。"
+                            "建议先落地首批关键骨架改动，再按需增量读取后续细节。"
+                        ),
+                    })
+            elif ro_rounds >= 8 and not getattr(ledger, "post_mutation_stall_notified", False):
+                ledger.post_mutation_stall_notified = True
+                remaining_rounds = max(1, self.max_tool_rounds - total_tool_rounds)
                 model_messages.append({
                     "role": "user",
                     "content": (
-                        f"[执行进度反馈] 当前已连续进行 {ro_rounds} 轮只读勘察，尚未产生任何页面或文件写入。"
-                        "请本轮立即执行首个实际写入动作（如应用布局/背景或落位首个核心模块），其余细节在写入后按需增量补充。"
-                    ),
-                })
-            elif ro_rounds >= 6 and pacing_level < 1:
-                ledger.read_only_pacing_level = 1
-                ledger.read_only_pacing_notified = True
-                model_messages.append({
-                    "role": "user",
-                    "content": (
-                        f"[执行进度反馈] 当前已连续进行 {ro_rounds} 轮只读探索，尚未产生任何页面或文件写入。"
-                        "建议先落地首批关键骨架改动，再按需增量读取后续细节。"
+                        f"[执行进度状态] 距上次写入已连续进行 {ro_rounds} 轮只读或观测调用（剩余约 {remaining_rounds} 轮工具预算）。"
+                        "请基于已有信息推进下一项实际修改，若目标已达成则直接收尾回复。"
                     ),
                 })
         if visual_msg := media.build_visual_context_message():

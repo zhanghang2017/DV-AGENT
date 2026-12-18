@@ -206,3 +206,26 @@ test('browser_read scopes DOM traversal and text extraction to selector and coll
   assert.ok(script.includes("isFileInput = el.tagName === 'INPUT'"));
   assert.ok(script.includes('scopeRoots.map'));
 });
+
+test('browser_screenshot schema accepts tabId and parseKeyCombo handles punctuation keys with precheck errors', async () => {
+  const { parseKeyCombo } = await import('../dist/desktop/browser-cdp.js');
+  const shotProps = browserTools.find(t => t.function.name === 'browser_screenshot').function.parameters.properties;
+  assert.ok(shotProps.tabId, 'browser_screenshot schema must expose tabId');
+
+  const ctrlEqual = parseKeyCombo('Control+Equal');
+  assert.equal(ctrlEqual.modifiers, 2);
+  assert.equal(ctrlEqual.code, 'Equal');
+
+  const plusKey = parseKeyCombo('+');
+  assert.equal(plusKey.key, '+');
+  assert.equal(plusKey.code, 'Equal');
+
+  const ctrlPlus = parseKeyCombo('Control++');
+  assert.equal(ctrlPlus.modifiers, 2);
+  assert.equal(ctrlPlus.key, '+');
+
+  assert.throws(
+    () => parseKeyCombo('Control+UnknownMagicKey'),
+    (err) => err && err.code === 'INVALID_ARGUMENT' && err.executionStarted === false
+  );
+});

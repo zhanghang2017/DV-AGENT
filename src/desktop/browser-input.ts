@@ -334,7 +334,7 @@ export async function executeBrowserInput(
   if (t.revision !== revision || wc.getURL() !== currentURL) throw new Error('页面已变化，请重新读取');
   if (name === 'browser_press') {
     const key = String(args?.key ?? '').trim();
-    if (!key) throw new Error('请提供按键名称');
+    if (!key) throw Object.assign(new Error('请提供按键名称'), { code: 'INVALID_ARGUMENT', executionStarted: false });
     if (wc.isDestroyed()) throw new Error('目标标签已关闭');
     if (key === 'Enter' || /(?:^|\+)Enter$/i.test(key)) {
       await authorizeCritical(host, '按键提交 (' + key + ')', t, wc, wc, { activeElement: true }, currentURL, revision, authorize, signal);

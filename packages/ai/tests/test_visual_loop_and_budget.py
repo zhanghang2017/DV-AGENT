@@ -235,3 +235,172 @@ class TestVisualLoopAndBudget(unittest.IsolatedAsyncioTestCase):
                     "zoneId": "zoneA",
                     "compareTraceId": "call_cmp_1",
                 })
+
+    async def test_budget_soft_land_without_todos_or_visual_state_marks_incomplete(self):
+        run = {
+            "runId": "r2",
+            "kind": "agent",
+            "mode": "craft",
+            "settled": True,
+            "settleReason": "单次任务执行轮数即将达到上限",
+            "settleReasonCode": "budget_requests",
+            "stopReason": "budget_soft_land",
+            "visualState": {"active": False, "implRevision": 0, "fullPageVerifiedRevision": None, "verifiedZones": {}},
+        }
+        chat = {"messages": [{"role": "assistant", "content": "达到上限未全部完成", "runId": "r2"}], "traces": []}
+
+        class _StubRuntime:
+            async def checkpoint(self):
+                pass
+
+        class _StubTools:
+            classifications = {}
+
+        class _StubContext:
+            def __init__(self):
+                self.run = run
+                self.chat = chat
+                self.runtime = _StubRuntime()
+                self.tools = _StubTools()
+
+        async def _stub_loop(_ctx, **_kwargs):
+            return {"mutated_page": True, "failed": False}
+
+        sm = PlanExecuteStateMachine(_StubContext(), _stub_loop)
+        await sm.run()
+        self.assertEqual(run["executionOutcome"], "incomplete")
+        self.assertEqual(run["stopReason"], "budget_soft_land")
+        self.assertIn("上限", run.get("outcomeReason", ""))
+
+    async def test_multi_tab_visual_compare_routing_and_same_url_isolation(self):
+        from dv_agent.browser_state import RunBrowserState
+
+        hosts = []
+
+        async def host(method, params):
+            hosts.append((method, params))
+            if method == "browser.run" and params.get("name") == "browser_screenshot":
+                req_tab = (params.get("args") or {}).get("tabId") or "tab-a"
+                cur = _png_bytes(160, 120, rect=(20, 20, 60, 60))
+                return {
+                    "tabId": req_tab,
+                    "result": {
+                        "tabId": req_tab,
+                        "url": "http://localhost:8080/same-url",
+                        "pageKey": "same_page_key",
+                        "revision": 1,
+                        "content": [{"type": "image", "mimeType": "image/png", "data": base64.b64encode(cur).decode("ascii")}],
+                    },
+                }
+            return {}
+
+        rt = TaskRuntime(
+            type("Cfg", (), {"settings": {"skills": [], "mcp": []}, "secret": AsyncMock()})(),
+            type("Mod", (), {})(),
+            type("Mcp", (), {"tools": lambda _s: [], "definitions": lambda _s: [], "classifications": lambda _s: {}})(),
+            host,
+            AsyncMock(),
+            AsyncMock(),
+            [],
+        )
+        run = {
+            "runId": "run_mt",
+            "tabId": "tab-a",
+            "graphNode": "craft_node",
+            "visualState": default_visual_state("prof1", "same_page_key", 1, tab_id="tab-a"),
+        }
+        chat = {
+            "id": "chat_mt",
+            "messages": [],
+            "traces": [
+                {"id": "cmp_a", "runId": "run_mt", "name": "browser_visual_compare", "invocationStatus": "succeeded"},
+                {"id": "cmp_b", "runId": "run_mt", "name": "browser_visual_compare", "invocationStatus": "succeeded"},
+                {"id": "cmp_full", "runId": "run_mt", "name": "browser_visual_compare", "invocationStatus": "succeeded"},
+            ],
+        }
+
+        class _FakeSession:
+            def __init__(self):
+                self.running = run
+                self.context = type("Ctx", (), {"chat": chat})()
+                self.image_store = {
+                    "ref_1": {
+                        "b64": base64.b64encode(_png_bytes(160, 120, rect=(20, 20, 60, 60))).decode("ascii"),
+                        "version": "ref_1:r1",
+                        "tool": "figma_render_preview",
+                    }
+                }
+                self.visual_compares = {}
+                self.active_tool_call_id = "cmp_a"
+
+            async def checkpoint(self):
+                pass
+
+        sess = _FakeSession()
+        reg = rt.make_tools(run, sess)
+        compare_fn = reg.entries["browser_visual_compare"][1]
+        verify_fn = reg.entries["verification_submit"][1]
+        bs = RunBrowserState()
+
+        # 1. Compare and verify zoneA on tab-a
+        sess.active_tool_call_id = "cmp_a"
+        res_a = await compare_fn({"referenceId": "ref_1", "zoneId": "zoneA", "tabId": "tab-a"})
+        self.assertEqual(res_a["tabId"], "tab-a")
+        self.assertEqual(hosts[-1][1]["args"].get("tabId"), "tab-a")
+        self.assertNotIn("tabId", hosts[-1][1])
+        ok_a = await verify_fn({
+            "passed": True,
+            "summary": "tab-a zoneA ok",
+            "references": ["cmp_a"],
+            "zoneId": "zoneA",
+            "compareTraceId": "cmp_a",
+        })
+        self.assertTrue(ok_a["ok"])
+
+        # 2. Switch to tab-b (same URL!) -> tab-a evidence must NOT be accepted for tab-b
+        run["tabId"] = "tab-b"
+        bs.on_tool_outcome(
+            run,
+            {},
+            "browser_select",
+            {"tabId": "tab-b"},
+            {"tabId": "tab-b", "url": "http://localhost:8080/same-url", "pageKey": "same_page_key", "revision": 1},
+            status="succeeded",
+        )
+        with self.assertRaises(Exception):
+            await verify_fn({
+                "passed": True,
+                "summary": "reuse tab-a on tab-b",
+                "references": ["cmp_a"],
+                "zoneId": "zoneA",
+                "compareTraceId": "cmp_a",
+            })
+
+        # 3. Compare on explicit tab-b sends args.tabId = "tab-b"
+        sess.active_tool_call_id = "cmp_b"
+        res_b = await compare_fn({"referenceId": "ref_1", "zoneId": "zoneB", "tabId": "tab-b"})
+        self.assertEqual(res_b["tabId"], "tab-b")
+        self.assertEqual(hosts[-1][1]["args"].get("tabId"), "tab-b")
+
+        # 4. Switch back to tab-a -> tab-a verifiedZones preserved, and full-page verify records fullPageVerifiedRevision
+        run["tabId"] = "tab-a"
+        bs.on_tool_outcome(
+            run,
+            {},
+            "browser_select",
+            {"tabId": "tab-a"},
+            {"tabId": "tab-a", "url": "http://localhost:8080/same-url", "pageKey": "same_page_key", "revision": 1},
+            status="succeeded",
+        )
+        self.assertIn("zoneA", run["visualState"]["verifiedZones"])
+        sess.active_tool_call_id = "cmp_full"
+        await compare_fn({"referenceId": "ref_1", "zoneId": "__full_page__", "tabId": "tab-a"})
+        ok_full = await verify_fn({
+            "passed": True,
+            "summary": "full page ok",
+            "references": ["cmp_full"],
+            "zoneId": "__full_page__",
+            "compareTraceId": "cmp_full",
+        })
+        self.assertTrue(ok_full["ok"])
+        self.assertEqual(run["visualState"]["fullPageVerifiedRevision"], run["visualState"]["implRevision"])

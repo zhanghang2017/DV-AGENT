@@ -762,7 +762,7 @@ class ContextClearAndDedupTests(unittest.TestCase):
 
         # Default executionLimits should now use 72000 / 4 / 16000
         default_ledger = ExecutionLedger({'runId': 'r2', 'status': 'running'}, {})
-        self.assertEqual(default_ledger.tool_clear, {'trigger': 72000, 'keep': 4, 'clear_at_least': 16000})
+        self.assertEqual(default_ledger.tool_clear, {'trigger': 72000, 'keep': 6, 'clear_at_least': 16000})
 
         # Page mutating tools invalidate stale browser_screenshot:latest while preserving reference images
         from dv_agent.browser_state import PAGE_MUTATING_TOOLS

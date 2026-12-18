@@ -177,8 +177,8 @@ export async function handleBrowserHostMethod(
         const tabContext=ctx.liveTabContext(runTargetBase.tabId,active);
         return {result,tabId:runTargetBase.tabId,...(tabContext?{tabContext}:{})};
       }
-      const explicitReadTab=
-        args.name==='browser_read'&&typeof args.args.tabId==='string'&&args.args.tabId.trim()
+      const explicitReadOnlyTab=
+        (args.name==='browser_read'||args.name==='browser_screenshot')&&typeof args.args.tabId==='string'&&args.args.tabId.trim()
           ?args.args.tabId.trim()
           :undefined;
       const explicitEvalTab=args.name==='browser_eval'&&typeof args.args.tabId==='string'&&args.args.tabId.trim()?args.args.tabId.trim():undefined;
@@ -186,38 +186,47 @@ export async function handleBrowserHostMethod(
         ctx.pruneSharedGrants(active);
         return !active.revokedSharedTabs.has(id)&&!active.handedOffTabs?.has(id)&&(id===active.initialTabId||active.agentTabs.has(id));
       };
-      if(args.name==='browser_eval'&&!canEvaluateTab(explicitEvalTab??runTargetBase.tabId))throw evalError('EVAL_TAB_FORBIDDEN','目标标签页没有脚本执行控制权；共享只读页不允许执行任意 JavaScript');
-      if(explicitReadTab){
-        ctx.assertSharedTabAccess(active,explicitReadTab);
-      }else if(args.name==='browser_select'){
-        ctx.pruneSharedGrants(active);
-        if(active.revokedSharedTabs.has(args.args.tabId)){
-          throw new Error('共享标签页已跳转或关闭，授权已自动失效');
+      const destination=explicitReadOnlyTab??explicitEvalTab??(args.name==='browser_select'?args.args.tabId:runTargetBase.tabId);
+      const assertDestinationAccess=()=>{
+        if(args.name==='browser_eval'&&!canEvaluateTab(destination))throw evalError('EVAL_TAB_FORBIDDEN','目标标签页没有脚本执行控制权；共享只读页不允许执行任意 JavaScript');
+        if(explicitReadOnlyTab){
+          ctx.assertSharedTabAccess(active,explicitReadOnlyTab);
+        }else if(args.name==='browser_select'){
+          ctx.pruneSharedGrants(active);
+          if(active.revokedSharedTabs.has(args.args.tabId)){
+            throw new Error('共享标签页已跳转或关闭，授权已自动失效');
+          }
+          if(!ctx.isTabAllowed(active,args.args.tabId))throw new Error('目标标签页未授权访问');
+        }else if(args.name==='browser_read'||args.name==='browser_screenshot'){
+          ctx.assertSharedTabAccess(active,destination);
         }
-        if(!ctx.isTabAllowed(active,args.args.tabId))throw new Error('目标标签页未授权访问');
-      }
-      const destination=explicitReadTab??explicitEvalTab??(args.name==='browser_select'?args.args.tabId:runTargetBase.tabId);
-      if(!explicitReadTab){
+      };
+      assertDestinationAccess();
+      if(!explicitReadOnlyTab){
         ctx.claimTab(active.runId,destination);
       }
-      const runTarget=explicitReadTab||explicitEvalTab?{tabId:destination}:runTargetBase;
+      const runTarget=explicitReadOnlyTab||explicitEvalTab?{tabId:destination}:runTargetBase;
       const result=await ctx.withTabLock(destination,async()=>{
         ctx.assertBrowserAvailable(active);
         active.controller.signal.throwIfAborted();
+        assertDestinationAccess();
         const tab=ctx.tabs.get(destination);
         const canDirectlyInteract=/^browser_(?:eval|click|input|mouse|press|drag|hover|upload_file|scroll|select_option)$/.test(args.name);
         if(canDirectlyInteract&&active.sharedTabGrants.has(destination)&&!active.agentTabs.has(destination)){
           throw Object.assign(new Error('共享标签页只允许读取'),{code:'BROWSER_TAB_PROTECTED'});
         }
         if(active.sourcePreference?.mode==='only'){
-          if(canDirectlyInteract||args.name==='browser_read'){
+          if(canDirectlyInteract||args.name==='browser_read'||args.name==='browser_screenshot'){
             ctx.webPolicy(active).assertWebTarget(tab.view.webContents.getURL());
           }
         }
         const guard=canDirectlyInteract&&(!active.agentTabs.has(destination)||tab.agentWork===false);
         if(guard)tab.agentNavigationGuards=(tab.agentNavigationGuards??0)+1;
         try{
-          return await ctx.tools.run(args.name,args.args,runTarget,(scope,detail,options)=>ctx.authorize(args.runId,scope,detail,options).then(()=>{}),active.controller.signal,{
+          const toolResult=await ctx.tools.run(args.name,args.args,runTarget,(scope,detail,options)=>ctx.authorize(args.runId,scope,detail,options).then(()=>{
+            active.controller.signal.throwIfAborted();
+            assertDestinationAccess();
+          }),active.controller.signal,{
           ...ctx.webPolicy(active),
           releaseAgentTab:id=>{
             active.agentTabs.delete(id);
@@ -236,6 +245,10 @@ export async function handleBrowserHostMethod(
             return ctx.images.original(active.chatId,id);
           },
         });
+          if(args.name==='browser_read'||args.name==='browser_screenshot'){
+            assertDestinationAccess();
+          }
+          return toolResult;
         }finally{
           if(guard)tab.agentNavigationGuards=Math.max(0,(tab.agentNavigationGuards??1)-1);
         }

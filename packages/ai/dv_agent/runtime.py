@@ -484,12 +484,15 @@ class TaskRuntime:
         prev_ts = run['previousTaskState']
         prev_visual = prev_ts.get('visualState') if isinstance(prev_ts, dict) else None
         init_page_key = browser_url_key(tab_url) if isinstance(tab_url, str) and tab_url else ''
+        init_tab_id = str(run.get('tabId') or '').strip()
         run['visualState'], _ = resume_visual_state(
             prev_visual,
             profile_id=str(args.get('profileId') or ''),
             page_key=init_page_key,
             page_revision=0,
+            tab_id=init_tab_id,
         )
+        run['visualStates'] = {init_tab_id or '__default__': run['visualState']}
         session = RunSession(self, run, run_config=args.get("config"))
         self.runs[run["runId"]] = session
         try:
@@ -497,6 +500,8 @@ class TaskRuntime:
             if session.cancelled:
                 raise asyncio.CancelledError()
             key = await self.config.secret("model:" + model["id"])
+            if not (skill and (skill.workflow or skill.error)) and hasattr(self.mcp, "wait_ready"):
+                await self.mcp.wait_ready(timeout=5.0)
             tools = ToolRegistry() if skill and (skill.workflow or skill.error) else self.make_tools(run, session)
             if skill and not skill.error:
                 activate_skill_tools(run, tools, skill.text)

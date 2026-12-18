@@ -155,6 +155,23 @@ class MCPManager:
         if server_id not in self.connections:
             self.statuses[server_id] = "未连接"
 
+    async def wait_ready(self, timeout: float = 5.0) -> None:
+        """Wait bounded time for in-flight enabled MCP connections so cold-start runs see MCP tools."""
+        pending = []
+        for config in self.execution_config.settings.get("mcp") or []:
+            if not config.get("enabled"):
+                continue
+            record = self.connections.get(config["id"])
+            if record and not record["ready"].done():
+                pending.append(asyncio.shield(record["ready"]))
+        if not pending:
+            return
+        try:
+            async with asyncio.timeout(max(0.1, float(timeout))):
+                await asyncio.gather(*pending, return_exceptions=True)
+        except TimeoutError:
+            pass
+
     def tools(self):
         entries = []
         for config in self.execution_config.settings["mcp"]:

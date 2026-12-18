@@ -501,7 +501,7 @@ def register_workspace_tools(registry, session, run: dict, host, config) -> None
         ("artifact_list", list_artifacts, "列出当前会话工作区中已写入的文件", {"type": "object", "properties": {}, "additionalProperties": False}),
         ("doc_read", read_doc, "结构化读取 PDF、Word(.docx)、Excel(.xlsx) 或 PPT(.pptx) 文档内容", _DOC_READ_SCHEMA),
         ("doc_write", write_doc, "生成结构化 Word(.docx)、Excel(.xlsx)、PPT(.pptx) 或 PDF(.pdf) 文档并写入受控产物目录", _DOC_WRITE_SCHEMA),
-        ("workspace_exec", exec_workspace, "在按需启用的 Modal 沙箱运行 Python。适用于清洗已取得的数据、计算指标及生成图表或文件。返回 stdout、stderr 和声明的输出产物。", _WORKSPACE_EXEC_SCHEMA),
+        ("workspace_exec", exec_workspace, "在按需启用的隔离 Modal 沙箱运行 Python（无法直接访问宿主机本地路径，所需文件请通过 inputs 挂载到 /inputs 或内联数据传入）。适用于清洗已取得的数据、计算指标及生成图表或文件。返回 stdout、stderr 和声明的输出产物。", _WORKSPACE_EXEC_SCHEMA),
         ("skill_read", skill, "按需读取已启用技能的 SKILL.md 或目录内文本资源", _SKILL_READ_SCHEMA),
     ):
         extra = {}
