@@ -96,6 +96,11 @@ export async function handleWorkspaceHostMethod(
     return ctx.sandbox.execute({
       args,
       readInput:async input=>{
+        if(input.contentBase64){
+          const bytes=Buffer.from(input.contentBase64,'base64');
+          if(bytes.length>MAX_ARTIFACT_BYTES)throw new Error('分析输入必须是 10 MiB 以内的普通文件');
+          return bytes;
+        }
         if(input.attachmentId){
           if(!ctx.images)throw new Error('附件服务未配置');
           return (await ctx.images.original(active.chatId,input.attachmentId)).bytes;

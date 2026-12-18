@@ -196,3 +196,13 @@ test('browser_wait hidden checks all frames and invalid selector fails fast', as
   assert.equal(hiddenRes.waited, true);
   assert.equal(childChecks, 2);
 });
+
+test('browser_read scopes DOM traversal and text extraction to selector and collects hidden file inputs', async () => {
+  const { tools, calls } = makeMockEnv();
+  await tools.run('browser_read', { selector: '#dv-upload-probe' }, { tabId: 'tab-1' }, async () => {});
+  const script = calls.main.find(c => c.includes('scopeSelector'));
+  assert.ok(script, 'expected isolated-world script to receive scopeSelector');
+  assert.ok(script.includes('const scopeSelector = "#dv-upload-probe"'));
+  assert.ok(script.includes("isFileInput = el.tagName === 'INPUT'"));
+  assert.ok(script.includes('scopeRoots.map'));
+});

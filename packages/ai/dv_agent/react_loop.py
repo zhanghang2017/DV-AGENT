@@ -134,6 +134,7 @@ class ReactLoopRunner:
                 node_rounds=node_rounds,
                 last_failed=last_failed,
                 has_repeat_warning=step_ctx.has_repeat_warning,
+                history_message_count=step_ctx.history_message_count,
             )
             response = model_res.response
             stripped_dsml = model_res.stripped_dsml
@@ -230,6 +231,7 @@ class ReactLoopRunner:
                 same_action_streak=self.same_action_streak,
             )
             mutated_page = mutated_page or batch_res.mutated_page
+            ledger.record_round_progress(mutated=batch_res.wrote_state)
             last_failed = batch_res.last_failed
             last_error = batch_res.last_error
             policy_blocked = batch_res.policy_blocked

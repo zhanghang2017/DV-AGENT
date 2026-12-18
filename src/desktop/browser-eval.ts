@@ -1,10 +1,15 @@
 import { randomUUID } from 'node:crypto';
+import path from 'node:path';
 import type { WebContents } from 'electron';
 import { bounded } from './control.js';
 import { withDebugger, sendDebuggerCommand } from './browser-cdp-session.js';
 import type { SendCommand } from './browser-cdp-session.js';
 import { connectEvalContexts, type EvalContext, type EvalFrameIdentity } from './browser-eval-context.js';
 import { classifyBrowserEvalScript, parseBrowserScript, type EvalFormat, type ParsedScript } from './script-safety.js';
+
+export const MAX_EVAL_FILE_BYTES = 32 * 1024 * 1024;
+export const MAX_EVAL_TOTAL_FILE_BYTES = 64 * 1024 * 1024;
+const FILE_CHUNK_BYTES = 512 * 1024;
 
 export interface EvalSnapshot {
   revision: number;
@@ -14,12 +19,16 @@ export interface EvalSnapshot {
   documents?: Map<string, EvalFrameIdentity>;
 }
 interface ElementBinding { name: string; ref: string; backendNodeId?: number }
+export type EvalFileSource = { type: 'file'; path: string } | { type: 'attachment'; id: string };
+export interface EvalFileBinding { name: string; source: EvalFileSource }
+export interface ResolvedEvalFile { name: string; filename: string; mimeType: string; bytes: Buffer }
 export interface PreparedEval {
   script: ParsedScript;
   args: Record<string, unknown>;
   timeoutMs: number;
   identity?: EvalFrameIdentity;
   bindings: ElementBinding[];
+  fileBindings: EvalFileBinding[];
   single: boolean;
   safety: ReturnType<typeof classifyBrowserEvalScript>;
 }
@@ -31,7 +40,7 @@ export function evalError(code: string, message: string, executionStarted = fals
 export function prepareBrowserEval(input: any, revision: number, snapshot?: EvalSnapshot): PreparedEval {
   const invalid = (message: string): never => { throw evalError('EVAL_INVALID_ARGUMENT', `无效 JavaScript 参数: ${message}`); };
   if (!input || typeof input !== 'object' || Array.isArray(input)) invalid('需要对象');
-  const allowed = new Set(['script', 'format', 'args', 'ref', 'refs', 'tabId', 'frameId', 'timeoutMs']);
+  const allowed = new Set(['script', 'format', 'args', 'ref', 'refs', 'files', 'tabId', 'frameId', 'timeoutMs']);
   if (Object.keys(input).some(key => !allowed.has(key))) invalid('存在未知字段');
   if (typeof input.script !== 'string' || !input.script.trim() || input.script.length > 20000) invalid('script 必须为 1～20000 字符');
   const format = input.format ?? 'auto';
@@ -45,6 +54,34 @@ export function prepareBrowserEval(input: any, revision: number, snapshot?: Eval
   for (const key of ['ref', 'tabId', 'frameId']) if (input[key] !== undefined && (typeof input[key] !== 'string' || !input[key].trim())) invalid(`${key} 需要非空字符串`);
   if (input.ref !== undefined && input.refs !== undefined) invalid('ref 与 refs 互斥');
   if (input.refs !== undefined && (!input.refs || typeof input.refs !== 'object' || Array.isArray(input.refs) || !Object.keys(input.refs).length || Object.keys(input.refs).length > 20 || Object.values(input.refs).some(v => typeof v !== 'string' || !v.trim()))) invalid('refs 需要 1～20 个命名元素引用');
+  const fileBindings: EvalFileBinding[] = [];
+  if (input.files !== undefined) {
+    if (!input.files || typeof input.files !== 'object' || Array.isArray(input.files)) invalid('files 必须为命名文件映射对象');
+    const fileEntries = Object.entries(input.files);
+    if (!fileEntries.length || fileEntries.length > 20) invalid('files 需要 1～20 个命名文件');
+    for (const [name, raw] of fileEntries) {
+      if (!name.trim()) invalid('files 键名不能为空');
+      if (typeof raw === 'string') {
+        const trimmed = raw.trim();
+        if (!trimmed || trimmed.includes('\0') || !path.isAbsolute(trimmed)) invalid(`files.${name} 必须为本地绝对路径`);
+        fileBindings.push({ name, source: { type: 'file', path: trimmed } });
+      } else if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+        const rec = raw as Record<string, unknown>;
+        const keys = Object.keys(rec);
+        if (rec.type === 'file' && typeof rec.path === 'string' && keys.every(k => k === 'type' || k === 'path')) {
+          const trimmed = rec.path.trim();
+          if (!trimmed || trimmed.includes('\0') || !path.isAbsolute(trimmed)) invalid(`files.${name}.path 必须为本地绝对路径`);
+          fileBindings.push({ name, source: { type: 'file', path: trimmed } });
+        } else if (rec.type === 'attachment' && typeof rec.id === 'string' && /^[a-f0-9-]{36}$/.test(rec.id) && keys.every(k => k === 'type' || k === 'id')) {
+          fileBindings.push({ name, source: { type: 'attachment', id: rec.id } });
+        } else {
+          invalid(`files.${name} 仅支持本地绝对路径、{type:"file",path} 或 {type:"attachment",id}`);
+        }
+      } else {
+        invalid(`files.${name} 仅支持本地绝对路径、{type:"file",path} 或 {type:"attachment",id}`);
+      }
+    }
+  }
   const entries: Array<[string, string]> = input.ref !== undefined ? [['el', input.ref]] : Object.entries(input.refs ?? {}) as Array<[string, string]>;
   let identity: EvalFrameIdentity | undefined;
   const bindings: ElementBinding[] = [];
@@ -65,7 +102,7 @@ export function prepareBrowserEval(input: any, revision: number, snapshot?: Eval
       identity = explicit;
     }
   }
-  return { script, args, timeoutMs, identity, bindings, single: input.ref !== undefined, safety: classifyBrowserEvalScript(script) };
+  return { script, args, timeoutMs, identity, bindings, fileBindings, single: input.ref !== undefined, safety: classifyBrowserEvalScript(script) };
 }
 
 /** Serialize inspector descriptors on the host: never invoke page getters or toJSON. */
@@ -135,7 +172,13 @@ interface PendingExecution { uniqueId: string; done: boolean }
 export class BrowserEvalService {
   private pending = new WeakMap<object, PendingExecution>();
 
-  async execute(page: WebContents, prepared: PreparedEval, target: { tabId: string; revision: number; url: string; check: () => boolean }, signal: AbortSignal) {
+  async execute(
+    page: WebContents,
+    prepared: PreparedEval,
+    target: { tabId: string; revision: number; url: string; check: () => boolean },
+    signal: AbortSignal,
+    resolvedFiles: ResolvedEvalFile[] = [],
+  ) {
     const executionId = randomUUID();
     const startedAt = Date.now();
     let executionStarted = false;
@@ -172,11 +215,43 @@ export class BrowserEvalService {
             if (live.result?.value !== true) throw evalError('EVAL_STALE_REFERENCE', '元素引用已失效，请重新读取网页');
             callArgs.push({ objectId });
           }
+          for (const file of resolvedFiles) {
+            if (!target.check() || signal.aborted) throw evalError('EVAL_STALE_CONTEXT', '页面已变化或任务已停止，脚本未执行');
+            const partsRes = await send('Runtime.callFunctionOn', {
+              functionDeclaration: 'function(){return [];}',
+              uniqueContextId: context.uniqueId,
+              returnByValue: false,
+              objectGroup: group,
+            }, context.sessionId);
+            const partsId = partsRes.result?.objectId;
+            if (!partsId) throw evalError('EVAL_CONTEXT_ERROR', `无法为文件 ${file.name} 初始化页面缓冲区`);
+            for (let offset = 0; offset < file.bytes.length; offset += FILE_CHUNK_BYTES) {
+              if (!target.check() || signal.aborted) throw evalError('EVAL_STALE_CONTEXT', '页面已变化或任务已停止，脚本未执行');
+              const chunk = file.bytes.subarray(offset, offset + FILE_CHUNK_BYTES).toString('base64');
+              await send('Runtime.callFunctionOn', {
+                objectId: partsId,
+                functionDeclaration: 'function(b64){const raw=atob(b64);const buf=new Uint8Array(raw.length);for(let i=0;i<raw.length;i++)buf[i]=raw.charCodeAt(i);this.push(buf);return true;}',
+                arguments: [{ value: chunk }],
+                returnByValue: true,
+              }, context.sessionId);
+            }
+            const fileRes = await send('Runtime.callFunctionOn', {
+              objectId: partsId,
+              functionDeclaration: 'function(name,type){return new File(this,name,{type});}',
+              arguments: [{ value: file.filename }, { value: file.mimeType }],
+              returnByValue: false,
+              objectGroup: group,
+            }, context.sessionId);
+            const fileObjectId = fileRes.result?.objectId;
+            if (!fileObjectId) throw evalError('EVAL_CONTEXT_ERROR', `无法在页面上下文中构造 File 对象: ${file.name}`);
+            callArgs.push({ objectId: fileObjectId });
+          }
           if (!target.check() || signal.aborted) throw evalError('EVAL_STALE_CONTEXT', '页面已变化或任务已停止，脚本未执行');
           const refs = prepared.bindings.map((b, i) => `[${JSON.stringify(b.name)}]:__elements[${i}]`).join(',');
+          const filesMap = resolvedFiles.map((f, i) => `[${JSON.stringify(f.name)}]:__files[${i}]`).join(',');
           const source = prepared.script.source;
-          const userBody = prepared.script.format === 'function' ? `return await (\n${source}\n)({args,el,refs});` : prepared.script.format === 'expression' ? `return (\n${source}\n);` : source;
-          const functionDeclaration = `async function(args,...__elements){const el=${prepared.single ? '__elements[0]' : 'undefined'};const refs={${prepared.single ? '' : refs}};return await(async()=>{\n${userBody}\n})();\n}\n//# sourceURL=dv-browser-eval-${executionId}.js\n`;
+          const userBody = prepared.script.format === 'function' ? `return await (\n${source}\n)({args,el,refs,files});` : prepared.script.format === 'expression' ? `return (\n${source}\n);` : source;
+          const functionDeclaration = `async function(args,...__handles){const __elements=__handles.slice(0,${prepared.bindings.length});const __files=__handles.slice(${prepared.bindings.length});const el=${prepared.single ? '__elements[0]' : 'undefined'};const refs={${prepared.single ? '' : refs}};const files=Object.freeze({${filesMap}});return await(async()=>{\n${userBody}\n})();\n}\n//# sourceURL=dv-browser-eval-${executionId}.js\n`;
           const state: PendingExecution = { uniqueId:context.uniqueId, done: false };
           this.pending.set(page, state);
           executionStarted = true;
@@ -206,6 +281,9 @@ export class BrowserEvalService {
           const result: Record<string, unknown> = {
             ...serialized,
             ...(response.result?.type === 'undefined' ? { value: null, undefinedResult: true, note: '脚本返回 undefined；语句块请显式 return 返回结果' } : {}),
+            ...(response.result?.type === 'function' && prepared.script.format !== 'function'
+              ? { functionResult: true, note: '脚本返回了未调用的函数对象；如需执行该函数，请使用 format="function" 或 IIFE' }
+              : {}),
             executionId, tabId: target.tabId, frameId: prepared.identity?.frameId ?? 'f0', durationMs: Date.now() - startedAt, executionState: 'completed',
             ...(logs.length ? { logs, logsScope: '目标上下文在本次执行窗口内的日志，可能包含页面自身活动' } : {}),
           };

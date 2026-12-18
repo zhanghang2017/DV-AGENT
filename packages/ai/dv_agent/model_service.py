@@ -49,6 +49,7 @@ class ModelRequestService:
         node_rounds: int,
         last_failed: bool,
         has_repeat_warning: bool,
+        history_message_count: int | None = None,
     ) -> ModelStepResult:
         ledger.check(model=True)
         request = ledger.model_record(model_messages, tools)
@@ -117,7 +118,8 @@ class ModelRequestService:
             if "on_phase" in params or has_varkw:
                 kwargs["on_phase"] = on_phase
             if "on_usage" in params or has_varkw:
-                def _handle_usage(usage, req=request, msg_count=len(model_messages)):
+                anchor_count = history_message_count if history_message_count is not None else len(model_messages)
+                def _handle_usage(usage, req=request, msg_count=anchor_count):
                     ledger.record_usage(req, usage)
                     if isinstance(usage, dict) and type(usage.get("promptTokens")) is int:
                         ledger.update_token_anchor(usage["promptTokens"], msg_count)

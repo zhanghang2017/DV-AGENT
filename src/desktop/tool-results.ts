@@ -3,9 +3,9 @@ import {mkdir,readFile,writeFile,rm} from 'node:fs/promises';
 import path from 'node:path';
 
 export const MAX_TOOL_RESULT_BYTES=2*1024*1024;
-const DEFAULT_READ_LIMIT=4000;
+const DEFAULT_READ_LIMIT=6000;
 const MIN_READ_LIMIT=200;
-const MAX_READ_LIMIT=8000;
+const MAX_READ_LIMIT=16000;
 const validId=(id:unknown):id is string=>typeof id==='string'&&/^[a-f0-9-]{36}$/.test(id);
 
 interface StoredToolResult {

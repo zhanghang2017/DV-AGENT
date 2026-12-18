@@ -108,6 +108,7 @@ def default_browser_domain_update(
     status: str,
     has_new_images: bool,
     media: Any,
+    round_idx: int | None = None,
 ) -> dict[str, Any]:
     """Default domain update adapter delegating browser outcomes to RunBrowserState."""
     return browser_state.on_tool_outcome(
@@ -119,6 +120,7 @@ def default_browser_domain_update(
         status=status,
         has_new_images=has_new_images,
         media=media,
+        round_idx=round_idx,
     )
 
 
@@ -362,7 +364,7 @@ def register_tool_result_read(registry: ToolRegistry, run: dict, host) -> None:
         "properties": {
             "ref": {"type": "string", "description": "外存工具返回的 resultRef 句柄"},
             "offset": {"type": "integer", "description": "起始字符偏移量（默认 0）"},
-            "limit": {"type": "integer", "description": "最大读取字符数（200–8000，默认 4000）"},
+            "limit": {"type": "integer", "description": "最大读取字符数（200–16000，默认 6000）"},
             "query": {"type": "string", "description": "可选关键词检索，传入后返回匹配上下文片段"},
         },
         "required": ["ref"],

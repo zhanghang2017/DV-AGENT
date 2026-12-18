@@ -143,8 +143,10 @@ _WORKSPACE_EXEC_SCHEMA = {
                 "required": ["name"],
                 "additionalProperties": False,
                 "properties": {
-                    "artifact": {"type": "string", "description": "当前会话产物名，与 attachmentId 二选一"},
-                    "attachmentId": {"type": "string", "description": "当前会话附件 ID"},
+                    "artifact": {"type": "string", "description": "当前会话产物名（与 attachmentId、skillId+skillFile 三选一）"},
+                    "attachmentId": {"type": "string", "description": "当前会话附件 ID（与 artifact、skillId+skillFile 三选一）"},
+                    "skillId": {"type": "string", "description": "已启用技能的 ID 或唯一名称（需与 skillFile 同时提供，用于将技能包内的 scripts/*.py 等文件只读挂载到 /inputs）"},
+                    "skillFile": {"type": "string", "description": "技能目录内的相对文件路径（如 scripts/visual_diff.py），需与 skillId 同时提供"},
                     "name": {"type": "string", "description": "复制到只读 /inputs 下的相对文件名"},
                 },
             },
@@ -394,12 +396,57 @@ def register_workspace_tools(registry, session, run: dict, host, config) -> None
         await refresh_artifacts_index(run, host)
         return recorded
 
+    def _resolve_enabled_skill(skill_ref: str) -> dict:
+        enabled_skills = [item for item in config.settings["skills"] if item.get("enabled")]
+        ref = skill_ref.strip()
+        if not ref:
+            if len(enabled_skills) == 1:
+                return enabled_skills[0]
+            available = ", ".join(f"{item.get('name', '')}({item['id']})" for item in enabled_skills[:10])
+            hint = f"；当前已启用技能: {available}" if available else "；当前没有已启用技能"
+            raise AppError(f"缺少必填参数 id{hint}")
+        selected = next((item for item in enabled_skills if item["id"] == ref), None)
+        if selected:
+            return selected
+        ref_lower = ref.lower()
+        name_matches = [item for item in enabled_skills if str(item.get("name") or "").strip().lower() == ref_lower]
+        if len(name_matches) == 1:
+            return name_matches[0]
+        if len(name_matches) > 1:
+            choices = ", ".join(f"{item.get('name', '')}({item['id']})" for item in name_matches[:10])
+            raise AppError(f"技能名称存在歧义: {ref}；请改用具体 id: {choices}")
+        available = ", ".join(f"{item.get('name', '')}({item['id']})" for item in enabled_skills[:10])
+        hint = f"；当前已启用技能: {available}" if available else ""
+        raise AppError(f"技能不存在或已停用: {ref}{hint}")
+
     async def exec_workspace(args):
         if isinstance(args, dict) and ("command" in args or "cwd" in args):
             raise AppError("workspace_exec 已改用 code、inputs 和 outputs 在离线 Python 沙箱中运行", "WORKSPACE_CONTRACT_CHANGED")
         if not isinstance(args, dict) or not isinstance(args.get("code"), str) or not args["code"].strip():
             raise AppError("workspace_exec 需要非空 Python code", "INVALID_ARGUMENT")
         payload = artifact_payload(**{k: args[k] for k in ("code", "inputs", "outputs", "packages", "timeoutMs") if k in args})
+        if isinstance(payload.get("inputs"), list):
+            resolved_inputs = []
+            for item in payload["inputs"]:
+                if isinstance(item, dict) and ("skillId" in item or "skillFile" in item):
+                    if item.get("artifact") or item.get("attachmentId"):
+                        raise AppError("workspace_exec 每个输入只能在 artifact、attachmentId、skillId+skillFile 中三选一", "INVALID_ARGUMENT")
+                    sid = str(item.get("skillId") or "").strip()
+                    sfile = str(item.get("skillFile") or "").strip()
+                    if not sid or not sfile:
+                        raise AppError("挂载技能文件需要同时提供非空的 skillId 和 skillFile", "INVALID_ARGUMENT")
+                    selected = _resolve_enabled_skill(sid)
+                    content_text = await asyncio.to_thread(read_skill, selected["directory"], sfile)
+                    raw_bytes = content_text.encode("utf-8")
+                    if len(raw_bytes) > 1024 * 1024:
+                        raise AppError(f"技能文件过大（超过 1 MiB）: {sfile}", "INVALID_ARGUMENT")
+                    resolved_inputs.append({
+                        "name": item.get("name"),
+                        "contentBase64": base64.b64encode(raw_bytes).decode("ascii"),
+                    })
+                else:
+                    resolved_inputs.append(item)
+            payload["inputs"] = resolved_inputs
         ledger = getattr(session, "execution", None)
         if ledger and ledger.limits["maxActiveMs"]:
             remaining = int(ledger.limits["maxActiveMs"] * 0.95) - ledger.active_ms()
@@ -415,29 +462,8 @@ def register_workspace_tools(registry, session, run: dict, host, config) -> None
         return result
 
     async def skill(args):
-        enabled_skills = [item for item in config.settings["skills"] if item.get("enabled")]
         skill_ref = str(args.get("id") or "").strip()
-        if not skill_ref:
-            if len(enabled_skills) == 1:
-                selected = enabled_skills[0]
-            else:
-                available = ", ".join(f"{item.get('name', '')}({item['id']})" for item in enabled_skills[:10])
-                hint = f"；当前已启用技能: {available}" if available else "；当前没有已启用技能"
-                raise AppError(f"缺少必填参数 id{hint}")
-        else:
-            selected = next((item for item in enabled_skills if item["id"] == skill_ref), None)
-            if not selected:
-                ref_lower = skill_ref.lower()
-                name_matches = [item for item in enabled_skills if str(item.get("name") or "").strip().lower() == ref_lower]
-                if len(name_matches) == 1:
-                    selected = name_matches[0]
-                elif len(name_matches) > 1:
-                    choices = ", ".join(f"{item.get('name', '')}({item['id']})" for item in name_matches[:10])
-                    raise AppError(f"技能名称存在歧义: {skill_ref}；请改用具体 id: {choices}")
-                else:
-                    available = ", ".join(f"{item.get('name', '')}({item['id']})" for item in enabled_skills[:10])
-                    hint = f"；当前已启用技能: {available}" if available else ""
-                    raise AppError(f"技能不存在或已停用: {skill_ref}{hint}")
+        selected = _resolve_enabled_skill(skill_ref)
         context = getattr(session, "context", None)
         allowed = getattr(context, "active_tool_filter", None)
         if "files" in args:

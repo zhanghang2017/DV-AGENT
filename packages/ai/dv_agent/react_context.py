@@ -29,6 +29,7 @@ class StepContext:
     has_repeat_warning: bool
     pending_feedback: str | None
     reset_streak: bool
+    history_message_count: int = 0
 
 
 class ContextService:
@@ -59,19 +60,34 @@ class ContextService:
     ) -> StepContext:
         budget = resolve_context_budget(context.model, getattr(ledger, "tool_clear_overrides", None))
         prompt = {**system}
+        prev_compact_upto = (chat.get("compact") or {}).get("upto", 0) if isinstance(chat.get("compact"), dict) else 0
         history, compacted = await compact_history(chat, prompt, summary_model, context.model, context.key)
-        current_tokens = ledger.estimate_with_anchor([prompt, *history])
-        history, cleared = clear_tool_results(
+        # Stage 1: idempotently replay already-committed toolClear masks before measuring tokens.
+        history, _ = clear_tool_results(
             chat,
             history,
             system=prompt,
-            trigger=budget["trigger"] if current_tokens >= budget["trigger"] else 0,
+            trigger=0,
             keep=budget["keep"],
             clear_at_least=budget["clear_at_least"],
         )
-        if cleared:
-            ledger.reset_token_anchor()
-            current_tokens = estimate_messages_tokens([prompt, *history])
+        current_tokens = ledger.estimate_with_anchor([prompt, *history])
+        cleared = False
+        if current_tokens >= budget["trigger"]:
+            history, cleared = clear_tool_results(
+                chat,
+                history,
+                system=prompt,
+                trigger=budget["trigger"],
+                keep=budget["keep"],
+                clear_at_least=budget["clear_at_least"],
+                current_tokens=current_tokens,
+            )
+            if cleared:
+                if media is not None and hasattr(media, "prune_stale_images"):
+                    media.prune_stale_images(current_round=int((run.get("metrics") or {}).get("modelRequests") or 0))
+                ledger.reset_token_anchor()
+                current_tokens = estimate_messages_tokens([prompt, *history])
         auto_compacted = False
         if not final_reply and current_tokens >= budget["auto_compact_trigger"]:
             history, auto_compacted = await compact_history(
@@ -85,6 +101,10 @@ class ContextService:
             )
             if auto_compacted:
                 ledger.reset_token_anchor()
+        new_compact_upto = (chat.get("compact") or {}).get("upto", 0) if isinstance(chat.get("compact"), dict) else 0
+        if new_compact_upto > prev_compact_upto:
+            if media is not None and hasattr(media, "prune_for_compaction"):
+                media.prune_for_compaction()
         if compacted or cleared or auto_compacted:
             chat["context"]["tokens"] = estimate_messages_tokens([prompt, *history])
             await rt.checkpoint()
@@ -333,6 +353,34 @@ class ContextService:
         watermark_warning = ledger.check_budget_watermark()
         if watermark_warning:
             model_messages.append({"role": "user", "content": "[预算提醒] " + watermark_warning})
+        if (
+            not final_reply
+            and not workflow
+            and str(run.get("graphNode") or "") in ("craft_node", "executor_node")
+            and not getattr(ledger, "has_mutated", False)
+        ):
+            ro_rounds = getattr(ledger, "read_only_rounds", 0)
+            pacing_level = getattr(ledger, "read_only_pacing_level", 0)
+            if ro_rounds >= 12 and pacing_level < 2:
+                ledger.read_only_pacing_level = 2
+                ledger.read_only_pacing_notified = True
+                model_messages.append({
+                    "role": "user",
+                    "content": (
+                        f"[执行进度反馈] 当前已连续进行 {ro_rounds} 轮只读勘察，尚未产生任何页面或文件写入。"
+                        "请本轮立即执行首个实际写入动作（如应用布局/背景或落位首个核心模块），其余细节在写入后按需增量补充。"
+                    ),
+                })
+            elif ro_rounds >= 6 and pacing_level < 1:
+                ledger.read_only_pacing_level = 1
+                ledger.read_only_pacing_notified = True
+                model_messages.append({
+                    "role": "user",
+                    "content": (
+                        f"[执行进度反馈] 当前已连续进行 {ro_rounds} 轮只读探索，尚未产生任何页面或文件写入。"
+                        "建议先落地首批关键骨架改动，再按需增量读取后续细节。"
+                    ),
+                })
         if visual_msg := media.build_visual_context_message():
             model_messages.append(visual_msg)
         chat["context"]["tokens"] = estimate_messages_tokens(model_messages)
@@ -348,4 +396,5 @@ class ContextService:
             has_repeat_warning=has_repeat_warning,
             pending_feedback=pending_feedback,
             reset_streak=reset_streak,
+            history_message_count=len(history) + 1,
         )

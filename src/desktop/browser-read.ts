@@ -174,19 +174,50 @@ export async function executeBrowserRead(
               {
                 code: `(() => {
               const SELECTOR = 'a,button,input,textarea,select,[role="button"],[role="link"],[role="checkbox"],[role="radio"],[role="tab"],[role="menuitem"],[role="option"],[contenteditable]:not([contenteditable="false"])';
+              const scopeSelector = ${JSON.stringify(selector ?? '')};
+              const seen = new Set();
               const collected = [];
-              const visit = (root) => {
+              const pushEl = (el, allowHiddenFile = false) => {
+                if (!el || seen.has(el) || collected.length >= ${remainingElements}) return;
+                const isFileInput = el.tagName === 'INPUT' && (el.getAttribute('type') || '').toLowerCase() === 'file';
+                const visible = Boolean(el.getClientRects().length) && getComputedStyle(el).visibility !== 'hidden';
+                if (visible || (allowHiddenFile && isFileInput)) {
+                  seen.add(el);
+                  collected.push(el);
+                }
+              };
+              const visit = (root, allowHiddenFile = false) => {
                 if (!root || collected.length >= ${remainingElements}) return;
+                if (root !== document && typeof root.matches === 'function' && root.matches(SELECTOR)) {
+                  pushEl(root, allowHiddenFile);
+                }
                 for (const el of root.querySelectorAll(SELECTOR)) {
                   if (collected.length >= ${remainingElements}) break;
-                  if (el.getClientRects().length && getComputedStyle(el).visibility !== 'hidden') collected.push(el);
+                  pushEl(el, allowHiddenFile);
                 }
                 for (const node of root.querySelectorAll('*')) {
                   if (collected.length >= ${remainingElements}) break;
-                  if (node.shadowRoot) visit(node.shadowRoot);
+                  if (node.shadowRoot) visit(node.shadowRoot, allowHiddenFile);
                 }
               };
-              if (${remainingElements} > 0) visit(document);
+              let scopeRoots = null;
+              if (scopeSelector) {
+                try {
+                  scopeRoots = [...document.querySelectorAll(scopeSelector)];
+                } catch (err) {
+                  return { url: location.href, title: document.title, text: '', elements: [], selectorError: String(err?.message || err) };
+                }
+              }
+              if (${remainingElements} > 0) {
+                if (scopeRoots) {
+                  for (const root of scopeRoots) {
+                    if (collected.length >= ${remainingElements}) break;
+                    visit(root, true);
+                  }
+                } else {
+                  visit(document, false);
+                }
+              }
               globalThis.__agentElements = new Map();
               const refs = collected.map((e, i) => {
                 const ref = ${JSON.stringify(framePrefix)} + '-' + (i + 1);
@@ -212,7 +243,12 @@ export async function executeBrowserRead(
                 }
                 return item;
               });
-              return { url: location.href, title: document.title, text: ${remainingText} > 0 ? (document.body?.innerText || '').slice(0, ${remainingText}) : '', elements: refs };
+              const rawText = ${remainingText} > 0
+                ? (scopeRoots
+                    ? scopeRoots.map(r => (r.innerText || r.textContent || '').trim()).filter(Boolean).join('\\n')
+                    : (document.body?.innerText || ''))
+                : '';
+              return { url: location.href, title: document.title, text: rawText.slice(0, ${remainingText}), elements: refs };
             })()`,
               },
             ]),
@@ -222,6 +258,9 @@ export async function executeBrowserRead(
           continue;
         }
         if (!frameResult || typeof frameResult !== 'object') continue;
+        if (typeof frameResult.selectorError === 'string' && frameResult.selectorError) {
+          throw precheckError(`无效 CSS 选择器: ${frameResult.selectorError}`);
+        }
         if (frame.frameId === 'f0') {
           mainTitle = String(frameResult.title || '');
           mainUrl = String(frameResult.url || currentURL);

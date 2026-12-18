@@ -205,3 +205,33 @@ class ManualCompactTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(changed)
         masked_count = sum(1 for m in cleared_history if m.get('role') == 'tool' and str(m.get('content', '')).startswith('[工具结果已清除]'))
         self.assertEqual(masked_count, 3)
+
+    def test_clear_tool_results_clears_all_before_keep_and_preserves_skills_first(self):
+        messages = [{'role': 'user', 'content': 'goal'}]
+        messages.extend([
+            {'role': 'assistant', 'content': '', 'tool_calls': [{'id': 'sk1', 'function': {'name': 'skill_read', 'arguments': '{"id":"s","files":["references/bar.md","references/pie.md"]}'}}]},
+            {'role': 'tool', 'tool_call_id': 'sk1', 'content': '{"id":"s","files":{"references/bar.md":"' + ('s' * 1500) + '"}}'},
+        ])
+        for i in range(6):
+            messages.extend([
+                {'role': 'assistant', 'content': '', 'tool_calls': [{'id': f'e{i}', 'function': {'name': 'browser_eval', 'arguments': '{}'}}]},
+                {'role': 'tool', 'tool_call_id': f'e{i}', 'content': 'x' * 4000},
+            ])
+        chat = {'messages': messages, 'traces': []}
+        cleared, changed = clear_tool_results(chat, copy.deepcopy(messages), trigger=6000, keep=2, clear_at_least=2000)
+        self.assertTrue(changed)
+        self.assertTrue(chat['toolClear']['preserveSkills'])
+        # skill_read preserved in pass 1 while older browser_eval results are cleared until waterline headroom
+        sk_msg = next(m for m in cleared if m.get('tool_call_id') == 'sk1')
+        self.assertFalse(sk_msg['content'].startswith('[工具结果已清除]'))
+        cleared_evals = [m for m in cleared if m.get('role') == 'tool' and m.get('tool_call_id', '').startswith('e') and m['content'].startswith('[工具结果已清除]')]
+        self.assertEqual(len(cleared_evals), 3)
+        # Replaying with trigger=0 is deterministic and still preserves skill_read
+        replayed, changed2 = clear_tool_results(chat, copy.deepcopy(messages), trigger=0, keep=2)
+        self.assertFalse(changed2)
+        self.assertEqual(replayed, cleared)
+
+    def test_mask_tool_observation_preserves_skill_read_files(self):
+        raw = '{"id":"s","files":{"references/bar.md":"' + ('x' * 500) + '","references/pie.md":"ok"}}'
+        masked = _mask_tool_observation(raw, 'skill_read')
+        self.assertIn('files=references/bar.md, references/pie.md', masked)

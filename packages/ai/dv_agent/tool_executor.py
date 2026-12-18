@@ -6,6 +6,7 @@ import asyncio
 import copy
 import json
 import logging
+import re
 from dataclasses import dataclass
 from typing import Any
 
@@ -62,6 +63,20 @@ _DETERMINISTIC_NO_EFFECT_CODES = _PRE_EXECUTION_ERROR_CODES | frozenset({
 
 # Isolated, network-blocked compute sandboxes cannot cause irreversible external side effects.
 _ISOLATED_SANDBOX_TOOLS = frozenset({"workspace_exec"})
+_MD_HEADING_RE = re.compile(r"^\s{0,3}#{1,3}\s+(.+?)\s*#*$", re.MULTILINE)
+
+
+def _extract_markdown_headings(text: str, limit: int = 8) -> list[str]:
+    if not isinstance(text, str) or not text:
+        return []
+    headings: list[str] = []
+    for m in _MD_HEADING_RE.finditer(text):
+        title = m.group(1).strip()
+        if title and title not in headings:
+            headings.append(title[:80])
+            if len(headings) >= limit:
+                break
+    return headings
 
 
 def _is_pre_execution_rejection(error: Exception) -> bool:
@@ -73,6 +88,46 @@ def _is_pre_execution_rejection(error: Exception) -> bool:
         return True
     code = getattr(error, "code", None)
     return isinstance(error, AppError) and isinstance(code, str) and code.upper() in _PRE_EXECUTION_ERROR_CODES
+
+
+_EVAL_WRITE_RE = re.compile(
+    r"\b(?:set[A-Z]\w*|add[A-Z]\w*|create[A-Z]\w*|update[A-Z]\w*|delete[A-Z]\w*|remove[A-Z]\w*"
+    r"|upload[A-Z]\w*|save[A-Z]\w*|apply[A-Z]\w*|insert[A-Z]\w*|patch[A-Z]\w*"
+    r"|appendChild|replaceChild|setAttribute|removeAttribute|innerHTML|outerHTML"
+    r"|classList\.(?:add|remove|toggle)|dispatchEvent|postMessage)\b"
+    r"|\b(?:textContent|value|src|href|cssText)\s*="
+    r"|\.style\.\w+\s*="
+    r"|\.(?:click|submit|focus)\s*\("
+)
+_NON_DELIVERABLE_STATE_TOOLS = frozenset({
+    "todo_update",
+    "task_state_update",
+    "plan_submit",
+    "ask_user",
+    "uncertain_action_resolve",
+    "tool_search",
+    "browser_wait",
+    "figma_download_image",
+})
+
+
+def _is_mutating_tool_call(tool_name: str, args: Any, tool_cls: str, mutated_page: bool) -> bool:
+    if tool_name in _NON_DELIVERABLE_STATE_TOOLS:
+        return False
+    if tool_name == "browser_eval":
+        if isinstance(args, dict):
+            if args.get("files"):
+                return True
+            script = args.get("script")
+            if isinstance(script, str) and _EVAL_WRITE_RE.search(script):
+                return True
+        return False
+    if mutated_page:
+        return True
+    # Only explicit side-effect tools (page interactions or workspace/file writes) count as
+    # productive state mutations. Unknown external MCP tools (e.g. Figma inspection/export)
+    # do not satisfy TTFW on the target page/workspace.
+    return tool_cls == "side_effect" and not tool_name.startswith("mcp_")
 
 
 @dataclass
@@ -88,6 +143,7 @@ class ToolBatchResult:
     last_known_url: str
     last_action_sig: Any
     same_action_streak: int
+    wrote_state: bool = False
 
 
 class ToolExecutionService:
@@ -188,11 +244,18 @@ class ToolExecutionService:
             if skill_batch:
                 message_content = json.dumps({
                     "id": result["id"],
-                    "files": {
-                        name: {"truncated": True, "preview": text[:1000]} if isinstance(text, str) else text
+                    "fileIndex": [
+                        {
+                            "file": name,
+                            "chars": len(text),
+                            "headings": _extract_markdown_headings(text),
+                            "preview": text[:600],
+                        }
+                        if isinstance(text, str)
+                        else {"file": name, "value": text}
                         for name, text in result["files"].items()
-                    },
-                    "note": "批读输出超过本轮上限，需要原文时可逐个读取文件",
+                    ],
+                    "note": "批读总长超过本轮上限，已提供各文件目录与头部预览；如需完整正文，请按需逐个调用 skill_read(id=..., file=...)",
                 }, ensure_ascii=False)
             else:
                 message_content = serialized[:max_chars] + f"\n...[内容过长已截断，共 {len(serialized)} 字符]"
@@ -212,24 +275,44 @@ class ToolExecutionService:
                         {"runId": run.get("parentRunId") or run["runId"], "tool": tool_name, "content": serialized},
                     )
                     if isinstance(saved, dict) and isinstance(saved.get("ref"), str):
-                        offload_payload: dict[str, Any] = {
-                            "resultRef": saved["ref"],
-                            "tool": tool_name,
-                            "totalChars": saved.get("totalChars", len(serialized)),
-                            "previewChars": 4000,
-                            "preview": serialized[:4000],
-                            "note": f"结果超过 {inline_limit} 字符已外存，如需查看后续片段或按关键词检索请调用 tool_result_read",
-                        }
-                        if isinstance(result, dict):
-                            index_source = result.get("value") if isinstance(result.get("value"), dict) else result
-                            if isinstance(index_source, dict) and len(index_source) > 1:
-                                offload_payload["keyIndex"] = [
+                        if skill_batch:
+                            offload_payload: dict[str, Any] = {
+                                "resultRef": saved["ref"],
+                                "tool": tool_name,
+                                "id": result["id"],
+                                "totalChars": saved.get("totalChars", len(serialized)),
+                                "fileIndex": [
                                     {
-                                        "key": str(k),
-                                        "chars": len(v) if isinstance(v, str) else len(json.dumps(v, ensure_ascii=False)),
+                                        "file": name,
+                                        "chars": len(text),
+                                        "headings": _extract_markdown_headings(text),
+                                        "preview": text[:600],
                                     }
-                                    for k, v in list(index_source.items())[:50]
-                                ]
+                                    if isinstance(text, str)
+                                    else {"file": name, "value": text}
+                                    for name, text in result["files"].items()
+                                ],
+                                "note": "批读总长超过上限已外存，已保留每个文件的标题目录与头部预览；如需某文件完整正文，请优先逐个调用 skill_read(id=..., file=...) 或使用 tool_result_read(ref=..., query=...)",
+                            }
+                        else:
+                            offload_payload = {
+                                "resultRef": saved["ref"],
+                                "tool": tool_name,
+                                "totalChars": saved.get("totalChars", len(serialized)),
+                                "previewChars": 4000,
+                                "preview": serialized[:4000],
+                                "note": f"结果超过 {inline_limit} 字符已外存，如需查看后续片段或按关键词检索请调用 tool_result_read",
+                            }
+                            if isinstance(result, dict):
+                                index_source = result.get("value") if isinstance(result.get("value"), dict) else result
+                                if isinstance(index_source, dict) and len(index_source) > 1:
+                                    offload_payload["keyIndex"] = [
+                                        {
+                                            "key": str(k),
+                                            "chars": len(v) if isinstance(v, str) else len(json.dumps(v, ensure_ascii=False)),
+                                        }
+                                        for k, v in list(index_source.items())[:50]
+                                    ]
                         message_content = json.dumps(offload_payload, ensure_ascii=False)
                 except Exception as save_err:
                     logger.warning("toolResult.save failed for %s: %s", tool_name, save_err)
@@ -260,6 +343,7 @@ class ToolExecutionService:
         same_action_streak: int,
     ) -> ToolBatchResult:
         mutated_page = False
+        wrote_state = False
         last_failed = False
         last_error = ""
         policy_blocked = False
@@ -463,6 +547,7 @@ class ToolExecutionService:
                 media_result = media.ingest_tool_result_details(tool_name, call["id"], result, total_tool_rounds)
                 result = media_result.cleaned_result
                 has_new_images = media_result.new_image_count > 0
+                call_mutated_page = False
                 if desc and desc.domain_update:
                     bs_info = desc.domain_update(
                         browser_state=browser_state,
@@ -474,15 +559,19 @@ class ToolExecutionService:
                         status=outcome_obj.status,
                         has_new_images=has_new_images,
                         media=media,
+                        round_idx=total_tool_rounds,
                     )
                     if bs_info.get("mutated_page"):
                         mutated_page = True
+                        call_mutated_page = True
                     if bs_info.get("last_url"):
                         last_known_url = bs_info["last_url"]
                     if bs_info.get("last_url") or last_known_url:
                         trace["observedUrl"] = bs_info.get("last_url") or last_known_url
                     if bs_info.get("reset_streak"):
                         last_action_sig, same_action_streak = None, 0
+                if not failed and _is_mutating_tool_call(tool_name, args, tool_cls, call_mutated_page):
+                    wrote_state = True
                 trace.update(status="调用失败" if reported_error else "调用结束", detail=json.dumps(result, ensure_ascii=False)[:4000])
                 ledger.finish(trace, outcome_obj.diagnostic_status or ("failed" if reported_error else "succeeded"))
             except asyncio.CancelledError:
@@ -587,4 +676,5 @@ class ToolExecutionService:
             last_known_url=last_known_url,
             last_action_sig=last_action_sig,
             same_action_streak=same_action_streak,
+            wrote_state=wrote_state,
         )

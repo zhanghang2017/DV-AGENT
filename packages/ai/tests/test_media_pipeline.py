@@ -85,9 +85,44 @@ class TestMediaPipeline(unittest.IsolatedAsyncioTestCase):
         s2 = RunSession(rt, {"runId": "r2"})
         for i in range(8):
             s1.media.ingest_tool_result("readImage", f"c_{i}", _img_result("YQ==", meta_id=f"img_{i}"), round_idx=i)
-        self.assertLessEqual(len(s1.media.transient_images), 6)
+        self.assertLessEqual(len(s1.media.transient_images), 4)
         self.assertEqual(len(s2.media.transient_images), 0)
         self.assertEqual(len(s2.image_store), 0)
+
+    def test_same_round_screenshot_protection_inspected_dedup_and_compaction_prune(self):
+        buf = RunMediaBuffer()
+        shot = {**_img_result("c2hvdDE="), "attachmentId": "att-shot-1"}
+        buf.ingest_tool_result("browser_screenshot", "c_shot", shot, round_idx=5)
+
+        # Same-round mutating tool preserves unseen screenshot with stale_after_capture note
+        buf.invalidate_latest_screenshot(round_idx=5)
+        self.assertIn("browser_screenshot:latest", buf.transient_images)
+        self.assertTrue(buf.transient_images["browser_screenshot:latest"].get("stale_after_capture"))
+        msg = buf.build_visual_context_message()
+        texts = [p["text"] for p in msg["content"] if p["type"] == "text"]
+        self.assertTrue(any("同轮后续操作可能已变更页面" in t for t in texts))
+
+        # After model has seen it (is_new=False), next invalidation removes it
+        buf.invalidate_latest_screenshot(round_idx=6)
+        self.assertNotIn("browser_screenshot:latest", buf.transient_images)
+
+        # Inspecting past screenshots via readImage reuses a single dedicated slot
+        shot2 = {**_img_result("c2hvdDI="), "attachmentId": "att-shot-2"}
+        buf.ingest_tool_result("browser_screenshot", "c_shot2", shot2, round_idx=7)
+        buf.ingest_tool_result("readImage", "c_r1", _img_result("c2hvdDE=", meta_id="att-shot-1"), round_idx=8)
+        buf.ingest_tool_result("readImage", "c_r2", _img_result("c2hvdDI=", meta_id="att-shot-2"), round_idx=9)
+        self.assertIn("browser_screenshot:inspected", buf.transient_images)
+        self.assertNotIn("att-shot-1", buf.transient_images)
+        self.assertNotIn("att-shot-2", buf.transient_images)
+
+        # Compaction prune keeps active reference and latest screenshot, drops old inspected/readImage entries
+        buf.ingest_tool_result("mcp_figma", "c_ref", _img_result("cmVm"), round_idx=9)
+        buf.ingest_tool_result("readImage", "c_other", _img_result("b3RoZXI=", meta_id="file-1"), round_idx=9)
+        buf.prune_for_compaction()
+        self.assertIn("active_reference:c_ref", buf.transient_images)
+        self.assertIn("browser_screenshot:latest", buf.transient_images)
+        self.assertNotIn("browser_screenshot:inspected", buf.transient_images)
+        self.assertNotIn("file-1", buf.transient_images)
 
         stub = SimpleNamespace(image_store={"pre": {"b64": "x", "version": "v0", "tool": "t"}})
         buf = ensure_media_buffer(stub)
@@ -133,6 +168,37 @@ class TestMediaPipeline(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(session.media.image_store, {})
             self.assertEqual(session.media.transient_images, {})
             self.assertEqual(session.media.direct_images, {})
+
+
+    def test_visual_context_labels_include_filename_and_dedup_by_content_hash(self):
+        buf = RunMediaBuffer()
+        img1 = {
+            "meta": {"id": "uuid-1", "name": "figma-bg.png", "width": 1920, "height": 1080},
+            "content": [{"type": "image", "data": "SAME_IMAGE_DATA_AAA", "mimeType": "image/png"}],
+        }
+        img2 = {
+            "meta": {"id": "uuid-2", "name": "figma-center.png", "width": 920, "height": 690},
+            "content": [{"type": "image", "data": "OTHER_IMAGE_DATA_BBB", "mimeType": "image/png"}],
+        }
+        img1_repeat = {
+            "meta": {"id": "uuid-3-new-random", "name": "figma-bg.png", "width": 1920, "height": 1080},
+            "content": [{"type": "image", "data": "SAME_IMAGE_DATA_AAA", "mimeType": "image/png"}],
+        }
+        buf.ingest_tool_result("readImage", "c1", img1, round_idx=1)
+        buf.ingest_tool_result("readImage", "c2", img2, round_idx=2)
+        buf.ingest_tool_result("readImage", "c3", img1_repeat, round_idx=3)
+
+        # Same content hash replaces previous slot in-place rather than occupying two slots
+        self.assertEqual(len(buf.transient_images), 2)
+        self.assertNotIn("uuid-1", buf.transient_images)
+        self.assertIn("uuid-2", buf.transient_images)
+        self.assertIn("uuid-3-new-random", buf.transient_images)
+
+        msg = buf.build_visual_context_message()
+        texts = [p["text"] for p in msg["content"] if p.get("type") == "text"]
+        joined = "\n".join(texts)
+        self.assertIn("figma-bg.png (1920x1080)", joined)
+        self.assertIn("figma-center.png (920x690)", joined)
 
 
 if __name__ == "__main__":

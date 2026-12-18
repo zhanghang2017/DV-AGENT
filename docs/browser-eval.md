@@ -4,7 +4,7 @@
 
 ## 调用契约
 
-旧调用 `{ "script": "document.title" }` 保持可用。`auto` 默认先按表达式解析，否则按异步函数体解析；函数体需要显式 `return`。单纯返回函数表达式不会自动调用。
+旧调用 `{ "script": "document.title" }` 保持可用。`auto` 默认先按表达式解析（顶层普通或异步函数表达式会自动识别为 `function` 并以 `({ args, el, refs })` 调用，对标 Playwright `page.evaluate`），否则按异步函数体解析；函数体需要显式 `return`。若需返回函数对象本身，需显式传 `format: "expression"`。
 
 推荐使用显式函数与结构化参数：
 
@@ -18,8 +18,9 @@
 }
 ```
 
-- `format` 支持 `auto`、`expression`、`body`、`function`。表达式和函数体可直接使用 `args`、`el`、`refs`。
+- `format` 支持 `auto`、`expression`、`body`、`function`。表达式和函数体可直接使用 `args`、`el`、`refs`、`files`。
 - `ref` 与 `refs` 互斥。前者绑定到 `el`；后者是名称到引用的映射，通过 `refs.名称` 使用，最多 20 个。
+- `files` 为可选的命名文件映射（1～20 项），值支持本地绝对路径字符串、`{ type: "file", path }` 或 `{ type: "attachment", id }`。单文件上限 32 MiB，单次合计上限 64 MiB。宿主在执行前完成路径/附件校验与授权（本地文件按 `file:<realPath>` 关键确认），并在同一 CDP `objectGroup` 内分块构造标准主世界 `File` 对象，仅以只读局部变量 `files` 注入脚本闭包，不触碰 DOM 或 `window` 全局命名空间，调用结束自动释放句柄。
 - `args` 为 JSON 对象，最大 64 KiB；`script` 最多 20000 字符。
 - `tabId` 默认当前任务目标，也可指定本任务控制的其他标签页；执行不会切换任务目标或前台焦点。
 - `frameId` 使用 `browser_read.frames` 返回的标识。有引用时自动推导目标 frame，无引用时默认主 frame。

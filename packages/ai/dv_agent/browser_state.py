@@ -115,6 +115,7 @@ class RunBrowserState:
         status: str,
         has_new_images: bool = False,
         media: Any = None,
+        round_idx: int | None = None,
     ) -> dict[str, Any]:
         """Apply domain outcomes; failed means the trusted caller confirmed no effect.
 
@@ -130,7 +131,7 @@ class RunBrowserState:
         )
         if (is_mutating or is_navigation) and may_have_side_effect:
             if media is not None:
-                media.invalidate_latest_screenshot()
+                media.invalidate_latest_screenshot(round_idx=round_idx)
             vs = run.get("visualState")
             if isinstance(vs, dict) and vs.get("active"):
                 # Only allow zone-scoped invalidation when the tool succeeded cleanly;

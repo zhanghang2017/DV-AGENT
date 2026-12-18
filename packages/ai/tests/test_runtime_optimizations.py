@@ -78,8 +78,9 @@ class RuntimeOptimizationsTest(unittest.IsolatedAsyncioTestCase):
     def test_clear_tool_results_excludes_skill_read_and_budget_thresholds(self):
         budget = resolve_context_budget({"contextWindow": 131072})
         usable = 131072 - min(16384, max(4096, int(131072 * 0.12)))
-        self.assertEqual(budget["trigger"], int(usable * 0.78))
-        self.assertEqual(budget["auto_compact_trigger"], int(usable * 0.88))
+        self.assertEqual(budget["trigger"], int(usable * 0.75))
+        self.assertEqual(budget["auto_compact_trigger"], int(usable * 0.90))
+        self.assertEqual(budget["clear_at_least"], max(4000, int(usable * 0.30)))
 
         skill_text = "S" * 4000
         big_eval = "E" * 16000
@@ -1388,6 +1389,482 @@ class RuntimeOptimizationsTest(unittest.IsolatedAsyncioTestCase):
             self.assertIn("技能名称存在歧义", str(ambig_ctx.exception))
             self.assertIn("skill-1", str(ambig_ctx.exception))
             self.assertIn("skill-2", str(ambig_ctx.exception))
+
+
+    def test_clear_tool_results_preserves_skills_when_pass1_under_trigger_even_if_below_min(self):
+        from dv_agent.compact import clear_tool_results
+
+        messages = [
+            {"role": "user", "content": "build dashboard"},
+            {"role": "assistant", "content": "", "tool_calls": [{"id": "sk1", "type": "function", "function": {"name": "skill_read", "arguments": '{"id":"s1","file":"references/sdk.md"}'}}]},
+            {"role": "tool", "tool_call_id": "sk1", "content": "S" * 6000},
+            {"role": "assistant", "content": "", "tool_calls": [{"id": "t1", "type": "function", "function": {"name": "browser_read", "arguments": "{}"}}]},
+            {"role": "tool", "tool_call_id": "t1", "content": "B" * 10000},
+            {"role": "assistant", "content": "", "tool_calls": [{"id": "t2", "type": "function", "function": {"name": "browser_read", "arguments": "{}"}}]},
+            {"role": "tool", "tool_call_id": "t2", "content": "recent"},
+        ]
+        chat = {"id": "c-preserve-skill", "messages": messages}
+        # Pass 1 frees ~2850 tokens (bringing total well below trigger=4000) while clear_at_least=20000 is much larger.
+        result, changed = clear_tool_results(chat, messages, trigger=4000, keep=1, clear_at_least=20000)
+        self.assertTrue(changed)
+        self.assertTrue(chat["toolClear"]["preserveSkills"])
+        self.assertEqual(result[2]["content"], "S" * 6000)
+        self.assertTrue(result[4]["content"].startswith("[工具结果已清除] browser_read"))
+
+    async def test_prepare_step_does_not_false_autocompact_when_tool_clear_already_masked(self):
+        from dv_agent.execution import ExecutionLedger
+        from dv_agent.media import RunMediaBuffer
+        from dv_agent.react_context import ContextService
+
+        huge_old_tool = "X" * 320000  # ~91K tokens raw, but already cleared by chat["toolClear"]
+        messages = [
+            {"role": "user", "content": "task"},
+            {"role": "assistant", "content": "", "tool_calls": [{"id": "t1", "type": "function", "function": {"name": "browser_read", "arguments": "{}"}}]},
+            {"role": "tool", "tool_call_id": "t1", "content": huge_old_tool},
+            {"role": "assistant", "content": "", "tool_calls": [{"id": "t2", "type": "function", "function": {"name": "browser_read", "arguments": "{}"}}]},
+            {"role": "tool", "tool_call_id": "t2", "content": "small recent result"},
+        ]
+        chat = {"id": "c-no-false-compact", "messages": messages, "toolClear": {"upto": 3, "preserveSkills": False}}
+        run = {"runId": "r-no-false-compact", "tabId": "t1", "mode": "craft", "graphNode": "craft_node", "metrics": {"modelRequests": 5}}
+
+        compact_called = False
+
+        class GuardSummaryModel:
+            async def complete(self, *args, **kwargs):
+                nonlocal compact_called
+                compact_called = True
+                return {"content": "should not run"}
+
+        async def noop(*_, **__):
+            pass
+
+        rt = SimpleNamespace(
+            config=SimpleNamespace(settings={"skills": [], "executionLimits": {}}),
+            checkpoint=noop,
+            event=noop,
+        )
+        registry = ToolRegistry()
+        ctx = RunContext(run, chat, {"model": "m1", "contextWindow": 131072}, "", registry, rt)
+        ledger = ExecutionLedger(run, {})
+        step_ctx = await ContextService().prepare_step(
+            context=ctx,
+            rt=rt,
+            run=run,
+            chat=chat,
+            ledger=ledger,
+            summary_model=GuardSummaryModel(),
+            media=RunMediaBuffer(),
+            system={"role": "system", "content": "sys"},
+            workflow=None,
+            final_reply=False,
+            soft_land_reason=None,
+            total_tool_rounds=3,
+            tool_counts={},
+            node_prompt="",
+            tool_filter=None,
+            pending_feedback=None,
+        )
+        self.assertFalse(compact_called)
+        self.assertFalse(chat.get("compact"))
+        self.assertEqual(step_ctx.history_message_count, len(messages) + 1)
+
+    async def test_craft_node_emits_once_read_only_pacing_feedback_after_8_rounds(self):
+        from dv_agent.execution import ExecutionLedger
+        from dv_agent.media import RunMediaBuffer
+        from dv_agent.react_context import ContextService
+
+        chat = {"id": "c-pacing", "messages": [{"role": "user", "content": "build page"}]}
+        run = {"runId": "r-pacing", "tabId": "t1", "mode": "craft", "graphNode": "craft_node", "metrics": {"modelRequests": 8}}
+
+        async def noop(*_, **__):
+            pass
+
+        rt = SimpleNamespace(config=SimpleNamespace(settings={"skills": [], "executionLimits": {}}), checkpoint=noop, event=noop)
+        ctx = RunContext(run, chat, {"model": "m1", "contextWindow": 131072}, "", ToolRegistry(), rt)
+        ledger = ExecutionLedger(run, {})
+        for _ in range(8):
+            ledger.record_round_progress(mutated=False)
+
+        svc = ContextService()
+        step1 = await svc.prepare_step(
+            context=ctx, rt=rt, run=run, chat=chat, ledger=ledger,
+            summary_model=SimpleNamespace(), media=RunMediaBuffer(),
+            system={"role": "system", "content": "sys"}, workflow=None,
+            final_reply=False, soft_land_reason=None, total_tool_rounds=8,
+            tool_counts={}, node_prompt="", tool_filter=None, pending_feedback=None,
+        )
+        self.assertTrue(any("[执行进度反馈]" in str(m.get("content", "")) for m in step1.model_messages))
+        self.assertTrue(ledger.read_only_pacing_notified)
+
+        # One-shot per level: subsequent turn at round 9 does not repeat level 1
+        step2 = await svc.prepare_step(
+            context=ctx, rt=rt, run=run, chat=chat, ledger=ledger,
+            summary_model=SimpleNamespace(), media=RunMediaBuffer(),
+            system={"role": "system", "content": "sys"}, workflow=None,
+            final_reply=False, soft_land_reason=None, total_tool_rounds=9,
+            tool_counts={}, node_prompt="", tool_filter=None, pending_feedback=None,
+        )
+        self.assertFalse(any("[执行进度反馈]" in str(m.get("content", "")) for m in step2.model_messages))
+
+        # Level 2 triggers at 12 read-only rounds even after reset_token_anchor()
+        ledger.reset_token_anchor()
+        for _ in range(4):
+            ledger.record_round_progress(mutated=False)
+        self.assertEqual(ledger.read_only_rounds, 12)
+        step3 = await svc.prepare_step(
+            context=ctx, rt=rt, run=run, chat=chat, ledger=ledger,
+            summary_model=SimpleNamespace(), media=RunMediaBuffer(),
+            system={"role": "system", "content": "sys"}, workflow=None,
+            final_reply=False, soft_land_reason=None, total_tool_rounds=12,
+            tool_counts={}, node_prompt="", tool_filter=None, pending_feedback=None,
+        )
+        self.assertTrue(any("12 轮" in str(m.get("content", "")) for m in step3.model_messages))
+        self.assertEqual(ledger.read_only_pacing_level, 2)
+
+    def test_clear_tool_results_tiny_receipts_do_not_evict_working_set(self):
+        from dv_agent.compact import clear_tool_results
+
+        messages = [
+            {"role": "user", "content": "build dashboard"},
+            {"role": "assistant", "content": "", "tool_calls": [{"id": "c1", "function": {"name": "browser_eval", "arguments": "{}"}}]},
+            {"role": "tool", "tool_call_id": "c1", "content": json.dumps({"value": {"old": "x" * 9000}})},
+            {"role": "assistant", "content": "", "tool_calls": [{"id": "c2", "function": {"name": "mcp_figma_outline", "arguments": "{}"}}]},
+            {"role": "tool", "tool_call_id": "c2", "content": json.dumps({"frame": "recent-design", "nodes": "y" * 6000})},
+            {"role": "assistant", "content": "", "tool_calls": [
+                {"id": "e1", "function": {"name": "mcp_figma_export", "arguments": "{}"}},
+                {"id": "e2", "function": {"name": "mcp_figma_export", "arguments": "{}"}},
+                {"id": "e3", "function": {"name": "mcp_figma_export", "arguments": "{}"}},
+                {"id": "e4", "function": {"name": "mcp_figma_export", "arguments": "{}"}},
+            ]},
+            {"role": "tool", "tool_call_id": "e1", "content": '{"path": "C:/Downloads/a.png"}'},
+            {"role": "tool", "tool_call_id": "e2", "content": '{"path": "C:/Downloads/b.png"}'},
+            {"role": "tool", "tool_call_id": "e3", "content": '{"path": "C:/Downloads/c.png"}'},
+            {"role": "tool", "tool_call_id": "e4", "content": '{"path": "C:/Downloads/d.png"}'},
+        ]
+        chat = {"id": "c-tiny", "messages": messages}
+        cleared, changed = clear_tool_results(chat, copy.deepcopy(messages), trigger=3000, keep=1)
+        self.assertTrue(changed)
+        # Old c1 is cleared with structural key preview; recent c2 is protected despite 4 tiny receipts after it.
+        self.assertIn("[工具结果已清除]", cleared[2]["content"])
+        self.assertIn("keys=old", cleared[2]["content"])
+        self.assertIn("recent-design", cleared[4]["content"])
+
+    def test_clear_tool_results_evicts_old_skill_references_while_preserving_entry_skill_md(self):
+        from dv_agent.compact import archived_skill_reads, clear_tool_results, pinned_skill_contents
+
+        messages = [
+            {"role": "user", "content": "build page"},
+            {"role": "assistant", "content": "", "tool_calls": [{"id": "s0", "function": {"name": "skill_read", "arguments": '{"id":"sk1"}'}}]},
+            {"role": "tool", "tool_call_id": "s0", "content": json.dumps({"text": "# Entry Skill\n" + "e" * 1200})},
+            {"role": "assistant", "content": "", "tool_calls": [{"id": "s1", "function": {"name": "skill_read", "arguments": '{"id":"sk1","files":["references/bar.md"]}'}}]},
+            {"role": "tool", "tool_call_id": "s1", "content": json.dumps({"id": "sk1", "files": {"references/bar.md": "# Bar Chart\n" + "b" * 16000}})},
+            {"role": "assistant", "content": "", "tool_calls": [{"id": "t1", "function": {"name": "browser_eval", "arguments": "{}"}}]},
+            {"role": "tool", "tool_call_id": "t1", "content": json.dumps({"value": {"comps": [1, 2], "pad": "z" * 4000}})},
+            {"role": "assistant", "content": "", "tool_calls": [{"id": "t2", "function": {"name": "browser_eval", "arguments": "{}"}}]},
+            {"role": "tool", "tool_call_id": "t2", "content": json.dumps({"value": {"latest": "keep-me", "pad": "w" * 2000}})},
+        ]
+        chat = {"id": "c-lru", "messages": messages}
+        cleared, changed = clear_tool_results(chat, copy.deepcopy(messages), trigger=5500, keep=1)
+        self.assertTrue(changed)
+        self.assertEqual(chat["toolClear"]["preserveSkillScope"], "entry")
+        self.assertTrue(chat["toolClear"]["preserveSkills"])
+        # Entry SKILL.md stays live in history, while heavy references/bar.md is evicted to index.
+        self.assertIn("# Entry Skill", cleared[2]["content"])
+        self.assertIn("[工具结果已清除]", cleared[4]["content"])
+        self.assertIn("references/bar.md", cleared[4]["content"])
+        self.assertIn("keep-me", cleared[8]["content"])
+        archived = archived_skill_reads(chat)
+        self.assertTrue(any(item["file"] == "references/bar.md" for item in archived))
+        # Entry SKILL.md is still live in history so pinned_skill_contents does not duplicate it.
+        self.assertEqual(pinned_skill_contents(chat), [])
+
+    def test_clear_tool_results_respects_provider_anchored_current_tokens(self):
+        from dv_agent.compact import clear_tool_results
+
+        messages = [
+            {"role": "user", "content": "hi"},
+            {"role": "assistant", "content": "", "tool_calls": [{"id": "t1", "function": {"name": "browser_eval", "arguments": "{}"}}]},
+            {"role": "tool", "tool_call_id": "t1", "content": "x" * 20000},
+            {"role": "assistant", "content": "", "tool_calls": [{"id": "t2", "function": {"name": "browser_eval", "arguments": "{}"}}]},
+            {"role": "tool", "tool_call_id": "t2", "content": "y" * 2000},
+        ]
+        chat = {"id": "c-anchor", "messages": messages}
+        # Unanchored estimate exceeds trigger=4000, but provider-anchored current_tokens=3500 is below trigger.
+        out, changed = clear_tool_results(chat, copy.deepcopy(messages), trigger=4000, keep=1, current_tokens=3500)
+        self.assertFalse(changed)
+        self.assertNotIn("[工具结果已清除]", out[2]["content"])
+
+    def test_unknown_mcp_tool_does_not_mark_mutated(self):
+        from dv_agent.tool_executor import _is_mutating_tool_call
+
+        self.assertFalse(_is_mutating_tool_call("mcp_94d1ba6174fd_0", {"url": "https://figma.com"}, "unknown", False))
+        self.assertFalse(_is_mutating_tool_call("figma_download_image", {"nodeId": "1:2"}, "side_effect", False))
+        self.assertFalse(_is_mutating_tool_call("browser_eval", {"script": "return window.__DVSDK__.getLayout()"}, "side_effect", False))
+        self.assertTrue(_is_mutating_tool_call("browser_eval", {"script": "return window.__DVSDK__.setProps({})"}, "side_effect", False))
+        self.assertTrue(_is_mutating_tool_call("browser_eval", {"script": "return 1", "files": {"a": "x.png"}}, "side_effect", False))
+        self.assertTrue(_is_mutating_tool_call("artifact_write", {"name": "a.md"}, "side_effect", False))
+
+    def test_skill_read_batch_offload_preserves_file_index_and_headings(self):
+        from dv_agent.tool_executor import ToolExecutionService
+
+        service = ToolExecutionService()
+
+        async def fake_host(method, payload):
+            self.assertEqual(method, "toolResult.save")
+            return {"ref": "ref-batch-1", "totalChars": len(payload["content"])}
+
+        rt = SimpleNamespace(host=fake_host)
+        ledger = SimpleNamespace(estimate_with_anchor=lambda _msgs: 1000)
+        result = {
+            "id": "skill-dv",
+            "files": {
+                "references/bar.md": "# 柱状图\n## 配置项\n" + ("a" * 16000),
+                "references/pie.md": "# 饼图\n## 环形样式\n" + ("b" * 16000),
+                "references/table.md": "# 轮播表\n## 列定义\n" + ("c" * 10000),
+            },
+        }
+        trace: dict = {}
+        serialized = asyncio.run(
+            service._serialize_and_offload_result(
+                tool_name="skill_read",
+                args={"id": "skill-dv", "files": list(result["files"].keys())},
+                result=result,
+                failed=False,
+                desc=None,
+                rt=rt,
+                run={"runId": "r1"},
+                trace=trace,
+                ledger=ledger,
+                model_messages=[],
+                budget={"usable_limit": 100000},
+            )
+        )
+        payload = json.loads(serialized)
+        self.assertEqual(payload["resultRef"], "ref-batch-1")
+        self.assertNotIn("preview", payload)
+        self.assertIn("fileIndex", payload)
+        by_file = {item["file"]: item for item in payload["fileIndex"]}
+        self.assertEqual(set(by_file.keys()), {"references/bar.md", "references/pie.md", "references/table.md"})
+        self.assertIn("柱状图", by_file["references/bar.md"]["headings"])
+        self.assertIn("环形样式", by_file["references/pie.md"]["headings"])
+        self.assertIn("列定义", by_file["references/table.md"]["headings"])
+
+    def test_clear_tool_results_waterline_stop_preserves_recent_references(self):
+        from dv_agent.compact import clear_tool_results
+
+        messages = [
+            {"role": "user", "content": "build"},
+            {"role": "assistant", "content": "", "tool_calls": [{"id": "s0", "function": {"name": "skill_read", "arguments": json.dumps({"id": "dv"})}}]},
+            {"role": "tool", "tool_call_id": "s0", "content": json.dumps({"text": "# Entry SKILL\n" + ("k" * 1200)}, ensure_ascii=False)},
+            {"role": "assistant", "content": "", "tool_calls": [{"id": "s1", "function": {"name": "skill_read", "arguments": json.dumps({"id": "dv", "files": ["references/old.md"]})}}]},
+            {"role": "tool", "tool_call_id": "s1", "content": json.dumps({"id": "dv", "files": {"references/old.md": "# Old Ref\n## Legacy\n" + ("o" * 20000)}}, ensure_ascii=False)},
+            {"role": "assistant", "content": "", "tool_calls": [{"id": "s2", "function": {"name": "skill_read", "arguments": json.dumps({"id": "dv", "files": ["references/recent.md"]})}}]},
+            {"role": "tool", "tool_call_id": "s2", "content": json.dumps({"id": "dv", "files": {"references/recent.md": "# Recent Ref\n## Active\n" + ("r" * 12000)}}, ensure_ascii=False)},
+            {"role": "assistant", "content": "", "tool_calls": [{"id": "e1", "function": {"name": "browser_eval", "arguments": "{}"}}]},
+            {"role": "tool", "tool_call_id": "e1", "content": json.dumps({"value": {"layout": {"width": 1920}, "padding": "z" * 2000}}, ensure_ascii=False)},
+        ]
+        chat = {"id": "c-waterline", "messages": messages}
+        # Total ~9600 tokens, trigger=8500 -> headroom_target=5780.
+        # Evicting only s1 (~5260 tokens) brings tokens below 5780 and satisfies clear_at_least=3000,
+        # so s2 (references/recent.md) must stay live and deterministic on replay.
+        out, changed = clear_tool_results(chat, copy.deepcopy(messages), trigger=8500, keep=1, clear_at_least=3000)
+        self.assertTrue(changed)
+        self.assertNotIn("[工具结果已清除]", out[2]["content"])  # SKILL.md pinned
+        self.assertIn("[工具结果已清除]", out[4]["content"])  # old.md evicted
+        self.assertNotIn("[工具结果已清除]", out[6]["content"])  # recent.md preserved by waterline stop
+        self.assertEqual(chat["toolClear"]["preserveSkillScope"], "entry")
+        self.assertLess(chat["toolClear"]["skillRefUpto"], 6)
+        # Replay with trigger=0 must preserve exact same boundary (prefix-cache determinism).
+        replayed, changed2 = clear_tool_results(chat, copy.deepcopy(messages), trigger=0, keep=1)
+        self.assertFalse(changed2)
+        self.assertIn("[工具结果已清除]", replayed[4]["content"])
+        self.assertNotIn("[工具结果已清除]", replayed[6]["content"])
+
+    def test_clear_tool_results_masked_skill_read_includes_headings(self):
+        from dv_agent.compact import _mask_tool_observation
+
+        raw = json.dumps({
+            "id": "dv",
+            "files": {
+                "references/bar.md": "# 柱状图\n## 坐标轴\n## 系列配置\n" + ("x" * 1000),
+            },
+        }, ensure_ascii=False)
+        masked = _mask_tool_observation(raw, "skill_read", {"id": "dv", "files": ["references/bar.md"]})
+        self.assertIn("references/bar.md", masked)
+        self.assertIn("柱状图", masked)
+        self.assertIn("坐标轴", masked)
+
+    def test_media_buffer_caps_non_reference_images_and_marks_screenshot_loaded(self):
+        from dv_agent.media import RunMediaBuffer
+
+        buf = RunMediaBuffer()
+        def _img_part(tag: str) -> dict:
+            return {"type": "image", "data": tag * 32, "mimeType": "image/png"}
+
+        # Active reference image (MCP)
+        buf.ingest_tool_result_details(
+            "mcp_figma_export",
+            "c0",
+            {"content": [_img_part("A")]},
+            round_idx=1,
+        )
+        # Three readImage calls across different rounds -> cap at 2 non-reference images
+        for i, tag in enumerate(("B", "C", "D"), start=2):
+            buf.ingest_tool_result_details(
+                "readImage",
+                f"c{i}",
+                {"meta": {"id": f"img-{i}", "name": f"f{i}.png"}, "content": [_img_part(tag)]},
+                round_idx=i,
+            )
+        non_ref = [
+            k for k, v in buf.transient_images.items()
+            if not v.get("is_active_reference") and k != "browser_screenshot:latest"
+        ]
+        self.assertEqual(len(non_ref), 2)
+
+        # browser_screenshot marks visualContextLoaded=True
+        res = buf.ingest_tool_result_details(
+            "browser_screenshot",
+            "c5",
+            {"path": "shot.png", "attachmentId": "att-1", "content": [_img_part("E")]},
+            round_idx=6,
+        )
+        self.assertTrue(res.cleaned_result.get("visualContextLoaded"))
+        self.assertIn("browser_screenshot:latest", buf.transient_images)
+
+        # prune_stale_images at round 10 keeps active reference and latest screenshot, drops old readImage
+        removed = buf.prune_stale_images(keep_recent_rounds=4, current_round=10)
+        self.assertGreaterEqual(removed, 1)
+        self.assertIn("browser_screenshot:latest", buf.transient_images)
+        self.assertTrue(any(v.get("is_active_reference") for v in buf.transient_images.values()))
+
+    def test_browser_visual_compare_prefers_active_reference_over_recent_read_image(self):
+        import base64
+        from dv_agent.browser_tools import register_browser_tools
+        from dv_agent.media import RunMediaBuffer
+        from dv_agent.tool_registry import ToolRegistry
+
+        # Build two tiny valid PNGs with different aspect ratios (ref: 4x2, slice/actual: 2x4)
+        import struct, zlib
+        def _png(w: int, h: int, rgb: tuple[int, int, int]) -> str:
+            raw = b"".join(b"\x00" + bytes(rgb) * w for _ in range(h))
+            def _chunk(tag: bytes, data: bytes) -> bytes:
+                return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+            ihdr = struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)
+            png_bytes = b"\x89PNG\r\n\x1a\n" + _chunk(b"IHDR", ihdr) + _chunk(b"IDAT", zlib.compress(raw)) + _chunk(b"IEND", b"")
+            return base64.b64encode(png_bytes).decode("ascii")
+
+        ref_b64 = _png(8, 4, (10, 20, 30))
+        slice_b64 = _png(4, 4, (200, 100, 50))
+        cur_b64 = _png(4, 8, (10, 20, 30))  # Different aspect ratio -> triggers ratioMismatch hint
+
+        buf = RunMediaBuffer()
+        buf.ingest_tool_result_details(
+            "mcp_figma_export",
+            "ref-main",
+            {"content": [{"type": "image", "data": ref_b64, "mimeType": "image/png"}]},
+            round_idx=1,
+        )
+        buf.ingest_tool_result_details(
+            "readImage",
+            "slice-call",
+            {"meta": {"id": "slice-img"}, "content": [{"type": "image", "data": slice_b64, "mimeType": "image/png"}]},
+            round_idx=2,
+        )
+
+        async def fake_host(method, payload, **_kw):
+            if method == "browser.run" and payload.get("name") == "browser_screenshot":
+                return {
+                    "result": {
+                        "url": "http://localhost:8080/designer",
+                        "pageKey": "pk-1",
+                        "revision": 1,
+                        "content": [{"type": "image", "data": cur_b64, "mimeType": "image/png"}],
+                    }
+                }
+            return {}
+
+        async def noop_checkpoint():
+            return None
+
+        session = SimpleNamespace(
+            active_tool_call_id="cmp-1",
+            media=buf,
+            image_store=buf.image_store,
+            visual_compares={},
+            checkpoint=noop_checkpoint,
+        )
+        run = {"runId": "r-cmp"}
+        registry = ToolRegistry()
+        register_browser_tools(registry, session, run, fake_host, [])
+        compare_fn = registry.entries["browser_visual_compare"][1]
+        out = asyncio.run(compare_fn({}))
+        self.assertEqual(out["status"], "compared")
+        self.assertEqual(out["referenceId"], "ref-main")
+        self.assertTrue(out["ratioMismatch"])
+        self.assertIn("hint", out)
+
+    def test_workspace_exec_mounts_enabled_skill_script_as_base64_input(self):
+        import base64
+        import tempfile
+        from pathlib import Path
+        from dv_agent.errors import AppError
+        from dv_agent.tool_registry import ToolRegistry
+        from dv_agent.workspace_tools import register_workspace_tools
+
+        with tempfile.TemporaryDirectory() as tmp:
+            skill_dir = Path(tmp) / "skill-demo"
+            (skill_dir / "scripts").mkdir(parents=True)
+            (skill_dir / "SKILL.md").write_text("# Demo Skill\n", encoding="utf-8")
+            (skill_dir / "scripts" / "visual_diff.py").write_text("print('diff-ok')\n", encoding="utf-8")
+
+            captured = {}
+
+            async def fake_host(method, payload, **_kw):
+                captured["method"] = method
+                captured["payload"] = payload
+                return {"exitCode": 0, "stdout": "diff-ok\n", "artifacts": []}
+
+            session = SimpleNamespace(execution=None, context=None)
+            run = {"runId": "r-ws"}
+            config = SimpleNamespace(
+                settings={
+                    "skills": [
+                        {"id": "sk-1", "name": "skill-demo", "enabled": True, "directory": str(skill_dir)},
+                        {"id": "sk-off", "name": "disabled-skill", "enabled": False, "directory": str(skill_dir)},
+                    ]
+                }
+            )
+            registry = ToolRegistry()
+            register_workspace_tools(registry, session, run, fake_host, config)
+            exec_fn = registry.entries["workspace_exec"][1]
+
+            res = asyncio.run(
+                exec_fn({
+                    "code": "import subprocess; print('ok')",
+                    "inputs": [{"skillId": "skill-demo", "skillFile": "scripts/visual_diff.py", "name": "visual_diff.py"}],
+                })
+            )
+            self.assertEqual(res["exitCode"], 0)
+            self.assertEqual(captured["method"], "workspace.exec")
+            mounted = captured["payload"]["inputs"][0]
+            self.assertEqual(mounted["name"], "visual_diff.py")
+            self.assertEqual(base64.b64decode(mounted["contentBase64"]).decode("utf-8"), "print('diff-ok')\n")
+
+            with self.assertRaises(AppError):
+                asyncio.run(
+                    exec_fn({
+                        "code": "print(1)",
+                        "inputs": [{"skillId": "sk-off", "skillFile": "scripts/visual_diff.py", "name": "visual_diff.py"}],
+                    })
+                )
+            with self.assertRaises(AppError):
+                asyncio.run(
+                    exec_fn({
+                        "code": "print(1)",
+                        "inputs": [{"skillId": "sk-1", "skillFile": "../secret.py", "name": "secret.py"}],
+                    })
+                )
 
 
 if __name__ == "__main__":

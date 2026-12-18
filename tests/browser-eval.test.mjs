@@ -1,5 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
 import {BrowserEvalService,prepareBrowserEval} from '../dist/desktop/browser-eval.js';
 import {BrowserTools} from '../dist/desktop/browser-tools.js';
 import {DesktopHost} from '../dist/desktop/host.js';
@@ -38,6 +41,10 @@ test('CDP evaluator returns structured data, scoped logs, undefined and page exc
   assert.equal((await execute({script:'const a=1;'})).undefinedResult,true);
   assert.equal((await execute({script:'const args=7; const refs={value:8}; return args+refs.value;'})).value,15);
   assert.equal((await execute({script:'({args})=>args.value',format:'function',args:{value:'quote"\n\\'}})).value,'quote"\n\\');
+  assert.equal((await execute({script:'async function({args}){ return args.n + 1; }',args:{n:41}})).value,42);
+  const fnExpr=await execute({script:'()=>42',format:'expression'});
+  assert.equal(fnExpr.functionResult,true);
+  assert.match(fnExpr.note,/format="function"/);
   const cyclic=await execute({script:'const a={};a.self=a;return a;'});
   assert.equal(cyclic.value.self,'[Circular]');
   assert.equal(JSON.stringify((await execute({script:'[, , 3]'})).value),'[null,null,3]');
@@ -112,4 +119,60 @@ test('desktop error transport keeps bounded eval metadata for the Python executi
   bridge.send=async message=>{sent.push(message)};
   await bridge.respond({id:'r',method:'browser.run',params:{}},0);
   assert.deepEqual(sent[0].error,{code:'EVAL_SCRIPT_ERROR',message:'fixture',data:{executionStarted:true,executionId:'e',scriptStack:'fixture stack'}});
+});
+
+test('browser_eval injects local files and chat attachments as scoped File objects without global window pollution',async()=>{
+  const tmpDir=await fs.mkdtemp(path.join(os.tmpdir(),'dv-eval-files-'));
+  const pngBytes=Buffer.from([137,80,78,71,13,10,26,10,0,0,0,13,73,72,68,82]);
+  const pngPath=path.join(tmpDir,'banner.png');
+  await fs.writeFile(pngPath,pngBytes);
+  try{
+    const {page,context}=evalPage('https://designer.test/app');
+    const tools=new BrowserTools({get:()=>({id:'t',revision:1,title:'Designer',view:{webContents:page}})});
+    const grants=[];
+    const attachmentId='662d5bea-950c-4bac-b936-aa56da8d735d';
+    const result=await tools.run(
+      'browser_eval',
+      {
+        script:'async ({files, args}) => ({ bgName: files.bg.name, bgType: files.bg.type, bgSize: files.bg.size, bgIsFile: files.bg instanceof File, attName: files.att.name, attType: files.att.type, attSize: files.att.size, tag: args.tag, hasGlobal: "__DV_AGENT_IMAGES__" in window })',
+        args:{tag:'ok'},
+        files:{bg:pngPath,att:{type:'attachment',id:attachmentId}},
+      },
+      {tabId:'t'},
+      async(scope,detail,options)=>{grants.push({scope,detail,options});},
+      new AbortController().signal,
+      {
+        resolveAttachment:async id=>{
+          assert.equal(id,attachmentId);
+          return {bytes:Buffer.from('{"k":1}'),filename:'spec.json',mimeType:'application/json'};
+        },
+      },
+    );
+    assert.deepEqual({...result.value},{
+      bgName:'banner.png',
+      bgType:'image/png',
+      bgSize:pngBytes.length,
+      bgIsFile:true,
+      attName:'spec.json',
+      attType:'application/json',
+      attSize:7,
+      tag:'ok',
+      hasGlobal:false,
+    });
+    assert.equal('__DV_AGENT_IMAGES__' in context,false);
+    // Local file requires critical file authorization and eval scope is never downgraded to readonly web:
+    assert.ok(grants.some(g=>g.scope.startsWith('file:')&&g.options?.critical===true));
+    assert.ok(grants.some(g=>g.scope==='web-eval-attachment:https://designer.test:'+attachmentId));
+    assert.ok(grants.some(g=>g.scope==='web-eval:https://designer.test'));
+
+    // Missing file fails before execution without triggering authorization
+    grants.length=0;
+    await assert.rejects(
+      tools.run('browser_eval',{script:'({files})=>files.missing.name',files:{missing:path.join(tmpDir,'nope.png')}},{tabId:'t'},async(scope)=>{grants.push({scope});},new AbortController().signal),
+      e=>e.code==='EVAL_INVALID_ARGUMENT'&&e.executionStarted===false,
+    );
+    assert.equal(grants.length,0);
+  }finally{
+    await fs.rm(tmpDir,{recursive:true,force:true});
+  }
 });

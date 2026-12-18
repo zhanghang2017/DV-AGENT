@@ -13,7 +13,7 @@ export function evalPage(url='https://designer.test/app'){
     const objectId=String(++next);objects.set(objectId,value);
     return {type:'object',objectId,subtype:Array.isArray(value)?'array':undefined};
   };
-  Object.assign(context,{window:context,document:{title:'Fixture'},console:{log:(...args)=>debuggerApi.emit('message',{},'Runtime.consoleAPICalled',{type:'log',executionContextId:1,args:args.map(remote)})}});
+  Object.assign(context,{window:context,document:{title:'Fixture'},atob:globalThis.atob,File:globalThis.File,Uint8Array:globalThis.Uint8Array,console:{log:(...args)=>debuggerApi.emit('message',{},'Runtime.consoleAPICalled',{type:'log',executionContextId:1,args:args.map(remote)})}});
   Object.assign(debuggerApi,{
     isAttached:()=>attached,
     attach:()=>{attached=true},detach:()=>{attached=false},

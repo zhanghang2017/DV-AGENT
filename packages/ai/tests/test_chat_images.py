@@ -75,8 +75,8 @@ class ChatImageTests(unittest.IsolatedAsyncioTestCase):
 
     def test_image_context_estimates_count_images_without_counting_base64_as_text(self):
         image = {'type': 'image_url', 'image_url': {'url': 'data:image/png;base64,' + 'A' * 100000}}
-        self.assertEqual(estimate_message_tokens({'content': [image]}), 4104)
-        self.assertGreater(estimate_message_tokens({'content': [image, {'type': 'text', 'text': 'caption'}]}), 4104)
+        self.assertEqual(estimate_message_tokens({'content': [image]}), 1608)
+        self.assertGreater(estimate_message_tokens({'content': [image, {'type': 'text', 'text': 'caption'}]}), 1608)
 
     async def test_local_readImage_references_are_preserved_without_interpreting_unrelated_tool_data(self):
         messages = [

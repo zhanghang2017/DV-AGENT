@@ -96,6 +96,16 @@ def register_browser_tools(registry, session, run: dict, host, browser_tools: li
             return ev
         ref_id = args.get("referenceId")
         if not ref_id:
+            media = getattr(session, "media", None)
+            transient = getattr(media, "transient_images", None) if media is not None else None
+            if isinstance(transient, dict):
+                for key, entry in reversed(list(transient.items())):
+                    if isinstance(entry, dict) and entry.get("is_active_reference") and isinstance(key, str):
+                        cand = key[len("active_reference:"):] if key.startswith("active_reference:") else key
+                        if cand in session.image_store and session.image_store[cand].get("b64"):
+                            ref_id = cand
+                            break
+        if not ref_id:
             ref_id = next(
                 (k for k in reversed(list(session.image_store.keys())) if session.image_store[k].get("tool") not in ("browser_screenshot", "browser_visual_compare")),
                 None,
@@ -143,6 +153,11 @@ def register_browser_tools(registry, session, run: dict, host, browser_tools: li
         }
         session.visual_compares[compare_id] = ev
         await session.checkpoint()
+        ratio_hint = (
+            "当前整页截图与参考图宽高比差异较大（可能包含设计器侧边栏/工具栏），建议传入纯净画布容器的 selector（如画布根节点）或切换到预览页重新对比"
+            if diff.get("ratioMismatch") and not shot_args.get("selector")
+            else None
+        )
         return {
             **ev,
             "refSize": diff["refSize"],
@@ -151,6 +166,7 @@ def register_browser_tools(registry, session, run: dict, host, browser_tools: li
             "ratioDiffPct": diff["ratioDiffPct"],
             "similarityScore": diff["similarityScore"],
             "topDiffCells": diff["topDiffCells"],
+            **({"hint": ratio_hint} if ratio_hint else {}),
             **({"health": shot["health"]} if shot.get("health") else {}),
             "content": [
                 {"type": "image", "mimeType": "image/png", "data": diff["refAlignedB64"]},
@@ -188,9 +204,9 @@ def register_browser_tools(registry, session, run: dict, host, browser_tools: li
     compare_schema = {
         "type": "object",
         "properties": {
-            "referenceId": {"type": "string", "description": "参考基准图 ID；省略时使用最近加载的参考图"},
+            "referenceId": {"type": "string", "description": "参考基准图 ID；省略时优先使用当前主参考图（active_reference）"},
             "zoneId": {"type": "string", "description": "当前对比的区域 ID；整页对比可省略"},
-            "selector": {"type": "string", "description": "可选：目标区域 CSS 选择器"},
+            "selector": {"type": "string", "description": "可选：目标画布或局部模块的 CSS 选择器（在设计器等带工具栏页面中强烈建议传入画布容器选择器）"},
             "tabId": {"type": "string", "description": "可选：目标运行页标签 ID"},
             "runtimeVerified": {"type": "boolean", "description": "可选：若明确非真实运行/预览页请传 false"},
         },
@@ -224,7 +240,7 @@ def register_browser_tools(registry, session, run: dict, host, browser_tools: li
         ):
             raise AppError("网页控制权归还后须先读取并核实网页任务状态", "BROWSER_RECHECK_REQUIRED")
 
-    registry.register({"type": "function", "function": {"name": "browser_visual_compare", "description": "对真实运行/预览页与参考基准图进行等比留白视觉对比，返回并排对齐图、差异热力高亮、网格差异分与 compareTraceId（不直接判定通过，需配合 verification_submit 提交验收）", "parameters": compare_schema}}, compare_visual, pre_dispatch=_browser_pre_dispatch, domain_update=default_browser_domain_update, streak_scoped=True)
+    registry.register({"type": "function", "function": {"name": "browser_visual_compare", "description": "将当前页面/画布与参考设计稿做等比视觉对比，输出对齐图、差异热力图、网格差异分与 compareTraceId；完成页面或模块搭建后优先用本工具精准定位视觉差异（设计器内建议传画布 selector 排除工具栏）", "parameters": compare_schema}}, compare_visual, pre_dispatch=_browser_pre_dispatch, domain_update=default_browser_domain_update, streak_scoped=True)
     registry.register({"type": "function", "function": {"name": "browser_handoff", "description": "当遇到登录墙、验证码、2FA 或支付等需要人工亲自操作的页面时，切出标签页请用户接管；接管期间用户凭据严格隔离", "parameters": handoff_schema}}, lambda args: handle_browser_handoff(host, session, run, args), pre_dispatch=_browser_pre_dispatch, domain_update=default_browser_domain_update, streak_scoped=True)
     registry.register({"type": "function", "function": {"name": "browser_task_resolve", "description": "核实待完成网页任务。引用归还控制权后成功的 browser_read，并概述已经核实的任务结果。", "parameters": resolve_schema}}, resolve_browser_task, visibility_check=lambda r: bool(r.get("browserBlock")), domain_update=default_browser_domain_update, streak_scoped=True)
 

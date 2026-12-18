@@ -136,6 +136,10 @@ class ExecutionLedger:
         self.scratch_churn = 0
         self.last_prompt_tokens = 0
         self.last_message_count = 0
+        self.has_mutated = False
+        self.read_only_rounds = 0
+        self.read_only_pacing_notified = False
+        self.read_only_pacing_level = 0
 
     def waiting_ms(self):
         inherited = max(0, self.waiting_source() - self.waiting_origin) if self.waiting_source else 0
@@ -329,6 +333,13 @@ class ExecutionLedger:
         if self.last_prompt_tokens > 0 and 0 < self.last_message_count <= len(messages):
             return self.last_prompt_tokens + estimate_messages_tokens(messages[self.last_message_count:])
         return estimate_messages_tokens(messages)
+
+    def record_round_progress(self, *, mutated: bool) -> None:
+        if mutated:
+            self.has_mutated = True
+            self.read_only_rounds = 0
+        elif not self.has_mutated:
+            self.read_only_rounds += 1
 
     def check_budget_watermark(self):
         if self.watermark_notified:

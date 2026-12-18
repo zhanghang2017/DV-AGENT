@@ -22,14 +22,28 @@ export function parseBrowserScript(source: string, format: EvalFormat = 'auto'):
     }
     if (format === 'expression') return { source, format, ast: expression() };
     if (format === 'auto') {
-      try { return { source, format: 'expression', ast: expression() }; } catch { /* Accept an expression followed by a semicolon/comments too. */ }
+      const asAutoExpression = (exprSource: string, ast: any): ParsedScript => {
+        const value = ast.body[0].body.body[0].argument;
+        if (['ArrowFunctionExpression', 'FunctionExpression'].includes(value?.type) && !value.generator) {
+          return { source: exprSource, format: 'function', ast };
+        }
+        return { source: exprSource, format: 'expression', ast };
+      };
+      try { return asAutoExpression(source, expression()); } catch { /* Accept an expression followed by a semicolon/comments too. */ }
       try {
         const program=parse(source,{...options,allowAwaitOutsideFunction:true}) as any;
         if(program.body.length===1&&program.body[0].type==='ExpressionStatement'){
           const node=program.body[0].expression;
-          return parseBrowserScript(source.slice(node.start,node.end),'expression');
+          const sliced = source.slice(node.start, node.end);
+          return asAutoExpression(sliced, parse(`async function __eval__(){return (\n${sliced}\n);}`, options) as any);
         }
-      }catch{/* Try statement body. */}
+      }catch{/* Try stripping a trailing semicolon/comment on an anonymous function expression, then fall back to statement body. */}
+      const stripped = source.replace(/;\s*(?:\/\/[^\n]*|\/\*[\s\S]*?\*\/|\s)*$/, '').trim();
+      if (stripped && stripped !== source) {
+        try {
+          return asAutoExpression(stripped, parse(`async function __eval__(){return (\n${stripped}\n);}`, options) as any);
+        } catch { /* Fall back to statement body. */ }
+      }
     }
     return { source, format: 'body', ast: parse(`async function __eval__(){\n${source}\n}`, options) };
   } catch (error) {
