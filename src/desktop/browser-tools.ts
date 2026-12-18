@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import type { Tabs } from './tabs.js';
 import { tool, str, num } from './types.js';
-import { bounded } from './control.js';
+import { bounded, precheckError } from './control.js';
 import { type OriginalImage } from './image-upload.js';
 import { captureScreenshot } from './browser-screenshot.js';
 import { BrowserEvalService, prepareBrowserEval, evalError, type EvalSnapshot } from './browser-eval.js';
@@ -432,7 +432,7 @@ export class BrowserTools implements BrowserToolsHost {
     const t = this.tabs.get(target.tabId);
     const wc = t.view.webContents;
     if (!/^(?:https?|artifact):/.test(wc.getURL())) {
-      throw new Error(`当前标签页尚未打开网页（${wc.getURL() || 'about:blank'}）`);
+      throw precheckError(`当前标签页尚未打开网页（${wc.getURL() || 'about:blank'}）`);
     }
     const revision = t.revision;
     const currentURL = wc.getURL();
@@ -479,16 +479,16 @@ export class BrowserTools implements BrowserToolsHost {
         (args.annotate !== undefined && typeof args.annotate !== 'boolean') ||
         (args.selector !== undefined && (typeof args.selector !== 'string' || !args.selector.trim() || args.selector.length > 500))
       ) {
-        throw new Error('无效截图参数');
+        throw precheckError('无效截图参数');
       }
       const selector = typeof args.selector === 'string' ? args.selector.trim() : undefined;
       const annotate = args.annotate ?? false;
-      if (args.fullPage && selector) throw new Error('无效截图参数：selector 与 fullPage 不能同时使用');
-      if (args.fullPage && annotate) throw new Error('无效截图参数：annotate 与 fullPage 不能同时使用');
-      if (!this.screenshotDirectory) throw new Error('截图保存目录未配置');
+      if (args.fullPage && selector) throw precheckError('无效截图参数：selector 与 fullPage 不能同时使用');
+      if (args.fullPage && annotate) throw precheckError('无效截图参数：annotate 与 fullPage 不能同时使用');
+      if (!this.screenshotDirectory) throw precheckError('截图保存目录未配置');
       const snapshot = annotate ? this.snapshots.get(t.id) : undefined;
       if (annotate && (!snapshot || snapshot.revision !== revision || !snapshot.boxes.length)) {
-        throw new Error('请先 browser_read 获取元素后再使用 annotate 标注截图');
+        throw precheckError('请先 browser_read 获取元素后再使用 annotate 标注截图');
       }
       await authorize(
         'web:' + new URL(currentURL).origin,

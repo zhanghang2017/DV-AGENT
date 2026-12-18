@@ -1,3 +1,7 @@
+export function precheckError(message:string,code='INVALID_ARGUMENT'):Error&{code:string;executionStarted:boolean}{
+  return Object.assign(new Error(message),{code,executionStarted:false});
+}
+
 export function bounded<T>(operation:Promise<T>,signal:AbortSignal,ms=30000):Promise<T>{
   return new Promise((resolve,reject)=>{
     let settled=false;

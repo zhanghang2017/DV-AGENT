@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { realpath, stat } from 'node:fs/promises';
 import path from 'node:path';
-import { bounded } from './control.js';
+import { bounded, precheckError } from './control.js';
 import {
   callOnBackendNode,
   dispatchDrag,
@@ -350,7 +350,7 @@ export async function executeBrowserInput(
   if (name === 'browser_hover') {
     const snapshot = host.snapshots.get(t.id);
     if (!snapshot || snapshot.revision !== revision || typeof args?.ref !== 'string' || !args.ref.startsWith(snapshot.prefix + '-')) {
-      throw new Error('元素引用已失效，请重新读取网页');
+      throw Object.assign(new Error('元素引用已失效，请重新读取网页'), { code: 'EVAL_STALE_REFERENCE', executionStarted: false });
     }
     const center = await getElementCenter(host, wc, snapshot, args.ref, signal);
     await dispatchMouse(wc, { action: 'move', x: center.x, y: center.y }, signal);
@@ -358,7 +358,7 @@ export async function executeBrowserInput(
   }
   if (name === 'browser_mouse') {
     const action = args?.action as MouseAction;
-    if (!['move', 'click', 'dblclick', 'rightclick'].includes(action)) throw new Error('不支持的鼠标动作');
+    if (!['move', 'click', 'dblclick', 'rightclick'].includes(action)) throw precheckError('不支持的鼠标动作');
     let x = args?.x;
     let y = args?.y;
     let refRunner: any = wc;
@@ -366,14 +366,14 @@ export async function executeBrowserInput(
     if (hasRef) {
       const snapshot = host.snapshots.get(t.id);
       if (!snapshot || snapshot.revision !== revision || !args.ref.startsWith(snapshot.prefix + '-')) {
-        throw new Error('元素引用已失效，请重新读取网页');
+        throw Object.assign(new Error('元素引用已失效，请重新读取网页'), { code: 'EVAL_STALE_REFERENCE', executionStarted: false });
       }
       refRunner = snapshot.frames.get(args.ref) ?? wc;
       const center = await getElementCenter(host, wc, snapshot, args.ref, signal);
       x = center.x;
       y = center.y;
     }
-    if (!Number.isFinite(x) || !Number.isFinite(y)) throw new Error('请提供有效的坐标 (x, y) 或元素 ref');
+    if (!Number.isFinite(x) || !Number.isFinite(y)) throw precheckError('请提供有效的坐标 (x, y) 或元素 ref');
     if (action === 'click' || action === 'dblclick') {
       await authorizeCritical(
         host,
@@ -396,12 +396,12 @@ export async function executeBrowserInput(
     const resolvePoint = async (refVal: unknown, xVal: unknown, yVal: unknown, label: string) => {
       if (typeof refVal === 'string' && refVal.trim()) {
         if (!snapshot || snapshot.revision !== revision || !refVal.startsWith(snapshot.prefix + '-')) {
-          throw new Error(`${label}元素引用已失效，请重新读取网页`);
+          throw Object.assign(new Error(`${label}元素引用已失效，请重新读取网页`), { code: 'EVAL_STALE_REFERENCE', executionStarted: false });
         }
         return getElementCenter(host, wc, snapshot, refVal, signal);
       }
       if (Number.isFinite(xVal) && Number.isFinite(yVal)) return { x: Number(xVal), y: Number(yVal) };
-      throw new Error(`请提供${label}坐标或元素 ref`);
+      throw precheckError(`请提供${label}坐标或元素 ref`);
     };
     const from = await resolvePoint(args?.fromRef, args?.fromX, args?.fromY, '起点');
     const to = await resolvePoint(args?.toRef, args?.toX, args?.toY, '终点');
@@ -423,23 +423,23 @@ export async function executeBrowserInput(
   if (name === 'browser_upload_file') {
     const snapshot = host.snapshots.get(t.id);
     if (!snapshot || snapshot.revision !== revision || typeof args?.ref !== 'string' || !args.ref.startsWith(snapshot.prefix + '-')) {
-      throw new Error('元素引用已失效，请重新读取网页');
+      throw Object.assign(new Error('元素引用已失效，请重新读取网页'), { code: 'EVAL_STALE_REFERENCE', executionStarted: false });
     }
     if (!Array.isArray(args?.paths) || args.paths.length < 1 || args.paths.length > 20) {
-      throw new Error('paths 必须为包含 1 到 20 个本地绝对路径的数组');
+      throw precheckError('paths 必须为包含 1 到 20 个本地绝对路径的数组');
     }
     const resolvedPaths: Array<{ path: string; size: number }> = [];
     for (const raw of args.paths) {
-      if (typeof raw !== 'string' || !raw.trim()) throw new Error('文件路径不能为空');
+      if (typeof raw !== 'string' || !raw.trim()) throw precheckError('文件路径不能为空');
       const trimmed = raw.trim();
-      if (!path.isAbsolute(trimmed)) throw new Error(`必须提供本地绝对路径: ${raw}`);
+      if (!path.isAbsolute(trimmed)) throw precheckError(`必须提供本地绝对路径: ${raw}`);
       const real = await realpath(path.resolve(trimmed)).catch(() => {
-        throw new Error(`文件不存在或不可访问: ${trimmed}`);
+        throw precheckError(`文件不存在或不可访问: ${trimmed}`);
       });
       const st = await stat(real).catch(() => {
-        throw new Error(`文件不存在或不可访问: ${real}`);
+        throw precheckError(`文件不存在或不可访问: ${real}`);
       });
-      if (!st.isFile()) throw new Error(`目标不是普通文件: ${real}`);
+      if (!st.isFile()) throw precheckError(`目标不是普通文件: ${real}`);
       resolvedPaths.push({ path: real, size: st.size });
     }
     const targetOrigin = new URL(currentURL).origin;
@@ -458,7 +458,7 @@ export async function executeBrowserInput(
       );
     }
     signal.throwIfAborted();
-    if (t.revision !== revision || wc.getURL() !== currentURL) throw new Error('页面已变化，原确认已失效，请重新读取网页');
+    if (t.revision !== revision || wc.getURL() !== currentURL) throw precheckError('页面已变化，原确认已失效，请重新读取网页', 'EVAL_STALE_CONTEXT');
     const runner = snapshot.frames.get(args.ref) ?? wc;
     const filePaths = resolvedPaths.map((item) => item.path);
     const backendNodeId = snapshot.backendNodeIds?.get(args.ref);
@@ -471,16 +471,16 @@ export async function executeBrowserInput(
   }
   if (name === 'browser_scroll') {
     const direction = args.direction ?? 'down';
-    if (!['down', 'up', 'left', 'right'].includes(direction)) throw new Error('不支持的滚动方向');
+    if (!['down', 'up', 'left', 'right'].includes(direction)) throw precheckError('不支持的滚动方向');
     const rawPixels = args.pixels === undefined ? (direction === 'up' || direction === 'left' ? -400 : 400) : args.pixels;
-    if (!Number.isFinite(rawPixels) || Math.abs(rawPixels) > 10000) throw new Error('滚动距离必须在 ±10000 内');
+    if (!Number.isFinite(rawPixels) || Math.abs(rawPixels) > 10000) throw precheckError('滚动距离必须在 ±10000 内');
     const mag = args.direction ? Math.abs(Number(rawPixels)) : Number(rawPixels);
     const dx = direction === 'left' ? -mag : direction === 'right' ? mag : 0;
     const dy = direction === 'up' ? -mag : direction === 'down' ? (args.direction ? mag : Number(rawPixels)) : 0;
     if (args.ref !== undefined) {
       const snapshot = host.snapshots.get(t.id);
       if (!snapshot || snapshot.revision !== revision || typeof args.ref !== 'string' || !args.ref.startsWith(snapshot.prefix + '-')) {
-        throw new Error('元素引用已失效，请重新读取网页');
+        throw Object.assign(new Error('元素引用已失效，请重新读取网页'), { code: 'EVAL_STALE_REFERENCE', executionStarted: false });
       }
       const backendNodeId = snapshot.backendNodeIds?.get(args.ref);
       if (backendNodeId) {
@@ -507,10 +507,10 @@ export async function executeBrowserInput(
     await bounded(wc.executeJavaScriptInIsolatedWorld(999, [{ code: `window.scrollBy(${dx},${dy})` }]), signal);
     return args.direction === undefined && args.pixels !== undefined ? { scrolled: args.pixels } : { scrolled: { dx, dy } };
   }
-  if (!['browser_click', 'browser_input', 'browser_select_option'].includes(name)) throw new Error('未知浏览器工具');
+  if (!['browser_click', 'browser_input', 'browser_select_option'].includes(name)) throw precheckError('未知浏览器工具');
   const snapshot = host.snapshots.get(t.id);
   if (!snapshot || snapshot.revision !== revision || typeof args.ref !== 'string' || !args.ref.startsWith(snapshot.prefix + '-')) {
-    throw new Error('元素引用已失效，请重新读取网页');
+    throw Object.assign(new Error('元素引用已失效，请重新读取网页'), { code: 'EVAL_STALE_REFERENCE', executionStarted: false });
   }
   const runner = snapshot.frames.get(args.ref) ?? wc;
   const backendNodeId = snapshot.backendNodeIds?.get(args.ref);
@@ -520,7 +520,7 @@ export async function executeBrowserInput(
   if (name === 'browser_select_option') {
     const hasValue = typeof args.value === 'string';
     const hasLabel = typeof args.label === 'string' && args.label.trim().length > 0;
-    if (!hasValue && !hasLabel) throw new Error('请提供要选中的 option value 或 label');
+    if (!hasValue && !hasLabel) throw precheckError('请提供要选中的 option value 或 label');
     const selectBody = `(e) => {
       if(!e||!e.isConnected)throw new Error('元素已失效，请重新读取网页');
       if(!(e instanceof HTMLSelectElement))throw new Error('目标不是 select 下拉框');

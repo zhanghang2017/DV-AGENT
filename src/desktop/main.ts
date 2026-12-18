@@ -442,7 +442,6 @@ app
       })),
       { name: 'skill_read', description: '按需读取已启用技能的 SKILL.md 或目录内文本资源', sourceType: 'builtin', sourceLabel: '内置 · 技能' },
       { name: 'tool_result_read', description: '按句柄分段读取或按关键词检索已外存的大型工具返回结果', sourceType: 'builtin', sourceLabel: '内置 · 任务' },
-      { name: 'task_state_read', description: '读取本轮及同一对话此前的模型任务笔记', sourceType: 'builtin', sourceLabel: '内置 · 任务' },
       { name: 'task_state_update', description: '完整替换本轮模型任务笔记，结论仍需工具验证', sourceType: 'builtin', sourceLabel: '内置 · 任务' },
       { name: 'artifact_write', description: '将 HTML、CSS、Markdown、JSON 等交付产物写入受控会话产物目录并返回 artifact:// 预览地址', sourceType: 'builtin', sourceLabel: '内置 · 产物' },
       { name: 'artifact_edit', description: '对当前会话产物目录中已有的文本产物执行局部精确替换（避免全量重写或脚本修补）', sourceType: 'builtin', sourceLabel: '内置 · 产物' },

@@ -355,6 +355,92 @@ class TestUncertainActionsBatchA(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(run.get("unresolvedUncertainActions") or [], [])
         self.assertEqual(attempted, ["data.xlsx"])
 
+    async def test_workspace_exec_failures_never_record_uncertain_action_and_preserve_output(self):
+        from dv_agent.tool_registry import default_workspace_normalize_result
+
+        runtime, session, run, chat = _make_runtime()
+        calls = 0
+
+        async def workspace_exec(_args):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                raise AppError("输入与输出各最多 8 个文件", "HOST_ERROR", {"executionStarted": False, "effectState": "none"})
+            if calls == 2:
+                return {
+                    "ok": False,
+                    "exitCode": 0,
+                    "timedOut": False,
+                    "stdout": "size=(1920, 1080)\n",
+                    "stderr": "无法导出沙箱文件 out.txt：文件不存在、路径不安全或超过大小上限",
+                    "effectState": "none",
+                    "errorCode": "WORKSPACE_EXPORT_FAILED",
+                }
+            return {"ok": True, "exitCode": 0, "stdout": "done\n", "stderr": ""}
+
+        session.context.tools.register(
+            {"type": "function", "function": {"name": "workspace_exec", "parameters": {"type": "object", "properties": {"code": {"type": "string"}}}}},
+            workspace_exec,
+            classification="side_effect",
+            normalize_result=default_workspace_normalize_result,
+        )
+        run["activatedTools"] = ["workspace_exec"]
+
+        round_no = 0
+
+        async def complete(_config, _key, _messages, _tools, _delta):
+            nonlocal round_no
+            round_no += 1
+            if round_no <= 3:
+                return {"content": "", "tool_calls": [{"id": f"c_ws_{round_no}", "type": "function", "function": {"name": "workspace_exec", "arguments": json.dumps({"code": f"print({round_no})"})}}], "reasoning": ""}
+            return {"content": "完成。", "tool_calls": [], "reasoning": ""}
+
+        runtime.model = SimpleNamespace(complete=complete)
+        await AgentExecutor().execute(session.context)
+
+        self.assertEqual(calls, 3)
+        self.assertEqual(run.get("unresolvedUncertainActions") or [], [])
+        tool_msgs = [json.loads(m["content"]) for m in chat["messages"] if m.get("role") == "tool"]
+        self.assertEqual(tool_msgs[1]["stdout"], "size=(1920, 1080)\n")
+        self.assertEqual(tool_msgs[1]["errorCode"], "WORKSPACE_EXPORT_FAILED")
+
+    async def test_stale_ref_and_effect_state_none_do_not_record_uncertain_action(self):
+        runtime, session, run, chat = _make_runtime()
+        calls = 0
+
+        async def browser_upload_file(_args):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                raise AppError("元素引用已失效，请重新读取网页", "EVAL_STALE_REFERENCE", {"executionStarted": False})
+            if calls == 2:
+                raise AppError("文件大小超限", "HOST_ERROR", {"effectState": "none"})
+            return {"uploaded": 1}
+
+        session.context.tools.register(
+            {"type": "function", "function": {"name": "browser_upload_file", "parameters": {"type": "object", "properties": {"ref": {"type": "string"}}}}},
+            browser_upload_file,
+            classification="side_effect",
+        )
+
+        round_no = 0
+
+        async def complete(_config, _key, _messages, _tools, _delta):
+            nonlocal round_no
+            round_no += 1
+            if round_no <= 3:
+                return {"content": "", "tool_calls": [{"id": f"c_up_{round_no}", "type": "function", "function": {"name": "browser_upload_file", "arguments": json.dumps({"ref": f"r{round_no}"})}}], "reasoning": ""}
+            return {"content": "完成。", "tool_calls": [], "reasoning": ""}
+
+        runtime.model = SimpleNamespace(complete=complete)
+        await AgentExecutor().execute(session.context)
+
+        self.assertEqual(calls, 3)
+        self.assertEqual(run.get("unresolvedUncertainActions") or [], [])
+        first_tool = json.loads([m["content"] for m in chat["messages"] if m.get("role") == "tool"][0])
+        self.assertEqual(first_tool["recovery"]["category"], "page_changed")
+        self.assertEqual(first_tool["recovery"]["nextAction"], "read_page")
+
 
 if __name__ == "__main__":
     unittest.main()

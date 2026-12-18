@@ -348,6 +348,11 @@ test('host tab.createIsolated isolates worker browser.run and cleans up via tab.
   assert.notEqual(iso1.tabId,iso2.tabId);
   assert.equal(items.find(t=>t.id===iso1.tabId)?.hidden,true);
 
+  for(const extra of [{target:'new'},{showInTabBar:true},{activate:true}]){
+    await assert.rejects(host.execute('browser.run',{runId:'run-iso:worker:w1',name:'browser_navigate',args:{url:'https://one.example/',...extra}}),/自己的后台标签页/);
+    assert.equal(items.length,3);
+    assert.equal(items.find(t=>t.id===iso1.tabId)?.url,'');
+  }
   const nav1=await host.execute('browser.run',{runId:'run-iso:worker:w1',name:'browser_navigate',args:{url:'https://one.example/'}});
   const nav2=await host.execute('browser.run',{runId:'run-iso:worker:w2',name:'browser_navigate',args:{url:'https://two.example/'}});
   assert.equal(nav1.tabId,iso1.tabId);

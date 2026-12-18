@@ -46,6 +46,11 @@ app.whenReady().then(async()=>{
     assert.equal(views[1].session.isPersistent(),false);
     await assert.rejects(run(workers[0],'browser_read',{tabId:second.tabId}),/自己的后台标签页/);
     await assert.rejects(run(workers[1],'browser_navigate',{url:'http://outside.example/'}),/超出已确认/);
+    for(const extra of [{target:'new'},{activate:true},{showInTabBar:true}]){
+      await assert.rejects(run(workers[0],'browser_navigate',{url:'http://one.example/',...extra}),/自己的后台标签页/);
+      assert.equal(tabs.items.length,3);
+      assert.equal(tabs.active,front);
+    }
     await assert.rejects(run(workers[0],'browser_navigate',{url:'http://one.example/redirect'}));
     await Promise.all(workers.map((worker,i)=>run(worker,'browser_navigate',{url:i?'http://two.example/':'http://one.example/'})));
     const results=await Promise.all(workers.map(worker=>run(worker,'browser_read',{})));
@@ -70,7 +75,7 @@ app.whenReady().then(async()=>{
     await frontPage.executeJavaScript("document.body.innerHTML='<input id=draft>';document.querySelector('#draft').value='unsaved';document.querySelector('#draft').focus()");
     const ordinary=new DesktopHost(tabs,()=>{},()=>{},()=>false,undefined,[],()=>true);
     ordinary.register({runId:'open',chatId:'open',tabId:front,allowUserTab:true,requestedOpenUrl:local+'/reference'});
-    const opened=await ordinary.execute('browser.run',{runId:'open',name:'browser_navigate',args:{url:local+'/reference'}});
+    const opened=await ordinary.execute('browser.run',{runId:'open',name:'browser_navigate',args:{url:local+'/reference',showInTabBar:true}});
     assert.equal(opened.result.userTab,true);
     assert.equal(opened.result.active,false);
     assert.equal(tabs.active,front);

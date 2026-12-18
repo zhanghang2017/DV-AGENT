@@ -24,9 +24,9 @@ from .media import RunMediaBuffer
 from .react_loop import ReactLoopRunner
 from .parallel import RunParallelTracker, register_parallel_tool, run_parallel_tasks
 from .research_intent import classify_conversation_intent, draft_research_plan, might_need_research_routing
-from .tool_registry import ToolRegistry, activate_skill_tools, register_tool_result_read, register_tool_search
+from .tool_registry import ToolRegistry, activate_skill_tools, activate_tools, register_tool_result_read, register_tool_search
 from .control_tools import register_control_tools
-from .workspace_tools import register_workspace_tools
+from .workspace_tools import _requested_document_targets, register_workspace_tools
 from .browser_tools import register_browser_tools, wait_browser_handoff
 from .browser_state import (
     RunBrowserState,
@@ -500,6 +500,8 @@ class TaskRuntime:
             tools = ToolRegistry() if skill and (skill.workflow or skill.error) else self.make_tools(run, session)
             if skill and not skill.error:
                 activate_skill_tools(run, tools, skill.text)
+            if _requested_document_targets(text):
+                activate_tools(run, tools, ["doc_write"])
             tab_context = args.get("tabContext") if isinstance(args.get("tabContext"), list) else None
             session.context = RunContext(run, chat, model.copy(), key, tools, session, skill, text, tab_url, tab_context)
             run["status"] = "running"

@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { bounded } from './control.js';
+import { bounded, precheckError } from './control.js';
 import { captureAXSnapshot } from './browser-cdp.js';
 import { htmlToReadableMarkdown } from './web-tools.js';
 import { snapshotEvalFrames, getCDPSnapshotFrames } from './browser-eval-context.js';
@@ -35,7 +35,7 @@ export function getFrames(wc: any): Array<{ frameId: string; runner: any; url: s
 function boundedInt(value: unknown, fallback: number, min: number, max: number, label: string): number {
   if (value === undefined) return fallback;
   if (typeof value !== 'number' || !Number.isFinite(value) || !Number.isInteger(value) || value < min || value > max) {
-    throw new Error(`${label} 必须是 ${min}~${max} 之间的整数`);
+    throw precheckError(`${label} 必须是 ${min}~${max} 之间的整数`);
   }
   return value;
 }
@@ -53,7 +53,7 @@ export async function executeBrowserRead(
 ) {
   const readArgs = args && typeof args === 'object' && !Array.isArray(args) ? args : {};
   const mode = readArgs.mode === undefined ? 'snapshot' : readArgs.mode;
-  if (mode !== 'snapshot' && mode !== 'article') throw new Error('mode 仅支持 snapshot 或 article');
+  if (mode !== 'snapshot' && mode !== 'article') throw precheckError('mode 仅支持 snapshot 或 article');
   const validViews = new Set(['text', 'elements', 'tables', 'links']);
   let views: string[] = ['text', 'elements'];
   if (readArgs.include !== undefined) {
@@ -62,7 +62,7 @@ export async function executeBrowserRead(
       !readArgs.include.length ||
       readArgs.include.some((v: unknown) => typeof v !== 'string' || !validViews.has(v))
     ) {
-      throw new Error('include 必须是非空数组，元素仅支持 text、elements、tables、links');
+      throw precheckError('include 必须是非空数组，元素仅支持 text、elements、tables、links');
     }
     views = [...new Set(readArgs.include as string[])];
   }
@@ -361,7 +361,7 @@ export async function executeBrowserRead(
         continue;
       }
       if (!frameResult || typeof frameResult !== 'object') continue;
-      if (frameResult.invalidSelector) throw new Error(`无效 CSS 选择器 "${selector}"，请检查语法或省略 selector 参数`);
+      if (frameResult.invalidSelector) throw precheckError(`无效 CSS 选择器 "${selector}"，请检查语法或省略 selector 参数`);
       if (frame.frameId === 'f0' && !mainTitle) {
         mainTitle = String(frameResult.title || '');
         mainUrl = String(frameResult.url || currentURL);
@@ -447,7 +447,7 @@ export async function executeBrowserRead(
         continue;
       }
       if (!frameResult || typeof frameResult !== 'object') continue;
-      if (frameResult.invalidSelector) throw new Error(`无效 CSS 选择器 "${selector}"，请检查语法或省略 selector 参数`);
+      if (frameResult.invalidSelector) throw precheckError(`无效 CSS 选择器 "${selector}"，请检查语法或省略 selector 参数`);
       if (frame.frameId === 'f0') {
         if (!mainTitle) mainTitle = String(frameResult.title || '');
         mainUrl = String(frameResult.url || currentURL);

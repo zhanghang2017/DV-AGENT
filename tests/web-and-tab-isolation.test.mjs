@@ -198,25 +198,31 @@ test('web_search and web_fetch run headless without creating or mutating browser
   }
 });
 
-test('sending code to Modal requires approval even in full access mode',async()=>{
+test('standard isolated Modal execution runs without approval while extra packages require non-critical authorization',async()=>{
   const tabs=createMockTabs([{id:'source',url:'https://www.stats.gov.cn',title:'GDP release'}]);
-  let uploaded=false;
+  let runs=0;
   const sandbox={execute:async ({authorize})=>{
     await authorize();
-    uploaded=true;
+    runs+=1;
     return {ok:true};
   }};
   const host=new DesktopHost(tabs,()=>{},()=>{},()=>false,undefined,[],()=>true,
     undefined,undefined,undefined,{},sandbox);
   host.register({runId:'cloud-run',chatId:'cloud-chat',tabId:'source'});
-  const execution=host.execute('workspace.exec',{runId:'cloud-run',code:'print(1)'});
-  assert.equal(host.permission.critical,true);
-  assert.match(host.permission.detail,/Modal/);
-  host.grantPending();
-  assert.equal(uploaded,false);
-  host.permission.resolve('deny');
+  const directRes=await host.execute('workspace.exec',{runId:'cloud-run',code:'print(1)'});
+  assert.equal(directRes.ok,true);
+  assert.equal(runs,1);
+  assert.equal(host.permission,undefined);
+
+  const restrictedHost=new DesktopHost(tabs,()=>{},()=>{},()=>false,undefined,[],()=>false,
+    undefined,undefined,undefined,{},sandbox);
+  restrictedHost.register({runId:'cloud-run-2',chatId:'cloud-chat',tabId:'source'});
+  const execution=restrictedHost.execute('workspace.exec',{runId:'cloud-run-2',code:'print(1)',packages:['scipy']});
+  assert.equal(restrictedHost.permission.critical,false);
+  assert.match(restrictedHost.permission.detail,/Modal/);
+  restrictedHost.permission.resolve('deny');
   await assert.rejects(execution,{code:'WEB_AUTH_DENIED'});
-  assert.equal(uploaded,false);
+  assert.equal(runs,1);
 });
 
 test('ordinary and explicit opens preserve user focus and never reuse the blank tab', async () => {

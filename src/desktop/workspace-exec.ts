@@ -11,7 +11,7 @@ const MAX_LOG_BYTES=24_000;
 const MAX_FILES=8;
 const PACKAGE_SPEC_RE=/^[a-z0-9][a-z0-9._-]{0,63}(?:==[0-9]+(?:\.[0-9]+)*(?:\.post[0-9]+)?)?$/i;
 const LOCKED_REQ_RE=/^[a-z0-9_.-]+==[0-9]+(?:\.[0-9]+)*(?:\.post[0-9]+)?$/i;
-const errorWithCode=(code:string,message:string)=>Object.assign(new Error(message),{code});
+const errorWithCode=(code:string,message:string,extra:Record<string,unknown>={})=>Object.assign(new Error(message),{code,...extra});
 
 export type ModalCredentials={tokenId?:string;tokenSecret?:string};
 
@@ -79,7 +79,9 @@ function parseArgs(args:WorkspaceOptions['args']){
   if(!Array.isArray(rawPackages)||rawPackages.length>MAX_FILES)throw new Error('packages 最多指定 8 个额外 Python 包');
   const packages=rawPackages.map(item=>{
     if(typeof item!=='string'||!PACKAGE_SPEC_RE.test(item.trim()))throw new Error('packages 仅允许合法的 PyPI 包名（可选 ==version）');
-    return item.trim();
+    const [name,version]=item.trim().split('==');
+    const normalized=name.toLowerCase().replace(/[._-]+/g,'-');
+    return version?`${normalized}==${version}`:normalized;
   });
   return {code:args.code,inputs,outputs,packages:[...new Set(packages)].sort(),timeoutMs};
 }
@@ -189,6 +191,7 @@ export class WorkspaceSandbox {
   private setup?:Promise<void>;
   private cached?:{value:Ready;expires:number};
   private lookup?:Promise<Ready>;
+  private extensionBuilds=new Map<string,Promise<Image>>();
   private prepared?:{available:boolean;message:string};
 
   constructor(private client?:ModalServices,private requirementsPath=DEFAULT_REQUIREMENTS,private changed=()=>{}){}
@@ -203,6 +206,7 @@ export class WorkspaceSandbox {
     this.enabled=enabled;
     this.cached=undefined;
     this.lookup=undefined;
+    this.extensionBuilds=new Map();
     this.prepared=undefined;
     this.client=enabled?connect(credentials):undefined;
     this.changed();
@@ -228,15 +232,29 @@ export class WorkspaceSandbox {
     const {name:baseName}=this.manifest();
     const extHash=createHash('sha256').update(JSON.stringify([baseName,packages])).digest('hex').slice(0,16);
     const extName=`${APP}:dv-agent-analysis-ext-${extHash}`;
+    signal.throwIfAborted();
+    const builds=this.extensionBuilds;
+    let pending=builds.get(extName);
+    if(!pending){
+      pending=(async()=>{
+        try{
+          return await client.images.fromName(extName);
+        }catch(error){
+          if(!(error instanceof NotFoundError))throw error;
+          const extended=await baseImage.dockerfileCommands([
+            'RUN python -m pip install --no-cache-dir --only-binary=:all: '+packages.join(' ')+' && python -m pip check',
+          ]).build(app);
+          await extended.publish(extName);
+          return extended;
+        }
+      })().finally(()=>builds.delete(extName));
+      builds.set(extName,pending);
+    }
     try{
-      return await until(client.images.fromName(extName),signal);
+      return await until(pending,signal);
     }catch(error){
-      if(!(error instanceof NotFoundError))throw error;
-      const extended=await until(baseImage.dockerfileCommands([
-        'RUN python -m pip install --no-cache-dir --only-binary=:all: '+packages.join(' ')+' && python -m pip check',
-      ]).build(app),signal);
-      await until(extended.publish(extName),signal);
-      return extended;
+      signal.throwIfAborted();
+      throw errorWithCode('MODAL_IMAGE_PREP_FAILED','Modal 扩展依赖镜像准备失败，请检查包名、版本和网络后重试。');
     }
   }
 
@@ -361,7 +379,15 @@ export class WorkspaceSandbox {
       const files:Array<{name:string;bytes:Buffer}>=[];
       for(const output of outputs){
         const file=await run(sandbox,['python','-I','-c',EXPORT_FILE,output,String(MAX_ARTIFACT_BYTES)],signal,MAX_ARTIFACT_BYTES);
-        if(file.code!==0||file.stdout.truncated)throw errorWithCode('WORKSPACE_EXPORT_FAILED',`无法导出沙箱文件 ${output}：文件不存在、路径不安全或超过大小上限`);
+        if(file.code!==0||file.stdout.truncated){
+          return {
+            ...result,
+            ok:false,
+            effectState:'none',
+            errorCode:'WORKSPACE_EXPORT_FAILED',
+            stderr:`${result.stderr?result.stderr+'\n':''}无法导出沙箱文件 ${output}：文件不存在、路径不安全或超过大小上限`,
+          };
+        }
         files.push({name:output,bytes:file.stdout.bytes});
       }
       signal.throwIfAborted();
@@ -380,7 +406,13 @@ export class WorkspaceSandbox {
       if(timeout.aborted)return {ok:false,exitCode:null,timedOut:true,stdout:'',stderr:'Modal 分析已超时，未导出结果',effectState:'none'};
       if(creation&&!(error instanceof Error&&'code' in error&&error.code==='WORKSPACE_EXPORT_FAILED')){
         // SDK errors may carry transport metadata. Report a fixed message to the caller.
-        throw errorWithCode('MODAL_EXEC_FAILED','Modal 沙箱操作失败，请检查分析环境和网络后重试。');
+        throw errorWithCode('MODAL_EXEC_FAILED','Modal 沙箱操作失败，请检查分析环境和网络后重试。',{effectState:'none'});
+      }
+      if(!creation&&error instanceof Error){
+        const err=error as Error&{code?:string;executionStarted?:boolean;effectState?:string};
+        if(err.executionStarted===undefined)err.executionStarted=false;
+        if(err.effectState===undefined)err.effectState='none';
+        if(typeof err.code!=='string')err.code='INVALID_ARGUMENT';
       }
       throw error;
     }finally{

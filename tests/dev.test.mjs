@@ -52,6 +52,12 @@ test('development supervisor refreshes UI, restarts only changed services and sh
     await writeFile(path.join(fixture,'data/models.json'),'[]');
     await symlink(path.join(root,'node_modules'),path.join(fixture,'node_modules'),'junction');
     const mainFile=path.join(fixture,'src/desktop/main.ts');
+    // The supervisor checks renderer state, not compositor visibility. Windows may hide the fixture window.
+    const appFile=path.join(fixture,'src/ui/app.js');
+    const appSource=await readFile(appFile,'utf8');
+    await writeFile(appFile,`window.requestAnimationFrame=callback=>setTimeout(()=>callback(performance.now()),16);
+window.cancelAnimationFrame=clearTimeout;
+${appSource}`);
     const probeFile=path.join(fixture,'dev-probe.mjs');
     await writeFile(probeFile,`
 import {readFile,writeFile} from 'node:fs/promises';

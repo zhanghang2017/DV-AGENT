@@ -81,11 +81,17 @@ def default_workspace_normalize_result(_tool_name: str, result: Any) -> Normaliz
                 error_message="workspace_exec 执行超时",
                 result=norm_result,
             )
+        err_code = result.get("errorCode")
+        err_msg = (
+            "workspace_exec 产物导出失败（请检查脚本是否正确写入声明的 outputs 路径）"
+            if err_code == "WORKSPACE_EXPORT_FAILED"
+            else f"workspace_exec 执行失败（退出码 {result.get('exitCode')}）"
+        )
         return NormalizedToolOutcome(
             status="failed",
             effect_certainty="not_applied",
             reported_error=True,
-            error_message=f"workspace_exec 执行失败（退出码 {result.get('exitCode')}）",
+            error_message=err_msg,
             result=result,
         )
     return NormalizedToolOutcome(status="succeeded", effect_certainty="certain", reported_error=False, result=result)
@@ -427,8 +433,10 @@ def seed_activated_tools(run: dict, chat: dict, registry: ToolRegistry) -> list[
     for item in (run.get("deliverables") or []):
         if not isinstance(item, dict):
             continue
-        target = str(item.get("path") or item.get("name") or "").strip().lower()
-        fmt = str(item.get("format") or "").strip().lower()
+        target = str(item.get("filename") or item.get("path") or item.get("name") or "").strip().lower()
+        fmt = str(item.get("extension") or item.get("format") or "").strip().lower().lstrip(".")
         if any(target.endswith(ext) for ext in _DOC_DELIVERABLE_EXTS) or fmt in {"docx", "xlsx", "pptx", "pdf"}:
             names.append("doc_write")
+    if run.get("confirmedDocumentTargets"):
+        names.append("doc_write")
     return activate_tools(run, registry, names)

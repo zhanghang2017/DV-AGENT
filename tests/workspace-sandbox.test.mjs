@@ -110,7 +110,7 @@ test('Modal initializes a missing image once and reuses the prepared version',as
   await Promise.all([sandbox.initialize(),sandbox.initialize()]);
   assert.equal((await sandbox.status(options.signal)).available,true);
   assert.equal(calls.filter(call=>call[0]==='build').length,1);
-  assert.match(calls.find(call=>call[0]==='tag')[1],/^dv-agent-analysis:dv-agent-analysis-v1-[a-f0-9]{16}$/);
+  assert.match(calls.find(call=>call[0]==='tag')[1],/^dv-agent-analysis:dv-agent-analysis-v2-[a-f0-9]{16}$/);
 });
 
 test('AI startup shares in-flight Modal setup and reports readiness without creating a sandbox',async()=>{
@@ -144,16 +144,20 @@ test('failed automatic initialization can retry on the next AI open',async()=>{
   assert.deepEqual(calls.map(call=>call[0]),['app','image']);
 });
 
-test('Modal does not publish when output validation fails',async()=>{
+test('Modal does not publish when output validation fails and preserves stdout',async()=>{
   const {calls,client,options,remote}=harness();
   const exec=remote.exec;
   remote.exec=async (...args)=>{
     const result=await exec(...args);
     return args[0][4]==='bad.csv'?{...result,wait:async()=>1}:result;
   };
-  await assert.rejects(new WorkspaceSandbox(client).execute({
+  const outcome=await new WorkspaceSandbox(client).execute({
     ...options,args:{...options.args,outputs:['result.csv','bad.csv']},
-  }),{code:'WORKSPACE_EXPORT_FAILED'});
+  });
+  assert.equal(outcome.ok,false);
+  assert.equal(outcome.effectState,'none');
+  assert.equal(outcome.errorCode,'WORKSPACE_EXPORT_FAILED');
+  assert.match(outcome.stderr,/bad\.csv/);
   assert.equal(calls.some(call=>call[0]==='publish'),false);
   assert.deepEqual(calls.slice(-2),[['terminate'],['detach']]);
 });
@@ -218,4 +222,79 @@ test('WorkspaceSandbox reconfigure toggles Modal availability cleanly',async()=>
   await sandbox.initialize();
   sandbox.reconfigure({tokenId:'ak-test',tokenSecret:'as-test'},true);
   assert.notEqual(sandbox.preparationStatus?.message,'已在 AI 设置中关闭 Modal 沙箱，如需使用请先开启。');
+});
+
+function extensionHarness(){
+  const fixture=harness();
+  const {client,calls}=fixture;
+  const images=new Map();
+  const base={id:'base',dockerfileCommands:commands=>({build:async()=>{
+    calls.push(['extension-build',commands]);
+    const image={id:'extended-'+calls.length,publish:async name=>{calls.push(['extension-tag',name]);images.set(name,image);}};
+    return image;
+  }})};
+  client.images.fromName=async name=>{
+    calls.push(['image',name]);
+    if(!name.includes('-ext-'))return base;
+    if(!images.has(name))throw new NotFoundError('missing extension');
+    return images.get(name);
+  };
+  return {...fixture,base};
+}
+
+test('Modal normalizes dependency combinations and reuses extension images',async()=>{
+  const {calls,client,options}=extensionHarness();
+  const sandbox=new WorkspaceSandbox(client);
+  const execute=packages=>sandbox.execute({...options,args:{...options.args,packages}});
+  await Promise.all([execute(['pint==0.24','arrow']),execute(['ARROW','Pint==0.24','arrow'])]);
+  await execute(['arrow','pint==0.24']);
+  await execute(['arrow']);
+  assert.equal(calls.filter(c=>c[0]==='extension-build').length,2);
+  assert.equal(new Set(calls.filter(c=>c[0]==='extension-tag').map(c=>c[1])).size,2);
+  const images=calls.filter(c=>c[0]==='create').map(c=>c[2]);
+  assert.equal(images[0],images[1]);
+  assert.equal(images[1],images[2]);
+  assert.notEqual(images[2],images[3]);
+  assert.ok(calls.findIndex(c=>c[0]==='authorize')<calls.findIndex(c=>c[0]==='extension-build'));
+});
+
+test('Modal rejects invalid dependency requests and denied or cancelled extension execution',async()=>{
+  const {calls,client,options}=extensionHarness();
+  const sandbox=new WorkspaceSandbox(client);
+  const args={...options.args,packages:['demo']};
+  await assert.rejects(sandbox.execute({...options,args:{...args,packages:['demo; echo unsafe']}}),/PyPI/);
+  assert.equal(calls.length,0);
+  await assert.rejects(sandbox.execute({...options,args,authorize:async()=>{throw new Error('denied');}}),/denied/);
+  const abort=new AbortController();
+  await assert.rejects(sandbox.execute({...options,args,signal:abort.signal,authorize:async()=>abort.abort()}),{name:'AbortError'});
+  assert.equal(calls.some(c=>c[0]==='extension-build'||c[0]==='create'||c[0]==='read'),false);
+});
+
+test('Modal extension build failure can retry without uploading inputs',async()=>{
+  const {calls,client,options,base}=extensionHarness();
+  const sandbox=new WorkspaceSandbox(client);
+  const args={...options.args,packages:['demo']};
+  const commands=base.dockerfileCommands;
+  base.dockerfileCommands=()=>({build:async()=>{throw new Error('SDK details');}});
+  await assert.rejects(sandbox.execute({...options,args}),{code:'MODAL_IMAGE_PREP_FAILED'});
+  assert.equal(calls.some(c=>c[0]==='read'||c[0]==='create'||c[0]==='publish'),false);
+  base.dockerfileCommands=commands;
+  assert.equal((await sandbox.execute({...options,args})).ok,true);
+});
+
+
+test('Modal cancelling during an extension build never creates a sandbox or exports results',async()=>{
+  const {calls,client,options,base}=extensionHarness();
+  const abort=new AbortController();
+  const started=Promise.withResolvers();
+  const finish=Promise.withResolvers();
+  base.dockerfileCommands=()=>({build:async()=>{started.resolve();return finish.promise;}});
+  const sandbox=new WorkspaceSandbox(client);
+  const pending=sandbox.execute({...options,signal:abort.signal,args:{...options.args,packages:['demo']}});
+  await started.promise;
+  abort.abort();
+  await assert.rejects(pending,{name:'AbortError'});
+  finish.resolve({publish:async()=>{}});
+  await setImmediate();
+  assert.equal(calls.some(c=>c[0]==='read'||c[0]==='create'||c[0]==='publish'),false);
 });

@@ -1,4 +1,4 @@
-import { bounded } from './control.js';
+import { bounded, precheckError } from './control.js';
 import { fetchWeb, fetchResponseState, filterSearchResults, htmlToReadableMarkdown, searchWeb, unwrapSearchRedirect } from './web-tools.js';
 import { handoffPageUrl } from './browser-read.js';
 import type { BrowserRunContext, BrowserToolsHost } from './browser-tools.js';
@@ -121,7 +121,7 @@ export async function executeWebAndNavigationTool(
   }
   if (name === 'browser_select') {
     if (context.isTabAllowed && !context.isTabAllowed(args.tabId)) {
-      throw new Error('目标标签页未授权访问；如需读取用户已打开的其他标签页，请由用户通过 @ 显式共享');
+      throw precheckError('目标标签页未授权访问；如需读取用户已打开的其他标签页，请由用户通过 @ 显式共享', 'PERMISSION_DENIED');
     }
     host.tabs.get(args.tabId);
     context.claimTab?.(args.tabId);

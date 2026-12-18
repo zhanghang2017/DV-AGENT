@@ -82,6 +82,23 @@ class ToolSearchTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(is_deferred_tool("workspace_exec"))
         self.assertFalse(is_deferred_tool("browser_read"))
 
+    async def test_explicit_document_request_activates_write_schema_without_search(self):
+        async def handler(_turn, _messages, tools):
+            self.assertIn("doc_write", [t["function"]["name"] for t in tools])
+            return {"content": "ok", "tool_calls": []}
+
+        runtime = fixtures.ModeTests()._make_runtime(fixtures.FakeModel(handler))
+        await runtime.start({
+            "run": {"runId": "doc", "kind": "agent", "mode": "craft", "tabId": "tab", "chatId": "chat", "modelId": "m1"},
+            "chat": {"id": "chat", "messages": [{"role": "user", "content": "请导出 Excel 表格"}], "traces": [], "context": {"tokens": 0, "limit": 32000}},
+            "model": {"id": "m1", "model": "m1", "maxContextTokens": 32000},
+            "config": {"skills": [], "mcp": []},
+        })
+        session = runtime.runs["doc"]
+        await session.task
+        self.assertEqual(session.running["executionOutcome"], "completed")
+        self.assertIn("doc_write", session.running["activatedTools"])
+
     async def test_first_turn_defers_schemas_and_activates_append_only(self):
         seen_tools: list[list[str]] = []
         seen_messages: list[list[dict]] = []

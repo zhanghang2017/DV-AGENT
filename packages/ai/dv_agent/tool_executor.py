@@ -28,22 +28,51 @@ LEGACY_TOOL_ALIASES = {
 
 _PRE_EXECUTION_ERROR_CODES = frozenset({
     "DOC_WRITE_NOT_AUTHORIZED",
+    "MODAL_IMAGE_PREP_FAILED",
     "INVALID_ARGUMENT",
+    "INVALID_TOOL_ARGS",
+    "WORKSPACE_CONTRACT_CHANGED",
+    "TOOL_BUDGET",
     "TOOL_NOT_ALLOWED",
     "TOOL_DEFERRED_NOT_ACTIVATED",
     "UNCERTAIN_ACTION_BLOCKED",
+    "DUPLICATE_APPLIED_ACTION_BLOCKED",
+    "PERMISSION_DENIED",
     "BROWSER_TAB_PROTECTED",
     "WEB_SOURCE_OUT_OF_SCOPE",
     "WEB_TARGET_BLOCKED",
     "WEB_TARGET_RATE_LIMITED",
     "WEB_UNSUPPORTED_CONTENT",
+    "EVAL_NOT_STARTED",
+    "EVAL_INVALID_ARGUMENT",
+    "EVAL_SYNTAX",
+    "EVAL_STALE_REFERENCE",
+    "EVAL_CROSS_FRAME",
+    "EVAL_BUSY",
+    "CDP_BUSY",
+    "EVAL_TAB_FORBIDDEN",
 })
+
+_DETERMINISTIC_NO_EFFECT_CODES = _PRE_EXECUTION_ERROR_CODES | frozenset({
+    "EVAL_SCRIPT_ERROR",
+    "WORKSPACE_EXPORT_FAILED",
+    "MODAL_EXEC_FAILED",
+    "SANDBOX_UNAVAILABLE",
+})
+
+# Isolated, network-blocked compute sandboxes cannot cause irreversible external side effects.
+_ISOLATED_SANDBOX_TOOLS = frozenset({"workspace_exec"})
 
 
 def _is_pre_execution_rejection(error: Exception) -> bool:
     """Return True when an exception deterministically prevented side-effect execution."""
+    error_data = getattr(error, "data", None)
+    if isinstance(error_data, dict) and (
+        error_data.get("executionStarted") is False or error_data.get("effectState") == "none"
+    ):
+        return True
     code = getattr(error, "code", None)
-    return isinstance(error, AppError) and isinstance(code, str) and code in _PRE_EXECUTION_ERROR_CODES
+    return isinstance(error, AppError) and isinstance(code, str) and code.upper() in _PRE_EXECUTION_ERROR_CODES
 
 
 @dataclass
@@ -63,6 +92,151 @@ class ToolBatchResult:
 
 class ToolExecutionService:
     """Executes tool_calls sequentially within a step with policy, circuit-breaker, and trace enforcement."""
+
+    def _handle_tool_exception(
+        self,
+        *,
+        error: Exception,
+        tool_name: str,
+        args: Any,
+        dispatched: bool,
+        tracks_uncertain: bool,
+        desc: Any,
+        browser_state: Any,
+        run: dict,
+        trace: dict,
+        media: Any,
+        ledger: Any,
+    ) -> tuple[dict[str, Any], bool, bool, bool]:
+        """Classify an exception, update trace/ledger/domain state, and return (result, not_started, effect_unknown, policy_blocked)."""
+        raw_data = getattr(error, "data", {})
+        error_data = raw_data if isinstance(raw_data, dict) else {}
+        error_code = str(getattr(error, "code", "") or "").upper()
+        not_started = _is_pre_execution_rejection(error)
+        deterministic_no_effect = not_started or error_code in _DETERMINISTIC_NO_EFFECT_CODES
+        effect_unknown = dispatched and not deterministic_no_effect and tracks_uncertain
+        policy_blocked = error_code == "TOOL_NOT_ALLOWED"
+        outcome = exception_status(error)
+        try:
+            if desc and desc.domain_update:
+                desc.domain_update(
+                    browser_state=browser_state,
+                    run=run,
+                    trace=trace,
+                    tool_name=tool_name,
+                    args=args,
+                    result=None,
+                    status="unknown" if dispatched and not not_started else "failed",
+                    has_new_images=False,
+                    media=media,
+                )
+        finally:
+            if effect_unknown:
+                record_uncertain_outcome(run, trace, status="unknown", effect_certainty="unknown", detail=str(error))
+            else:
+                record_uncertain_outcome(run, trace, status="failed", effect_certainty="not_applied", detail=str(error))
+            ledger.finish(trace, outcome, error)
+        detail = str(error) if isinstance(error, AppError) else "工具执行失败，请检查参数；结果未知时请读取核实"
+        trace.update(status="失败", detail=detail[:2000])
+        result: dict[str, Any] = {"error": trace["detail"]}
+        if isinstance(error, AppError):
+            result["code"] = error.code
+            if (
+                error_data
+                or tool_name == "browser_eval"
+                or error.code in {"TOOL_NOT_ALLOWED", "TOOL_DEFERRED_NOT_ACTIVATED", "TOOL_TIMEOUT", "TOOL_CANCELLED"}
+            ):
+                result.update(code=error.code, **error_data)
+        return result, not_started, effect_unknown, policy_blocked
+
+    async def _serialize_and_offload_result(
+        self,
+        *,
+        tool_name: str,
+        args: Any,
+        result: Any,
+        failed: bool,
+        desc: Any,
+        rt: Any,
+        run: dict,
+        trace: dict,
+        ledger: Any,
+        model_messages: list[dict],
+        budget: dict,
+    ) -> str:
+        """Serialize a tool result, track skill reads, offload oversized payloads, and wrap untrusted output."""
+        serialized = json.dumps(result, ensure_ascii=False)
+        remaining_tokens = max(2000, budget["usable_limit"] - ledger.estimate_with_anchor(model_messages))
+        inline_limit = min(24000, max(4000, remaining_tokens * 2))
+        max_chars = min(30000, inline_limit + 6000)
+        skill_batch = (
+            tool_name == "skill_read"
+            and isinstance(result, dict)
+            and isinstance(result.get("files"), dict)
+            and isinstance(result.get("id"), str)
+        )
+        if skill_batch:
+            trace["skillResources"] = [
+                {"id": result["id"], "file": name}
+                for name, text in result["files"].items()
+                if isinstance(text, str)
+            ]
+        elif tool_name == "skill_read" and not failed and isinstance(result, str):
+            trace["skillResources"] = [{"id": args.get("id"), "file": args.get("file") or "SKILL.md"}]
+
+        if len(serialized) > max_chars:
+            if skill_batch:
+                message_content = json.dumps({
+                    "id": result["id"],
+                    "files": {
+                        name: {"truncated": True, "preview": text[:1000]} if isinstance(text, str) else text
+                        for name, text in result["files"].items()
+                    },
+                    "note": "批读输出超过本轮上限，需要原文时可逐个读取文件",
+                }, ensure_ascii=False)
+            else:
+                message_content = serialized[:max_chars] + f"\n...[内容过长已截断，共 {len(serialized)} 字符]"
+        else:
+            message_content = serialized
+
+        should_offload = not failed and (
+            ((desc is None or desc.allow_offload) and len(serialized) > inline_limit)
+            or (tool_name == "skill_read" and len(serialized) > max_chars)
+        )
+        if should_offload:
+            host_fn = getattr(rt, "host", None)
+            if callable(host_fn):
+                try:
+                    saved = await host_fn(
+                        "toolResult.save",
+                        {"runId": run.get("parentRunId") or run["runId"], "tool": tool_name, "content": serialized},
+                    )
+                    if isinstance(saved, dict) and isinstance(saved.get("ref"), str):
+                        offload_payload: dict[str, Any] = {
+                            "resultRef": saved["ref"],
+                            "tool": tool_name,
+                            "totalChars": saved.get("totalChars", len(serialized)),
+                            "previewChars": 4000,
+                            "preview": serialized[:4000],
+                            "note": f"结果超过 {inline_limit} 字符已外存，如需查看后续片段或按关键词检索请调用 tool_result_read",
+                        }
+                        if isinstance(result, dict):
+                            index_source = result.get("value") if isinstance(result.get("value"), dict) else result
+                            if isinstance(index_source, dict) and len(index_source) > 1:
+                                offload_payload["keyIndex"] = [
+                                    {
+                                        "key": str(k),
+                                        "chars": len(v) if isinstance(v, str) else len(json.dumps(v, ensure_ascii=False)),
+                                    }
+                                    for k, v in list(index_source.items())[:50]
+                                ]
+                        message_content = json.dumps(offload_payload, ensure_ascii=False)
+                except Exception as save_err:
+                    logger.warning("toolResult.save failed for %s: %s", tool_name, save_err)
+
+        if desc and desc.untrusted_output and (not failed or tool_name == "browser_eval"):
+            message_content = wrap_untrusted_content(message_content)
+        return message_content
 
     async def execute_batch(
         self,
@@ -124,6 +298,7 @@ class ToolExecutionService:
             effect_unknown = False
             not_started = False
             dispatched = False
+            tracks_uncertain = False
             result: Any = None
             desc = context.tools.descriptor(tool_name if tool_name in context.tools.entries else canonical_name) if hasattr(context.tools, "descriptor") else None
             if tool_name == "task_state_read":
@@ -190,12 +365,14 @@ class ToolExecutionService:
                         )
                     raise AppError("当前模式或执行阶段不允许调用此工具", "TOOL_NOT_ALLOWED")
 
+                tracks_uncertain = tool_cls in ("side_effect", "unknown") and canonical_name not in _ISOLATED_SANDBOX_TOOLS
+
                 if run.get("unresolvedUncertainActions") and tool_cls in ("side_effect", "unknown"):
                     raise AppError(
                         "上轮中断存在结果未知的写操作，请先调用只读工具核查目标状态并通过 uncertain_action_resolve 逐项核实，或交由用户确认后再执行",
                         "UNCERTAIN_ACTION_BLOCKED",
                     )
-                if tool_cls in ("side_effect", "unknown"):
+                if tracks_uncertain:
                     fp = action_fingerprint(run.get("profileId") or "", canonical_name, args, source=tool_source)
                     if fp in set(run.get("appliedActionFingerprints") or []) and fp not in set(run.get("reauthorizedFingerprints") or []):
                         raise AppError(
@@ -216,7 +393,7 @@ class ToolExecutionService:
                         "note": "该技能内容已在上文加载且未被清除，请直接参考上文内容，无需重复读取",
                     }
                 else:
-                    if tool_cls in ("side_effect", "unknown"):
+                    if tracks_uncertain:
                         trace["uncertainRecord"] = build_uncertain_record(
                             call["id"],
                             run,
@@ -252,7 +429,7 @@ class ToolExecutionService:
                 reported_error = outcome_obj.reported_error
                 trace["reportedError"] = reported_error
                 failed = reported_error
-                effect_unknown = outcome_obj.effect_certainty == "unknown" and tool_cls in ("side_effect", "unknown")
+                effect_unknown = outcome_obj.effect_certainty == "unknown" and tracks_uncertain
                 if outcome_obj.diagnostic_status == "timeout":
                     trace["resultState"] = "none" if outcome_obj.effect_certainty == "not_applied" else "unknown"
                 if outcome_obj.error_message:
@@ -325,7 +502,7 @@ class ToolExecutionService:
                     except StateIntegrityError:
                         pass
                 trace.update(status="已停止", detail="已停止；已发出的操作可能已经生效")
-                if dispatched and tool_cls in ("side_effect", "unknown"):
+                if dispatched and tracks_uncertain:
                     record_uncertain_outcome(run, trace, status="cancelled", effect_certainty="unknown", detail=trace["detail"])
                 else:
                     record_uncertain_outcome(run, trace, status="cancelled", effect_certainty="not_applied", detail=trace["detail"])
@@ -333,53 +510,28 @@ class ToolExecutionService:
                 chat["messages"].append({"role": "tool", "tool_call_id": call["id"], "content": json.dumps({"error": trace["detail"]}, ensure_ascii=False)})
                 raise
             except StateIntegrityError as error:
-                if dispatched and tool_cls in ("side_effect", "unknown"):
+                if dispatched and tracks_uncertain:
                     record_uncertain_outcome(run, trace, status="unknown", effect_certainty="unknown", detail=str(error))
                 ledger.finish(trace, "failed", error)
                 raise
             except Exception as error:
                 failed = True
-                error_data = getattr(error, "data", {})
-                not_started = (
-                    (tool_name == "browser_eval" and error_data.get("executionStarted") is False)
-                    or _is_pre_execution_rejection(error)
+                result, not_started, effect_unknown, hit_policy_block = self._handle_tool_exception(
+                    error=error,
+                    tool_name=tool_name,
+                    args=args,
+                    dispatched=dispatched,
+                    tracks_uncertain=tracks_uncertain,
+                    desc=desc,
+                    browser_state=browser_state,
+                    run=run,
+                    trace=trace,
+                    media=media,
+                    ledger=ledger,
                 )
-                # A script exception (EVAL_SCRIPT_ERROR) means JS finished and threw deterministically,
-                # unlike timeouts/cancellations/context loss where execution outcome is genuinely unknown.
-                script_threw_cleanly = tool_name == "browser_eval" and getattr(error, "code", None) == "EVAL_SCRIPT_ERROR"
-                effect_unknown = dispatched and not not_started and not script_threw_cleanly and tool_cls in ("side_effect", "unknown")
-                if getattr(error, "code", None) == "TOOL_NOT_ALLOWED":
+                if hit_policy_block:
                     policy_blocked = True
-                outcome = exception_status(error)
-                try:
-                    if desc and desc.domain_update:
-                        desc.domain_update(
-                            browser_state=browser_state,
-                            run=run,
-                            trace=trace,
-                            tool_name=tool_name,
-                            args=args,
-                            result=None,
-                            status="unknown" if dispatched and not not_started else "failed",
-                            has_new_images=False,
-                            media=media,
-                        )
-                finally:
-                    if effect_unknown:
-                        record_uncertain_outcome(run, trace, status="unknown", effect_certainty="unknown", detail=str(error))
-                    else:
-                        record_uncertain_outcome(run, trace, status="failed", effect_certainty="not_applied", detail=str(error))
-                    ledger.finish(trace, outcome, error)
-                detail = str(error) if isinstance(error, AppError) else "工具执行失败，请检查参数；结果未知时请读取核实"
-                last_error = detail
-                trace.update(status="失败", detail=detail[:2000])
-                result = {"error": trace["detail"]}
-                if isinstance(error, AppError):
-                    result["code"] = error.code
-                if isinstance(error, AppError) and (tool_name == "browser_eval" or error.code in {
-                    "TOOL_NOT_ALLOWED", "TOOL_DEFERRED_NOT_ACTIVATED", "TOOL_TIMEOUT", "TOOL_CANCELLED"
-                }):
-                    result.update(code=error.code, **error_data)
+                last_error = str(result.get("error") or "")
 
             if failed and isinstance(result, dict):
                 advice = recovery(str(result.get("code") or "").upper(), dispatched and not not_started, effect_unknown)
@@ -409,63 +561,19 @@ class ToolExecutionService:
                 else:
                     run["streakWarning"] = f"同一工具（{tool_name}）已连续调用 {ledger.tool_streak} 轮。请检查是否陷入局部反复试探；若核心目标已达成，请汇总当前已验证状态并结束，或改用更直接的批量操作。"
 
-            serialized = json.dumps(result, ensure_ascii=False)
-            remaining_tokens = max(2000, budget["usable_limit"] - ledger.estimate_with_anchor(model_messages))
-            inline_limit = min(24000, max(4000, remaining_tokens * 2))
-            max_chars = min(30000, inline_limit + 6000)
-            skill_batch = tool_name == "skill_read" and isinstance(result, dict) and isinstance(result.get("files"), dict) and isinstance(result.get("id"), str)
-            if skill_batch:
-                trace["skillResources"] = [
-                    {"id": result["id"], "file": name}
-                    for name, text in result["files"].items()
-                    if isinstance(text, str)
-                ]
-            elif tool_name == "skill_read" and not failed and isinstance(result, str):
-                trace["skillResources"] = [{"id": args.get("id"), "file": args.get("file") or "SKILL.md"}]
-            if len(serialized) > max_chars:
-                if skill_batch:
-                    message_content = json.dumps({
-                        "id": result["id"],
-                        "files": {
-                            name: {"truncated": True, "preview": text[:1000]} if isinstance(text, str) else text
-                            for name, text in result["files"].items()
-                        },
-                        "note": "批读输出超过本轮上限，需要原文时可逐个读取文件",
-                    }, ensure_ascii=False)
-                else:
-                    message_content = serialized[:max_chars] + f"\n...[内容过长已截断，共 {len(serialized)} 字符]"
-            else:
-                message_content = serialized
-            if not failed and ((desc is None or desc.allow_offload) and len(serialized) > inline_limit
-                               or tool_name == "skill_read" and len(serialized) > max_chars):
-                host_fn = getattr(rt, "host", None)
-                if callable(host_fn):
-                    try:
-                        saved = await host_fn("toolResult.save", {"runId": run.get("parentRunId") or run["runId"], "tool": tool_name, "content": serialized})
-                        if isinstance(saved, dict) and isinstance(saved.get("ref"), str):
-                            offload_payload: dict[str, Any] = {
-                                "resultRef": saved["ref"],
-                                "tool": tool_name,
-                                "totalChars": saved.get("totalChars", len(serialized)),
-                                "previewChars": 4000,
-                                "preview": serialized[:4000],
-                                "note": f"结果超过 {inline_limit} 字符已外存，如需查看后续片段或按关键词检索请调用 tool_result_read",
-                            }
-                            if isinstance(result, dict):
-                                index_source = result.get("value") if isinstance(result.get("value"), dict) else result
-                                if isinstance(index_source, dict) and len(index_source) > 1:
-                                    offload_payload["keyIndex"] = [
-                                        {
-                                            "key": str(k),
-                                            "chars": len(v) if isinstance(v, str) else len(json.dumps(v, ensure_ascii=False)),
-                                        }
-                                        for k, v in list(index_source.items())[:50]
-                                    ]
-                            message_content = json.dumps(offload_payload, ensure_ascii=False)
-                    except Exception as save_err:
-                        logger.warning("toolResult.save failed for %s: %s", tool_name, save_err)
-            if desc and desc.untrusted_output and (not failed or tool_name == "browser_eval"):
-                message_content = wrap_untrusted_content(message_content)
+            message_content = await self._serialize_and_offload_result(
+                tool_name=tool_name,
+                args=args,
+                result=result,
+                failed=failed,
+                desc=desc,
+                rt=rt,
+                run=run,
+                trace=trace,
+                ledger=ledger,
+                model_messages=model_messages,
+                budget=budget,
+            )
             chat["messages"].append({"role": "tool", "tool_call_id": call["id"], "content": message_content})
             await rt.checkpoint()
 

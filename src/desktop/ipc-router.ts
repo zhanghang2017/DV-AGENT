@@ -18,6 +18,8 @@ import type { ModalCredentials } from './workspace-exec.js';
 import type { TabStore } from './tab-store.js';
 import { address, buildTabContext, clampSideWidth, isInternalUrl, type Tabs } from './tabs.js';
 import type { ToolResults } from './tool-results.js';
+import { handleBrowserIpcMethod } from './ipc-browser.js';
+import { handleLibraryIpcMethod } from './ipc-library.js';
 
 function encryptSearchKey(raw: string): string {
   const trimmed = raw.trim();
@@ -290,6 +292,22 @@ export function registerMainIpcHandlers(ctx: MainIpcContext): void {
     if (dev?.updating && ['chat.send', 'run.start', 'backend.restart'].includes(method)) throw new Error('开发代码正在更新，请稍后重试');
 
     const currentProfile = ctx.getCurrentProfile();
+    const browserHandled = handleBrowserIpcMethod({ win, tabs, overlays, getId }, method, args);
+    if (browserHandled.handled) return browserHandled.value;
+    const libraryHandled = await handleLibraryIpcMethod(
+      {
+        currentProfile,
+        repository,
+        tabs,
+        overlays,
+        bookmarkedUrls: ctx.bookmarkedUrls,
+        syncBookmarkedUrls: () => ctx.syncBookmarkedUrls(),
+        emit: () => ctx.emit(),
+      },
+      method,
+      args,
+    );
+    if (libraryHandled.handled) return libraryHandled.value;
     switch (method) {
       case 'state':
         return ctx.snapshot();
@@ -297,152 +315,6 @@ export function registerMainIpcHandlers(ctx: MainIpcContext): void {
         if (!isMain || ctx.getProfileChanging() || args.expectedProfileId !== (currentProfile?.id ?? '')) return false;
         overlays.closeAllForModal();
         return historyConfirmation.ask(args);
-      }
-      case 'tab.new':
-        return tabs.create(typeof args?.url === 'string' && args.url ? address(args.url) : '');
-      case 'tab.select':
-        return tabs.select(getId(args.id));
-      case 'tab.close':
-        return tabs.close(getId(args.id));
-      case 'tab.menu': {
-        const id = getId(args.id);
-        const tab = tabs.get(id);
-        const index = tabs.items.indexOf(tab);
-        Menu.buildFromTemplate([
-          { label: '在右侧新建标签页', click: () => tabs.create('', { afterId: id }) },
-          { type: 'separator' },
-          { label: '重新加载', enabled: !!tab.url && !isInternalUrl(tab.url), click: () => tabs.reload(id) },
-          { label: '复制标签页', click: () => tabs.duplicate(id) },
-          { type: 'separator' },
-          { label: '关闭标签页', click: () => tabs.close(id) },
-          { label: '关闭其他标签页', enabled: tabs.items.length > 1, click: () => tabs.closeOthers(id) },
-          { label: '关闭右侧标签页', enabled: index >= 0 && index < tabs.items.length - 1, click: () => tabs.closeRight(id) },
-        ]).popup({ window: win });
-        return;
-      }
-      case 'navigate':
-        overlays.setOmniboxOpen(false);
-        if (typeof args.url !== 'string') throw new Error('无效网址');
-        return tabs.navigate(tabs.active, args.url);
-      case 'navigation':
-        return tabs.action(String(args.action));
-      case 'cert.proceed':
-        return tabs.proceedUnsafe(typeof args.tabId === 'string' && args.tabId ? args.tabId : undefined);
-      case 'cert.back':
-        tabs.backToSafety(typeof args.tabId === 'string' && args.tabId ? args.tabId : undefined);
-        return true;
-      case 'find.open':
-        overlays.setFindOverlayOpen(!!args.open);
-        return overlays.findOverlayOpen;
-      case 'find.query':
-        return tabs.find(String(args.text ?? ''), args.forward !== false, !!args.findNext);
-      case 'tab.zoom': {
-        const mode = args.mode === 'in' || args.mode === 'out' ? args.mode : 'reset';
-        const factor = tabs.zoom(mode);
-        const active = tabs.items.find((t) => t.id === tabs.active);
-        const hasPage = !!active?.url && !isInternalUrl(active.url);
-        if (overlays.browserMenuOpen && !overlays.browserMenuView.webContents.isDestroyed()) {
-          overlays.browserMenuView.webContents.send('app:event', { type: 'menu-data', zoom: Math.round(factor * 100), hasPage });
-        }
-        return factor;
-      }
-      case 'devtools.toggle':
-        overlays.setBrowserMenuOpen(false);
-        tabs.toggleDevTools();
-        return;
-      case 'history.list':
-        return !currentProfile ? { items: [] } : repository.call('historyList', { ...args, profileId: currentProfile.id });
-      case 'history.remove':
-        return !currentProfile ? true : repository.call('historyRemove', { ...args, profileId: currentProfile.id });
-      case 'history.clear':
-        return !currentProfile ? true : repository.call('historyClear', { profileId: currentProfile.id });
-      case 'searchHistory.list':
-        return !currentProfile ? { items: [] } : repository.call('searchHistoryList', { ...args, profileId: currentProfile.id });
-      case 'searchHistory.remove':
-        return !currentProfile ? true : repository.call('searchHistoryRemove', { ...args, profileId: currentProfile.id });
-      case 'searchHistory.clear':
-        return !currentProfile ? true : repository.call('searchHistoryClear', { profileId: currentProfile.id });
-      case 'bookmark.list':
-        return !currentProfile ? { folders: [], items: [] } : repository.call('bookmarkList', { ...args, profileId: currentProfile.id });
-      case 'bookmark.save': {
-        if (!currentProfile) throw new Error('无痕模式不支持保存书签');
-        const res = await repository.call('bookmarkSave', { ...args, profileId: currentProfile.id });
-        await ctx.syncBookmarkedUrls();
-        ctx.emit();
-        return res;
-      }
-      case 'bookmark.toggle': {
-        if (!currentProfile) throw new Error('无痕模式不支持保存书签');
-        const res = await repository.call('bookmarkToggle', { ...args, profileId: currentProfile.id });
-        await ctx.syncBookmarkedUrls();
-        ctx.emit();
-        return res;
-      }
-      case 'bookmark.remove': {
-        if (!currentProfile) return false;
-        const res = await repository.call('bookmarkRemove', { ...args, profileId: currentProfile.id });
-        await ctx.syncBookmarkedUrls();
-        ctx.emit();
-        return res;
-      }
-      case 'bookmark.move': {
-        if (!currentProfile) return false;
-        const res = await repository.call('bookmarkMove', { ...args, profileId: currentProfile.id });
-        ctx.emit();
-        return res;
-      }
-      case 'bookmark.folder.create': {
-        if (!currentProfile) throw new Error('无痕模式不支持新建文件夹');
-        const res = await repository.call('bookmarkFolderCreate', { ...args, profileId: currentProfile.id });
-        ctx.emit();
-        return res;
-      }
-      case 'bookmark.folder.rename': {
-        if (!currentProfile) return false;
-        const res = await repository.call('bookmarkFolderRename', { ...args, profileId: currentProfile.id });
-        ctx.emit();
-        return res;
-      }
-      case 'bookmark.folder.remove': {
-        if (!currentProfile) return false;
-        const res = await repository.call('bookmarkFolderRemove', { ...args, profileId: currentProfile.id });
-        await ctx.syncBookmarkedUrls();
-        ctx.emit();
-        return res;
-      }
-      case 'bookmark.popover': {
-        if (!args.open) {
-          overlays.setBookmarkOpen(false);
-          return false;
-        }
-        if (!currentProfile) return false;
-        const active = tabs.items.find((t) => t.id === tabs.active);
-        if (!active?.url || isInternalUrl(active.url)) return false;
-        overlays.setDownloadsOpen(false);
-        overlays.setOmniboxOpen(false);
-        overlays.setBrowserMenuOpen(false);
-        const already = ctx.bookmarkedUrls.has(active.url);
-        if (!already) {
-          await repository.call('bookmarkSave', { profileId: currentProfile.id, url: active.url, title: active.title, folderId: `${currentProfile.id}:bar` });
-          await ctx.syncBookmarkedUrls();
-          ctx.emit();
-        }
-        const [saved, list] = await Promise.all([
-          repository.call('bookmarkGet', { profileId: currentProfile.id, url: active.url }),
-          repository.call('bookmarkList', { profileId: currentProfile.id }),
-        ]);
-        if (!overlays.bookmarkView.webContents.isDestroyed()) {
-          overlays.bookmarkView.webContents.send('app:event', {
-            type: 'bookmark-data',
-            url: active.url,
-            title: saved?.title ?? active.title,
-            folderId: saved?.folderId ?? `${currentProfile.id}:bar`,
-            folders: list?.folders ?? [],
-            isNew: !already,
-          });
-        }
-        overlays.setBookmarkOpen(true, args.anchorRight);
-        return true;
       }
       case 'profile.list':
         return ctx.getProfiles();
