@@ -97,7 +97,12 @@ test('Figma image export resolves only the selected node as a 1x PNG',async()=>{
     requests.push(id);
     return Response.json({images:{[id]:id==='0:0'?null:signed}});
   }});
-  assert.deepEqual(await reader.exportImage({url:frameURL}),{downloadUrl:signed,filename:'figma-ABC123-12-34.png'});
+  assert.deepEqual(await reader.exportImage({url:frameURL}),{
+    downloadUrl:signed,
+    filename:'figma-ABC123-12-34.png',
+    origin:{source:'figma',fileKey:'ABC123',nodeId:'12:34',scale:1},
+    isReference:true,
+  });
   assert.equal((await reader.exportImage({url:file,nodeId:'31:4'})).filename,'figma-ABC123-31-4.png');
   await assert.rejects(reader.exportImage({url:file,nodeId:'0:0'}),/无法渲染/);
   await assert.rejects(reader.exportImage({url:file}),/节点 ID/);
@@ -250,4 +255,47 @@ test('Figma readFrame withPreview attaches image on first page only and preserve
   assert.ok(fallback.layers.length>0);
   assert.equal(fallback.preview,undefined);
   assert.ok(typeof fallback.previewError==='string'&&fallback.previewError.length>0);
+});
+
+test('Figma pagination cursor inherits original query snapshot and rejects conflicting overrides',async()=>{
+  const many={...frame,children:Array.from({length:650},(_,i)=>({...title,id:`71:${i}`,name:`item-${i}`,characters:`内容-${i}`}))};
+  const reader=createFigmaReader({token:'test-token',fetcher:async()=>Response.json({name:'F',nodes:{'12:34':{document:many}}})});
+  const o1=await reader.readOutline({url:frameURL,depth:4,query:'item-'});
+  assert.equal(o1.truncated,true);
+  // Omitting depth & query on cursor continuation automatically inherits snapshot conditions
+  const o2=await reader.readOutline({url:frameURL,cursor:o1.nextCursor});
+  assert.ok(o2.lineCount>0);
+  // Passing a conflicting depth explicitly produces a clear conflict error
+  await assert.rejects(()=>reader.readOutline({url:frameURL,depth:2,cursor:o1.nextCursor}),/参数冲突/);
+
+  const f1=await reader.readFrame({url:frameURL,depth:2});
+  assert.equal(f1.truncated,true);
+  const f2=await reader.readFrame({url:frameURL,cursor:f1.nextCursor});
+  assert.ok(Array.isArray(f2.layers));
+  await assert.rejects(()=>reader.readFrame({url:frameURL,depth:4,cursor:f1.nextCursor}),/参数冲突/);
+});
+
+test('Figma renderPreview and exportImage return normalized origin metadata',async()=>{
+  const ihdr=Buffer.alloc(24);
+  Buffer.from([0x89,0x50,0x4e,0x47,0x0d,0x0a,0x1a,0x0a]).copy(ihdr,0);
+  ihdr.writeUInt32BE(960,16);
+  ihdr.writeUInt32BE(540,20);
+  const reader=createFigmaReader({token:'test-token',fetcher:async(url)=>{
+    if(url.pathname.startsWith('/v1/images/'))return Response.json({images:{'12:34':'https://assets.example.test/p.png'}});
+    return new Response(ihdr,{status:200,headers:{'content-type':'image/png'}});
+  }});
+  const prev=await reader.renderPreview({url:frameURL,scale:0.5});
+  assert.equal(prev.isReference,true);
+  assert.equal(prev.origin.source,'figma');
+  assert.equal(prev.origin.scale,0.5);
+  assert.equal(prev.origin.imageWidth,960);
+  assert.equal(prev.origin.imageHeight,540);
+  assert.equal(prev.origin.sourceWidth,1920);
+  assert.equal(prev.origin.sourceHeight,1080);
+
+  const exp=await reader.exportImage({url:frameURL,scale:1});
+  assert.equal(exp.isReference,true);
+  assert.equal(exp.origin.fileKey,'ABC123');
+  assert.equal(exp.origin.nodeId,'12:34');
+  assert.equal(exp.origin.scale,1);
 });

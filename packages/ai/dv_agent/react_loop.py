@@ -209,7 +209,13 @@ class ReactLoopRunner:
 
             self.total_tool_rounds += 1
             node_rounds += 1
-            only_exhausted = all(self._exhausted(call["function"]["name"]) for call in response["tool_calls"])
+            all_called_exhausted = all(self._exhausted(call["function"]["name"]) for call in response["tool_calls"])
+            has_other_available = any(
+                not self._exhausted(d["function"]["name"])
+                for d in step_ctx.tools
+                if d["function"]["name"] not in {"todo_update", "task_state_update", "tool_search"}
+            )
+            only_exhausted = all_called_exhausted and not has_other_available
 
             batch_res = await self.tool_executor.execute_batch(
                 context=self.context,
@@ -251,5 +257,18 @@ class ReactLoopRunner:
             if final_reply:
                 return {"mutated_page": mutated_page, "failed": last_failed, "error": last_error}
 
+            # Recompute whether any usable tool remains after this batch's outcomes (e.g. a single tool just got disabled).
+            if all_called_exhausted and has_other_available:
+                has_remaining_after_batch = any(
+                    not self._exhausted(d["function"]["name"])
+                    for d in step_ctx.tools
+                    if d["function"]["name"] not in {"todo_update", "task_state_update", "tool_search"}
+                )
+                only_exhausted = not has_remaining_after_batch
+                if not only_exhausted and not pending_feedback:
+                    pending_feedback = (
+                        "[执行反馈] 部分工具已达上限或已局部熔断，但当前仍有其他可用工具可以继续推进任务。"
+                        "请改用其他可用工具或合法参数继续执行，切勿重复调用已停用工具。"
+                    )
             soft_land_reason, soft_land_code = ledger.soft_land_info()
             final_reply = only_exhausted or self.total_tool_rounds >= self.max_tool_rounds or (max_rounds is not None and node_rounds >= max_rounds) or bool(soft_land_reason)

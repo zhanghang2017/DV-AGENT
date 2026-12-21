@@ -5,7 +5,7 @@ import type {Repository} from './repository.js';
 
 export interface PngToolEffect {
   prepare(args:Record<string,unknown>):string;
-  transfer(result:unknown):{url:string;filename:string};
+  transfer(result:unknown):{url:string;filename:string;origin?:Record<string,unknown>};
 }
 
 export interface BuiltinSkillPackage {

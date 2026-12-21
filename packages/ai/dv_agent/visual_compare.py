@@ -162,6 +162,94 @@ def resume_visual_state(
     return restored, None
 
 
+def resume_visual_states(
+    prev_visual_states: dict | None,
+    prev_visual_single: dict | None,
+    *,
+    profile_id: str = "",
+    active_tab_id: str = "",
+    active_page_key: str = "",
+    active_page_revision: int = 0,
+    live_tabs: list[dict] | None = None,
+    url_key_fn: Any = None,
+) -> tuple[dict[str, dict], dict]:
+    """Restore per-tab visualStates using live host tab metadata; drop closed or drifted tabs."""
+    norm_active = _norm_tab_id(active_tab_id)
+    live_map: dict[str, dict] = {}
+    if isinstance(live_tabs, list):
+        for entry in live_tabs:
+            if isinstance(entry, dict):
+                tid = _norm_tab_id(entry.get("id"))
+                if tid:
+                    live_map[tid] = entry
+
+    restored_states: dict[str, dict] = {}
+    if isinstance(prev_visual_states, dict) and prev_visual_states:
+        for raw_tid, prev_vs in prev_visual_states.items():
+            if not isinstance(prev_vs, dict) or not prev_vs.get("active"):
+                continue
+            tid = _norm_tab_id(prev_vs.get("tabId")) or ("" if raw_tid == "__default__" else _norm_tab_id(raw_tid))
+            if not tid:
+                # Legacy unkeyed state without reliable tabId: only attempt restore on active tab
+                if norm_active:
+                    cand, reason = resume_visual_state(
+                        prev_vs,
+                        profile_id=profile_id,
+                        page_key=active_page_key,
+                        page_revision=active_page_revision,
+                        tab_id=norm_active,
+                    )
+                    if reason is None and cand.get("active"):
+                        restored_states[norm_active] = cand
+                continue
+            if tid == norm_active:
+                cand, reason = resume_visual_state(
+                    prev_vs,
+                    profile_id=profile_id,
+                    page_key=active_page_key,
+                    page_revision=active_page_revision,
+                    tab_id=tid,
+                )
+                if reason is None and cand.get("active"):
+                    restored_states[tid] = cand
+            elif tid in live_map:
+                meta = live_map[tid]
+                t_url = str(meta.get("url") or "")
+                t_rev = meta.get("revision")
+                t_key = url_key_fn(t_url) if callable(url_key_fn) and t_url else ""
+                if t_key and isinstance(t_rev, int):
+                    cand, reason = resume_visual_state(
+                        prev_vs,
+                        profile_id=profile_id,
+                        page_key=t_key,
+                        page_revision=t_rev,
+                        tab_id=tid,
+                    )
+                    if reason is None and cand.get("active"):
+                        restored_states[tid] = cand
+            # Closed tabs or tabs without verifiable host identity/revision are intentionally dropped.
+    elif isinstance(prev_visual_single, dict) and prev_visual_single.get("active"):
+        cand, reason = resume_visual_state(
+            prev_visual_single,
+            profile_id=profile_id,
+            page_key=active_page_key,
+            page_revision=active_page_revision,
+            tab_id=norm_active,
+        )
+        if reason is None and cand.get("active"):
+            restored_states[norm_active or "__default__"] = cand
+
+    active_key = norm_active or "__default__"
+    if active_key not in restored_states:
+        restored_states[active_key] = default_visual_state(
+            profile_id=profile_id,
+            page_key=active_page_key,
+            page_revision=active_page_revision,
+            tab_id=norm_active,
+        )
+    return restored_states, restored_states[active_key]
+
+
 def invalidate_visual_state(
     visual_state: dict,
     *,
@@ -189,6 +277,306 @@ def invalidate_visual_state(
     visual_state["verifiedZones"] = {}
     visual_state["fullPageVerifiedRevision"] = None
     return visual_state
+
+
+def validate_visual_evidence(
+    run: dict,
+    ev: dict | None,
+    *,
+    expected_zone: str | None = None,
+    expected_tab_id: str | None = None,
+    expected_step_id: str | None = None,
+    expected_target_kind: str | None = None,
+    req_ref_id: str | None = None,
+    req_ref_ver: str | None = None,
+    image_store: dict | None = None,
+    live_tab_state: dict | None = None,
+) -> tuple[bool, str, dict | None]:
+    """Single authoritative validator for VisualEvidence across verification_submit, todo_update, and completion gate."""
+    if not isinstance(ev, dict) or ev.get("status") != "compared":
+        return False, "不可使用 unverified 或失败的比较证据提交验收", None
+    run_id = str(run.get("runId") or "").strip()
+    ev_run_id = str(ev.get("runId") or "").strip()
+    if run_id and ev_run_id and ev_run_id != run_id:
+        return False, "视觉对比证据属于其他任务，请重新对比", None
+
+    req_tab = _norm_tab_id(expected_tab_id)
+    ev_tab = _norm_tab_id(ev.get("tabId"))
+    target_tab_id = req_tab or ev_tab or _norm_tab_id(run.get("tabId"))
+    vs = get_visual_state(run, target_tab_id or None, create=False)
+    if not isinstance(vs, dict):
+        return False, "当前缺少活跃的 visualState", None
+
+    if isinstance(live_tab_state, dict):
+        live_profile = str(live_tab_state.get("profileId") or "")
+        vs_profile_live = str(vs.get("profileId") or "")
+        if live_profile and vs_profile_live and live_profile != vs_profile_live:
+            invalidate_visual_state(vs, tab_id=target_tab_id or None)
+            mark_visual_evidence_stale(run, tab_id=target_tab_id or None)
+            reopen_stale_visual_todos(run, tab_id=target_tab_id or None)
+            return False, "目标标签页所属用户身份已切换，原视觉对比证据已失效", vs
+        if live_tab_state.get("closed") is True or live_tab_state.get("exists") is False:
+            invalidate_visual_state(vs, tab_id=target_tab_id or None)
+            mark_visual_evidence_stale(run, tab_id=target_tab_id or None)
+            reopen_stale_visual_todos(run, tab_id=target_tab_id or None)
+            return False, "目标标签页已关闭，原视觉对比证据已失效", vs
+        if live_tab_state.get("accessible") is False:
+            invalidate_visual_state(vs, tab_id=target_tab_id or None)
+            mark_visual_evidence_stale(run, tab_id=target_tab_id or None)
+            reopen_stale_visual_todos(run, tab_id=target_tab_id or None)
+            return False, "目标标签页已失去访问授权，原视觉对比证据已失效", vs
+        live_page_key = str(live_tab_state.get("pageKey") or "")
+        raw_live_rev = live_tab_state.get("pageRevision") if "pageRevision" in live_tab_state else live_tab_state.get("revision")
+        live_rev = raw_live_rev if isinstance(raw_live_rev, int) else None
+        if sync_visual_target(vs, tab_id=target_tab_id or None, page_key=live_page_key or None, page_revision=live_rev):
+            mark_visual_evidence_stale(run, tab_id=target_tab_id or None)
+            reopen_stale_visual_todos(run, tab_id=target_tab_id or None)
+            return False, "页面在对比后已刷新或发生导航变化，旧视觉证据已失效，请重新对比", vs
+
+    vs_profile = str(vs.get("profileId") or "")
+    ev_profile = str(ev.get("profileId") or "")
+    if vs_profile and ev_profile and ev_profile != vs_profile:
+        return False, "视觉对比证据来自其他用户身份，请重新对比", vs
+
+    vs_tab = _norm_tab_id(vs.get("tabId"))
+    if (req_tab and ev_tab and ev_tab != req_tab) or (ev_tab != vs_tab):
+        return False, "视觉对比证据来自其他标签页，请重新对比", vs
+
+    if not ev.get("pageKey") or not vs.get("pageKey") or ev.get("pageKey") != vs.get("pageKey") or ev.get("pageRevision") != vs.get("pageRevision"):
+        return False, "视觉对比证据来自其他页面或已过期的页面版本，请重新对比", vs
+
+    if ev.get("implRevision") != vs.get("implRevision"):
+        return False, "页面已发生修改（implRevision 已变化），请重新调用 browser_visual_compare 对比后再提交验收", vs
+
+    ev_zone = str(ev.get("zoneId") or "__full_page__").strip() or "__full_page__"
+    if expected_zone is not None:
+        norm_expected_zone = str(expected_zone).strip() or "__full_page__"
+        if ev_zone != norm_expected_zone:
+            return False, f"视觉对比证据所属区域（{ev_zone}）与当前验收区域（{norm_expected_zone}）不一致，请重新对比", vs
+    if ev_zone != "__full_page__":
+        cur_zone_rev = (vs.get("zoneRevisions") or {}).get(ev_zone, 0)
+        if ev.get("zoneRevision") != cur_zone_rev:
+            return False, "该区域在对比后已发生修改，请重新调用 browser_visual_compare 对比", vs
+
+    if expected_step_id:
+        ev_step = str(ev.get("stepId") or "").strip()
+        if ev_step and ev_step != expected_step_id:
+            return False, f"视觉对比证据绑定的步骤（{ev_step}）与当前步骤（{expected_step_id}）不一致", vs
+
+    ev_scope = str(ev.get("captureScope") or "").strip()
+    ev_target_kind = str(ev.get("targetKind") or "").strip()
+    if expected_target_kind and ev_target_kind and ev_target_kind != expected_target_kind:
+        return False, f"视觉对比目标类型（{ev_target_kind}）与要求（{expected_target_kind}）不一致", vs
+    if ev_zone == "__full_page__":
+        if ev_scope == "viewport":
+            return False, "整页视觉验收不能使用仅可见区域（viewport）截图，请使用整页截图或目标画布容器 selector 重新对比", vs
+        if ev_target_kind == "full_page" and ev_scope != "full_page":
+            return False, "full_page 整页验收必须使用完整整页截图（fullPage: true）", vs
+        if ev_target_kind == "canvas" and not ev_scope.startswith("selector:"):
+            return False, "canvas 画布验收必须使用指定画布容器 selector 截图", vs
+
+    ev_ref_id = ev.get("referenceId")
+    ev_ref_ver = ev.get("referenceVersion")
+    if ev_ref_id and isinstance(image_store, dict):
+        latest_ref = image_store.get(ev_ref_id)
+        if isinstance(latest_ref, dict):
+            latest_purpose = str(latest_ref.get("purpose") or "")
+            if latest_purpose and latest_purpose != "reference":
+                return False, "非设计稿参考图不可用于视觉验收", vs
+            if latest_ref.get("version") and latest_ref.get("version") != ev_ref_ver:
+                return False, "参考图已更新，旧对比证据已失效，请重新调用 browser_visual_compare 对比", vs
+    if (req_ref_id and req_ref_id != ev_ref_id) or (req_ref_ver and req_ref_ver != ev_ref_ver):
+        return False, "验收绑定与 compareTraceId 的参考图版本不一致", vs
+    return True, "", vs
+
+
+def register_or_validate_visual_target(
+    run: dict,
+    *,
+    target_id: str | None,
+    kind: str,
+    tab_id: str,
+    zone_id: str,
+    selector: str,
+    reference_id: str,
+    reference_version: str,
+    parent_target_id: str | None = None,
+    reference_provenance: dict | None = None,
+) -> tuple[bool, str, dict | None]:
+    """Register or enforce an immutable VisualTarget scope on run['visualTargets']."""
+    targets = run.setdefault("visualTargets", {})
+    norm_id = str(target_id or "").strip() or f"target:{tab_id or 'default'}:{zone_id}"
+    norm_parent = str(parent_target_id or "").strip()
+    if norm_parent:
+        parent_t = targets.get(norm_parent)
+        if not isinstance(parent_t, dict):
+            return False, f"指定的父级视觉目标 {norm_parent} 不存在", None
+        if kind != "region":
+            return False, "仅 region 局部视觉目标可关联 parentTargetId", None
+        if isinstance(reference_provenance, dict):
+            root_src = str(reference_provenance.get("rootSourceId") or reference_provenance.get("sourceId") or "")
+            parent_ref = str(parent_t.get("referenceId") or "")
+            if root_src and parent_ref and root_src != parent_ref:
+                return False, f"区域目标参考图来源（{root_src}）与父级视觉目标参考图（{parent_ref}）不一致", None
+
+    existing = targets.get(norm_id)
+    if isinstance(existing, dict):
+        if existing.get("kind") != kind:
+            return False, f"视觉目标 {norm_id} 已绑定类型为 {existing.get('kind')}，禁止临时改为 {kind}", None
+        if existing.get("selector", "") != selector:
+            return False, f"视觉目标 {norm_id} 已绑定 selector={existing.get('selector')!r}，禁止临时修改验收范围", None
+        if existing.get("referenceId") and existing.get("referenceId") != reference_id:
+            return False, f"视觉目标 {norm_id} 已绑定参考图 {existing.get('referenceId')}，禁止临时切换参考图", None
+        if norm_parent and existing.get("parentTargetId") and existing.get("parentTargetId") != norm_parent:
+            return False, f"视觉目标 {norm_id} 已绑定父目标 {existing.get('parentTargetId')}，禁止修改层级关系", None
+        existing["referenceVersion"] = reference_version
+        return True, "", existing
+
+    record = {
+        "id": norm_id,
+        "kind": kind,
+        "tabId": tab_id,
+        "zoneId": zone_id,
+        "selector": selector,
+        "referenceId": reference_id,
+        "referenceVersion": reference_version,
+        **({"parentTargetId": norm_parent} if norm_parent else {}),
+    }
+    targets[norm_id] = record
+    return True, "", record
+
+
+def record_visual_evidence(run: dict, ev: dict, *, status: str) -> dict:
+    """Persist metadata-only VisualEvidence in run['visualEvidence'] with unified status."""
+    cmp_id = str(ev.get("compareTraceId") or "").strip()
+    if not cmp_id or not isinstance(run, dict):
+        return ev
+    store = run.setdefault("visualEvidence", {})
+    meta = {k: v for k, v in ev.items() if k != "content"}
+    meta["status"] = status
+    store[cmp_id] = meta
+    return meta
+
+
+def mark_visual_evidence_stale(
+    run: dict,
+    *,
+    tab_id: str | None = None,
+    zone_id: str | None = None,
+    reference_id: str | None = None,
+) -> int:
+    """Mark affected VisualEvidence records stale without disturbing unrelated tabs or zones."""
+    if not isinstance(run, dict):
+        return 0
+    store = run.get("visualEvidence")
+    if not isinstance(store, dict) or not store:
+        return 0
+    norm_tab = _norm_tab_id(tab_id)
+    norm_zone = zone_id.strip() if isinstance(zone_id, str) and zone_id.strip() else None
+    norm_ref = reference_id.strip() if isinstance(reference_id, str) and reference_id.strip() else None
+    targets = run.get("visualTargets") if isinstance(run.get("visualTargets"), dict) else {}
+    affected_parents: set[str] = set()
+    if norm_zone:
+        for t in targets.values():
+            if isinstance(t, dict) and t.get("zoneId") == norm_zone and t.get("parentTargetId"):
+                affected_parents.add(str(t["parentTargetId"]))
+
+    marked = 0
+    for rec in store.values():
+        if not isinstance(rec, dict) or rec.get("status") not in ("compared", "verified"):
+            continue
+        rec_tab = _norm_tab_id(rec.get("tabId"))
+        rec_zone = str(rec.get("zoneId") or "__full_page__").strip()
+        rec_tid = str(rec.get("targetId") or "").strip()
+        if norm_ref:
+            prov = rec.get("referenceProvenance") if isinstance(rec.get("referenceProvenance"), dict) else {}
+            root_ref = str(prov.get("rootSourceId") or prov.get("sourceId") or "")
+            if rec.get("referenceId") != norm_ref and root_ref != norm_ref:
+                continue
+        if norm_tab and rec_tab and rec_tab != norm_tab:
+            continue
+        if norm_zone:
+            is_target_zone = rec_zone == norm_zone
+            is_parent = rec_zone == "__full_page__" or (rec_tid and rec_tid in affected_parents)
+            if not (is_target_zone or is_parent):
+                continue
+        rec["status"] = "stale"
+        marked += 1
+    return marked
+
+
+def reopen_stale_visual_todos(
+    run: dict,
+    *,
+    tab_id: str | None = None,
+    zone_id: str | None = None,
+    visual_compares: dict | None = None,
+) -> int:
+    """Mark affected visual todos as verificationStatus='stale' while preserving execution status & result."""
+    if not isinstance(run, dict):
+        return 0
+    todos = run.get("todos")
+    if not isinstance(todos, list) or not todos:
+        return 0
+    norm_tab = _norm_tab_id(tab_id)
+    norm_zone = zone_id.strip() if isinstance(zone_id, str) and zone_id.strip() else None
+    passed_by_cmp: dict[str, dict] = {}
+    zv = run.get("zoneVerifications")
+    if isinstance(zv, dict):
+        for rec in zv.values():
+            if isinstance(rec, dict) and rec.get("compareTraceId"):
+                passed_by_cmp[str(rec["compareTraceId"])] = rec
+    gv = run.get("verification")
+    if isinstance(gv, dict) and gv.get("compareTraceId"):
+        passed_by_cmp[str(gv["compareTraceId"])] = gv
+    ev_store = run.get("visualEvidence") if isinstance(run.get("visualEvidence"), dict) else {}
+
+    stale_ids: set[str] = set()
+    reopened = 0
+    for todo in todos:
+        if not isinstance(todo, dict) or todo.get("verification") != "visual":
+            continue
+        if todo.get("status") != "done" and todo.get("verificationStatus") != "verified":
+            continue
+        cmp_id = str(todo.get("evidenceId") or todo.get("resultRef") or "").strip()
+        if not cmp_id:
+            refs = todo.get("references") or []
+            cmp_id = next((str(r).strip() for r in refs if str(r).strip() in passed_by_cmp), "")
+        ev = (
+            (visual_compares.get(cmp_id) if isinstance(visual_compares, dict) and cmp_id else None)
+            or (ev_store.get(cmp_id) if cmp_id else None)
+        )
+        rec = passed_by_cmp.get(cmp_id) if cmp_id else None
+        ev_tab = _norm_tab_id((ev or {}).get("tabId"))
+        ev_zone = str((ev or {}).get("zoneId") or (rec or {}).get("zoneId") or todo.get("zoneId") or "").strip()
+        if norm_tab and ev_tab and ev_tab != norm_tab:
+            continue
+        if norm_zone and ev_zone and ev_zone != norm_zone and ev_zone != "__full_page__":
+            continue
+        # Preserve todo['status'] ('done') and historical todo['result']; only mark verificationStatus stale.
+        todo["verificationStatus"] = "stale"
+        if todo.get("id"):
+            stale_ids.add(str(todo["id"]))
+        reopened += 1
+
+    # Cascade stale check to downstream visual todos depending on any invalidated step.
+    if stale_ids:
+        changed = True
+        while changed:
+            changed = False
+            for todo in todos:
+                if not isinstance(todo, dict) or todo.get("verification") != "visual":
+                    continue
+                tid = str(todo.get("id") or "")
+                if not tid or tid in stale_ids:
+                    continue
+                deps = todo.get("dependsOn") or []
+                if any(str(d) in stale_ids for d in deps) and todo.get("verificationStatus") == "verified":
+                    todo["verificationStatus"] = "stale"
+                    stale_ids.add(tid)
+                    reopened += 1
+                    changed = True
+    return reopened
 
 
 def _letterbox(img: Image.Image, target_w: int, target_h: int, fill=(24, 24, 28)) -> Image.Image:
@@ -235,8 +623,9 @@ def compare_pngs(ref_bytes: bytes, cur_bytes: bytes, *, max_side: int = 1280, gr
     cur_aligned = _letterbox(cur_img, target_w, target_h)
     diff_img = ImageChops.difference(ref_aligned, cur_aligned)
 
-    # Compute 4x4 grid MAE and heatmap overlay
+    # Compute 4x4 grid MAE, color/brightness delta, and heatmap overlay
     diff_px = diff_img.load()
+    ref_px = ref_aligned.load()
     cur_px = cur_aligned.load()
     heat = Image.new("RGB", (target_w, target_h))
     heat_px = heat.load()
@@ -246,6 +635,10 @@ def compare_pngs(ref_bytes: bytes, cur_bytes: bytes, *, max_side: int = 1280, gr
     grid_sums = [[0.0] * grid for _ in range(grid)]
     grid_counts = [[0] * grid for _ in range(grid)]
     total_err = 0.0
+    ref_luma_sum = 0.0
+    cur_luma_sum = 0.0
+    ref_non_bg = 0
+    cur_non_bg = 0
 
     for y in range(target_h):
         gy = min(grid - 1, y // cell_h)
@@ -256,7 +649,16 @@ def compare_pngs(ref_bytes: bytes, cur_bytes: bytes, *, max_side: int = 1280, gr
             grid_sums[gy][gx] += err
             grid_counts[gy][gx] += 1
             total_err += err
+            rr, rg, rb = ref_px[x, y]
             cr, cg, cb = cur_px[x, y]
+            ref_luma = 0.299 * rr + 0.587 * rg + 0.114 * rb
+            cur_luma = 0.299 * cr + 0.587 * cg + 0.114 * cb
+            ref_luma_sum += ref_luma
+            cur_luma_sum += cur_luma
+            if abs(rr - 24) + abs(rg - 24) + abs(rb - 28) > 18:
+                ref_non_bg += 1
+            if abs(cr - 24) + abs(cg - 24) + abs(cb - 28) > 18:
+                cur_non_bg += 1
             if max(dr, dg, db) > 24:
                 heat_px[x, y] = (255, 42, 133)
             else:
@@ -265,6 +667,8 @@ def compare_pngs(ref_bytes: bytes, cur_bytes: bytes, *, max_side: int = 1280, gr
     total_pixels = max(1, target_w * target_h)
     mean_diff = total_err / total_pixels
     similarity_score = round(max(0.0, (1.0 - mean_diff) * 100.0), 2)
+    brightness_delta = round((cur_luma_sum - ref_luma_sum) / total_pixels, 2)
+    mean_delta_rgb = round(mean_diff * 255.0, 2)
 
     cells = []
     for r in range(grid):
@@ -283,6 +687,19 @@ def compare_pngs(ref_bytes: bytes, cur_bytes: bytes, *, max_side: int = 1280, gr
         "ratioMismatch": ratio_mismatch,
         "ratioDiffPct": round(ratio_diff * 100.0, 2),
         "similarityScore": similarity_score,
+        "geometryDiff": {
+            "refSize": {"width": ref_w, "height": ref_h},
+            "curSize": {"width": cur_w, "height": cur_h},
+            "aspectRatioDiffPct": round(ratio_diff * 100.0, 2),
+            "ratioMismatch": ratio_mismatch,
+            "contentCoverageRefPct": round((ref_non_bg / total_pixels) * 100.0, 2),
+            "contentCoverageCurPct": round((cur_non_bg / total_pixels) * 100.0, 2),
+        },
+        "colorDiff": {
+            "meanDeltaRGB": mean_delta_rgb,
+            "brightnessDelta": brightness_delta,
+            "dominantColorMismatch": abs(brightness_delta) > 25.0 or mean_diff > 0.18,
+        },
         "topDiffCells": cells[:3],
         "refAlignedB64": _to_b64_png(ref_aligned),
         "curAlignedB64": _to_b64_png(cur_aligned),

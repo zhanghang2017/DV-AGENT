@@ -5,7 +5,7 @@ import {Repository,clone,now,activeStatuses} from './repository.js';
 import {normalizeModels,normalizeExecutionLimits} from './data-validation.js';
 import {FILESYSTEM_ID,filesystemDirectory} from './filesystem.js';
 import {builtinServiceDetails,builtinSkillRecords,installedSkillDirectory,packageById} from './builtin-packages.js';
-import {copyImportedSkill,installBuiltinSkills,migrateImportedSkills,removeImportedSkill,sameSkillSource} from './skills.js';
+import {computeSkillDigest,copyImportedSkill,installBuiltinSkills,migrateImportedSkills,removeImportedSkill,sameSkillSource} from './skills.js';
 import {ChatImages,MAX_CHAT_IMAGES} from './chat-images.js';
 import type {ToolResults} from './tool-results.js';
 import type {ArtifactsStore} from './artifacts.js';
@@ -317,13 +317,16 @@ export class DesktopApplication {
           title:String(t.title??'').slice(0,120),
           active:Boolean(t.active||t.id===tabId),
           ...(t.shared?{shared:true}:{}),
+          ...(typeof t.revision==='number'?{revision:t.revision}:{}),
         }));
         const sharedTabGrants=tabContext
           .filter((t:any)=>t.shared&&t.id&&t.origin)
           .slice(0,10)
           .map((t:any)=>({id:t.id,grantedOrigin:t.origin}));
         if(sharedTabGrants.length)(run as any).sharedTabGrants=sharedTabGrants;
-        const input=clone({run,chat,model,profileId:this.profileId,tabUrl:args.tabUrl,tabContext,selectedSkill,previousTaskState,config:{skills,mcp,toolLimits,executionLimits}});
+        const activeTabMeta=tabContext.find((t:any)=>t.id===tabId);
+        const tabRevision=typeof args.tabRevision==='number'?args.tabRevision:(typeof activeTabMeta?.revision==='number'?activeTabMeta.revision:undefined);
+        const input=clone({run,chat,model,profileId:this.profileId,tabUrl:args.tabUrl,...(typeof tabRevision==='number'?{tabRevision}:{}),tabContext,selectedSkill,previousTaskState,config:{skills,mcp,toolLimits,executionLimits}});
         this.actives.set(runId,{runId,chatId:args.chatId,modelId:args.modelId,tabId,sequence:0});this.changed();
         try{return await this.backend.request('run.start',input,timeout);}catch(error){this.finishActive(runId);this.finishHostRun(runId);void this.backend.request('chat.stop',{runId}).catch(()=>{});await this.repository.call('recover',{runId}).catch(()=>{});throw error;}
       }finally{this.startPending--;}
@@ -347,8 +350,9 @@ export class DesktopApplication {
         );
         const imported={...skill,id:existing?.id??skill.id,enabled:existing?.enabled??skill.enabled};
         const directory=await copyImportedSkill(this.repository.directory,imported);
+        const {contentDigest,fileCount}=await computeSkillDigest(directory);
         await this.repository.editConfig(({settings})=>{
-          const record={...imported,sourceDirectory:skill.directory,directory};
+          const record={...imported,sourceDirectory:skill.directory,directory,contentDigest,fileCount,importedAt:now()};
           const index=settings.skills.findIndex(item=>item.id===imported.id);
           if(index<0)settings.skills.push(record);else settings.skills[index]=record;
         });

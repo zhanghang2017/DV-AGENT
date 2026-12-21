@@ -62,6 +62,29 @@ const inside=(directory:string,target:string)=>{
 
 export const sameSkillSource=(a:string,b:string)=>!path.relative(a,b);
 
+/** Compute a deterministic SHA-256 content digest and file count for an imported skill directory. */
+export async function computeSkillDigest(directory:string):Promise<{contentDigest:string;fileCount:number}>{
+  const files:string[]=[];
+  const walk=async(current:string)=>{
+    const entries=await readdir(current,{withFileTypes:true});
+    for(const entry of entries){
+      const full=path.join(current,entry.name);
+      if(entry.isDirectory())await walk(full);
+      else if(entry.isFile())files.push(full);
+    }
+  };
+  await walk(directory);
+  const rels=files.map(f=>({full:f,rel:path.relative(directory,f).replace(/\\/g,'/')})).sort((a,b)=>a.rel.localeCompare(b.rel));
+  const hash=createHash('sha256');
+  for(const item of rels){
+    hash.update(item.rel);
+    hash.update('\0');
+    hash.update(await readFile(item.full));
+    hash.update('\0');
+  }
+  return {contentDigest:hash.digest('hex'),fileCount:rels.length};
+}
+
 export async function copyImportedSkill(profile:string,skill:{id:string;directory:string},resume=false){
   const root=externalRoot(profile);
   await mkdir(root,{recursive:true});

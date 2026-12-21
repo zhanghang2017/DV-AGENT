@@ -404,3 +404,113 @@ class TestVisualLoopAndBudget(unittest.IsolatedAsyncioTestCase):
         })
         self.assertTrue(ok_full["ok"])
         self.assertEqual(run["visualState"]["fullPageVerifiedRevision"], run["visualState"]["implRevision"])
+
+        # 5. Cross-zone rejection: zoneA compareTraceId cannot pass __full_page__ or zoneB verification
+        with self.assertRaises(Exception):
+            await verify_fn({
+                "passed": True,
+                "summary": "wrong zone",
+                "references": ["cmp_a"],
+                "zoneId": "__full_page__",
+                "compareTraceId": "cmp_a",
+            })
+        with self.assertRaises(Exception):
+            await verify_fn({
+                "passed": True,
+                "summary": "wrong zoneB",
+                "references": ["cmp_a"],
+                "zoneId": "zoneB",
+                "compareTraceId": "cmp_a",
+            })
+
+        # 6. Updated reference image invalidates old compareTraceId
+        sess.image_store["ref_1"]["version"] = "ref_1:r99"
+        with self.assertRaises(Exception):
+            await verify_fn({
+                "passed": True,
+                "summary": "stale ref",
+                "references": ["cmp_a"],
+                "zoneId": "zoneA",
+                "compareTraceId": "cmp_a",
+            })
+
+    def test_resume_visual_states_uses_real_revisions_and_drops_closed_or_drifted_tabs(self):
+        from dv_agent.visual_compare import resume_visual_states
+
+        prev_states = {
+            "tab-a": {
+                "active": True,
+                "profileId": "p1",
+                "tabId": "tab-a",
+                "pageKey": "key_a",
+                "pageRevision": 3,
+                "implRevision": 1,
+                "fullPageVerifiedRevision": 1,
+                "verifiedZones": {"z1": {"zoneRevision": 0}},
+                "zoneRevisions": {},
+            },
+            "tab-b": {
+                "active": True,
+                "profileId": "p1",
+                "tabId": "tab-b",
+                "pageKey": "key_b",
+                "pageRevision": 2,
+                "implRevision": 1,
+                "fullPageVerifiedRevision": None,
+                "verifiedZones": {"z2": {"zoneRevision": 0}},
+                "zoneRevisions": {},
+            },
+            "tab-closed": {
+                "active": True,
+                "profileId": "p1",
+                "tabId": "tab-closed",
+                "pageKey": "key_c",
+                "pageRevision": 1,
+                "implRevision": 1,
+                "fullPageVerifiedRevision": None,
+                "verifiedZones": {"z3": {"zoneRevision": 0}},
+                "zoneRevisions": {},
+            },
+        }
+        # tab-a matches revision=3, tab-b drifted to revision=5, tab-closed missing from live_tabs
+        states, current = resume_visual_states(
+            prev_states,
+            None,
+            profile_id="p1",
+            active_tab_id="tab-a",
+            active_page_key="key_a",
+            active_page_revision=3,
+            live_tabs=[
+                {"id": "tab-a", "url": "https://a.test/", "revision": 3},
+                {"id": "tab-b", "url": "https://b.test/", "revision": 5},
+            ],
+            url_key_fn=lambda u: "key_b" if "b.test" in u else "key_a",
+        )
+        self.assertIn("tab-a", states)
+        self.assertIn("z1", current["verifiedZones"])
+        self.assertNotIn("tab-b", states)
+        self.assertNotIn("tab-closed", states)
+
+    async def test_unified_completion_gate_blocks_incomplete_visual_or_uncertain_actions(self):
+        class _StubRuntime:
+            async def checkpoint(self):
+                pass
+
+        class _StubTools:
+            classifications = {}
+
+        async def _stub_loop(_ctx, **_kwargs):
+            return {"mutated_page": False, "failed": False}
+
+        for extra_field, extra_val in (
+            ("unresolvedUncertainActions", [{"id": "u1"}]),
+            ("browserBlock", {"state": "blocked", "tabId": "t1", "targetUrl": "https://a.test"}),
+            ("pendingNavigationTarget", {"requestedUrl": "https://a.test", "landedUrl": "https://login.test"}),
+            ("visualStates", {"tab-other": {"active": True, "implRevision": 1, "fullPageVerifiedRevision": None, "verifiedZones": {"z1": {}}}}),
+        ):
+            run = {"runId": "r_gate", "kind": "agent", "mode": "ask", extra_field: extra_val}
+            chat = {"messages": [{"role": "assistant", "content": "已完成", "runId": "r_gate"}], "traces": []}
+            ctx = type("Ctx", (), {"run": run, "chat": chat, "runtime": _StubRuntime(), "tools": _StubTools()})()
+            sm = PlanExecuteStateMachine(ctx, _stub_loop)
+            await sm.run()
+            self.assertEqual(run["executionOutcome"], "incomplete", f"Expected incomplete for {extra_field}")

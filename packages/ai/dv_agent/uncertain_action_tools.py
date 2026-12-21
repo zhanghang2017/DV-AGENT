@@ -5,7 +5,7 @@ from __future__ import annotations
 from .context import now
 from .errors import AppError
 from .uncertain_actions import find_candidate_evidence_calls, verify_evidence_for_action
-from .visual_compare import get_visual_state
+from .visual_compare import get_visual_state, record_visual_evidence, validate_visual_evidence
 
 _VERIFICATION_SCHEMA = {
     "type": "object",
@@ -13,7 +13,10 @@ _VERIFICATION_SCHEMA = {
         "passed": {"type": "boolean"},
         "summary": {"type": "string"},
         "references": {"type": "array", "items": {"type": "string", "description": "成功的只读工具调用 ID"}},
-        "zoneId": {"type": "string", "description": "可选：区域 ID（整页终验传 __full_page__）"},
+        "zoneId": {"type": "string", "description": "可选：区域 ID（整页/画布终验传 __full_page__）"},
+        "targetId": {"type": "string", "description": "可选：任务级视觉目标 ID"},
+        "targetKind": {"type": "string", "enum": ["full_page", "canvas", "region"], "description": "可选：视觉验收目标类型"},
+        "stepId": {"type": "string", "description": "可选：关联的结构化 Todo 步骤 ID"},
         "tabId": {"type": "string", "description": "可选：验收目标标签页 ID（默认使用当前任务标签页）"},
         "compareTraceId": {"type": "string", "description": "可选：browser_visual_compare 返回的 compareTraceId"},
         "referenceId": {"type": "string"},
@@ -47,10 +50,14 @@ def register_uncertain_action_tools(registry, session, run: dict, *, ask_user_ha
         zone_id = args.get("zoneId")
         compare_trace_id = args.get("compareTraceId")
         is_zone_verify = isinstance(zone_id, str) and bool(zone_id.strip())
-        if not is_zone_verify and run.get("graphNode") != "verify_node":
-            raise AppError("仅可在验收阶段提交全局验收结果（区域验收请传 zoneId）", "TOOL_NOT_ALLOWED")
-        if is_zone_verify and run.get("graphNode") not in {"craft_node", "executor_node", "verify_node"}:
-            raise AppError("当前执行阶段不允许提交区域验收", "TOOL_NOT_ALLOWED")
+        is_visual_verify = is_zone_verify or (isinstance(compare_trace_id, str) and bool(compare_trace_id.strip()))
+        node_name = run.get("graphNode")
+        if not is_visual_verify and node_name != "verify_node":
+            raise AppError("仅可在验收阶段提交全局验收结果（区域/视觉验收请传 zoneId 与 compareTraceId）", "TOOL_NOT_ALLOWED")
+        if is_visual_verify and node_name not in {"craft_node", "executor_node", "verify_node"}:
+            raise AppError("当前执行阶段不允许提交视觉验收", "TOOL_NOT_ALLOWED")
+        if is_visual_verify and node_name == "executor_node" and (not is_zone_verify or zone_id.strip() == "__full_page__"):
+            raise AppError("Executor 阶段仅允许提交局部区域验收（请传非 __full_page__ 的 zoneId），整页验收请于最终验收阶段提交", "TOOL_NOT_ALLOWED")
         if type(args.get("passed")) is not bool or not isinstance(args.get("summary"), str) or not args["summary"].strip():
             raise AppError("验收结果须包含 passed 和非空 summary", "INVALID_ARGUMENT")
         refs = args.get("references")
@@ -86,50 +93,93 @@ def register_uncertain_action_tools(registry, session, run: dict, *, ask_user_ha
             )
         if args["passed"] and not refs:
             raise AppError("验收通过必须提供工具证据引用", "INVALID_ARGUMENT")
+        step_id = str(args.get("stepId") or "").strip()
+        req_target_kind = str(args.get("targetKind") or "").strip() or None
         if is_zone_verify or compare_trace_id is not None:
             if not isinstance(compare_trace_id, str) or not compare_trace_id.strip():
                 raise AppError("区域视觉验收必须提供有效的 compareTraceId", "INVALID_ARGUMENT")
             ev = session.visual_compares.get(compare_trace_id)
             if not ev:
                 raise AppError("未找到对应的视觉对比证据 compareTraceId，请先调用 browser_visual_compare", "INVALID_ARGUMENT")
-            if ev.get("status") != "compared":
-                raise AppError("不可使用 unverified 或失败的比较证据提交验收", "INVALID_ARGUMENT")
             req_tab_id = args.get("tabId").strip() if isinstance(args.get("tabId"), str) and args["tabId"].strip() else ""
-            target_tab_id = req_tab_id or (str(run.get("tabId") or "").strip())
-            vs = get_visual_state(run, target_tab_id or None, create=False)
-            if not isinstance(vs, dict):
-                raise AppError("当前缺少活跃的 visualState", "INVALID_STATE")
-            ev_tab_id = str(ev.get("tabId") or "").strip()
-            vs_tab_id = str(vs.get("tabId") or "").strip()
-            if (target_tab_id and ev_tab_id and ev_tab_id != target_tab_id) or (ev_tab_id != vs_tab_id):
-                raise AppError("视觉对比证据来自其他标签页，请重新对比", "INVALID_ARGUMENT")
-            if ev.get("pageKey") != vs.get("pageKey") or ev.get("pageRevision") != vs.get("pageRevision"):
-                raise AppError("视觉对比证据来自其他页面或已过期的页面版本，请重新对比", "INVALID_ARGUMENT")
-            if ev.get("implRevision") != vs.get("implRevision"):
-                raise AppError("页面已发生修改（implRevision 已变化），请重新调用 browser_visual_compare 对比后再提交验收", "INVALID_ARGUMENT")
-            req_ref_id = args.get("referenceId")
-            req_ref_ver = args.get("referenceVersion")
-            if (req_ref_id and req_ref_id != ev.get("referenceId")) or (req_ref_ver and req_ref_ver != ev.get("referenceVersion")):
-                raise AppError("验收绑定与 compareTraceId 的参考图版本不一致", "INVALID_ARGUMENT")
-            if is_zone_verify and zone_id != "__full_page__":
-                cur_zone_rev = (vs.get("zoneRevisions") or {}).get(zone_id, 0)
-                if ev.get("zoneRevision") != cur_zone_rev:
-                    raise AppError("该区域在对比后已发生修改，请重新调用 browser_visual_compare 对比", "INVALID_ARGUMENT")
-            if args["passed"]:
+            target_tab_id = req_tab_id or str(run.get("tabId") or "").strip()
+            live_tab_state = None
+            host_fn = getattr(session, "host", None) or getattr(getattr(session, "runtime", None), "host", None)
+            if callable(host_fn) and target_tab_id:
+                try:
+                    resp = await host_fn(
+                        "tab.state",
+                        {
+                            "runId": run.get("runId") or "",
+                            "tabId": target_tab_id,
+                            **({"profileId": run.get("profileId")} if run.get("profileId") else {}),
+                        },
+                    )
+                except Exception as err:
+                    # Host unavailable: preserve existing evidence and return explicit unverified status.
+                    return {
+                        "ok": False,
+                        "status": "unverified",
+                        "passed": False,
+                        "reason": f"宿主页面状态查询不可用（{err}），已保留已有证据，请重新核查",
+                        "compareTraceId": compare_trace_id,
+                    }
+                if isinstance(resp, dict) and ("exists" in resp or "pageRevision" in resp or "revision" in resp):
+                    live_tab_state = resp
+                elif resp != {}:
+                    return {
+                        "ok": False,
+                        "status": "unverified",
+                        "passed": False,
+                        "reason": "宿主页面状态返回格式无效，已保留已有证据，请重新核查",
+                        "compareTraceId": compare_trace_id,
+                    }
+            expected_zone = zone_id.strip() if is_zone_verify else "__full_page__"
+            ok, err_msg, vs = validate_visual_evidence(
+                run,
+                ev,
+                expected_zone=expected_zone,
+                expected_tab_id=target_tab_id or None,
+                expected_step_id=step_id or None,
+                expected_target_kind=req_target_kind,
+                req_ref_id=args.get("referenceId"),
+                req_ref_ver=args.get("referenceVersion"),
+                image_store=getattr(session, "image_store", None),
+                live_tab_state=live_tab_state,
+            )
+            if not ok:
+                code = "INVALID_STATE" if vs is None and "visualState" in err_msg else "INVALID_ARGUMENT"
+                raise AppError(err_msg, code)
+            req_target_id = str(args.get("targetId") or "").strip()
+            ev_target_id = str(ev.get("targetId") or "").strip()
+            if req_target_id and ev_target_id and req_target_id != ev_target_id:
+                raise AppError(f"视觉对比证据所属目标（{ev_target_id}）与验收目标（{req_target_id}）不一致", "INVALID_ARGUMENT")
+            ev_ref_ver = ev.get("referenceVersion")
+            record_visual_evidence(run, ev, status="verified" if args["passed"] else "failed")
+            if args["passed"] and isinstance(vs, dict):
                 vs["active"] = True
-                if is_zone_verify and zone_id != "__full_page__":
-                    vs.setdefault("verifiedZones", {})[zone_id] = {
+                if is_zone_verify and expected_zone != "__full_page__":
+                    vs.setdefault("verifiedZones", {})[expected_zone] = {
                         "zoneRevision": ev.get("zoneRevision", 0),
                         "compareTraceId": compare_trace_id,
+                        "captureScope": ev.get("captureScope", "full_page"),
+                        "targetKind": ev.get("targetKind", "region"),
+                        "referenceVersion": ev_ref_ver,
+                        **({"stepId": step_id} if step_id else {}),
                         "verifiedAt": now(),
                     }
                 else:
                     vs["fullPageVerifiedRevision"] = ev.get("implRevision", vs.get("implRevision", 0))
+                    from .state_machine import PlanExecuteStateMachine, fulfill_task_requirement
+                    if not PlanExecuteStateMachine._has_incomplete_visual_state(run):
+                        fulfill_task_requirement(run, "verification", evidence_ref=compare_trace_id)
         verification_record = {
             "passed": args["passed"],
             "summary": args["summary"].strip(),
             "references": refs,
             **({"zoneId": zone_id.strip()} if is_zone_verify else {}),
+            **({"targetKind": req_target_kind} if req_target_kind else {}),
+            **({"stepId": step_id} if step_id else {}),
             **({"compareTraceId": compare_trace_id} if compare_trace_id else {}),
         }
         if is_zone_verify:
@@ -252,8 +302,36 @@ def register_uncertain_action_tools(registry, session, run: dict, *, ask_user_ha
             "remainingCount": len(run["unresolvedUncertainActions"]),
         }
 
-    for name, handler, description, parameters in (
-        ("verification_submit", submit_verification, "提交结构化验收结论；passed=true 时 references 须填写本轮最后一次副作用操作之后成功的只读工具调用 ID；区域视觉验收需提供 zoneId 与 compareTraceId", _VERIFICATION_SCHEMA),
-        ("uncertain_action_resolve", resolve_uncertain_action, "逐项核实并解除上轮中断遗留的未知写操作锁定：提供本次恢复后匹配目标的只读证据 call_id 进行自动核实，或省略 evidenceCallId 发起结构化人工确认。", _UNCERTAIN_RESOLVE_SCHEMA),
-    ):
-        registry.register({"type": "function", "function": {"name": name, "description": description, "parameters": parameters}}, handler)
+    def _verification_visible(r: dict) -> bool:
+        if r.get("graphNode") == "verify_node":
+            return True
+        if r.get("visualTargets") or r.get("visualEvidence"):
+            return True
+        pol = r.get("verificationPolicy")
+        if isinstance(pol, dict) and pol.get("mode") == "visual":
+            return True
+        return any(isinstance(t, dict) and t.get("verification") == "visual" for t in (r.get("todos") or []))
+
+    registry.register(
+        {
+            "type": "function",
+            "function": {
+                "name": "verification_submit",
+                "description": "提交结构化验收结论；passed=true 时 references 须填写本轮最后一次副作用操作之后成功的只读工具调用 ID；区域视觉验收需提供 zoneId 与 compareTraceId",
+                "parameters": _VERIFICATION_SCHEMA,
+            },
+        },
+        submit_verification,
+        visibility_check=_verification_visible,
+    )
+    registry.register(
+        {
+            "type": "function",
+            "function": {
+                "name": "uncertain_action_resolve",
+                "description": "逐项核实并解除上轮中断遗留的未知写操作锁定：提供本次恢复后匹配目标的只读证据 call_id 进行自动核实，或省略 evidenceCallId 发起结构化人工确认。",
+                "parameters": _UNCERTAIN_RESOLVE_SCHEMA,
+            },
+        },
+        resolve_uncertain_action,
+    )

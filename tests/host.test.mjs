@@ -573,5 +573,64 @@ test('host revalidates shared tab grant inside tab lock to prevent navigation ra
   // p2 must be rejected after acquiring lock; screenshot must never execute
   await assert.rejects(p2,/共享标签页|未授权|失效/);
   assert.equal(shotCount,0);
+
+  // After revocation, ALL browser tools targeting the revoked shared tab are blocked even in full_access mode
+  host.actives.get('r-race').target.tabId='tab-b';
+  for(const [toolName,toolArgs] of [
+    ['browser_click',{selector:'#btn'}],
+    ['browser_scroll',{direction:'down'}],
+    ['browser_navigate',{url:'https://evil.other/next'}],
+    ['browser_wait',{ms:10}],
+    ['browser_eval',{script:'() => 1'}],
+    ['browser_read',{}],
+    ['browser_screenshot',{}],
+  ]){
+    await assert.rejects(
+      host.execute('browser.run',{runId:'r-race',name:toolName,args:toolArgs}),
+      /共享标签页|未授权|失效|控制权/
+    );
+  }
   host.finish('r-race');
+});
+
+test('tab.state returns live revision, sha256 pageKey, closed and revoked status without side effects',async()=>{
+  const {createHash}=await import('node:crypto');
+  const expectedKey=u=>createHash('sha256').update(u.split('#')[0]).digest('hex');
+  let tabBUrl='https://b.example/view?id=1#frag';
+  const tabA={id:'tab-a',url:'https://a.example/page#top',revision:3,view:{webContents:{getURL:()=>'https://a.example/page#top'}}};
+  const tabB={id:'tab-b',url:tabBUrl,revision:7,view:{webContents:{getURL:()=>tabBUrl}}};
+  const tabs={items:[tabA,tabB],get:id=>tabs.items.find(t=>t.id===id)};
+  const host=new DesktopHost(tabs,()=>{},()=>{},()=>false);
+  host.register({runId:'r-state',chatId:'c-state',tabId:'tab-a'});
+  host.actives.get('r-state').sharedTabGrants.set('tab-b','https://b.example');
+
+  const stA=await host.execute('tab.state',{runId:'r-state'});
+  assert.equal(stA.tabId,'tab-a');
+  assert.equal(stA.exists,true);
+  assert.equal(stA.closed,false);
+  assert.equal(stA.accessible,true);
+  assert.equal(stA.revision,3);
+  assert.equal(stA.pageRevision,3);
+  assert.equal(stA.pageKey,expectedKey('https://a.example/page#top'));
+
+  const stB=await host.execute('tab.state',{runId:'r-state',tabId:'tab-b'});
+  assert.equal(stB.accessible,true);
+  assert.equal(stB.revision,7);
+  assert.equal(stB.pageRevision,7);
+  assert.equal(stB.pageKey,expectedKey('https://b.example/view?id=1#frag'));
+
+  // Navigate tab-b cross-origin -> grant revoked, accessible becomes false
+  tabBUrl='https://evil.other/leak';
+  tabB.revision=8;
+  const stBRevoked=await host.execute('tab.state',{runId:'r-state',tabId:'tab-b'});
+  assert.equal(stBRevoked.accessible,false);
+  assert.equal(stBRevoked.revision,8);
+  assert.equal(stBRevoked.pageRevision,8);
+
+  // Missing/closed tab
+  const stClosed=await host.execute('tab.state',{runId:'r-state',tabId:'tab-gone'});
+  assert.equal(stClosed.exists,false);
+  assert.equal(stClosed.closed,true);
+  assert.equal(stClosed.accessible,false);
+  host.finish('r-state');
 });

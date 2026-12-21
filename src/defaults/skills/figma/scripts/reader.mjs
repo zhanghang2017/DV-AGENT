@@ -236,23 +236,49 @@ export function createFigmaReader({token,fetcher=fetch}){
     return {file:short(data.name),frames,truncated};
   }
 
-  async function readOutline({url,nodeId,depth=6,query,region,cursor}={}){
+  async function readOutline({url,nodeId,depth,query,region,cursor}={}){
     const {fileKey,selection}=parseLink(url);
-    const id=normalizeNodeId(nodeId??selection);
-    const parsedDepth=Math.min(8,Math.max(1,Math.trunc(Number(depth)||6)));
-    const normalizedQuery=typeof query==='string'&&query.trim()?query.trim().toLowerCase():'';
-    const parsedRegion=region&&typeof region==='object'&&[region.x,region.y,region.width,region.height].every(Number.isFinite)&&region.width>0&&region.height>0
-      ?{x:Number(region.x),y:Number(region.y),width:Number(region.width),height:Number(region.height)}:null;
+    const explicitNodeId=(nodeId??selection)!==undefined?normalizeNodeId(nodeId??selection):undefined;
+    const explicitDepth=depth!==undefined?Math.min(8,Math.max(1,Math.trunc(Number(depth)||6))):undefined;
+    const explicitQuery=query!==undefined?(typeof query==='string'&&query.trim()?query.trim().toLowerCase():''):undefined;
+    const explicitRegion=region!==undefined
+      ?(region&&typeof region==='object'&&[region.x,region.y,region.width,region.height].every(Number.isFinite)&&region.width>0&&region.height>0
+        ?{x:Number(region.x),y:Number(region.y),width:Number(region.width),height:Number(region.height)}:null)
+      :undefined;
+    let id,parsedDepth,normalizedQuery,parsedRegion;
     let start=0,snap;
-    const slot=JSON.stringify(['outline',fileKey,id,parsedDepth,normalizedQuery,parsedRegion]);
     if(cursor!==undefined){
       const match=typeof cursor==='string'&&/^([a-f\d-]{36}):(\d{1,8})$/.exec(cursor);
       snap=match?byKey.get(match[1]):null;
-      if(!match||snap?.mode!=='outline'||snap.fileKey!==fileKey||snap.id!==id||snap.depth!==parsedDepth||snap.query!==normalizedQuery||JSON.stringify(snap.region)!==JSON.stringify(parsedRegion)){
+      if(!match||snap?.mode!=='outline'){
         throw new FigmaError('Figma 分页游标已失效，请重新读取大纲');
       }
+      if(snap.fileKey!==fileKey){
+        throw new FigmaError(`Figma 分页游标参数冲突：当前 url 指向文件 ${fileKey}，与首页游标文件 ${snap.fileKey} 不一致`);
+      }
+      if(explicitNodeId!==undefined&&explicitNodeId!==snap.id){
+        throw new FigmaError(`Figma 分页游标参数冲突：nodeId=${explicitNodeId} 与首页游标 ${snap.id} 不一致，续读时请省略或保持一致`);
+      }
+      if(explicitDepth!==undefined&&explicitDepth!==snap.depth){
+        throw new FigmaError(`Figma 分页游标参数冲突：depth=${explicitDepth} 与首页游标 ${snap.depth} 不一致，续读时请省略或保持一致`);
+      }
+      if(explicitQuery!==undefined&&explicitQuery!==snap.query){
+        throw new FigmaError(`Figma 分页游标参数冲突：query 与首页游标不一致，续读时请省略或保持一致`);
+      }
+      if(explicitRegion!==undefined&&JSON.stringify(explicitRegion)!==JSON.stringify(snap.region)){
+        throw new FigmaError(`Figma 分页游标参数冲突：region 与首页游标不一致，续读时请省略或保持一致`);
+      }
+      id=snap.id;
+      parsedDepth=snap.depth;
+      normalizedQuery=snap.query;
+      parsedRegion=snap.region;
       start=Number(match[2]);
     }else{
+      id=normalizeNodeId(nodeId??selection);
+      parsedDepth=explicitDepth??6;
+      normalizedQuery=explicitQuery??'';
+      parsedRegion=explicitRegion??null;
+      const slot=JSON.stringify(['outline',fileKey,id,parsedDepth,normalizedQuery,parsedRegion]);
       const data=await get('/v1/files/'+fileKey+'/nodes',{ids:id,depth:String(parsedDepth)});
       const node=data?.nodes?.[id]?.document;
       if(!node)throw new FigmaError('未找到指定的 Figma 节点，请检查画板链接或节点 ID');
@@ -318,18 +344,32 @@ export function createFigmaReader({token,fetcher=fetch}){
 
   async function readFrame({url,nodeId,cursor,depth,withPreview=false}){
     const {fileKey,selection}=parseLink(url);
-    const id=normalizeNodeId(nodeId??selection);
-    const parsedDepth=depth===undefined?undefined:Math.min(6,Math.max(1,Math.trunc(Number(depth)||1)));
+    const explicitNodeId=(nodeId??selection)!==undefined?normalizeNodeId(nodeId??selection):undefined;
+    const explicitDepth=depth===undefined?undefined:Math.min(6,Math.max(1,Math.trunc(Number(depth)||1)));
+    let id,parsedDepth;
     let start=0,snap;
-    const slot=JSON.stringify(['frame',fileKey,id,parsedDepth??null]);
     if(cursor!==undefined){
       const match=typeof cursor==='string'&&/^([a-f\d-]{36}):(\d{1,8})$/.exec(cursor);
       snap=match?byKey.get(match[1]):null;
-      if(!match||snap?.mode!=='frame'||snap.fileKey!==fileKey||snap.id!==id||snap.depth!==parsedDepth){
+      if(!match||snap?.mode!=='frame'){
         throw new FigmaError('Figma 分页游标已失效，请重新读取画板');
       }
+      if(snap.fileKey!==fileKey){
+        throw new FigmaError(`Figma 分页游标参数冲突：当前 url 指向文件 ${fileKey}，与首页游标文件 ${snap.fileKey} 不一致`);
+      }
+      if(explicitNodeId!==undefined&&explicitNodeId!==snap.id){
+        throw new FigmaError(`Figma 分页游标参数冲突：nodeId=${explicitNodeId} 与首页游标 ${snap.id} 不一致，续读时请省略或保持一致`);
+      }
+      if(explicitDepth!==undefined&&explicitDepth!==snap.depth){
+        throw new FigmaError(`Figma 分页游标参数冲突：depth=${explicitDepth} 与首页游标 ${snap.depth??'不限'} 不一致，续读时请省略或保持一致`);
+      }
+      id=snap.id;
+      parsedDepth=snap.depth;
       start=Number(match[2]);
     }else{
+      id=normalizeNodeId(nodeId??selection);
+      parsedDepth=explicitDepth;
+      const slot=JSON.stringify(['frame',fileKey,id,parsedDepth??null]);
       const params={ids:id,...(parsedDepth?{depth:String(parsedDepth)}:{})};
       const data=await get('/v1/files/'+fileKey+'/nodes',params);
       const node=data?.nodes?.[id]?.document;
@@ -398,7 +438,12 @@ export function createFigmaReader({token,fetcher=fetch}){
       }
     }finally{reader.releaseLock();}
     if(size<8||!buffer.subarray(0,8).equals(PNG_MAGIC))throw new FigmaError('Figma 返回的预览图不是有效的 PNG 格式');
-    return {fileKey,nodeId:id,scale:parsedScale,mimeType:'image/png',bytes:size,data:buffer.subarray(0,size).toString('base64')};
+    const imageWidth=size>=24?buffer.readUInt32BE(16):undefined;
+    const imageHeight=size>=24?buffer.readUInt32BE(20):undefined;
+    const sourceWidth=imageWidth?Math.round(imageWidth/parsedScale):undefined;
+    const sourceHeight=imageHeight?Math.round(imageHeight/parsedScale):undefined;
+    const origin=compact({source:'figma',fileKey,nodeId:id,scale:parsedScale,sourceWidth,sourceHeight,imageWidth,imageHeight});
+    return {fileKey,nodeId:id,scale:parsedScale,sourceWidth,sourceHeight,imageWidth,imageHeight,origin,isReference:true,mimeType:'image/png',bytes:size,data:buffer.subarray(0,size).toString('base64')};
   }
 
   async function exportImage({url,nodeId,scale='1'}){
@@ -408,7 +453,8 @@ export function createFigmaReader({token,fetcher=fetch}){
     const data=await get('/v1/images/'+fileKey,{ids:id,format:'png',scale:String(parsedScale)});
     const downloadUrl=data?.images?.[id];
     if(typeof downloadUrl!=='string'||!downloadUrl)throw new FigmaError('Figma 无法渲染该画板或图层，请检查节点是否存在且可见');
-    return {downloadUrl,filename:`figma-${fileKey.slice(0,12)}-${id.replaceAll(':','-').replaceAll(';','-').slice(0,100)}.png`};
+    const origin=compact({source:'figma',fileKey,nodeId:id,scale:parsedScale});
+    return {downloadUrl,filename:`figma-${fileKey.slice(0,12)}-${id.replaceAll(':','-').replaceAll(';','-').slice(0,100)}.png`,origin,isReference:true};
   }
 
   return {listFrames,readOutline,readFrame,renderPreview,exportImage};

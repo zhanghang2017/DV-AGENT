@@ -7,7 +7,7 @@ from typing import Any
 from urllib.parse import urlsplit
 from uuid import uuid4
 
-from .visual_compare import get_visual_state, invalidate_visual_state, iter_visual_states, sync_visual_target
+from .visual_compare import get_visual_state, invalidate_visual_state, iter_visual_states, mark_visual_evidence_stale, reopen_stale_visual_todos, sync_visual_target
 from .errors import AppError
 
 
@@ -183,6 +183,8 @@ class RunBrowserState:
                     page_key=nav_page_key,
                     page_revision=nav_page_rev,
                 )
+                mark_visual_evidence_stale(run, tab_id=target_tab_id, zone_id=attr_zone)
+                reopen_stale_visual_todos(run, tab_id=target_tab_id, zone_id=attr_zone)
 
         mutated_page = status == "succeeded" and is_mutating
         reset_streak = False
@@ -195,7 +197,9 @@ class RunBrowserState:
                 if isinstance(read_vs, dict) and read_vs.get("active"):
                     r_key = str(read_page_key or browser_url_key(result.get("url") or ""))
                     r_rev = int(result["revision"]) if isinstance(result.get("revision"), int) else None
-                    sync_visual_target(read_vs, tab_id=target_tab_id, page_key=r_key or None, page_revision=r_rev)
+                    if sync_visual_target(read_vs, tab_id=target_tab_id, page_key=r_key or None, page_revision=r_rev):
+                        mark_visual_evidence_stale(run, tab_id=target_tab_id)
+                        reopen_stale_visual_todos(run, tab_id=target_tab_id)
             if isinstance(result.get("url"), str) and result["url"]:
                 last_url = result["url"]
             if is_navigation and result.get("requestedUrl"):

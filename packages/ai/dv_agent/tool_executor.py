@@ -583,6 +583,13 @@ class ToolExecutionService:
                 media_result = media.ingest_tool_result_details(tool_name, call["id"], result, total_tool_rounds)
                 result = media_result.cleaned_result
                 has_new_images = media_result.new_image_count > 0
+                if getattr(media_result, "reference_replaced", False):
+                    from .visual_compare import invalidate_visual_state, iter_visual_states, mark_visual_evidence_stale, reopen_stale_visual_todos
+                    for vs in iter_visual_states(run):
+                        if vs.get("active"):
+                            invalidate_visual_state(vs)
+                    mark_visual_evidence_stale(run)
+                    reopen_stale_visual_todos(run)
                 call_mutated_page = False
                 if desc and desc.domain_update:
                     bs_info = desc.domain_update(
@@ -608,6 +615,8 @@ class ToolExecutionService:
                         last_action_sig, same_action_streak = None, 0
                 if not failed and _is_mutating_tool_call(tool_name, args, tool_cls, call_mutated_page):
                     wrote_state = True
+                    from .state_machine import fulfill_task_requirement
+                    fulfill_task_requirement(run, "mutation", evidence_ref=call["id"])
                 trace.update(status="调用失败" if reported_error else "调用结束", detail=json.dumps(result, ensure_ascii=False)[:4000])
                 ledger.finish(trace, outcome_obj.diagnostic_status or ("failed" if reported_error else "succeeded"))
             except asyncio.CancelledError:
@@ -661,9 +670,20 @@ class ToolExecutionService:
                 last_error = str(result.get("error") or "")
 
             if failed and isinstance(result, dict):
-                advice = recovery(str(result.get("code") or "").upper(), dispatched and not not_started, effect_unknown)
+                err_code_upper = str(result.get("code") or "").upper()
+                advice = recovery(err_code_upper, dispatched and not not_started, effect_unknown)
                 trace["recovery"] = advice
                 result["recovery"] = advice
+                if (
+                    tool_name in ("readImage", "readimage", "image_crop", "browser_visual_compare")
+                    and err_code_upper in {"IMAGE_REF_NOT_FOUND", "ATTACHMENT_NOT_FOUND", "INVALID_ARGUMENT"}
+                    and media is not None
+                    and hasattr(media, "list_available_image_ids")
+                    and "availableImageIds" not in result
+                ):
+                    avail_ids = media.list_available_image_ids()
+                    if avail_ids:
+                        result["availableImageIds"] = avail_ids
             last_failed = failed
             if not failed:
                 last_error = ""
@@ -672,7 +692,8 @@ class ToolExecutionService:
                 if tool_name != "plan_submit" or (isinstance(result, dict) and result.get("approved") is True):
                     stop_tool_hit = True
             identity = context.tools.entries.get(tool_name, (None, None, tool_name))[2]
-            outcome_flags = ledger.record_call_outcome(identity, args, failed)
+            err_code_for_ledger = str(result.get("code") or "").upper() if (failed and isinstance(result, dict)) else None
+            outcome_flags = ledger.record_call_outcome(identity, args, failed, error_code=err_code_for_ledger)
             if outcome_flags["repeat_warning"]:
                 run["repeatWarning"] = True
                 trace["repeatWarning"] = True

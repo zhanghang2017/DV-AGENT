@@ -64,6 +64,103 @@ def resolve_mode_policy(mode: str | None) -> ModePolicy:
     return MODE_POLICIES.get(mode or "craft", MODE_POLICIES["craft"])
 
 
+def ensure_task_requirement(
+    run: dict,
+    *,
+    req_id: str,
+    kind: Literal["answer", "mutation", "artifact", "verification"],
+    description: str,
+    required: bool = True,
+) -> dict:
+    """Register or update a run-level TaskRequirement without duplicating by id."""
+    reqs = run.setdefault("taskRequirements", [])
+    if not isinstance(reqs, list):
+        reqs = []
+        run["taskRequirements"] = reqs
+    existing = next((r for r in reqs if isinstance(r, dict) and r.get("id") == req_id), None)
+    if existing is not None:
+        existing["description"] = description or existing.get("description") or ""
+        if required:
+            existing["required"] = True
+        return existing
+    entry = {
+        "id": req_id,
+        "kind": kind,
+        "description": description,
+        "required": bool(required),
+        "status": "pending",
+        "evidenceRefs": [],
+    }
+    reqs.append(entry)
+    return entry
+
+
+def fulfill_task_requirement(
+    run: dict,
+    kind: str,
+    *,
+    req_id: str | None = None,
+    evidence_ref: str | None = None,
+) -> None:
+    """Mark matching TaskRequirement entries as fulfilled and append verifiable evidence refs."""
+    reqs = run.get("taskRequirements")
+    if not isinstance(reqs, list):
+        return
+    for item in reqs:
+        if not isinstance(item, dict):
+            continue
+        if req_id is not None and item.get("id") != req_id:
+            continue
+        if req_id is None and item.get("kind") != kind:
+            continue
+        item["status"] = "fulfilled"
+        if evidence_ref:
+            refs = item.setdefault("evidenceRefs", [])
+            if isinstance(refs, list) and evidence_ref not in refs:
+                refs.append(evidence_ref)
+
+
+def get_verification_policy(run: dict) -> dict:
+    """Return dynamic task-level VerificationPolicy, deriving from active visual targets/todos."""
+    policy = run.get("verificationPolicy")
+    if not isinstance(policy, dict):
+        policy = {"mode": "none", "requiredTargetIds": []}
+    mode = str(policy.get("mode") or "none")
+    req_targets = list(policy.get("requiredTargetIds") or [])
+    has_visual_todo = any(
+        isinstance(t, dict) and t.get("verification") == "visual"
+        for t in (run.get("todos") or [])
+    )
+    has_visual_target = bool(run.get("visualTargets")) or any(
+        bool(vs.get("active")) for vs in iter_visual_states(run)
+    )
+    if has_visual_todo or has_visual_target:
+        mode = "visual"
+        targets = run.get("visualTargets")
+        if isinstance(targets, dict):
+            for tid in targets.keys():
+                if isinstance(tid, str) and tid and tid not in req_targets:
+                    req_targets.append(tid)
+    return {"mode": mode, "requiredTargetIds": req_targets}
+
+
+def activate_visual_verification_policy(run: dict, *, target_id: str | None = None) -> dict:
+    """Upgrade task VerificationPolicy to visual mode and record required target IDs."""
+    policy = get_verification_policy(run)
+    policy["mode"] = "visual"
+    if isinstance(target_id, str) and target_id.strip() and target_id.strip() not in policy["requiredTargetIds"]:
+        policy["requiredTargetIds"].append(target_id.strip())
+    run["verificationPolicy"] = policy
+    ensure_task_requirement(
+        run,
+        req_id="req-visual-verification",
+        kind="verification",
+        description="完成目标页面的视觉对比与验收",
+        required=True,
+    )
+    return policy
+
+
 class PlanExecuteStateMachine:
     """Single Plan-and-Execute state machine driven by ModePolicy."""
 
@@ -96,6 +193,10 @@ class PlanExecuteStateMachine:
 
     @staticmethod
     def _has_incomplete_visual_state(run: dict) -> bool:
+        for todo in run.get("todos") or []:
+            if isinstance(todo, dict) and todo.get("verification") == "visual":
+                if todo.get("status") != "done" or todo.get("verificationStatus") in ("stale", "failed", "pending"):
+                    return True
         for vs in iter_visual_states(run):
             impl_rev = vs.get("implRevision", 0)
             full_rev = vs.get("fullPageVerifiedRevision")
@@ -112,6 +213,80 @@ class PlanExecuteStateMachine:
     def _is_non_mutating_tool(self, name: str, original_name: str) -> bool:
         return self.context.tools.classifications.get(name) in {"readonly", "navigation", "control"}
 
+    @staticmethod
+    def _unfulfilled_requirements(run: dict) -> list[dict]:
+        reqs = run.get("taskRequirements")
+        if not isinstance(reqs, list):
+            return []
+        return [
+            r for r in reqs
+            if isinstance(r, dict) and r.get("required", True) and r.get("status") != "fulfilled"
+        ]
+
+    def _apply_completion_decision(
+        self,
+        *,
+        failed: bool = False,
+        require_answer: bool = False,
+        verify_passed: bool | None = None,
+        verify_feedback: str = "",
+        error: str = "",
+        allow_unverified_visual: bool = False,
+    ) -> bool:
+        """Single authoritative completion gate shared across all execution modes."""
+        run = self.context.run
+        deliverable_missing = bool(run.get("deliverables")) and bool(deliverables.summary(run).get("missing"))
+        unfinished_todos = self._has_unfinished_todos()
+        incomplete_visual = (not allow_unverified_visual) and self._has_incomplete_visual_state(run)
+        unfulfilled_reqs = [
+            r for r in self._unfulfilled_requirements(run)
+            if not (allow_unverified_visual and r.get("kind") == "verification")
+        ]
+        all_deliverables_fulfilled = (
+            bool(run.get("deliverables"))
+            and not deliverable_missing
+            and not unfinished_todos
+            and not incomplete_visual
+            and not unfulfilled_reqs
+        )
+        budget_incomplete = self._is_budget_soft_land(run) and not all_deliverables_fulfilled
+
+        reason: str | None = None
+        if run.get("unresolvedUncertainActions"):
+            reason = "存在尚未核实的未知副作用操作，请先核实后再继续"
+        elif run.get("browserBlock"):
+            reason = "网页任务尚未核实完成，请先处理接管页签"
+        elif run.get("pendingNavigationTarget"):
+            reason = "目标页面尚未完成导航与核实"
+        elif budget_incomplete:
+            reason = run.get("settleReason") or "阶段结束，尚未完成，可继续"
+        elif verify_passed is False:
+            reason = verify_feedback or "未获得明确验收结果"
+        elif failed:
+            reason = error or (
+                "存在未完成或失败的任务步骤，任务未全部完成" if unfinished_todos else "任务尚未完成"
+            )
+        elif unfinished_todos:
+            reason = "存在未完成或失败的任务步骤，任务未全部完成"
+        elif deliverable_missing:
+            reason = "存在尚未提交的交付物，任务未全部完成"
+        elif incomplete_visual:
+            reason = "存在尚未完成整页视觉验收的目标页面"
+        elif unfulfilled_reqs:
+            desc = "、".join(str(r.get("description") or r.get("kind") or r.get("id")) for r in unfulfilled_reqs[:3])
+            reason = f"尚未满足必需的任务结果要求：{desc}"
+        elif require_answer and not (self._has_answer() or run.get("deliveryReceipts")):
+            reason = "任务尚未完成"
+
+        if reason is not None:
+            run["executionOutcome"] = "incomplete"
+            run["outcomeReason"] = reason
+            return False
+
+        run["executionOutcome"] = "completed"
+        run.pop("outcomeReason", None)
+        return True
+
     async def run(self):
         run = self.context.run
         run.setdefault("replanCount", 0)
@@ -119,9 +294,11 @@ class PlanExecuteStateMachine:
         run["outcomeReason"] = "任务尚未完成"
         if self.policy.entry == "qa_node":
             result = await self._qa_node()
-            if not result.get("failed") and self._has_answer():
-                run["executionOutcome"] = "completed"
-                run.pop("outcomeReason", None)
+            self._apply_completion_decision(
+                failed=bool(result.get("failed")),
+                require_answer=True,
+                error=str(result.get("error") or ""),
+            )
             await self._sync_artifacts()
             await self._set_node("end")
             return
@@ -129,8 +306,7 @@ class PlanExecuteStateMachine:
         if run.get("researchAuto") and self.research_planner is not None:
             plan_result = await self._auto_research_planner_node()
             if run.get("researchNeedsUserSources"):
-                run["executionOutcome"] = "completed"
-                run.pop("outcomeReason", None)
+                self._apply_completion_decision(allow_unverified_visual=True)
                 await self._sync_artifacts()
                 await self._set_node("end")
                 return
@@ -154,29 +330,24 @@ class PlanExecuteStateMachine:
                     and not self._has_incomplete_visual_state(run)
                 )
                 budget_incomplete = self._is_budget_soft_land(run) and not all_deliverables_fulfilled
-                if mutated_page and self.policy.visual_verify and not craft_result.get("failed") and not requirements_pending and not budget_incomplete:
+                dynamic_visual_verify = (
+                    self.policy.visual_verify
+                    or (get_verification_policy(run).get("mode") == "visual" and self._has_incomplete_visual_state(run))
+                )
+                if mutated_page and dynamic_visual_verify and not craft_result.get("failed") and not requirements_pending and not budget_incomplete:
                     passed, feedback = await self._verify_node(mutated_page=True)
-                    if passed:
-                        run["executionOutcome"] = "completed"
-                        run.pop("outcomeReason", None)
-                    else:
-                        run["outcomeReason"] = feedback or "未获得明确验收结果"
+                    self._apply_completion_decision(
+                        failed=bool(craft_result.get("failed")),
+                        verify_passed=passed,
+                        verify_feedback=feedback or "",
+                    )
                     await self._finalize_node()
-                elif not craft_result.get("failed") and (self._has_answer() or run.get("deliveryReceipts")) and not requirements_pending and not budget_incomplete:
-                    run["executionOutcome"] = "completed"
-                    run.pop("outcomeReason", None)
-                    await self._sync_artifacts()
                 else:
-                    if budget_incomplete:
-                        run["outcomeReason"] = run.get("settleReason") or "阶段结束，尚未完成，可继续"
-                    elif craft_result.get("failed"):
-                        run["outcomeReason"] = craft_result.get("error") or (
-                            "存在未完成或失败的任务步骤，任务未全部完成" if self._has_unfinished_todos() else "任务尚未完成"
-                        )
-                    elif self._has_unfinished_todos():
-                        run["outcomeReason"] = "存在未完成或失败的任务步骤，任务未全部完成"
-                    else:
-                        run["outcomeReason"] = "任务尚未完成"
+                    self._apply_completion_decision(
+                        failed=bool(craft_result.get("failed")),
+                        require_answer=True,
+                        error=str(craft_result.get("error") or ""),
+                    )
                     await self._sync_artifacts()
                 await self._set_node("end")
                 return
@@ -187,8 +358,7 @@ class PlanExecuteStateMachine:
             if plan.get("status") != "approved":
                 tool_calls = int((run.get("metrics") or {}).get("toolCalls") or 0)
                 if not plan and not plan_result.get("failed") and self._has_answer() and tool_calls == 0:
-                    run["executionOutcome"] = "completed"
-                    run.pop("outcomeReason", None)
+                    self._apply_completion_decision(require_answer=True)
                 else:
                     run["outcomeReason"] = "执行计划未获批准或未有效提交"
                 await self._sync_artifacts()
@@ -210,23 +380,26 @@ class PlanExecuteStateMachine:
                     break
 
             if not exec_outcome.get("completed"):
-                run["outcomeReason"] = (
-                    (run.get("settleReason") or "阶段结束，尚未完成，可继续")
-                    if self._is_budget_soft_land(run)
-                    else (exec_outcome.get("error") or "仍有未完成步骤")
+                self._apply_completion_decision(
+                    failed=True,
+                    error=str(exec_outcome.get("error") or "仍有未完成步骤"),
                 )
                 break
-            if not self.policy.visual_verify:
-                run["executionOutcome"] = "completed"
-                run.pop("outcomeReason", None)
+            dynamic_visual_verify = (
+                self.policy.visual_verify
+                or (get_verification_policy(run).get("mode") == "visual" and self._has_incomplete_visual_state(run))
+            )
+            if not dynamic_visual_verify:
+                self._apply_completion_decision()
                 break
             verify_round += 1
             passed, feedback = await self._verify_node(mutated_page=mutated_page)
             if passed:
-                run["executionOutcome"] = "completed"
-                run.pop("outcomeReason", None)
-                break
-            run["outcomeReason"] = feedback or "未获得明确验收结果"
+                if self._apply_completion_decision(verify_passed=True):
+                    break
+                feedback = str(run.get("outcomeReason") or feedback or "未获得明确验收结果")
+            else:
+                self._apply_completion_decision(verify_passed=False, verify_feedback=feedback or "")
             if verify_round >= MAX_VERIFY_ROUNDS:
                 break
             if self.policy.replan_policy == "off" or run.get("replanCount", 0) >= MAX_REPLANS:
@@ -266,6 +439,13 @@ class PlanExecuteStateMachine:
         ok, reason = PlanExecuteStateMachine._todo_completion_gate(run, response)
         if not ok:
             return False, reason
+        unfulfilled = PlanExecuteStateMachine._unfulfilled_requirements(run)
+        if unfulfilled:
+            desc = "、".join(str(r.get("description") or r.get("kind") or r.get("id")) for r in unfulfilled[:3])
+            return (
+                False,
+                f"尚未满足必需的任务结果要求（{desc}），请继续调用工具完成并核实后再结束。",
+            )
         pending_nav = run.get("pendingNavigationTarget")
         if isinstance(pending_nav, dict) and pending_nav.get("requestedUrl"):
             return (
@@ -308,7 +488,7 @@ class PlanExecuteStateMachine:
         return await self.run_react_loop(
             self.context,
             node_prompt=prompt,
-            tool_filter=lambda name, orig: name != "verification_submit",
+            tool_filter=lambda name, orig: True,
             stop_on_tools={"plan_submit"},
             stop_gate=self._craft_completion_gate,
         )
@@ -409,7 +589,7 @@ class PlanExecuteStateMachine:
                     outcome = await self.run_react_loop(
                         self.context,
                         node_prompt=step_prompt,
-                        tool_filter=lambda name, orig: name not in ("plan_submit", "verification_submit"),
+                        tool_filter=lambda name, orig: name != "plan_submit",
                         stop_when_step_done=step.get("id"),
                     )
                     mutated_page = mutated_page or bool(outcome.get("mutated_page"))

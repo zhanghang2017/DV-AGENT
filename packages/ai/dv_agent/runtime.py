@@ -15,7 +15,7 @@ from .timing import ResponseClock
 from .execution import ExecutionLedger, BudgetExceeded, within_budget, empty_notes
 from .execution_context import ExecutionContext
 from .mcp_service import McpInvocationService
-from .visual_compare import resume_visual_state
+from .visual_compare import resume_visual_states
 from .reliability import completion_record, source_key, source_index
 from .state_machine import PlanExecuteStateMachine
 from .dsml import fill_missing_tool_responses
@@ -483,16 +483,26 @@ class TaskRuntime:
         run['previousTaskState'] = copy.deepcopy(args.get('previousTaskState'))
         prev_ts = run['previousTaskState']
         prev_visual = prev_ts.get('visualState') if isinstance(prev_ts, dict) else None
+        prev_visual_states = prev_ts.get('visualStates') if isinstance(prev_ts, dict) else None
         init_page_key = browser_url_key(tab_url) if isinstance(tab_url, str) and tab_url else ''
         init_tab_id = str(run.get('tabId') or '').strip()
-        run['visualState'], _ = resume_visual_state(
+        tab_context_arg = args.get('tabContext') if isinstance(args.get('tabContext'), list) else None
+        init_page_rev = args.get('tabRevision') if isinstance(args.get('tabRevision'), int) else None
+        if init_page_rev is None and isinstance(tab_context_arg, list) and init_tab_id:
+            for tc in tab_context_arg:
+                if isinstance(tc, dict) and str(tc.get('id') or '').strip() == init_tab_id and isinstance(tc.get('revision'), int):
+                    init_page_rev = tc['revision']
+                    break
+        run['visualStates'], run['visualState'] = resume_visual_states(
+            prev_visual_states,
             prev_visual,
             profile_id=str(args.get('profileId') or ''),
-            page_key=init_page_key,
-            page_revision=0,
-            tab_id=init_tab_id,
+            active_tab_id=init_tab_id,
+            active_page_key=init_page_key,
+            active_page_revision=init_page_rev if isinstance(init_page_rev, int) else 0,
+            live_tabs=tab_context_arg,
+            url_key_fn=browser_url_key,
         )
-        run['visualStates'] = {init_tab_id or '__default__': run['visualState']}
         session = RunSession(self, run, run_config=args.get("config"))
         self.runs[run["runId"]] = session
         try:

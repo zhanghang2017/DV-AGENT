@@ -293,7 +293,15 @@ class ContextService:
                 })
         if run.get("todos") and any(t.get("function", {}).get("name") == "todo_update" for t in tools):
             todo_summary = [
-                {"id": t.get("id"), "title": t.get("title"), "status": t.get("status")}
+                {
+                    "id": t.get("id"),
+                    "title": t.get("title"),
+                    "status": t.get("status"),
+                    **({"dependsOn": t["dependsOn"]} if t.get("dependsOn") else {}),
+                    **({"inputRefs": t["inputRefs"]} if t.get("inputRefs") else {}),
+                    **({"resultRef": t["resultRef"]} if t.get("resultRef") else {}),
+                    **({"verification": t["verification"]} if t.get("verification") else {}),
+                }
                 for t in run["todos"]
             ]
             total_calls = int((run.get("metrics") or {}).get("toolCalls") or 0)

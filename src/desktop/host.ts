@@ -156,19 +156,25 @@ export class DesktopHost {
       }
     }
   }
-  private isTabAllowed(active:ActiveRun,tabId:string){
-    if(!tabId||typeof tabId!=='string')return false;
+  private classifyTabAccess(active:ActiveRun,tabId:string):'agent'|'initial'|'shared_readonly'|'revoked'|'denied'{
+    if(!tabId||typeof tabId!=='string')return 'denied';
     this.pruneSharedGrants(active);
-    return tabId===active.initialTabId||tabId===active.target.tabId||active.agentTabs.has(tabId)||active.sharedTabGrants.has(tabId);
+    if(active.agentTabs.has(tabId))return 'agent';
+    if(tabId===active.initialTabId)return 'initial';
+    if(active.revokedSharedTabs.has(tabId))return 'revoked';
+    if(active.sharedTabGrants.has(tabId))return 'shared_readonly';
+    if(tabId===active.target.tabId)return 'agent';
+    return 'denied';
+  }
+  private isTabAllowed(active:ActiveRun,tabId:string){
+    const role=this.classifyTabAccess(active,tabId);
+    return role==='agent'||role==='initial'||role==='shared_readonly';
   }
   private assertSharedTabAccess(active:ActiveRun,tabId:string){
     if(!tabId||typeof tabId!=='string')throw new Error('无效标签页 ID');
-    this.pruneSharedGrants(active);
-    if(active.revokedSharedTabs.has(tabId)&&!active.agentTabs.has(tabId)&&tabId!==active.initialTabId){
-      throw new Error('共享标签页未授权，或因页面跳转/关闭已自动失效');
-    }
-    if(tabId===active.initialTabId||tabId===active.target.tabId||active.agentTabs.has(tabId))return;
-    if(active.sharedTabGrants.has(tabId)){
+    const role=this.classifyTabAccess(active,tabId);
+    if(role==='agent'||role==='initial')return;
+    if(role==='shared_readonly'){
       const owner=this.owners.get(tabId);
       if(owner&&owner!==active.runId)throw new Error('标签页已由其他任务占用');
       return;
@@ -443,7 +449,8 @@ export class DesktopHost {
       if(!ticket||ticket.id!==args.ticket||ticket.server!==server||ticket.tool!==tool)throw new Error('工具操作尚未授权或授权已失效');
       delete active.effectTicket;
       const transfer=effect.transfer(args.result);
-      return this.downloads.save(transfer.url,transfer.filename,active.controller.signal);
+      const saved=await this.downloads.save(transfer.url,transfer.filename,active.controller.signal);
+      return transfer.origin&&saved&&typeof saved==='object'?{...(saved as Record<string,unknown>),origin:transfer.origin,isReference:true}:saved;
     }
     throw new Error('不支持的桌面能力');
   }

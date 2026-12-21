@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import logging
+from pathlib import Path
 import re
 
 from . import deliverables
@@ -246,6 +247,37 @@ _SKILL_READ_SCHEMA = {
     "additionalProperties": False,
 }
 
+_SKILL_IMAGE_READ_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "id": {"type": "string", "description": "已启用技能的 ID 或唯一技能名称"},
+        "file": {"type": "string", "description": "技能目录内图片相对路径（支持 .png/.jpg/.jpeg/.webp）"},
+    },
+    "required": ["id", "file"],
+    "additionalProperties": False,
+}
+
+_IMAGE_CROP_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "imageId": {"type": "string", "description": "已加载的参考图或截图 ID"},
+        "coordinateSpace": {
+            "type": "string",
+            "enum": ["pixel", "normalized", "figma"],
+            "description": "坐标空间：pixel（像素，默认）、normalized（[0,1] 归一化比例）或 figma（Figma 相对画板坐标，自动按导出比例换算）",
+        },
+        "x": {"type": "number", "description": "裁剪区域左上角 x"},
+        "y": {"type": "number", "description": "裁剪区域左上角 y"},
+        "width": {"type": "number", "description": "裁剪宽度"},
+        "height": {"type": "number", "description": "裁剪高度"},
+        "scale": {"type": "number", "exclusiveMinimum": 0, "description": "可选：coordinateSpace='figma' 且源图缺少 scale 元数据时显式指定导出倍率"},
+        "normalized": {"type": "boolean", "description": "兼容旧参：true 等价于 coordinateSpace='normalized'"},
+        "label": {"type": "string", "description": "可选：裁剪区域标签名（如 left-top-panel）"},
+    },
+    "required": ["imageId", "x", "y", "width", "height"],
+    "additionalProperties": False,
+}
+
 
 def register_workspace_tools(registry, session, run: dict, host, config) -> None:
     """Register artifact, document, workspace execution, and skill reading tools."""
@@ -398,6 +430,9 @@ def register_workspace_tools(registry, session, run: dict, host, config) -> None
 
     def _resolve_enabled_skill(skill_ref: str) -> dict:
         enabled_skills = [item for item in config.settings["skills"] if item.get("enabled")]
+        allowed_skill_ids = getattr(session, "allowed_skills", None)
+        if allowed_skill_ids is not None:
+            enabled_skills = [item for item in enabled_skills if item.get("id") in allowed_skill_ids]
         ref = skill_ref.strip()
         if not ref:
             if len(enabled_skills) == 1:
@@ -489,6 +524,56 @@ def register_workspace_tools(registry, session, run: dict, host, config) -> None
             activate_skill_tools(run, registry, content, allowed)
         return content
 
+    async def read_skill_image(args):
+        skill_ref = str(args.get("id") or "").strip()
+        rel_file = str(args.get("file") or "").strip()
+        if not rel_file:
+            raise AppError("请提供技能目录内的图片相对路径", "INVALID_TOOL_ARGS")
+        selected = _resolve_enabled_skill(skill_ref)
+        root = Path(selected["directory"]).resolve()
+        candidate = (root / rel_file).resolve()
+        try:
+            candidate.relative_to(root)
+        except ValueError as err:
+            raise AppError("禁止读取技能目录之外的文件", "INVALID_TOOL_ARGS") from err
+        ext = candidate.suffix.lower()
+        mime_map = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp"}
+        if ext not in mime_map:
+            raise AppError("仅支持读取 .png / .jpg / .jpeg / .webp 技能图片资源", "INVALID_TOOL_ARGS")
+        if not candidate.is_file():
+            raise AppError(f"技能图片文件不存在：{rel_file}", "NOT_FOUND")
+        raw = await asyncio.to_thread(candidate.read_bytes)
+        if len(raw) > 8 * 1024 * 1024:
+            raise AppError("技能图片文件超过 8MB 限制", "INVALID_TOOL_ARGS")
+        b64 = base64.b64encode(raw).decode("ascii")
+        img_id = f"skill_img:{selected['id']}:{rel_file}"
+        return {
+            "id": selected["id"],
+            "file": rel_file,
+            "imageId": img_id,
+            "path": str(candidate),
+            "isReference": False,
+            "meta": {"id": img_id, "name": candidate.name, "path": str(candidate)},
+            "content": [{"type": "image", "mimeType": mime_map[ext], "data": b64}],
+        }
+
+    async def crop_image_tool(args):
+        media = getattr(session, "media", None)
+        if media is None or not hasattr(media, "crop_image"):
+            raise AppError("当前会话不支持图片裁剪", "INVALID_STATE")
+        return media.crop_image(
+            str(args["imageId"]),
+            x=float(args["x"]),
+            y=float(args["y"]),
+            width=float(args["width"]),
+            height=float(args["height"]),
+            normalized=bool(args.get("normalized", False)),
+            coordinate_space=args.get("coordinateSpace"),
+            scale=float(args["scale"]) if args.get("scale") is not None else None,
+            label=str(args.get("label") or ""),
+            round_idx=int((run.get("metrics") or {}).get("toolCalls") or 0),
+        )
+
     def _workspace_pre_dispatch(*, run, chat, args, **_kw):
         if isinstance(args, dict) and "command" in args:
             deliverables.check_workspace_retry(chat["traces"], run["runId"], args)
@@ -503,6 +588,8 @@ def register_workspace_tools(registry, session, run: dict, host, config) -> None
         ("doc_write", write_doc, "生成结构化 Word(.docx)、Excel(.xlsx)、PPT(.pptx) 或 PDF(.pdf) 文档并写入受控产物目录", _DOC_WRITE_SCHEMA),
         ("workspace_exec", exec_workspace, "在按需启用的隔离 Modal 沙箱运行 Python（无法直接访问宿主机本地路径，所需文件请通过 inputs 挂载到 /inputs 或内联数据传入）。适用于清洗已取得的数据、计算指标及生成图表或文件。返回 stdout、stderr 和声明的输出产物。", _WORKSPACE_EXEC_SCHEMA),
         ("skill_read", skill, "按需读取已启用技能的 SKILL.md 或目录内文本资源", _SKILL_READ_SCHEMA),
+        ("skill_image_read", read_skill_image, "读取已启用技能目录内的图片样例资源并注册为可引用图片 ID", _SKILL_IMAGE_READ_SCHEMA),
+        ("image_crop", crop_image_tool, "按像素或归一化坐标裁剪已加载的参考图/截图局部区域，返回带原图版本与坐标溯源的新 imageId", _IMAGE_CROP_SCHEMA),
     ):
         extra = {}
         if name == "workspace_exec":

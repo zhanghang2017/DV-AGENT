@@ -151,6 +151,7 @@ export interface TabContextEntry {
   title?:string;
   active:boolean;
   shared?:boolean;
+  revision?:number;
 }
 
 export interface SharedTabGrant {
@@ -159,7 +160,7 @@ export interface SharedTabGrant {
 }
 
 export function buildTabContext(
-  rawTabs:ReadonlyArray<{id?:unknown;url?:unknown;title?:unknown;hidden?:unknown}>,
+  rawTabs:ReadonlyArray<{id?:unknown;url?:unknown;title?:unknown;hidden?:unknown;revision?:unknown}>,
   targetTabId:string,
   sharedGrants?:ReadonlyArray<SharedTabGrant|string>,
 ):TabContextEntry[]{
@@ -169,6 +170,7 @@ export function buildTabContext(
     id:String(target.id??''),
     origin:sanitizeOrigin(target.url),
     active:true,
+    ...(typeof target.revision==='number'?{revision:target.revision}:{}),
   }];
   if(!Array.isArray(sharedGrants)||!sharedGrants.length)return out;
   const seen=new Set<string>([out[0].id]);
@@ -190,6 +192,7 @@ export function buildTabContext(
       ...(typeof found.title==='string'&&found.title.trim()?{title:found.title.trim().slice(0,120)}:{}),
       active:false,
       shared:true,
+      ...(typeof found.revision==='number'?{revision:found.revision}:{}),
     });
   }
   return out;
@@ -208,7 +211,7 @@ export class Tabs {
     const w=typeof contentWidth==='number'?contentWidth:(this.win.isDestroyed?.()?0:this.win.getContentSize()[0]);
     return clampSideWidth(this.sideWidth,w);
   }
-  state(){return this.items.filter(t=>!t.hidden).map(t=>({id:t.id,title:t.title,url:t.url,favicon:t.favicon,error:t.error,certError:t.certError??null,insecure:!!t.insecure,chatId:t.chatId??'',sideOpen:!!t.sideOpen,loading:t.view.webContents.isLoading(),back:t.view.webContents.navigationHistory.canGoBack(),forward:t.view.webContents.navigationHistory.canGoForward()}));}
+  state(){return this.items.filter(t=>!t.hidden).map(t=>({id:t.id,title:t.title,url:t.url,favicon:t.favicon,revision:t.revision,error:t.error,certError:t.certError??null,insecure:!!t.insecure,chatId:t.chatId??'',sideOpen:!!t.sideOpen,loading:t.view.webContents.isLoading(),back:t.view.webContents.navigationHistory.canGoBack(),forward:t.view.webContents.navigationHistory.canGoForward()}));}
   get(id=this.active){const t=this.items.find(t=>t.id===id);if(!t)throw new Error('目标标签已关闭');return t;}
   create(url='',options?:{afterId?:string;chatId?:string;sideOpen?:boolean;activate?:boolean;hidden?:boolean;agentWork?:boolean;anonymousWork?:boolean;researchOrigins?:ReadonlySet<string>;researchUrls?:ReadonlySet<string>}) {
     const research=options?.researchOrigins;

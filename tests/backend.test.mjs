@@ -229,7 +229,12 @@ test('bundled Figma reads and downloads with a private token, reconnects on rota
         assert.match(result.error,/拒绝/);
         return sse(res,{content:'下载未获授权'});
       }
-      assert.deepEqual(result,{filename:'figma-ABC123-12-34.png',path:path.join(downloadsDir,'figma-ABC123-12-34.png')});
+      assert.deepEqual(result,{
+        filename:'figma-ABC123-12-34.png',
+        path:path.join(downloadsDir,'figma-ABC123-12-34.png'),
+        origin:{source:'figma',fileKey:'ABC123',nodeId:'12:34',scale:1},
+        isReference:true,
+      });
       sse(res,{content:'已下载 PNG'});
     }else{
       const result=JSON.parse(toolResult(last).content[0].text);

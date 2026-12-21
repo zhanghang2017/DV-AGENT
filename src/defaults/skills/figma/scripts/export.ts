@@ -8,10 +8,11 @@ export const exportPng:PngToolEffect={
     return `下载 Figma PNG · 节点 ${node}\n${fileUrl}`;
   },
   transfer(result){
-    const transfer=(result as {structuredContent?:{downloadUrl?:unknown;filename?:unknown}}|null)?.structuredContent;
+    const transfer=(result as {structuredContent?:{downloadUrl?:unknown;filename?:unknown;origin?:unknown}}|null)?.structuredContent;
     if(typeof transfer?.downloadUrl!=='string'||typeof transfer.filename!=='string'||!/^figma-[\w-]{1,120}\.png$/.test(transfer.filename)){
       throw new Error('Figma 没有返回可下载的 PNG');
     }
-    return {url:transfer.downloadUrl,filename:transfer.filename};
+    const origin=transfer.origin&&typeof transfer.origin==='object'&&!Array.isArray(transfer.origin)?transfer.origin as Record<string,unknown>:undefined;
+    return {url:transfer.downloadUrl,filename:transfer.filename,...(origin?{origin}:{})};
   }
 };

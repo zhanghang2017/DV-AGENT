@@ -4,14 +4,20 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import json
+import re
 import time
 from types import SimpleNamespace
 from typing import Any
+
+from jsonschema import Draft202012Validator, SchemaError as JsonSchemaError
 
 from .browser_state import PAGE_MUTATING_TOOLS, wrap_untrusted_content
 from .context import now
 from .errors import AppError
 from .execution import BudgetExceeded, ExecutionLedger, SummaryModel, empty_notes, within_budget
+from .media import RunMediaBuffer, ensure_media_buffer
+from .skills import read_skill
 
 WORKER_ISOLATED_BROWSER_TOOLS = frozenset({
     "browser_navigate",
@@ -34,6 +40,69 @@ WORKER_EXCLUDED_TOOLS = PAGE_MUTATING_TOOLS | {
     "plan_submit",
     "todo_update",
 }
+
+
+def _extract_json_payload(text: str) -> Any:
+    """Parse JSON from raw assistant output or a fenced ```json block."""
+    raw = str(text or "").strip()
+    if not raw:
+        raise ValueError("empty output")
+    try:
+        return json.loads(raw)
+    except json.JSONDecodeError:
+        pass
+    match = re.search(r"```(?:json)?\s*([\s\S]*?)```", raw, re.IGNORECASE)
+    if match:
+        return json.loads(match.group(1).strip())
+    raise ValueError("output is not valid JSON")
+
+
+_MAX_RESULT_SCHEMA_BYTES = 65_536
+_MAX_RESULT_SCHEMA_DEPTH = 16
+
+
+def _inspect_schema_safety(node: Any, depth: int = 0) -> None:
+    if depth > _MAX_RESULT_SCHEMA_DEPTH:
+        raise AppError(f"resultSchema 嵌套深度超过限制（最多 {_MAX_RESULT_SCHEMA_DEPTH} 层）", "INVALID_ARGUMENT")
+    if isinstance(node, dict):
+        ref = node.get("$ref")
+        if ref is not None:
+            if not isinstance(ref, str) or not ref.startswith("#"):
+                raise AppError(f"resultSchema 仅允许本地 $ref（以 # 开头），禁止外部引用：{ref}", "INVALID_ARGUMENT")
+        for val in node.values():
+            _inspect_schema_safety(val, depth + 1)
+    elif isinstance(node, list):
+        for elem in node:
+            _inspect_schema_safety(elem, depth + 1)
+
+
+def _validate_result_schema_definition(schema: Any) -> None:
+    """Validate resultSchema syntax, size, nesting depth, and disallow remote $ref before dispatch."""
+    if not isinstance(schema, dict):
+        raise AppError("resultSchema 必须为 JSON Schema 对象", "INVALID_ARGUMENT")
+    raw = json.dumps(schema, ensure_ascii=False)
+    if len(raw.encode("utf-8")) > _MAX_RESULT_SCHEMA_BYTES:
+        raise AppError(f"resultSchema 体积超过限制（最大 {_MAX_RESULT_SCHEMA_BYTES} 字节）", "INVALID_ARGUMENT")
+    _inspect_schema_safety(schema, 0)
+    try:
+        Draft202012Validator.check_schema(schema)
+    except JsonSchemaError as err:
+        raise AppError(f"resultSchema 不是合法的 JSON Schema：{err.message}", "INVALID_ARGUMENT") from err
+
+
+def _validate_json_schema(value: Any, schema: Any, path: str = "$") -> str | None:
+    """Validate value against a full JSON Schema (Draft 2020-12 / Draft-07 compatible)."""
+    if not isinstance(schema, dict):
+        return None
+    validator = Draft202012Validator(schema)
+    errors = sorted(validator.iter_errors(value), key=lambda e: list(e.absolute_path))
+    if not errors:
+        return None
+    first = errors[0]
+    err_path = path
+    for seg in first.absolute_path:
+        err_path += f"[{seg}]" if isinstance(seg, int) else f".{seg}"
+    return f"{err_path}: {first.message}"
 
 
 async def _noop_async(*_args: Any, **_kwargs: Any) -> None:
@@ -216,12 +285,30 @@ async def run_parallel_tasks(
             raise AppError("后台网页调研需要先确认包含来源的网站计划", "RESEARCH_SCOPE_REQUIRED")
         if research and item.get("modelId") not in (None, "", parent_context.model.get("id")):
             raise AppError("公开调研使用启动本任务时选择的模型", "INVALID_ARGUMENT")
+        raw_skills = item.get("skillRefs")
+        skill_refs: list[str] | None = None
+        if raw_skills is not None:
+            if not isinstance(raw_skills, list) or len(raw_skills) > 5 or not all(isinstance(s, str) and s.strip() for s in raw_skills):
+                raise AppError("skillRefs 必须为最多 5 个非空技能 ID 的数组", "INVALID_ARGUMENT")
+            skill_refs = list(dict.fromkeys(s.strip() for s in raw_skills))
+        raw_images = item.get("imageRefs")
+        image_refs: list[str] = []
+        if raw_images is not None:
+            if not isinstance(raw_images, list) or len(raw_images) > 8 or not all(isinstance(i, str) and i.strip() for i in raw_images):
+                raise AppError("imageRefs 必须为最多 8 个非空图片 ID 的数组", "INVALID_ARGUMENT")
+            image_refs = list(dict.fromkeys(i.strip() for i in raw_images))
+        result_schema = item.get("resultSchema")
+        if result_schema is not None:
+            _validate_result_schema_definition(result_schema)
         tasks.append({
             "id": item["id"].strip(),
             "prompt": item["prompt"].strip(),
             "role": str(item.get("role") or "").strip(),
             "modelId": str(item.get("modelId") or "").strip(),
             "tabIsolation": research,
+            "skillRefs": skill_refs,
+            "imageRefs": image_refs,
+            "resultSchema": copy.deepcopy(result_schema) if isinstance(result_schema, dict) else None,
         })
     if len({item["id"] for item in tasks}) != len(tasks):
         raise AppError("子任务 id 不得重复", "INVALID_ARGUMENT")
@@ -236,6 +323,20 @@ async def run_parallel_tasks(
     parent_rt = parent_context.runtime
     tracker = ensure_parallel_tracker(parent_rt)
     parent_settings = copy.deepcopy(getattr(getattr(parent_rt, "config", None), "settings", None) or {})
+    # Pre-dispatch validation of skillRefs and imageRefs before spawning any worker tasks.
+    enabled_parent_skills = [
+        s for s in (parent_settings.get("skills") or [])
+        if isinstance(s, dict) and s.get("enabled") and s.get("directory")
+    ]
+    parent_media_preflight = ensure_media_buffer(parent_rt)
+    for item in tasks:
+        if item.get("skillRefs") is not None:
+            for ref in item["skillRefs"]:
+                if not any(ref in (s.get("id"), s.get("name")) for s in enabled_parent_skills):
+                    raise AppError(f"子任务 {item['id']} 无权访问未启用或不存在的技能：{ref}", "SKILL_NOT_ALLOWED")
+        if item.get("imageRefs"):
+            for img_ref in item["imageRefs"]:
+                parent_media_preflight._resolve_source_entry(img_ref)
     limits = dict(parent_settings.get("executionLimits") or {})
     limits["maxModelRequests"] = min(int(limits.get("maxModelRequests") or 8), 8)
     parent_ledger = getattr(parent_rt, "execution", None)
@@ -304,10 +405,13 @@ async def run_parallel_tasks(
             cancel_entry(entry)
             raise
         except Exception as error:
+            detail = str(error).strip()
+            msg = detail if isinstance(error, AppError) else (f"{type(error).__name__}: {detail}"[:200] if detail else type(error).__name__)
             if entry["status"] in {"queued", "running"}:
-                entry.update(status="failed", activity="失败", error=str(error), finishedAt=now())
+                entry.update(status="failed", activity="失败", error=msg, finishedAt=now())
                 entry["durationMs"] = max(0, entry["finishedAt"] - entry["startedAt"]) if entry["startedAt"] is not None else 0
-            raise
+            await sync_parent(force=True)
+            return {"id": item["id"], "ok": False, "error": msg}
 
     async def run_started(item: dict) -> dict:
         entry = entry_by_id[item["id"]]
@@ -318,7 +422,47 @@ async def run_parallel_tasks(
             entry["startedAt"] = now()
             await sync_parent(force=True)
 
-            content = f"{system_hint.strip()}\n\n{item['prompt']}" if isinstance(system_hint, str) and system_hint.strip() else item["prompt"]
+            content_parts = []
+            if isinstance(system_hint, str) and system_hint.strip():
+                content_parts.append(system_hint.strip())
+            worker_settings = copy.deepcopy(parent_settings)
+            worker_allowed_skills: set[str] | None = None
+            if item.get("skillRefs") is not None:
+                enabled_skills = [
+                    s for s in (parent_settings.get("skills") or [])
+                    if isinstance(s, dict) and s.get("enabled") and s.get("directory")
+                ]
+                resolved_skills = []
+                skill_blocks = []
+                for ref in item["skillRefs"]:
+                    matched = next(
+                        (s for s in enabled_skills if ref in (s.get("id"), s.get("name"))),
+                        None,
+                    )
+                    if not matched:
+                        raise AppError(f"子任务无权访问未启用或不存在的技能：{ref}", "SKILL_NOT_ALLOWED")
+                    resolved_skills.append(matched)
+                    try:
+                        skill_doc = await asyncio.to_thread(read_skill, matched["directory"], "SKILL.md")
+                        skill_blocks.append(f"[已授权技能 {matched.get('id')}]\n{skill_doc}")
+                    except Exception:
+                        pass
+                worker_settings["skills"] = resolved_skills
+                worker_allowed_skills = {str(s["id"]) for s in resolved_skills if s.get("id")}
+                if skill_blocks:
+                    content_parts.append("\n\n".join(skill_blocks))
+            content_parts.append(item["prompt"])
+            if item.get("resultSchema") is not None:
+                schema_text = json.dumps(item["resultSchema"], ensure_ascii=False)
+                content_parts.append(
+                    f"[结构化输出契约] 最终回复必须输出严格符合以下 JSON Schema 的合法 JSON（可置于 ```json 代码块中）：\n{schema_text}"
+                )
+            content = "\n\n".join(content_parts)
+            worker_media = RunMediaBuffer()
+            if item.get("imageRefs"):
+                parent_media = ensure_media_buffer(parent_rt)
+                snapshot = parent_media.export_image_refs(item["imageRefs"])
+                worker_media.import_image_refs(snapshot)
             worker_chat = {
                 "id": f"{parent_context.chat.get('id', 'chat')}:worker:{item['id']}",
                 "messages": [{"role": "user", "content": content}],
@@ -406,11 +550,13 @@ async def run_parallel_tasks(
                         await worker_checkpoint()
 
             worker_rt = SimpleNamespace(
-                config=SimpleNamespace(settings=parent_settings),
+                config=SimpleNamespace(settings=worker_settings),
                 model=parent_rt.model,
                 checkpoint=worker_checkpoint,
                 event=worker_event,
                 host=getattr(parent_rt, "host", None),
+                media=worker_media,
+                image_store=worker_media.image_store,
             )
             worker_model = dict(parent_context.model)
             worker_key = parent_context.key
@@ -449,6 +595,9 @@ async def run_parallel_tasks(
                 plan_event=None,
                 plan_decision=None,
                 runtime=parent_rt,
+                media=worker_media,
+                image_store=worker_media.image_store,
+                allowed_skills=worker_allowed_skills,
             )
             allow_isolated = bool(item.get("tabIsolation"))
             if callable(make_tools_fn):
@@ -497,6 +646,12 @@ async def run_parallel_tasks(
                 entry["durationMs"] = int((time.monotonic() - started_mono) * 1000)
                 if worker_run.get("executionOutcome") != "completed" or not last or not str(last["content"]).strip():
                     err = worker_run.get("outcomeReason") or "子任务未产生有效结果"
+                    if item.get("resultSchema") is not None:
+                        entry["status"] = "failed"
+                        entry["activity"] = "结构化输出未完成"
+                        entry["error"] = err
+                        await sync_parent(force=True)
+                        return {"id": item["id"], "ok": False, "error": err}
                     return await fallback_incomplete_worker(
                         parent_rt=parent_rt,
                         worker_model=worker_model,
@@ -512,12 +667,64 @@ async def run_parallel_tasks(
                         existing_answer=str(last["content"]) if last and last.get("content") else "",
                         ledger=worker_ledger,
                     )
+                structured_payload = None
+                if item.get("resultSchema") is not None:
+                    last_schema_exc: Exception | None = None
+                    for attempt in range(2):
+                        try:
+                            parsed = _extract_json_payload(str(last["content"]))
+                            schema_err = _validate_json_schema(parsed, item["resultSchema"])
+                            if schema_err:
+                                raise ValueError(schema_err)
+                            structured_payload = parsed
+                            last_schema_exc = None
+                            break
+                        except Exception as schema_exc:
+                            last_schema_exc = schema_exc
+                            if attempt == 0:
+                                worker_max_reqs = int(getattr(worker_ledger, "limits", {}).get("maxModelRequests") or 8)
+                                worker_used_reqs = int((worker_run.get("metrics") or {}).get("modelRequests") or 0)
+                                has_budget = (worker_max_reqs - worker_used_reqs) >= 1 and not getattr(worker_ledger, "watermark_notified", False)
+                                if has_budget:
+                                    worker_chat["messages"].append({
+                                        "role": "user",
+                                        "content": (
+                                            f"上一次输出未通过 JSON Schema 校验（{schema_exc}）。"
+                                            "请严格按照既定 JSON Schema 重新输出合法 JSON，不要附加多余解释。"
+                                        ),
+                                    })
+                                    try:
+                                        await within_budget(executor_cls().execute(worker_ctx), worker_ctx.runtime.execution)
+                                        update_worker_activity()
+                                        retry_last = next(
+                                            (m for m in reversed(worker_chat["messages"]) if m.get("role") == "assistant" and m.get("content")),
+                                            None,
+                                        )
+                                        if retry_last and str(retry_last.get("content") or "").strip():
+                                            last = retry_last
+                                            continue
+                                    except Exception:
+                                        break
+                            break
+                    if last_schema_exc is not None:
+                        err = f"STRUCTURED_OUTPUT_INVALID: {last_schema_exc}"
+                        entry["status"] = "failed"
+                        entry["activity"] = "输出校验失败"
+                        entry["error"] = err
+                        entry["outputPreview"] = " ".join(str(last["content"]).split())[:160]
+                        await sync_parent(force=True)
+                        return {"id": item["id"], "ok": False, "error": err, "output": last["content"]}
                 preview = " ".join(str(last["content"]).split())[:160]
                 entry["status"] = "succeeded"
                 entry["activity"] = "已完成"
                 entry["outputPreview"] = preview
                 await sync_parent(force=True)
-                return {"id": item["id"], "ok": True, "output": last["content"]}
+                return {
+                    "id": item["id"],
+                    "ok": True,
+                    "output": last["content"],
+                    **({"structured": structured_payload} if structured_payload is not None else {}),
+                }
             except asyncio.CancelledError:
                 update_worker_activity()
                 cancel_entry(entry)
@@ -633,6 +840,9 @@ def register_parallel_tool(registry, session, runner) -> None:
                         "role": {"type": "string", "description": "可选，子任务角色标识"},
                         "modelId": {"type": "string", "description": "可选，指定轻量或专用模型 ID"},
                         "tabIsolation": {"type": "boolean", "description": "仅用于已批准来源范围的公开调研；该计划下每个子任务自动获得独立后台标签页"},
+                        "skillRefs": {"type": "array", "maxItems": 5, "items": {"type": "string"}, "description": "可选，传递父任务已启用的技能 ID 列表供子任务只读参考"},
+                        "imageRefs": {"type": "array", "maxItems": 8, "items": {"type": "string"}, "description": "可选，传递父任务已加载的图片/裁剪图 ID 列表供子任务视觉分析"},
+                        "resultSchema": {"type": "object", "description": "可选，子任务结构化 JSON 输出契约（JSON Schema）；不满足时标记子任务失败"},
                     },
                     "required": ["id", "prompt"],
                     "additionalProperties": False,

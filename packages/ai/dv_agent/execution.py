@@ -222,14 +222,28 @@ class ExecutionLedger:
             return "熔断拦截：相同工具与参数已连续失败 4 次，已阻止重复执行。请更换方案/参数，或向用户说明阻塞原因。"
         return None
 
-    def record_call_outcome(self, identity, args, failed):
+    _PARAM_ERROR_CODES = frozenset({
+        "INVALID_ARGUMENT",
+        "INVALID_TOOL_ARGS",
+        "IMAGE_REF_NOT_FOUND",
+        "ATTACHMENT_NOT_FOUND",
+        "TOOL_DEFERRED_NOT_ACTIVATED",
+    })
+
+    def record_call_outcome(self, identity, args, failed, *, error_code=None):
         key = self._call_key(identity, args)
         self.failures[key] = self.failures.get(key, 0) + 1 if failed else 0
+        norm_code = str(error_code or "").strip().upper()
         if failed:
-            self.tool_consecutive_failures[identity] = self.tool_consecutive_failures.get(identity, 0) + 1
-            newly_disabled = self.tool_consecutive_failures[identity] == 6
-            if self.tool_consecutive_failures[identity] >= 6:
-                self.disabled_tools.add(identity)
+            if norm_code in self._PARAM_ERROR_CODES:
+                # Parameter/reference mistakes should block the repeated (tool, args) pair
+                # without prematurely disabling the entire tool for valid arguments.
+                newly_disabled = False
+            else:
+                self.tool_consecutive_failures[identity] = self.tool_consecutive_failures.get(identity, 0) + 1
+                newly_disabled = self.tool_consecutive_failures[identity] == 6
+                if self.tool_consecutive_failures[identity] >= 6:
+                    self.disabled_tools.add(identity)
         else:
             self.tool_consecutive_failures[identity] = 0
             newly_disabled = False

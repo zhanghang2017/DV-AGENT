@@ -836,7 +836,7 @@ export function registerMainIpcHandlers(ctx: MainIpcContext): void {
         ? args.sharedTabIds.filter((id: unknown): id is string => typeof id === 'string' && Boolean(id.trim()))
         : [];
       const tabContext = buildTabContext(tabs.state(), tab.id, sharedTabIds);
-      const outcome = await service.request(method, { ...args, chatId, tabId: tab.id, tabUrl: tab.url, tabContext, ...sourceMeta });
+      const outcome = await service.request(method, { ...args, chatId, tabId: tab.id, tabUrl: tab.url, tabRevision: tab.revision, tabContext, ...sourceMeta });
       return outcome && typeof outcome === 'object' ? { ...outcome, chatId } : outcome;
     }
     if (method === 'filesystem.choose') {

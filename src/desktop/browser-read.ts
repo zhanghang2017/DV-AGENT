@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto';
+import { createPageKey } from './page-key.js';
 import { bounded, precheckError } from './control.js';
 import { captureAXSnapshot } from './browser-cdp.js';
 import { htmlToReadableMarkdown } from './web-tools.js';
@@ -98,7 +98,9 @@ export async function executeBrowserRead(
     if (errors.length) host.consoleErrors.delete(t.id);
     return {
       url: protectedTab ? handoffPageUrl(mainUrl) : mainUrl,
-      ...(protectedTab ? { pageKey: createHash('sha256').update(mainUrl.split('#')[0]).digest('hex') } : {}),
+      ...(protectedTab ? { pageKey: createPageKey(mainUrl) } : { pageKey: createPageKey(mainUrl) }),
+      pageRevision: revision,
+      revision,
       title: extracted.title || mainTitle,
       mode: 'article',
       text: extracted.text.slice(0, 24000),
@@ -525,7 +527,9 @@ export async function executeBrowserRead(
   if (errors.length) host.consoleErrors.delete(t.id);
   return {
     url: protectedTab ? handoffPageUrl(mainUrl) : mainUrl,
-    ...(protectedTab ? { pageKey: createHash('sha256').update(mainUrl.split('#')[0]).digest('hex') } : {}),
+    pageKey: createPageKey(mainUrl),
+    pageRevision: revision,
+    revision,
     title: mainTitle,
     ...(wantText ? { text: textParts.join('\n\n') } : {}),
     ...(wantElements ? { elements: allElements } : {}),

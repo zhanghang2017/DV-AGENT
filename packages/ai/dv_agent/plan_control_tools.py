@@ -12,9 +12,87 @@ from .errors import AppError
 from .execution import empty_notes, validate_notes
 from .research_intent import normalize_public_origin
 from .state_machine import resolve_mode_policy
+from .visual_compare import validate_visual_evidence
 
 
-def _normalize_todos_payload(raw_todos, run: dict, traces: list[dict]) -> list[dict]:
+def _validate_visual_todo_evidence(
+    run: dict,
+    *,
+    step_id: str,
+    zone_id: str | None = None,
+    result_ref: str | None,
+    refs: list[str],
+    visual_compares: dict | None = None,
+    image_store: dict | None = None,
+    claimed_evidence: dict[str, str] | None = None,
+) -> str:
+    """Require a real passed verification record matching stepId, zoneId, and current visualState."""
+    candidates: list[str] = []
+    if result_ref:
+        candidates.append(result_ref)
+    candidates.extend(refs)
+    if not candidates:
+        raise AppError("声明为 visual 验收的步骤标记 done 时必须提供已通过的视觉验收证据引用（compareTraceId）", "INVALID_ARGUMENT")
+
+    passed_records: list[dict] = []
+    zv = run.get("zoneVerifications")
+    if isinstance(zv, dict):
+        for rec in zv.values():
+            if isinstance(rec, dict) and rec.get("passed") is True:
+                passed_records.append(rec)
+    gv = run.get("verification")
+    if isinstance(gv, dict) and gv.get("passed") is True:
+        passed_records.append(gv)
+
+    matched_rec = None
+    matched_cmp_id = ""
+    for cand in candidates:
+        for rec in passed_records:
+            cmp_id = str(rec.get("compareTraceId") or "").strip()
+            if cmp_id and cmp_id == cand:
+                matched_rec = rec
+                matched_cmp_id = cmp_id
+                break
+        if matched_rec:
+            break
+    if not matched_rec:
+        raise AppError(
+            "视觉验收步骤的 resultRef/references 必须引用真实已通过的 verification_submit 记录（compareTraceId），禁止使用未通过或虚构的引用",
+            "INVALID_ARGUMENT",
+        )
+    rec_step = str(matched_rec.get("stepId") or "").strip()
+    if rec_step and rec_step != step_id:
+        raise AppError(f"视觉验收记录绑定的步骤（{rec_step}）与当前步骤（{step_id}）不一致，禁止复用其他步骤的验收证据", "INVALID_ARGUMENT")
+    rec_zone = str(matched_rec.get("zoneId") or "").strip()
+    if zone_id and rec_zone and rec_zone != zone_id:
+        raise AppError(f"视觉验收记录所属区域（{rec_zone}）与当前步骤区域（{zone_id}）不一致，禁止使用其他区域证据", "INVALID_ARGUMENT")
+    if isinstance(claimed_evidence, dict):
+        owner_step = claimed_evidence.get(matched_cmp_id)
+        if owner_step and owner_step != step_id:
+            raise AppError(f"视觉验收证据 {matched_cmp_id} 已被步骤 {owner_step} 绑定，禁止复用于步骤 {step_id}", "INVALID_ARGUMENT")
+        claimed_evidence[matched_cmp_id] = step_id
+    if isinstance(visual_compares, dict) and matched_cmp_id in visual_compares:
+        ev = visual_compares[matched_cmp_id]
+        ok, err_msg, _ = validate_visual_evidence(
+            run,
+            ev,
+            expected_zone=zone_id or (rec_zone or None),
+            expected_step_id=step_id,
+            image_store=image_store,
+        )
+        if not ok:
+            raise AppError(err_msg, "INVALID_ARGUMENT")
+    return matched_cmp_id
+
+
+def _normalize_todos_payload(
+    raw_todos,
+    run: dict,
+    traces: list[dict],
+    *,
+    visual_compares: dict | None = None,
+    image_store: dict | None = None,
+) -> list[dict]:
     """Validate and normalize todo_update items against existing run todos and succeeded traces."""
     if not isinstance(raw_todos, list) or len(raw_todos) > 50:
         raise AppError("todos 必须为最多 50 项的数组", "INVALID_ARGUMENT")
@@ -22,6 +100,16 @@ def _normalize_todos_payload(raw_todos, run: dict, traces: list[dict]) -> list[d
     existing_by_id = {t["id"]: t for t in existing if isinstance(t, dict) and t.get("id")}
     valid_refs = {t["id"] for t in traces if isinstance(t, dict) and t.get("invocationStatus") == "succeeded"}
     normalized: list[dict] = []
+    claimed_evidence: dict[str, str] = {}
+    for prev_t in existing:
+        if (
+            isinstance(prev_t, dict)
+            and prev_t.get("verification") == "visual"
+            and prev_t.get("status") == "done"
+            and isinstance(prev_t.get("resultRef"), str)
+            and prev_t["resultRef"].strip()
+        ):
+            claimed_evidence[prev_t["resultRef"].strip()] = str(prev_t.get("id") or "")
     for idx, item in enumerate(raw_todos):
         if not isinstance(item, dict):
             raise AppError("每个 todo 必须为对象", "INVALID_ARGUMENT")
@@ -54,7 +142,74 @@ def _normalize_todos_payload(raw_todos, run: dict, traces: list[dict]) -> list[d
                 raise AppError(browser_block_reason(run), "BROWSER_RECHECK_REQUIRED")
             if not result.strip():
                 raise AppError("完成步骤时必须提供非空 result；有工具证据时请附 references", "INVALID_ARGUMENT")
-        normalized.append({"id": tid, "title": title, "status": status, "result": result.strip(), "references": refs})
+        prev_item = existing_by_id.get(tid, {})
+        raw_deps = item.get("dependsOn") if "dependsOn" in item else prev_item.get("dependsOn")
+        depends_on: list[str] | None = None
+        if raw_deps is not None:
+            if not isinstance(raw_deps, list) or not all(isinstance(d, str) and d.strip() for d in raw_deps):
+                raise AppError("dependsOn 必须为非空步骤 ID 字符串数组", "INVALID_ARGUMENT")
+            depends_on = list(dict.fromkeys(d.strip() for d in raw_deps))
+        raw_inputs = item.get("inputRefs") if "inputRefs" in item else prev_item.get("inputRefs")
+        input_refs: list[str] | None = None
+        if raw_inputs is not None:
+            if not isinstance(raw_inputs, list) or not all(isinstance(r, str) and r.strip() for r in raw_inputs):
+                raise AppError("inputRefs 必须为非空字符串数组", "INVALID_ARGUMENT")
+            input_refs = list(dict.fromkeys(r.strip() for r in raw_inputs))
+        raw_res_ref = item.get("resultRef") if "resultRef" in item else prev_item.get("resultRef")
+        result_ref: str | None = None
+        if raw_res_ref is not None:
+            if not isinstance(raw_res_ref, str):
+                raise AppError("resultRef 必须为字符串或 null", "INVALID_ARGUMENT")
+            result_ref = raw_res_ref.strip() or None
+        prev_ver = prev_item.get("verification")
+        raw_ver = item.get("verification") if "verification" in item else prev_ver
+        if prev_ver == "visual" and raw_ver != "visual":
+            raise AppError(f"步骤 {tid} 已建立 visual 验收要求，禁止删除或降级 verification 字段", "INVALID_ARGUMENT")
+        verification: str | None = None
+        if raw_ver is not None:
+            if raw_ver not in ("none", "readonly", "visual"):
+                raise AppError("verification 仅支持 none / readonly / visual", "INVALID_ARGUMENT")
+            verification = raw_ver
+        raw_zone_id = item.get("zoneId") if "zoneId" in item else prev_item.get("zoneId")
+        todo_zone_id = str(raw_zone_id).strip() if isinstance(raw_zone_id, str) and raw_zone_id.strip() else None
+        raw_target_id = item.get("targetId") if "targetId" in item else prev_item.get("targetId")
+        todo_target_id = str(raw_target_id).strip() if isinstance(raw_target_id, str) and raw_target_id.strip() else None
+        raw_ev_id = item.get("evidenceId") if "evidenceId" in item else prev_item.get("evidenceId")
+        todo_ev_id = str(raw_ev_id).strip() if isinstance(raw_ev_id, str) and raw_ev_id.strip() else None
+        if status == "done" and verification == "visual":
+            matched_cmp = _validate_visual_todo_evidence(
+                run,
+                step_id=tid,
+                zone_id=todo_zone_id,
+                result_ref=todo_ev_id or result_ref,
+                refs=refs,
+                visual_compares=visual_compares,
+                image_store=image_store,
+                claimed_evidence=claimed_evidence,
+            )
+            if not result_ref:
+                result_ref = matched_cmp
+            todo_ev_id = matched_cmp
+        entry = {"id": tid, "title": title, "status": status, "result": result.strip(), "references": refs}
+        if depends_on is not None:
+            entry["dependsOn"] = depends_on
+        if input_refs is not None:
+            entry["inputRefs"] = input_refs
+        if "resultRef" in item or "resultRef" in prev_item or (status == "done" and verification == "visual" and result_ref):
+            entry["resultRef"] = result_ref
+        if verification is not None:
+            entry["verification"] = verification
+        if todo_zone_id is not None:
+            entry["zoneId"] = todo_zone_id
+        if todo_target_id is not None:
+            entry["targetId"] = todo_target_id
+        if todo_ev_id is not None:
+            entry["evidenceId"] = todo_ev_id
+        if status == "done" and verification == "visual":
+            entry["verificationStatus"] = "verified"
+        elif verification == "visual":
+            entry["verificationStatus"] = prev_item.get("verificationStatus") or "pending"
+        normalized.append(entry)
     if len({t["id"] for t in normalized}) != len(normalized):
         raise AppError("todo id 不得重复", "INVALID_ARGUMENT")
     has_approved_plan = (run.get("plan") or {}).get("status") == "approved"
@@ -63,9 +218,57 @@ def _normalize_todos_payload(raw_todos, run: dict, traces: list[dict]) -> list[d
         unknown_ids = [t["id"] for t in normalized if t["id"] not in existing_ids]
         if has_approved_plan and unknown_ids:
             raise AppError("todo_update 不得增删计划步骤；请通过 plan_submit 重新规划", "INVALID_ARGUMENT")
+        # Prevent deleting established visual verification todos to bypass completion gates.
+        new_ids = {t["id"] for t in normalized}
+        dropped_visual = [
+            t["id"] for t in existing
+            if isinstance(t, dict) and t.get("verification") == "visual" and t.get("id") not in new_ids
+        ]
+        if dropped_visual and unknown_ids:
+            raise AppError(f"禁止删除已建立的视觉验收步骤（{', '.join(dropped_visual)}）以绕过验收要求", "INVALID_ARGUMENT")
         if not unknown_ids and len(normalized) < len(existing):
             updates = {t["id"]: t for t in normalized}
             normalized = [updates.get(t["id"], t) for t in existing]
+    by_id = {t["id"]: t for t in normalized}
+    for t in normalized:
+        for dep in t.get("dependsOn") or []:
+            if dep == t["id"]:
+                raise AppError(f"步骤 {t['id']} 不能依赖自身", "INVALID_ARGUMENT")
+            if dep not in by_id:
+                raise AppError(f"步骤 {t['id']} 依赖的前置步骤 {dep} 不存在", "INVALID_ARGUMENT")
+            if t["status"] == "done":
+                dep_item = by_id[dep]
+                if dep_item.get("status") != "done":
+                    raise AppError(f"前置依赖步骤 {dep} 尚未完成，不能将 {t['id']} 标记为 done", "INVALID_STATE")
+                if dep_item.get("verification") == "visual" and dep_item.get("verificationStatus") != "verified":
+                    raise AppError(f"前置视觉依赖步骤 {dep} 尚未通过当前视觉验收（状态：{dep_item.get('verificationStatus')}），不能将 {t['id']} 标记为 done", "INVALID_STATE")
+    # Cycle detection (3-color DFS)
+    visit_state: dict[str, int] = {}
+
+    def _dfs(node_id: str) -> None:
+        state = visit_state.get(node_id, 0)
+        if state == 1:
+            raise AppError("todo 依赖关系存在循环依赖", "INVALID_ARGUMENT")
+        if state == 2:
+            return
+        visit_state[node_id] = 1
+        for dep in by_id[node_id].get("dependsOn") or []:
+            _dfs(dep)
+        visit_state[node_id] = 2
+
+    for t in normalized:
+        if visit_state.get(t["id"], 0) == 0:
+            _dfs(t["id"])
+    if any(isinstance(t, dict) and t.get("verification") == "visual" for t in normalized):
+        from .state_machine import activate_visual_verification_policy, ensure_task_requirement
+        activate_visual_verification_policy(run)
+        ensure_task_requirement(
+            run,
+            req_id="req-mutation",
+            kind="mutation",
+            description="完成目标页面的实际搭建或修改",
+            required=True,
+        )
     return normalized
 
 
@@ -111,6 +314,13 @@ _TODO_SCHEMA = {
                     "status": {"type": "string", "enum": ["pending", "in_progress", "done", "failed"]},
                     "result": {"type": "string", "description": "done 时必填，说明具体完成结果"},
                     "references": {"type": "array", "items": {"type": "string"}, "description": "已有成功工具调用 ID；纯分析步骤可为空"},
+                    "dependsOn": {"type": "array", "items": {"type": "string"}, "description": "可选：前置依赖步骤 ID 列表"},
+                    "inputRefs": {"type": "array", "items": {"type": "string"}, "description": "可选：关联的输入引用 ID（如裁剪图、参考图或前置结果 ref）"},
+                    "resultRef": {"type": ["string", "null"], "description": "可选：本步骤产出的结构化结果或视觉对比引用 ID"},
+                    "targetId": {"type": "string", "description": "可选：关联的任务级视觉目标 ID"},
+                    "evidenceId": {"type": ["string", "null"], "description": "可选：已通过视觉验收的 compareTraceId"},
+                    "zoneId": {"type": "string", "description": "可选：视觉验收步骤绑定的区域 ID"},
+                    "verification": {"type": "string", "enum": ["none", "readonly", "visual"], "description": "可选：验收级别要求（none / readonly / visual）"},
                 },
                 "required": ["status"],
                 "additionalProperties": False,
@@ -187,7 +397,13 @@ def register_plan_control_tools(registry, session, run: dict) -> None:
 
     async def update_todos(args):
         raw_todos = args.get("todos") if isinstance(args, dict) else None
-        normalized = _normalize_todos_payload(raw_todos, run, session.context.chat.get("traces", []))
+        normalized = _normalize_todos_payload(
+            raw_todos,
+            run,
+            session.context.chat.get("traces", []),
+            visual_compares=getattr(session, "visual_compares", None),
+            image_store=getattr(session, "image_store", None),
+        )
         run["todos"] = normalized
         run["_lastTodoUpdateToolCalls"] = int((run.get("metrics") or {}).get("toolCalls") or 0)
         task_state = run.get("taskState")
