@@ -40,7 +40,7 @@ class BrowserEvalTests(unittest.IsolatedAsyncioTestCase):
             return {"value": 2}
 
         session.context.tools.register(
-            {"type": "function", "function": {"name": "browser_eval", "parameters": {"type": "object", "properties": {"script": {"type": "string"}}}}},
+            {"type": "function", "function": {"name": "browser_evaluate", "parameters": {"type": "object", "properties": {"function": {"type": "string"}}}}},
             evaluate,
             classification="side_effect",
         )
@@ -50,7 +50,7 @@ class BrowserEvalTests(unittest.IsolatedAsyncioTestCase):
             nonlocal round_no
             round_no += 1
             if round_no <= 2:
-                return {"content": "", "tool_calls": [{"id": f"eval-{round_no}", "type": "function", "function": {"name": "browser_eval", "arguments": json.dumps({"script": f"{round_no}+1"})}}], "reasoning": ""}
+                return {"content": "", "tool_calls": [{"id": f"eval-{round_no}", "type": "function", "function": {"name": "browser_evaluate", "arguments": json.dumps({"function": f"() => {round_no}+1"})}}], "reasoning": ""}
             return {"content": "finished", "tool_calls": [], "reasoning": ""}
 
         runtime.model = SimpleNamespace(complete=complete)
@@ -83,7 +83,7 @@ class BrowserEvalTests(unittest.IsolatedAsyncioTestCase):
             return {"value": "ok"}
 
         session.context.tools.register(
-            {"type": "function", "function": {"name": "browser_eval", "parameters": {"type": "object", "properties": {"script": {"type": "string"}}}}},
+            {"type": "function", "function": {"name": "browser_evaluate", "parameters": {"type": "object", "properties": {"function": {"type": "string"}}}}},
             evaluate,
             classification="side_effect",
         )
@@ -93,7 +93,7 @@ class BrowserEvalTests(unittest.IsolatedAsyncioTestCase):
             nonlocal round_no
             round_no += 1
             if round_no <= 2:
-                return {"content": "", "tool_calls": [{"id": f"eval-{round_no}", "type": "function", "function": {"name": "browser_eval", "arguments": json.dumps({"script": "1+1"})}}], "reasoning": ""}
+                return {"content": "", "tool_calls": [{"id": f"eval-{round_no}", "type": "function", "function": {"name": "browser_evaluate", "arguments": json.dumps({"function": "() => 1+1"})}}], "reasoning": ""}
             return {"content": "done", "tool_calls": [], "reasoning": ""}
 
         runtime.model = SimpleNamespace(complete=complete)

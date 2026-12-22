@@ -270,7 +270,7 @@ class TestKernelCapabilities(unittest.IsolatedAsyncioTestCase):
         shot_calls = []
 
         async def host(method, params):
-            if method == "browser.run" and params.get("name") == "browser_screenshot":
+            if method == "browser.run" and params.get("name") == "browser_take_screenshot":
                 shot_calls.append(params)
                 return {
                     "tabId": "t1",
@@ -365,6 +365,7 @@ class TestKernelCapabilities(unittest.IsolatedAsyncioTestCase):
         media.ingest_direct_attachments([
             {"meta": {"id": "att_jpg", "name": "design.jpg"}, "content": [{"type": "image", "mimeType": "image/jpeg", "data": jpg_b64}]}
         ])
+        media.bind_image_purpose("att_jpg", "reference")
         media.ingest_tool_result(
             "skill_image_read",
             "c_sm",
@@ -404,7 +405,7 @@ class TestKernelCapabilities(unittest.IsolatedAsyncioTestCase):
                     "pageKey": "http://localhost/designer",
                     "revision": live_rev,
                 }
-            if method == "browser.run" and params.get("name") == "browser_screenshot":
+            if method == "browser.run" and params.get("name") == "browser_take_screenshot":
                 sel = (params.get("args") or {}).get("selector")
                 return {
                     "tabId": "t1",
@@ -555,7 +556,7 @@ class TestKernelCapabilities(unittest.IsolatedAsyncioTestCase):
                     "pageRevision": 5,
                     "revision": 5,
                 }
-            if method == "browser.run" and params.get("name") == "browser_screenshot":
+            if method == "browser.run" and params.get("name") == "browser_take_screenshot":
                 sel = (params.get("args") or {}).get("selector")
                 return {
                     "tabId": "t1",

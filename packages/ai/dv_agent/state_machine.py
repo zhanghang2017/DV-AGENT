@@ -71,17 +71,35 @@ def ensure_task_requirement(
     kind: Literal["answer", "mutation", "artifact", "verification"],
     description: str,
     required: bool = True,
+    resource_id: str | None = None,
 ) -> dict:
     """Register or update a run-level TaskRequirement without duplicating by id."""
     reqs = run.setdefault("taskRequirements", [])
     if not isinstance(reqs, list):
         reqs = []
         run["taskRequirements"] = reqs
+    norm_res = resource_id.strip() if isinstance(resource_id, str) and resource_id.strip() else None
     existing = next((r for r in reqs if isinstance(r, dict) and r.get("id") == req_id), None)
     if existing is not None:
-        existing["description"] = description or existing.get("description") or ""
+        prev_kind = str(existing.get("kind") or "").strip()
+        prev_res = str(existing.get("resourceId") or "").strip() or None
+        prev_desc = str(existing.get("description") or "").strip()
+        next_desc = (description or prev_desc).strip()
+        substantively_changed = (
+            (prev_kind and prev_kind != kind)
+            or (norm_res is not None and prev_res is not None and norm_res != prev_res)
+            or (norm_res is not None and prev_res is None)
+            or (prev_desc and next_desc and next_desc != prev_desc)
+        )
+        existing["kind"] = kind
+        existing["description"] = next_desc
         if required:
             existing["required"] = True
+        if norm_res:
+            existing["resourceId"] = norm_res
+        if substantively_changed and existing.get("status") == "fulfilled":
+            existing["status"] = "pending"
+            existing["evidenceRefs"] = []
         return existing
     entry = {
         "id": req_id,
@@ -90,6 +108,7 @@ def ensure_task_requirement(
         "required": bool(required),
         "status": "pending",
         "evidenceRefs": [],
+        **({"resourceId": norm_res} if norm_res else {}),
     }
     reqs.append(entry)
     return entry
@@ -101,11 +120,13 @@ def fulfill_task_requirement(
     *,
     req_id: str | None = None,
     evidence_ref: str | None = None,
+    resource_id: str | None = None,
 ) -> None:
-    """Mark matching TaskRequirement entries as fulfilled and append verifiable evidence refs."""
+    """Mark matching TaskRequirement entries as fulfilled when kind and target resource match."""
     reqs = run.get("taskRequirements")
     if not isinstance(reqs, list):
         return
+    norm_res = resource_id.strip() if isinstance(resource_id, str) and resource_id.strip() else None
     for item in reqs:
         if not isinstance(item, dict):
             continue
@@ -113,11 +134,73 @@ def fulfill_task_requirement(
             continue
         if req_id is None and item.get("kind") != kind:
             continue
+        req_res = str(item.get("resourceId") or "").strip()
+        if req_id is None and req_res and (not norm_res or norm_res != req_res):
+            continue
         item["status"] = "fulfilled"
         if evidence_ref:
             refs = item.setdefault("evidenceRefs", [])
             if isinstance(refs, list) and evidence_ref not in refs:
                 refs.append(evidence_ref)
+
+
+def reopen_task_requirement(
+    run: dict,
+    kind: str,
+    *,
+    req_id: str | None = None,
+    resource_id: str | None = None,
+) -> int:
+    """Revert matching fulfilled TaskRequirement entries back to pending when evidence goes stale."""
+    reqs = run.get("taskRequirements")
+    if not isinstance(reqs, list):
+        return 0
+    norm_res = resource_id.strip() if isinstance(resource_id, str) and resource_id.strip() else None
+    reopened = 0
+    for item in reqs:
+        if not isinstance(item, dict) or item.get("status") != "fulfilled":
+            continue
+        if req_id is not None and item.get("id") != req_id:
+            continue
+        if req_id is None and item.get("kind") != kind:
+            continue
+        req_res = str(item.get("resourceId") or "").strip()
+        if norm_res and req_res and req_res != norm_res:
+            continue
+        item["status"] = "pending"
+        reopened += 1
+    return reopened
+
+
+def register_task_requirements(run: dict, raw_requirements: object) -> list[dict]:
+    """Validate and register explicit TaskRequirement items from planning or state updates."""
+    if not isinstance(raw_requirements, list) or len(raw_requirements) > 30:
+        raise AppError("requirements 必须为最多 30 项的数组", "INVALID_ARGUMENT")
+    valid_kinds = {"answer", "mutation", "artifact", "verification"}
+    registered: list[dict] = []
+    for idx, item in enumerate(raw_requirements):
+        if not isinstance(item, dict):
+            raise AppError("每项 requirement 必须为对象", "INVALID_ARGUMENT")
+        kind = str(item.get("kind") or "").strip()
+        if kind not in valid_kinds:
+            raise AppError("requirement.kind 仅支持 answer / mutation / artifact / verification", "INVALID_ARGUMENT")
+        desc = str(item.get("description") or "").strip()
+        if not desc:
+            raise AppError("每项 requirement 必须提供非空 description", "INVALID_ARGUMENT")
+        req_id = str(item.get("id") or f"req-{kind}-{idx + 1}").strip()
+        res_id = str(item.get("resourceId") or "").strip() or None
+        required = bool(item.get("required", True))
+        registered.append(
+            ensure_task_requirement(
+                run,
+                req_id=req_id,
+                kind=kind,  # type: ignore[arg-type]
+                description=desc,
+                required=required,
+                resource_id=res_id,
+            )
+        )
+    return registered
 
 
 def get_verification_policy(run: dict) -> dict:
@@ -197,6 +280,40 @@ class PlanExecuteStateMachine:
             if isinstance(todo, dict) and todo.get("verification") == "visual":
                 if todo.get("status") != "done" or todo.get("verificationStatus") in ("stale", "failed", "pending"):
                     return True
+        policy = get_verification_policy(run)
+        targets = run.get("visualTargets")
+        targets_map = targets if isinstance(targets, dict) else {}
+        evidence_store = run.get("visualEvidence") if isinstance(run.get("visualEvidence"), dict) else {}
+        if policy.get("mode") == "visual":
+            required_ids = [
+                tid.strip()
+                for tid in (policy.get("requiredTargetIds") or [])
+                if isinstance(tid, str) and tid.strip()
+            ]
+            for req_tid in required_ids:
+                target = targets_map.get(req_tid)
+                if isinstance(target, dict):
+                    if target.get("status", "pending") != "verified":
+                        return True
+                    ev_ref = str(target.get("evidenceRef") or "").strip()
+                    if ev_ref and evidence_store:
+                        ev_rec = evidence_store.get(ev_ref)
+                        if not isinstance(ev_rec, dict) or ev_rec.get("status") != "verified":
+                            return True
+                else:
+                    has_verified_ev = any(
+                        isinstance(rec, dict)
+                        and rec.get("targetId") == req_tid
+                        and rec.get("status") == "verified"
+                        for rec in evidence_store.values()
+                    )
+                    if not has_verified_ev:
+                        return True
+        if targets_map:
+            for target in targets_map.values():
+                if isinstance(target, dict) and target.get("status", "pending") != "verified":
+                    return True
+            return False
         for vs in iter_visual_states(run):
             impl_rev = vs.get("implRevision", 0)
             full_rev = vs.get("fullPageVerifiedRevision")
@@ -235,6 +352,8 @@ class PlanExecuteStateMachine:
     ) -> bool:
         """Single authoritative completion gate shared across all execution modes."""
         run = self.context.run
+        if self._has_answer():
+            fulfill_task_requirement(run, "answer")
         deliverable_missing = bool(run.get("deliverables")) and bool(deliverables.summary(run).get("missing"))
         unfinished_todos = self._has_unfinished_todos()
         incomplete_visual = (not allow_unverified_visual) and self._has_incomplete_visual_state(run)
@@ -270,6 +389,10 @@ class PlanExecuteStateMachine:
             reason = "存在未完成或失败的任务步骤，任务未全部完成"
         elif deliverable_missing:
             reason = "存在尚未提交的交付物，任务未全部完成"
+        elif any(r.get("kind") != "verification" for r in unfulfilled_reqs):
+            non_ver = [r for r in unfulfilled_reqs if r.get("kind") != "verification"]
+            desc = "、".join(str(r.get("description") or r.get("kind") or r.get("id")) for r in non_ver[:3])
+            reason = f"尚未满足必需的任务结果要求：{desc}"
         elif incomplete_visual:
             reason = "存在尚未完成整页视觉验收的目标页面"
         elif unfulfilled_reqs:
@@ -328,6 +451,7 @@ class PlanExecuteStateMachine:
                     and not deliverable_missing
                     and not self._has_unfinished_todos()
                     and not self._has_incomplete_visual_state(run)
+                    and not self._unfulfilled_requirements(run)
                 )
                 budget_incomplete = self._is_budget_soft_land(run) and not all_deliverables_fulfilled
                 dynamic_visual_verify = (
@@ -655,7 +779,7 @@ class PlanExecuteStateMachine:
             self.context,
             node_prompt=prompt,
             tool_filter=lambda name, orig: name == "verification_submit" or (
-                name not in ("browser_eval", "parallel_tasks")
+                name not in ("browser_evaluate", "browser_eval", "parallel_tasks")
                 and self._is_readonly_tool(name, orig)
                 and self.context.tools.classifications.get(name) == "readonly"
             ),

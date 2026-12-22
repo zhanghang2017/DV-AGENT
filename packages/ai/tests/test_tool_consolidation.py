@@ -43,8 +43,6 @@ class ToolConsolidationTests(unittest.IsolatedAsyncioTestCase):
                     "role": "assistant",
                     "content": "",
                     "tool_calls": [
-                        {"id": "c1", "type": "function", "function": {"name": "browser_hover", "arguments": '{"ref":"b1"}'}},
-                        {"id": "c2", "type": "function", "function": {"name": "browser_open", "arguments": '{"url":"https://example.com","activate":true}'}},
                         {"id": "c3", "type": "function", "function": {"name": "task_state_read", "arguments": "{}"}},
                     ],
                 }
@@ -61,8 +59,7 @@ class ToolConsolidationTests(unittest.IsolatedAsyncioTestCase):
 
         await AgentExecutor().execute(RunContext(run, chat, {}, "sys", registry, rt))
 
-        self.assertEqual([t["name"] for t in chat["traces"]], ["browser_hover", "browser_open", "task_state_read"])
-        self.assertEqual([c[1]["name"] for c in host_calls], ["browser_hover", "browser_open"])
+        self.assertEqual([t["name"] for t in chat["traces"]], ["task_state_read"])
         read_msg = next(m for m in chat["messages"] if m.get("tool_call_id") == "c3")
         self.assertEqual(json.loads(read_msg["content"])["current"]["goal"], "g1")
 

@@ -100,7 +100,9 @@ test('Figma image export resolves only the selected node as a 1x PNG',async()=>{
   assert.deepEqual(await reader.exportImage({url:frameURL}),{
     downloadUrl:signed,
     filename:'figma-ABC123-12-34.png',
-    origin:{source:'figma',fileKey:'ABC123',nodeId:'12:34',scale:1},
+    origin:{provider:'figma',source:'figma',resourceId:'ABC123:12:34',uri:frameURL,fileKey:'ABC123',nodeId:'12:34',scale:1},
+    transform:{scaleX:1,scaleY:1,offsetX:0,offsetY:0},
+    purpose:'reference',
     isReference:true,
   });
   assert.equal((await reader.exportImage({url:file,nodeId:'31:4'})).filename,'figma-ABC123-31-4.png');

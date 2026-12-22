@@ -94,12 +94,41 @@ def register_browser_tools(registry, session, run: dict, host, browser_tools: li
             ev = {"status": "unverified", "reason": "当前页面非真实运行/预览页，无法作为视觉验收依据", "compareTraceId": compare_id}
             session.visual_compares[compare_id] = ev
             return ev
-        def _is_disallowed_ref(entry: dict | None) -> bool:
+        media = getattr(session, "media", None)
+        req_target_id_hint = str(args.get("targetId") or "").strip() or None
+
+        def _is_direct_attachment_or_derived(entry: dict) -> bool:
+            if entry.get("tool") == "direct_attachment" or entry.get("imageKind") in ("design_reference", "design_crop"):
+                return True
+            prov = entry.get("provenance")
+            if isinstance(prov, dict):
+                root_id = str(prov.get("rootSourceId") or prov.get("sourceId") or "").strip()
+                root_entry = session.image_store.get(root_id) if root_id else None
+                if isinstance(root_entry, dict) and (
+                    root_entry.get("tool") == "direct_attachment"
+                    or root_entry.get("imageKind") in ("design_reference", "design_crop")
+                ):
+                    return True
+            return False
+
+        def _is_disallowed_ref(img_id: str | None, entry: dict | None) -> bool:
             if not isinstance(entry, dict):
                 return True
-            purpose = str(entry.get("purpose") or "").strip()
-            if purpose:
-                return purpose != "reference"
+            raw_purpose = str(entry.get("purpose") or "").strip()
+            if media is not None and img_id and hasattr(media, "effective_purpose"):
+                eff_p = media.effective_purpose(img_id, target_id=req_target_id_hint)
+                if eff_p == "reference":
+                    return False
+                if eff_p in ("sample", "observation"):
+                    return True
+                # Default 'asset': allow direct user attachments or derived crops of direct attachments
+                return not _is_direct_attachment_or_derived(entry)
+            if raw_purpose == "reference":
+                return False
+            if raw_purpose in ("sample", "observation"):
+                return True
+            if raw_purpose == "asset":
+                return not _is_direct_attachment_or_derived(entry)
             kind = str(entry.get("imageKind") or "")
             tool = str(entry.get("tool") or "")
             return kind in ("skill_sample", "browser_screenshot") or tool in (
@@ -108,8 +137,8 @@ def register_browser_tools(registry, session, run: dict, host, browser_tools: li
                 "browser_visual_compare",
             )
 
-        media = getattr(session, "media", None)
         ref_id = args.get("referenceId")
+        allow_explicit_role = bool(args.get("useAsReference", False))
         if ref_id:
             ref_entry = session.image_store.get(ref_id)
             if (not ref_entry or not ref_entry.get("b64")) and media is not None and hasattr(media, "_resolve_source_entry"):
@@ -117,59 +146,85 @@ def register_browser_tools(registry, session, run: dict, host, browser_tools: li
                     ref_id, ref_entry = media._resolve_source_entry(ref_id)
                 except AppError:
                     ref_entry = None
-            if ref_entry and _is_disallowed_ref(ref_entry):
-                raise AppError("组件样例图、页面截图或其裁剪图不可作为设计稿参考基准图，请传入设计稿或其裁剪图 ID", "INVALID_ARGUMENT")
+            if ref_entry:
+                if allow_explicit_role and media is not None and hasattr(media, "bind_image_purpose"):
+                    media.bind_image_purpose(ref_id, "reference", target_id=req_target_id_hint)
+                elif _is_disallowed_ref(ref_id, ref_entry):
+                    raise AppError("组件样例图、页面截图、普通素材或其裁剪图默认不可作为参考基准图；如需将其设为参考基准（如视觉回归或样例对比），请显式传入 useAsReference=true", "INVALID_ARGUMENT")
         else:
+            if req_target_id_hint and media is not None and isinstance(getattr(media, "image_bindings", None), dict):
+                target_map = media.image_bindings.get(req_target_id_hint)
+                if isinstance(target_map, dict):
+                    bound_for_target = [
+                        img_id for img_id, role in target_map.items()
+                        if role == "reference" and isinstance(session.image_store.get(img_id), dict) and session.image_store[img_id].get("b64")
+                    ]
+                    if len(bound_for_target) == 1:
+                        ref_id = bound_for_target[0]
             transient = getattr(media, "transient_images", None) if media is not None else None
-            if isinstance(transient, dict):
+            if not ref_id and isinstance(transient, dict):
                 for key, entry in reversed(list(transient.items())):
                     if isinstance(entry, dict) and entry.get("is_active_reference") and isinstance(key, str):
-                        cand = key[len("active_reference:"):] if key.startswith("active_reference:") else key
+                        cand = entry.get("resource_id") or (key[len("active_reference:"):] if key.startswith("active_reference:") else key)
                         cand_entry = session.image_store.get(cand)
-                        if cand_entry and cand_entry.get("b64") and not _is_disallowed_ref(cand_entry):
+                        if cand_entry and cand_entry.get("b64") and not _is_disallowed_ref(cand, cand_entry):
                             ref_id = cand
                             break
-            if not ref_id and media is not None and getattr(media, "direct_images", None):
-                for direct_id in reversed(list(media.direct_images.keys())):
-                    if hasattr(media, "_resolve_source_entry"):
-                        try:
-                            cand_id, cand_entry = media._resolve_source_entry(direct_id)
-                            if cand_entry and cand_entry.get("b64") and not _is_disallowed_ref(cand_entry):
-                                ref_id = cand_id
-                                break
-                        except AppError:
-                            continue
+            if not ref_id and media is not None and getattr(media, "task_purposes", None):
+                bound_refs = [
+                    img_id for img_id, role in media.task_purposes.items()
+                    if role == "reference" and isinstance(session.image_store.get(img_id), dict) and session.image_store[img_id].get("b64")
+                ]
+                if len(bound_refs) == 1:
+                    ref_id = bound_refs[0]
             if not ref_id:
-                for preferred_kind in ("design_reference", "design_crop"):
-                    ref_id = next(
-                        (
-                            k
-                            for k in reversed(list(session.image_store.keys()))
-                            if not _is_disallowed_ref(session.image_store[k])
-                            and session.image_store[k].get("imageKind") == preferred_kind
-                            and session.image_store[k].get("b64")
-                        ),
-                        None,
+                candidates = []
+                for k in reversed(list(session.image_store.keys())):
+                    ent = session.image_store.get(k)
+                    if isinstance(ent, dict) and ent.get("b64") and not _is_disallowed_ref(k, ent):
+                        candidates.append((k, ent))
+                if not candidates and media is not None and getattr(media, "direct_images", None):
+                    for direct_id in reversed(list(media.direct_images.keys())):
+                        if hasattr(media, "_resolve_source_entry"):
+                            try:
+                                cand_id, cand_entry = media._resolve_source_entry(direct_id)
+                                if cand_entry and cand_entry.get("b64") and not _is_disallowed_ref(cand_id, cand_entry):
+                                    candidates.append((cand_id, cand_entry))
+                            except AppError:
+                                continue
+                original_refs = [
+                    (k, ent) for k, ent in candidates
+                    if ent.get("kind") != "derived" and ent.get("imageKind") != "design_crop"
+                ]
+                pool = original_refs if original_refs else candidates
+                if len(pool) == 1:
+                    ref_id = pool[0][0]
+                elif len(pool) > 1:
+                    candidate_info = [
+                        {
+                            "id": k,
+                            "version": ent.get("version") or f"{k}:r0",
+                            "width": ent.get("width") or 0,
+                            "height": ent.get("height") or 0,
+                            "kind": ent.get("kind") or "original",
+                            "purpose": ent.get("purpose") or "asset",
+                            **({"origin": ent["origin"]} if isinstance(ent.get("origin"), dict) else {}),
+                        }
+                        for k, ent in pool[:8]
+                    ]
+                    raise AppError(
+                        "存在多个候选参考图且未明确指定，请从 candidateReferences 中选择并显式传入 referenceId",
+                        "AMBIGUOUS_REFERENCE",
+                        {"candidateReferences": candidate_info},
                     )
-                    if ref_id:
-                        break
-            if not ref_id:
-                ref_id = next(
-                    (
-                        k
-                        for k in reversed(list(session.image_store.keys()))
-                        if not _is_disallowed_ref(session.image_store[k]) and session.image_store[k].get("b64")
-                    ),
-                    None,
-                )
             ref_entry = session.image_store.get(ref_id) if ref_id else None
         if not ref_entry or not ref_entry.get("b64"):
             raise AppError("未找到可用的参考基准图 referenceId，请先加载或上传参考图", "INVALID_ARGUMENT")
         zone_id = str(args.get("zoneId") or "__full_page__").strip() or "__full_page__"
         raw_selector = args.get("selector").strip() if isinstance(args.get("selector"), str) and args["selector"].strip() else ""
         raw_target_kind = str(args.get("targetKind") or "").strip()
-        if raw_target_kind and raw_target_kind not in ("full_page", "canvas", "region"):
-            raise AppError("targetKind 仅支持 full_page / canvas / region", "INVALID_ARGUMENT")
+        if raw_target_kind and raw_target_kind not in ("full_page", "viewport", "element", "canvas", "region"):
+            raise AppError("targetKind 仅支持 full_page / viewport / element / canvas / region", "INVALID_ARGUMENT")
         if raw_target_kind:
             target_kind = raw_target_kind
         elif zone_id != "__full_page__":
@@ -178,21 +233,24 @@ def register_browser_tools(registry, session, run: dict, host, browser_tools: li
             target_kind = "canvas"
         else:
             target_kind = "full_page"
-        if target_kind == "canvas" and not raw_selector:
-            raise AppError("canvas 目标对比必须提供画布容器 selector", "INVALID_ARGUMENT")
+        if target_kind in ("canvas", "element") and not raw_selector:
+            raise AppError(f"{target_kind} 目标对比必须提供目标元素/画布容器 selector", "INVALID_ARGUMENT")
         if target_kind == "region" and zone_id == "__full_page__":
             raise AppError("region 局部对比必须提供非 __full_page__ 的 zoneId", "INVALID_ARGUMENT")
         if target_kind == "full_page" and raw_selector:
-            raise AppError("full_page 整页对比不得传局部 selector；若对比设计器画布请使用 targetKind='canvas'", "INVALID_ARGUMENT")
-        shot_args = {}
-        if raw_selector:
-            shot_args["selector"] = raw_selector
-        elif target_kind == "full_page":
+            raise AppError("full_page 整页对比不得传局部 selector；若对比指定容器/元素请使用 targetKind='canvas' 或 'element'", "INVALID_ARGUMENT")
+        shot_tool_name = "browser_take_screenshot"
+        shot_args: dict[str, object] = {"scale": "css"}
+        if target_kind == "full_page":
             shot_args["fullPage"] = True
+        elif target_kind == "viewport":
+            shot_args["fullPage"] = False
+        if raw_selector:
+            shot_args["target"] = raw_selector
         req_tab_id = args.get("tabId").strip() if isinstance(args.get("tabId"), str) and args["tabId"].strip() else ""
         if req_tab_id:
             shot_args["tabId"] = req_tab_id
-        shot_req = {"runId": run["runId"], "name": "browser_screenshot", "args": shot_args}
+        shot_req = {"runId": run["runId"], "name": shot_tool_name, "args": shot_args}
         try:
             shot_resp = await host("browser.run", shot_req)
             shot = shot_resp.get("result") if isinstance(shot_resp, dict) and isinstance(shot_resp.get("result"), dict) else shot_resp
@@ -210,7 +268,14 @@ def register_browser_tools(registry, session, run: dict, host, browser_tools: li
             session.visual_compares[compare_id] = ev
             return ev
         cur_parts = shot.get("content") if isinstance(shot, dict) else None
-        cur_b64 = cur_parts[0].get("data") if isinstance(cur_parts, list) and cur_parts and isinstance(cur_parts[0], dict) else None
+        cur_b64 = None
+        if isinstance(cur_parts, list):
+            for part in cur_parts:
+                if isinstance(part, dict) and part.get("type") == "image" and isinstance(part.get("data"), str) and part["data"]:
+                    cur_b64 = part["data"]
+                    break
+            if not cur_b64 and cur_parts and isinstance(cur_parts[0], dict) and isinstance(cur_parts[0].get("data"), str):
+                cur_b64 = cur_parts[0]["data"]
         if not cur_b64:
             ev = {"status": "unverified", "reason": "截图未返回有效图像数据", "compareTraceId": compare_id}
             session.visual_compares[compare_id] = ev
@@ -253,12 +318,22 @@ def register_browser_tools(registry, session, run: dict, host, browser_tools: li
         )
         if not target_ok:
             raise AppError(target_err, "INVALID_ARGUMENT")
+        if media is not None and isinstance(target_rec, dict) and target_rec.get("id"):
+            if hasattr(media, "bind_image_purpose"):
+                try:
+                    media.bind_image_purpose(ref_id, "reference", target_id=target_rec["id"])
+                except AppError:
+                    pass
+            elif hasattr(media, "pin_resource"):
+                media.pin_resource(ref_id)
         diff = compare_pngs(base64.b64decode(ref_entry["b64"]), base64.b64decode(cur_b64))
         step_id = str(args.get("stepId") or "").strip()
+        obs_id = str((shot.get("attachmentId") if isinstance(shot, dict) else "") or f"obs:{compare_id}").strip()
+        obs_ver = f"{obs_id}:p{cur_page_rev}:i{vs.get('implRevision', 0)}"
         ev = {
             "status": "compared",
             "compareTraceId": compare_id,
-            "targetId": target_rec["id"] if isinstance(target_rec, dict) else f"target:{cur_tab_id or 'default'}:{zone_id}",
+            "targetId": target_rec["id"] if isinstance(target_rec, dict) else f"target:{cur_tab_id or 'default'}:{target_kind}:{raw_selector or zone_id}",
             "runId": str(run.get("runId") or ""),
             "profileId": str(vs.get("profileId") or ""),
             "tabId": cur_tab_id,
@@ -267,6 +342,8 @@ def register_browser_tools(registry, session, run: dict, host, browser_tools: li
             "captureScope": capture_scope,
             "referenceId": ref_id,
             "referenceVersion": ref_entry["version"],
+            "observationId": obs_id,
+            "observationVersion": obs_ver,
             "pageKey": cur_page_key,
             "pageRevision": cur_page_rev,
             "implRevision": vs.get("implRevision", 0),
@@ -332,13 +409,14 @@ def register_browser_tools(registry, session, run: dict, host, browser_tools: li
     compare_schema = {
         "type": "object",
         "properties": {
-            "referenceId": {"type": "string", "description": "参考基准图 ID；省略时优先使用当前主参考图（active_reference）"},
-            "zoneId": {"type": "string", "description": "当前对比的区域 ID；整页/画布对比可省略"},
+            "referenceId": {"type": "string", "description": "参考基准图 ID；省略时优先使用当前明确绑定的参考图"},
+            "useAsReference": {"type": "boolean", "description": "可选：显式将指定图片（如页面截图或技能样例图）绑定为本次对比的参考基准图"},
+            "zoneId": {"type": "string", "description": "当前对比的区域 ID；整页/可见区域/元素/画布对比可省略"},
             "targetId": {"type": "string", "description": "可选：任务级视觉目标 ID，绑定后锁定 selector 与 referenceId 范围"},
             "parentTargetId": {"type": "string", "description": "可选：局部区域目标关联的父级画布/整页视觉目标 ID"},
-            "targetKind": {"type": "string", "enum": ["full_page", "canvas", "region"], "description": "可选：视觉对比目标类型（full_page 整页 / canvas 指定画布容器 / region 局部区域）"},
+            "targetKind": {"type": "string", "enum": ["full_page", "viewport", "element", "canvas", "region"], "description": "可选：视觉对比目标类型（full_page 整页 / viewport 浏览器可见区域 / element 指定元素 / canvas 指定画布容器 / region 局部区域）"},
             "stepId": {"type": "string", "description": "可选：关联的结构化 Todo 步骤 ID"},
-            "selector": {"type": "string", "description": "可选：目标画布或局部模块的 CSS 选择器（在设计器等带工具栏页面中强烈建议传入画布容器选择器）"},
+            "selector": {"type": "string", "description": "可选：目标元素、画布或局部模块的 CSS 选择器"},
             "tabId": {"type": "string", "description": "可选：目标运行页标签 ID"},
             "runtimeVerified": {"type": "boolean", "description": "可选：若明确非真实运行/预览页请传 false"},
         },
@@ -358,7 +436,7 @@ def register_browser_tools(registry, session, run: dict, host, browser_tools: li
         "type": "object",
         "properties": {
             "summary": {"type": "string", "description": "页面证据支持的任务结果"},
-            "references": {"type": "array", "items": {"type": "string"}, "minItems": 1, "description": "成功的 browser_read 工具调用 ID"},
+            "references": {"type": "array", "items": {"type": "string"}, "minItems": 1, "description": "成功的页面读取工具（如 browser_snapshot）调用 ID"},
             "alternative": {"type": "boolean", "description": "证据来自同站点的其他页面，且已经满足原任务目标"},
         },
         "required": ["summary", "references"],
@@ -367,17 +445,19 @@ def register_browser_tools(registry, session, run: dict, host, browser_tools: li
 
     def _browser_pre_dispatch(*, run, tool_name, classification, **_kw):
         if run.get("browserBlock") and (
-            tool_name in ("browser_eval", "browser_screenshot")
+            tool_name in ("browser_eval", "browser_evaluate", "browser_screenshot", "browser_take_screenshot")
             or (classification == "side_effect" and tool_name != "browser_select")
         ):
             raise AppError("网页控制权归还后须先读取并核实网页任务状态", "BROWSER_RECHECK_REQUIRED")
 
     registry.register({"type": "function", "function": {"name": "browser_visual_compare", "description": "将当前页面/画布与参考设计稿做等比视觉对比，输出对齐图、差异热力图、网格差异分与 compareTraceId；完成页面或模块搭建后优先用本工具精准定位视觉差异（设计器内建议传画布 selector 排除工具栏）", "parameters": compare_schema}}, compare_visual, pre_dispatch=_browser_pre_dispatch, domain_update=default_browser_domain_update, streak_scoped=True)
     registry.register({"type": "function", "function": {"name": "browser_handoff", "description": "当遇到登录墙、验证码、2FA 或支付等需要人工亲自操作的页面时，切出标签页请用户接管；接管期间用户凭据严格隔离", "parameters": handoff_schema}}, lambda args: handle_browser_handoff(host, session, run, args), pre_dispatch=_browser_pre_dispatch, domain_update=default_browser_domain_update, streak_scoped=True)
-    registry.register({"type": "function", "function": {"name": "browser_task_resolve", "description": "核实待完成网页任务。引用归还控制权后成功的 browser_read，并概述已经核实的任务结果。", "parameters": resolve_schema}}, resolve_browser_task, visibility_check=lambda r: bool(r.get("browserBlock")), domain_update=default_browser_domain_update, streak_scoped=True)
+    registry.register({"type": "function", "function": {"name": "browser_task_resolve", "description": "核实待完成网页任务。引用归还控制权后成功的页面读取（如 browser_snapshot），并概述已经核实的任务结果。", "parameters": resolve_schema}}, resolve_browser_task, visibility_check=lambda r: bool(r.get("browserBlock")), domain_update=default_browser_domain_update, streak_scoped=True)
 
     for definition in browser_tools:
         name = definition["function"]["name"]
+        if name == "browser_run_code_unsafe":
+            continue
 
         async def browser(args, name=name):
             if name in ("readImage", "readimage") and isinstance(args, dict):
@@ -408,10 +488,12 @@ def register_browser_tools(registry, session, run: dict, host, browser_tools: li
                     if isinstance(origin_info, dict):
                         result = {
                             **result,
+                            "kind": origin_info.get("kind", "original"),
                             "purpose": origin_info.get("purpose", "reference"),
                             "imageKind": origin_info.get("imageKind", "design_reference"),
                             "isReference": origin_info.get("purpose") == "reference",
                             **({"origin": origin_info["origin"]} if isinstance(origin_info.get("origin"), dict) else {}),
+                            **({"transform": origin_info["transform"]} if isinstance(origin_info.get("transform"), dict) else {}),
                         }
             evidence = result.get("researchEvidence") if isinstance(result, dict) else None
             if isinstance(evidence, dict) and isinstance(evidence.get("id"), str) and "researchEvidence" in run:
@@ -420,9 +502,13 @@ def register_browser_tools(registry, session, run: dict, host, browser_tools: li
                     records[evidence["id"]] = evidence
             return result
 
+        mcp_source = definition.get("mcpSource")
+        is_hosted_mcp = isinstance(mcp_source, str) and bool(mcp_source)
         registry.register(
             definition,
             browser,
+            protocol="mcp" if is_hosted_mcp else None,
+            source=mcp_source if is_hosted_mcp else None,
             pre_dispatch=_browser_pre_dispatch,
             domain_update=default_browser_domain_update,
             streak_scoped=True,

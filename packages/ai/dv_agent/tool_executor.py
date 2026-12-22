@@ -15,15 +15,13 @@ from .compact import has_active_skill_read
 from .errors import AppError
 from .reliability import recovery
 from .execution import exception_status
-from .tool_policy import builtin_classification
+from .tool_policy import FILESYSTEM_WRITES, builtin_classification
 from .tool_registry import default_normalize_outcome
 from .uncertain_actions import action_fingerprint, build_uncertain_record, record_uncertain_outcome
 
 logger = logging.getLogger(__name__)
 
 LEGACY_TOOL_ALIASES = {
-    "browser_hover": "browser_mouse",
-    "browser_open": "browser_navigate",
     "task_state_read": "task_state_update",
 }
 
@@ -116,15 +114,6 @@ def _is_pre_execution_rejection(error: Exception) -> bool:
     return isinstance(error, AppError) and isinstance(code, str) and code.upper() in _PRE_EXECUTION_ERROR_CODES
 
 
-_EVAL_WRITE_RE = re.compile(
-    r"\b(?:set[A-Z]\w*|add[A-Z]\w*|create[A-Z]\w*|update[A-Z]\w*|delete[A-Z]\w*|remove[A-Z]\w*"
-    r"|upload[A-Z]\w*|save[A-Z]\w*|apply[A-Z]\w*|insert[A-Z]\w*|patch[A-Z]\w*"
-    r"|appendChild|replaceChild|setAttribute|removeAttribute|innerHTML|outerHTML"
-    r"|classList\.(?:add|remove|toggle)|dispatchEvent|postMessage)\b"
-    r"|\b(?:textContent|value|src|href|cssText)\s*="
-    r"|\.style\.\w+\s*="
-    r"|\.(?:click|submit|focus)\s*\("
-)
 _NON_DELIVERABLE_STATE_TOOLS = frozenset({
     "todo_update",
     "task_state_update",
@@ -133,28 +122,236 @@ _NON_DELIVERABLE_STATE_TOOLS = frozenset({
     "uncertain_action_resolve",
     "tool_search",
     "browser_wait",
-    "browser_select",
-    "figma_download_image",
+    "browser_wait_for",
 })
+_BUILTIN_ARTIFACT_TOOLS = frozenset({"artifact_write", "artifact_edit", "artifact_submit", "doc_write"})
 
 
-def _is_mutating_tool_call(tool_name: str, args: Any, tool_cls: str, mutated_page: bool) -> bool:
-    if tool_name in _NON_DELIVERABLE_STATE_TOOLS:
+def _result_reported_unchanged(result: Any) -> bool:
+    """Check whether a tool result explicitly indicates no state change occurred."""
+    if not isinstance(result, dict):
         return False
-    if tool_name == "browser_eval":
-        if isinstance(args, dict):
-            if args.get("files"):
-                return True
-            script = args.get("script")
-            if isinstance(script, str) and _EVAL_WRITE_RE.search(script):
-                return True
+    candidates = [result]
+    if isinstance(result.get("value"), dict):
+        candidates.append(result["value"])
+    content = result.get("content")
+    if isinstance(content, list):
+        for part in content:
+            if isinstance(part, dict) and part.get("type") == "text" and isinstance(part.get("text"), str):
+                text = part["text"].strip()
+                if text.startswith("{") and text.endswith("}"):
+                    try:
+                        parsed = json.loads(text)
+                        if isinstance(parsed, dict):
+                            candidates.append(parsed)
+                    except Exception:
+                        pass
+    for item in candidates:
+        if item.get("unchanged") is True or item.get("changed") is False or item.get("status") == "unchanged":
+            return True
+    return False
+
+
+def _result_reported_applied(result: Any) -> bool:
+    """Check whether a tool result carries explicit confirmation that a state change was applied."""
+    if not isinstance(result, dict):
         return False
+    candidates = [result]
+    if isinstance(result.get("value"), dict):
+        candidates.append(result["value"])
+    content = result.get("content")
+    if isinstance(content, list):
+        for part in content:
+            if isinstance(part, dict) and part.get("type") == "text" and isinstance(part.get("text"), str):
+                text = part["text"].strip()
+                if text.startswith("{") and text.endswith("}"):
+                    try:
+                        parsed = json.loads(text)
+                        if isinstance(parsed, dict):
+                            candidates.append(parsed)
+                    except Exception:
+                        pass
+    for item in candidates:
+        if item.get("applied") is True or item.get("changed") is True or item.get("status") == "applied":
+            return True
+    return False
+
+
+def is_readonly_eval_call(args: Any, result: Any = None) -> bool:
+    """Return True ONLY when the trusted Host explicitly marked the eval result as read-only.
+
+    Untrusted page JS output ({ok: false}, {changed: false}) and static JS regexes are never
+    trusted to prove that arbitrary page script execution had no side effect.
+    """
+    return isinstance(result, dict) and result.get("trustedReadOnly") is True
+
+
+def derive_tool_effects(
+    tool_name: str,
+    args: Any,
+    tool_cls: str,
+    mutated_page: bool,
+    *,
+    result: Any = None,
+    failed: bool = False,
+    effect_unknown: bool = False,
+    protocol: str | None = None,
+    source: str | None = None,
+    original_name: str | None = None,
+    effect_type: str | None = None,
+    call_id: str | None = None,
+    tab_id: str | None = None,
+) -> list[dict[str, Any]]:
+    """Produce one or more normalized ToolEffect records (supporting multi-artifact outputs)."""
+    arg_dict = args if isinstance(args, dict) else {}
+    ev_ref = call_id if isinstance(call_id, str) and call_id else None
+
+    def _make(eff_type: str, status: str, resource_id: str | None = None) -> dict[str, Any]:
+        eff: dict[str, Any] = {"type": eff_type, "status": status}
+        if isinstance(resource_id, str) and resource_id.strip():
+            eff["resourceId"] = resource_id.strip()
+        if status == "applied" and ev_ref:
+            eff["evidenceRefs"] = [ev_ref]
+        return eff
+
+    if failed:
+        fail_type = "navigation" if tool_cls == "navigation" else ("artifact" if tool_name in _BUILTIN_ARTIFACT_TOOLS else "mutation")
+        return [_make(fail_type, "unknown" if effect_unknown else "unchanged", tab_id if fail_type in ("mutation", "navigation") else None)]
+
+    if tool_name in _NON_DELIVERABLE_STATE_TOOLS or tool_cls in ("readonly", "control"):
+        return [_make("read", "unchanged")]
+
+    if tool_cls == "navigation":
+        nav_target = str(arg_dict.get("tabId") or tab_id or "").strip() or None
+        return [_make("navigation", "applied", nav_target)]
+
+    if tool_name in _BUILTIN_ARTIFACT_TOOLS:
+        res_id = str(arg_dict.get("name") or (result.get("name") if isinstance(result, dict) else "") or "").strip() or None
+        return [_make("artifact", "applied", res_id)]
+
+    if tool_name == "workspace_exec":
+        artifacts = result.get("artifacts") if isinstance(result, dict) else None
+        if isinstance(artifacts, list) and artifacts:
+            effects: list[dict[str, Any]] = []
+            for item in artifacts:
+                res_id = str(item.get("name") if isinstance(item, dict) else item).strip() or None
+                effects.append(_make("artifact", "applied", res_id))
+            return effects
+        return [_make("read", "unchanged")]
+
+    if tool_name == "browser_tabs" and str(arg_dict.get("action") or "list").strip().lower() in ("list", "select"):
+        return [_make("read", "unchanged")]
+
+    if tool_name == "browser_evaluate":
+        eval_tab = str(arg_dict.get("tabId") or tab_id or "").strip() or None
+        if isinstance(result, dict) and result.get("trustedReadOnly") is True:
+            return [_make("read", "unchanged", eval_tab)]
+        # Arbitrary page JS output ({applied:true}, {ok:false}, {changed:false}) is untrusted;
+        # keep effect status unknown until corroborated by trusted read-back or visual evidence.
+        return [_make("mutation", "unknown", eval_tab)]
+
     if mutated_page:
+        page_tab = str(arg_dict.get("tabId") or tab_id or "").strip() or None
+        return [_make("mutation", "applied", page_tab)]
+
+    is_mcp = protocol == "mcp" or tool_name.startswith("mcp_")
+    if is_mcp:
+        if effect_type == "read":
+            return [_make("read", "unchanged")]
+        if _result_reported_unchanged(result):
+            eff_t = effect_type if effect_type in ("mutation", "artifact", "navigation") else "mutation"
+            return [_make(eff_t, "unchanged")]
+        if effect_type in ("mutation", "artifact", "navigation"):
+            res_id = str(arg_dict.get("path") or arg_dict.get("destination") or arg_dict.get("resourceId") or "").strip() or None
+            return [_make(effect_type, "unknown" if effect_unknown else "applied", res_id)]
+        if source == "mcp:builtin-filesystem" and (original_name or "") in FILESYSTEM_WRITES:
+            res_id = str(arg_dict.get("path") or arg_dict.get("destination") or "").strip() or None
+            return [_make("artifact", "unknown" if effect_unknown else "applied", res_id)]
+        if tool_cls == "side_effect":
+            res_id = str(arg_dict.get("path") or arg_dict.get("resourceId") or arg_dict.get("id") or "").strip() or None
+            if not effect_unknown and _result_reported_applied(result):
+                return [_make("mutation", "applied", res_id)]
+            # External MCP tools returning bare success without declared effect contract require verification.
+            return [_make("mutation", "unknown", res_id)]
+        return [_make("mutation", "unknown")]
+
+    if tool_cls == "side_effect":
+        if effect_type == "read":
+            return [_make("read", "unchanged")]
+        if _result_reported_unchanged(result):
+            eff_t = effect_type if effect_type in ("mutation", "artifact", "navigation") else "mutation"
+            return [_make(eff_t, "unchanged")]
+        eff_t = effect_type if effect_type in ("mutation", "artifact", "navigation") else "mutation"
+        res_id = str(arg_dict.get("path") or arg_dict.get("name") or arg_dict.get("tabId") or tab_id or "").strip() or None
+        return [_make(eff_t, "unknown" if effect_unknown else "applied", res_id)]
+
+    return [_make("read", "unchanged")]
+
+
+def derive_tool_effect(
+    tool_name: str,
+    args: Any,
+    tool_cls: str,
+    mutated_page: bool,
+    *,
+    result: Any = None,
+    failed: bool = False,
+    effect_unknown: bool = False,
+    protocol: str | None = None,
+    source: str | None = None,
+    original_name: str | None = None,
+    effect_type: str | None = None,
+    call_id: str | None = None,
+    tab_id: str | None = None,
+) -> dict[str, Any]:
+    """Produce a single normalized ToolEffect (first effect from derive_tool_effects)."""
+    return derive_tool_effects(
+        tool_name,
+        args,
+        tool_cls,
+        mutated_page,
+        result=result,
+        failed=failed,
+        effect_unknown=effect_unknown,
+        protocol=protocol,
+        source=source,
+        original_name=original_name,
+        effect_type=effect_type,
+        call_id=call_id,
+        tab_id=tab_id,
+    )[0]
+
+
+def _is_mutating_tool_call(
+    tool_name: str,
+    args: Any,
+    tool_cls: str,
+    mutated_page: bool,
+    *,
+    result: Any = None,
+    protocol: str | None = None,
+    source: str | None = None,
+    original_name: str | None = None,
+    effect_type: str | None = None,
+) -> bool:
+    effect = derive_tool_effect(
+        tool_name,
+        args,
+        tool_cls,
+        mutated_page,
+        result=result,
+        protocol=protocol,
+        source=source,
+        original_name=original_name,
+        effect_type=effect_type,
+    )
+    if effect["status"] == "applied" and effect["type"] in ("mutation", "artifact"):
         return True
-    # Only explicit side-effect tools (page interactions or workspace/file writes) count as
-    # productive state mutations. Unknown external MCP tools (e.g. Figma inspection/export)
-    # do not satisfy TTFW on the target page/workspace.
-    return tool_cls == "side_effect" and not tool_name.startswith("mcp_")
+    # browser_evaluate / browser_eval carrying write intent/files is classified as potentially mutating for risk assessment,
+    # even though its delivery ToolEffect status remains "unknown" until verified.
+    if tool_name == "browser_evaluate" and effect["type"] == "mutation" and effect["status"] == "unknown":
+        return True
+    return False
 
 
 @dataclass
@@ -214,6 +411,7 @@ class ToolExecutionService:
                     has_new_images=False,
                     media=media,
                     round_idx=round_idx,
+                    capabilities=getattr(desc, "capabilities", None),
                 )
         finally:
             if effect_unknown:
@@ -228,7 +426,7 @@ class ToolExecutionService:
             result["code"] = error.code
             if (
                 error_data
-                or tool_name == "browser_eval"
+                or tool_name == "browser_evaluate"
                 or error.code in {"TOOL_NOT_ALLOWED", "TOOL_DEFERRED_NOT_ACTIVATED", "TOOL_TIMEOUT", "TOOL_CANCELLED"}
             ):
                 result.update(code=error.code, **error_data)
@@ -353,7 +551,7 @@ class ToolExecutionService:
                 except Exception as save_err:
                     logger.warning("toolResult.save failed for %s: %s", tool_name, save_err)
 
-        if desc and desc.untrusted_output and (not failed or tool_name == "browser_eval"):
+        if desc and desc.untrusted_output and (not failed or tool_name == "browser_evaluate"):
             message_content = wrap_untrusted_content(message_content)
         return message_content
 
@@ -530,11 +728,6 @@ class ToolExecutionService:
                             "current": copy.deepcopy(run.get("taskState") or {}),
                             "previous": copy.deepcopy(run.get("previousTaskState")),
                         }
-                    elif tool_name in ("browser_hover", "browser_open") and tool_name not in context.tools.entries and callable(getattr(rt, "host", None)):
-                        resp = await rt.host("browser.run", {"runId": run["runId"], "name": tool_name, "args": args}, timeout=0)
-                        if isinstance(resp, dict) and "tabContext" in resp:
-                            context.tab_context = resp["tabContext"]
-                        result = resp.get("result") if isinstance(resp, dict) and "result" in resp else resp
                     else:
                         result = await context.tools.call(tool_name if tool_name in context.tools.entries else canonical_name, args)
                     if hasattr(ledger, "record_scratch_activity"):
@@ -583,13 +776,17 @@ class ToolExecutionService:
                 media_result = media.ingest_tool_result_details(tool_name, call["id"], result, total_tool_rounds)
                 result = media_result.cleaned_result
                 has_new_images = media_result.new_image_count > 0
-                if getattr(media_result, "reference_replaced", False):
-                    from .visual_compare import invalidate_visual_state, iter_visual_states, mark_visual_evidence_stale, reopen_stale_visual_todos
-                    for vs in iter_visual_states(run):
-                        if vs.get("active"):
-                            invalidate_visual_state(vs)
-                    mark_visual_evidence_stale(run)
-                    reopen_stale_visual_todos(run)
+                updated_ids = getattr(media_result, "updated_resource_ids", ()) or ()
+                if updated_ids:
+                    from .visual_compare import (
+                        invalidate_visual_states_for_reference,
+                        mark_visual_evidence_stale,
+                        reopen_stale_visual_todos,
+                    )
+                    for updated_ref_id in updated_ids:
+                        invalidate_visual_states_for_reference(run, updated_ref_id)
+                        mark_visual_evidence_stale(run, reference_id=updated_ref_id)
+                        reopen_stale_visual_todos(run, reference_id=updated_ref_id)
                 call_mutated_page = False
                 if desc and desc.domain_update:
                     bs_info = desc.domain_update(
@@ -603,6 +800,7 @@ class ToolExecutionService:
                         has_new_images=has_new_images,
                         media=media,
                         round_idx=total_tool_rounds,
+                        capabilities=getattr(desc, "capabilities", None),
                     )
                     if bs_info.get("mutated_page"):
                         mutated_page = True
@@ -613,10 +811,35 @@ class ToolExecutionService:
                         trace["observedUrl"] = bs_info.get("last_url") or last_known_url
                     if bs_info.get("reset_streak"):
                         last_action_sig, same_action_streak = None, 0
-                if not failed and _is_mutating_tool_call(tool_name, args, tool_cls, call_mutated_page):
-                    wrote_state = True
+                tool_effects = derive_tool_effects(
+                    canonical_name,
+                    args,
+                    tool_cls or "unknown",
+                    call_mutated_page,
+                    result=result,
+                    failed=failed,
+                    effect_unknown=effect_unknown,
+                    protocol=tool_protocol,
+                    source=desc.source if desc else tool_source,
+                    original_name=desc.original_name if desc else None,
+                    effect_type=desc.effect_type if desc else None,
+                    call_id=call["id"],
+                    tab_id=run.get("tabId"),
+                )
+                trace["toolEffect"] = tool_effects[0]
+                if len(tool_effects) > 1:
+                    trace["toolEffects"] = tool_effects
+                if not failed:
                     from .state_machine import fulfill_task_requirement
-                    fulfill_task_requirement(run, "mutation", evidence_ref=call["id"])
+                    for eff in tool_effects:
+                        if eff["status"] == "applied" and eff["type"] in ("mutation", "artifact"):
+                            wrote_state = True
+                            fulfill_task_requirement(
+                                run,
+                                eff["type"],
+                                evidence_ref=call["id"],
+                                resource_id=eff.get("resourceId"),
+                            )
                 trace.update(status="调用失败" if reported_error else "调用结束", detail=json.dumps(result, ensure_ascii=False)[:4000])
                 ledger.finish(trace, outcome_obj.diagnostic_status or ("failed" if reported_error else "succeeded"))
             except asyncio.CancelledError:
@@ -633,6 +856,7 @@ class ToolExecutionService:
                             has_new_images=False,
                             media=media,
                             round_idx=total_tool_rounds,
+                            capabilities=getattr(desc, "capabilities", None),
                         )
                     except StateIntegrityError:
                         pass
@@ -701,10 +925,10 @@ class ToolExecutionService:
                 circuit_broken = True
                 run["toolDisabledWarning"] = f"工具 {tool_name} 已连续失败 6 次，本轮已熔断停用。请改用其他方式或向用户汇总当前进度。"
             if not failed and ledger.record_tool_streak(identity, args):
-                if tool_name == "browser_eval":
+                if tool_name == "browser_evaluate":
                     run["streakWarning"] = (
-                        f"已连续使用 browser_eval 达 {ledger.tool_streak} 轮。"
-                        "若正在逆向页面接口或解析表格，请立即改用 browser_read（已升级为无障碍树语义结构）、web_search(domain=...) 检索官方公报，或 browser_screenshot 视觉核对，避免耗尽轮次。"
+                        f"已连续使用 {tool_name} 达 {ledger.tool_streak} 轮。"
+                        "若正在逆向页面接口或解析表格，请立即改用 browser_snapshot（无障碍树语义结构）、web_search(domain=...) 检索官方资料，或 browser_take_screenshot 视觉核对，避免耗尽轮次。"
                     )
                 else:
                     run["streakWarning"] = f"同一工具（{tool_name}）已连续调用 {ledger.tool_streak} 轮。请检查是否陷入局部反复试探；若核心目标已达成，请汇总当前已验证状态并结束，或改用更直接的批量操作。"

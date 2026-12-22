@@ -18,10 +18,15 @@ NON_EVIDENCE_READONLY_TOOLS = {
     "uncertain_action_resolve",
 }
 BROWSER_EVIDENCE_TOOLS = {
-    "browser_read",
-    "browser_screenshot",
-    "browser_tabs",
+    # Official @playwright/mcp read/evidence tools
+    "browser_snapshot",
+    "browser_find",
+    "browser_take_screenshot",
+    "browser_console_messages",
+    "browser_network_requests",
+    "browser_network_request",
     "browser_visual_compare",
+    "browser_tabs",
     "web_fetch",
 }
 FILE_EVIDENCE_TOOLS = {

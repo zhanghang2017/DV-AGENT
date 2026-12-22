@@ -96,6 +96,15 @@ class Application:
             async with self.mutations:
                 await self.configure(args["config"], args.get("reconnect", []))
             return True
+        if method == "builtinMcp.sync":
+            async with self.mutations:
+                tools = args.get("browserTools")
+                if not isinstance(tools, list):
+                    raise AppError("无效的内置 MCP 工具目录", "INVALID_ARGUMENT")
+                # Pin active runs to their start-of-run catalog; updated tools apply to subsequent runs.
+                self.runtime.browser_tools = copy.deepcopy(tools)
+                await self.changed()
+            return {"count": len(self.runtime.browser_tools)}
         if method in ("chat.send", "run.start"):
             async with self.mutations:
                 return await self.runtime.start(args)

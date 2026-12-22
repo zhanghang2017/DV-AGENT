@@ -127,7 +127,7 @@ class TestVisualLoopAndBudget(unittest.IsolatedAsyncioTestCase):
 
             async def host(method, params):
                 hosts.append((method, params))
-                if method == "browser.run" and params.get("name") == "browser_screenshot":
+                if method == "browser.run" and params.get("name") == "browser_take_screenshot":
                     cur = _png_bytes(160, 120, rect=(20, 20, 60, 60))
                     return {
                         "result": {
@@ -279,7 +279,7 @@ class TestVisualLoopAndBudget(unittest.IsolatedAsyncioTestCase):
 
         async def host(method, params):
             hosts.append((method, params))
-            if method == "browser.run" and params.get("name") == "browser_screenshot":
+            if method == "browser.run" and params.get("name") == "browser_take_screenshot":
                 req_tab = (params.get("args") or {}).get("tabId") or "tab-a"
                 cur = _png_bytes(160, 120, rect=(20, 20, 60, 60))
                 return {
@@ -387,8 +387,8 @@ class TestVisualLoopAndBudget(unittest.IsolatedAsyncioTestCase):
         bs.on_tool_outcome(
             run,
             {},
-            "browser_select",
-            {"tabId": "tab-a"},
+            "browser_tabs",
+            {"action": "select", "index": 0},
             {"tabId": "tab-a", "url": "http://localhost:8080/same-url", "pageKey": "same_page_key", "revision": 1},
             status="succeeded",
         )

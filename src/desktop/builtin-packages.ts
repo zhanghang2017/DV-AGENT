@@ -5,7 +5,7 @@ import type {Repository} from './repository.js';
 
 export interface PngToolEffect {
   prepare(args:Record<string,unknown>):string;
-  transfer(result:unknown):{url:string;filename:string;origin?:Record<string,unknown>};
+  transfer(result:unknown):{url:string;filename:string;origin?:Record<string,unknown>;transform?:Record<string,unknown>};
 }
 
 export interface BuiltinSkillPackage {
@@ -18,6 +18,8 @@ export interface BuiltinSkillPackage {
     entry:string;
     description?:string;
     credential?:{key:string;label:string;hint?:string;normalize(value:unknown):string};
+    toolClassifications?:Readonly<Record<string,'readonly'|'side_effect'>>;
+    toolEffectTypes?:Readonly<Record<string,'read'|'mutation'|'artifact'|'navigation'>>;
     effects?:Readonly<Record<string,PngToolEffect>>;
   };
 }
@@ -61,15 +63,19 @@ export async function initializePackageServices(repository:Repository){
 
 export function packageRuntime(config:any,executable:string,resources:string,packages=builtinPackages){
   return {...config,mcp:config.mcp.map((server:any)=>{
-    const pkg=packages.find(pkg=>pkg.id===server.id);
-    if(server.type!=='builtin'||!pkg||server.provider!==pkg.service.provider)return server;
-    const {entry,credential,effects}=pkg.service;
+    const {builtinToolClassifications:_c,builtinToolEffectTypes:_e,builtinTrusted:_t,...sanitized}=server;
+    const pkg=packages.find(pkg=>pkg.id===sanitized.id);
+    if(sanitized.type!=='builtin'||!pkg||sanitized.provider!==pkg.service.provider)return sanitized;
+    const {entry,credential,effects,toolClassifications,toolEffectTypes}=pkg.service;
     return {
-      ...server,type:'stdio',command:executable,args:[path.join(resources,pkg.folder,entry)],
+      ...sanitized,type:'stdio',command:executable,args:[path.join(resources,pkg.folder,entry)],
       runtimeEnv:{ELECTRON_RUN_AS_NODE:'1'},
       credentialKeys:credential?[credential.key]:[],
       credentialLabel:credential?.label,
       effectTools:Object.keys(effects??{}),
+      builtinTrusted:true,
+      ...(toolClassifications?{builtinToolClassifications:{...toolClassifications}}:{}),
+      ...(toolEffectTypes?{builtinToolEffectTypes:{...toolEffectTypes}}:{}),
       raiseToolErrors:true,
     };
   })};

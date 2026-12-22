@@ -442,8 +442,9 @@ export function createFigmaReader({token,fetcher=fetch}){
     const imageHeight=size>=24?buffer.readUInt32BE(20):undefined;
     const sourceWidth=imageWidth?Math.round(imageWidth/parsedScale):undefined;
     const sourceHeight=imageHeight?Math.round(imageHeight/parsedScale):undefined;
-    const origin=compact({source:'figma',fileKey,nodeId:id,scale:parsedScale,sourceWidth,sourceHeight,imageWidth,imageHeight});
-    return {fileKey,nodeId:id,scale:parsedScale,sourceWidth,sourceHeight,imageWidth,imageHeight,origin,isReference:true,mimeType:'image/png',bytes:size,data:buffer.subarray(0,size).toString('base64')};
+    const origin=compact({provider:'figma',source:'figma',resourceId:`${fileKey}:${id}`,uri:url,fileKey,nodeId:id,scale:parsedScale,sourceWidth,sourceHeight,imageWidth,imageHeight});
+    const transform={scaleX:parsedScale,scaleY:parsedScale,offsetX:0,offsetY:0};
+    return {fileKey,nodeId:id,scale:parsedScale,sourceWidth,sourceHeight,imageWidth,imageHeight,origin,transform,kind:'original',purpose:'reference',isReference:true,mimeType:'image/png',bytes:size,data:buffer.subarray(0,size).toString('base64')};
   }
 
   async function exportImage({url,nodeId,scale='1'}){
@@ -453,8 +454,9 @@ export function createFigmaReader({token,fetcher=fetch}){
     const data=await get('/v1/images/'+fileKey,{ids:id,format:'png',scale:String(parsedScale)});
     const downloadUrl=data?.images?.[id];
     if(typeof downloadUrl!=='string'||!downloadUrl)throw new FigmaError('Figma 无法渲染该画板或图层，请检查节点是否存在且可见');
-    const origin=compact({source:'figma',fileKey,nodeId:id,scale:parsedScale});
-    return {downloadUrl,filename:`figma-${fileKey.slice(0,12)}-${id.replaceAll(':','-').replaceAll(';','-').slice(0,100)}.png`,origin,isReference:true};
+    const origin=compact({provider:'figma',source:'figma',resourceId:`${fileKey}:${id}`,uri:url,fileKey,nodeId:id,scale:parsedScale});
+    const transform={scaleX:parsedScale,scaleY:parsedScale,offsetX:0,offsetY:0};
+    return {downloadUrl,filename:`figma-${fileKey.slice(0,12)}-${id.replaceAll(':','-').replaceAll(';','-').slice(0,100)}.png`,origin,transform,purpose:'reference',isReference:true};
   }
 
   return {listFrames,readOutline,readFrame,renderPreview,exportImage};

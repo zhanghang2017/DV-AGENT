@@ -111,6 +111,7 @@ export function validateData(data:Data){
   for(const skill of data.settings.skills)if(!text(skill.name)||typeof skill.description!=='string'||!text(skill.directory)||typeof skill.enabled!=='boolean'||(skill.sourceDirectory!==undefined&&!text(skill.sourceDirectory)))fail();
   for(const server of data.settings.mcp){
     if(!text(server.name)||typeof server.enabled!=='boolean')fail();
+    if('builtinToolClassifications' in server||'builtinToolEffectTypes' in server||'builtinTrusted' in server)fail();
     if(server.toolPolicies!==undefined){
       if(!object(server.toolPolicies))fail();
       for(const [name,policy] of Object.entries(server.toolPolicies) as [string,any][]){

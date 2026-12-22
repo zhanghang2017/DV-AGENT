@@ -5,7 +5,12 @@ from __future__ import annotations
 from .context import now
 from .errors import AppError
 from .uncertain_actions import find_candidate_evidence_calls, verify_evidence_for_action
-from .visual_compare import get_visual_state, record_visual_evidence, validate_visual_evidence
+from .visual_compare import (
+    get_visual_state,
+    record_visual_evidence,
+    update_visual_target_status,
+    validate_visual_evidence,
+)
 
 _VERIFICATION_SCHEMA = {
     "type": "object",
@@ -15,7 +20,7 @@ _VERIFICATION_SCHEMA = {
         "references": {"type": "array", "items": {"type": "string", "description": "成功的只读工具调用 ID"}},
         "zoneId": {"type": "string", "description": "可选：区域 ID（整页/画布终验传 __full_page__）"},
         "targetId": {"type": "string", "description": "可选：任务级视觉目标 ID"},
-        "targetKind": {"type": "string", "enum": ["full_page", "canvas", "region"], "description": "可选：视觉验收目标类型"},
+        "targetKind": {"type": "string", "enum": ["full_page", "viewport", "element", "canvas", "region"], "description": "可选：视觉验收目标类型"},
         "stepId": {"type": "string", "description": "可选：关联的结构化 Todo 步骤 ID"},
         "tabId": {"type": "string", "description": "可选：验收目标标签页 ID（默认使用当前任务标签页）"},
         "compareTraceId": {"type": "string", "description": "可选：browser_visual_compare 返回的 compareTraceId"},
@@ -156,6 +161,13 @@ def register_uncertain_action_tools(registry, session, run: dict, *, ask_user_ha
                 raise AppError(f"视觉对比证据所属目标（{ev_target_id}）与验收目标（{req_target_id}）不一致", "INVALID_ARGUMENT")
             ev_ref_ver = ev.get("referenceVersion")
             record_visual_evidence(run, ev, status="verified" if args["passed"] else "failed")
+            if ev_target_id:
+                update_visual_target_status(
+                    run,
+                    ev_target_id,
+                    status="verified" if args["passed"] else "failed",
+                    evidence_ref=compare_trace_id,
+                )
             if args["passed"] and isinstance(vs, dict):
                 vs["active"] = True
                 if is_zone_verify and expected_zone != "__full_page__":
@@ -168,11 +180,29 @@ def register_uncertain_action_tools(registry, session, run: dict, *, ask_user_ha
                         **({"stepId": step_id} if step_id else {}),
                         "verifiedAt": now(),
                     }
+                    from .state_machine import PlanExecuteStateMachine, fulfill_task_requirement
+                    if ev_target_id:
+                        fulfill_task_requirement(run, "verification", evidence_ref=compare_trace_id, resource_id=ev_target_id)
+                    if not PlanExecuteStateMachine._has_incomplete_visual_state(run):
+                        fulfill_task_requirement(run, "verification", req_id="req-visual-verification", evidence_ref=compare_trace_id)
                 else:
                     vs["fullPageVerifiedRevision"] = ev.get("implRevision", vs.get("implRevision", 0))
                     from .state_machine import PlanExecuteStateMachine, fulfill_task_requirement
+                    if ev_target_id:
+                        fulfill_task_requirement(run, "verification", evidence_ref=compare_trace_id, resource_id=ev_target_id)
                     if not PlanExecuteStateMachine._has_incomplete_visual_state(run):
-                        fulfill_task_requirement(run, "verification", evidence_ref=compare_trace_id)
+                        fulfill_task_requirement(
+                            run,
+                            "verification",
+                            req_id="req-visual-verification",
+                            evidence_ref=compare_trace_id,
+                        )
+                        fulfill_task_requirement(
+                            run,
+                            "verification",
+                            evidence_ref=compare_trace_id,
+                            resource_id=ev_target_id or target_tab_id or None,
+                        )
         verification_record = {
             "passed": args["passed"],
             "summary": args["summary"].strip(),

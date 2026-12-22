@@ -16,7 +16,7 @@ import { configureSearchEngine, searchURL } from './search-url.js';
 import { configureSearchProvider, type SearchProviderConfig } from './web-tools.js';
 import type { ModalCredentials } from './workspace-exec.js';
 import type { TabStore } from './tab-store.js';
-import { address, buildTabContext, clampSideWidth, isInternalUrl, type Tabs } from './tabs.js';
+import { buildTabContext, clampSideWidth, isInternalUrl, type Tabs } from './tabs.js';
 import type { ToolResults } from './tool-results.js';
 import { handleBrowserIpcMethod } from './ipc-browser.js';
 import { handleLibraryIpcMethod } from './ipc-library.js';
@@ -959,6 +959,12 @@ export function registerMainIpcHandlers(ctx: MainIpcContext): void {
         });
       planConfirmQueues.set(lockKey, current);
       return current;
+    }
+    if (method === 'mcp.builtin.status') {
+      return host.execute('mcp.builtin.status', args ?? {});
+    }
+    if (method === 'mcp.builtin.reconnect') {
+      return host.execute('mcp.builtin.reconnect', args ?? {});
     }
     if (method === 'artifact.revision') return service.request(method, args);
     if (aiMethods.has(method)) return service.request(method, args, method === 'mcp.test' ? 45000 : 30000);

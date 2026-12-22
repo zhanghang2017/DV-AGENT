@@ -4,99 +4,92 @@ const assert=require('node:assert/strict');
 const path=require('node:path');
 const {pathToFileURL}=require('node:url');
 if(!process.env.DV_AGENT_DATA_DIR)throw new Error('Use scripts/run-smoke.mjs --eval');
-app.setPath('userData',process.env.DV_AGENT_DATA_DIR);
+const dataDir=process.env.DV_AGENT_DATA_DIR;
+app.setPath('userData',dataDir);
+app.setPath('sessionData',dataDir);
 app.disableHardwareAcceleration();
 app.commandLine.appendSwitch('site-per-process');
 const deadline=setTimeout(()=>{console.error('browser eval smoke deadline');app.exit(1);},90000);
-let server,window;
+let server,window,mcpHost;
 const load=async name=>import(pathToFileURL(path.resolve('dist/desktop/'+name+'.js')).href);
+function getText(res){
+  return (res?.content||[]).filter(c=>c.type==='text').map(c=>c.text).join('\n');
+}
+function extractRef(snapshotText,pattern){
+  for(const line of snapshotText.split(/\r?\n/)){
+    if(pattern.test(line)){
+      const m=line.match(/\[ref=([^\]]+)\]/);
+      if(m)return m[1];
+    }
+  }
+  return null;
+}
 async function run(){
   await app.whenReady();
-  const {BrowserTools}=await load('browser-tools');
+  const {BrowserMcpHost}=await load('browser-mcp-host');
+  const {DesktopHost}=await load('host');
+  const {resolveWebContentsTargetId}=await load('tabs');
   server=createServer((req,res)=>{
     res.setHeader('Content-Type','text/html');
     res.setHeader('Content-Security-Policy',"script-src 'self'; object-src 'none'");
     const port=server.address().port;
-    res.end(req.url.startsWith('/child')?'<title>Child</title><button id="child">Child button</button>':req.url.startsWith('/same')?'<title>Same</title><button id="same">Same button</button>':`<title>Eval fixture</title><button id="main">Main button</button><div id="shadow"></div><iframe src="http://localhost:${port}/child"></iframe><iframe id="same-frame" src="/same"></iframe>`);
+    res.end(req.url.startsWith('/child')?'<title>Child</title><button id="child" onclick="window.clicked=(window.clicked||0)+1">Child button</button>':req.url.startsWith('/same')?'<title>Same</title><button id="same">Same button</button>':`<title>Eval fixture</title><button id="main">Main button</button><div id="shadow"></div><iframe title="Child Frame" src="http://localhost:${port}/child"></iframe><iframe id="same-frame" title="Same Frame" src="/same"></iframe>`);
   });
-  await new Promise(r=>server.listen(0,'0.0.0.0',r));
-  window=new BrowserWindow({show:false,webPreferences:{contextIsolation:true,nodeIntegration:false}});
+  await new Promise(r=>server.listen(0,'127.0.0.1',r));
+  window=new BrowserWindow({show:false,webPreferences:{contextIsolation:true,nodeIntegration:false,backgroundThrottling:false}});
   const page=window.webContents;
   let revision=1;
   page.on('did-navigate',()=>revision++);
-  const tab={id:'eval',get revision(){return revision},view:{webContents:page}};
-  const tools=new BrowserTools({get:()=>tab});
-  const target={tabId:'eval'},signal=new AbortController().signal;
-  const permissions=[];
-  const run=(args,authorize=async(...args)=>permissions.push(args))=>tools.run('browser_eval',args,target,authorize,signal);
+  const tab={id:'eval',get revision(){return revision;},get url(){return page.getURL();},view:{webContents:page}};
+  const tabsProxy={
+    items:[tab],
+    active:'eval',
+    get:()=>tab,
+    getCdpTargetId:()=>resolveWebContentsTargetId(page),
+  };
+  mcpHost=new BrowserMcpHost({
+    tabs:tabsProxy,
+    outputDir:path.join(dataDir,'mcp-out'),
+    disconnectWhenIdle:true,
+  });
+  const host=new DesktopHost(tabsProxy,()=>{if(host.permission)host.answer(host.permission.id,'session');},()=>{},()=>false);
+  host.setBrowserProvider(mcpHost);
+  host.register({runId:'eval-smoke',chatId:'eval-smoke',tabId:'eval',profileId:'smoke'});
+
   const url=`http://127.0.0.1:${server.address().port}/`;
   await page.loadURL(url);
-  assert.equal((await run({script:'document.title'})).value,'Eval fixture');
-  const diagnostic=await run({script:'console.log("diagnostic"); return 42;'});
-  assert.equal(diagnostic.value,42);assert.ok(diagnostic.logs.some(l=>l.text==='diagnostic'));
-  assert.equal((await run({script:'({args}) => args.text',format:'function',args:{text:'quote " \\ newline\n'}})).value,'quote " \\ newline\n');
-  await run({script:'document.getElementById("shadow").attachShadow({mode:"open"}).innerHTML="<button id=inside>Shadow button</button>"'});
-  const read=()=>tools.run('browser_read',{},target,async()=>{},signal);
-  let snapshot=await read();
-  const find=(label)=>snapshot.elements.find(e=>(e.name||e.label)===label);
+
+  const call=(name,args)=>host.execute('browser.run',{runId:'eval-smoke',name,args}).then(r=>r.result);
+
+  // 1. Basic sync & async evaluate
+  assert.ok(getText(await call('browser_evaluate',{function:'() => document.title'})).includes('Eval fixture'));
+  const asyncVal=getText(await call('browser_evaluate',{function:'async () => { await new Promise(r => setTimeout(r, 20)); return { answer: 42 }; }'}));
+  assert.ok(asyncVal.includes('42'));
+
+  // 2. Shadow DOM + same-origin & cross-origin iframe refs via official browser_snapshot
+  await call('browser_evaluate',{function:'() => { document.getElementById("shadow").attachShadow({mode:"open"}).innerHTML="<button id=inside>Shadow button</button>"; }'});
+  const snap=getText(await call('browser_snapshot',{}));
   for(const label of ['Main button','Shadow button','Child button','Same button']){
-    assert.ok(find(label),`missing ${label}`);
-    assert.equal((await run({script:'({el}) => el.textContent',format:'function',ref:find(label).ref})).value,label);
+    const ref=extractRef(snap,new RegExp(label));
+    assert.ok(ref,`missing ref for ${label} in snapshot:\n${snap}`);
   }
-  const childFrame=find('Child button').frameId;
-  assert.equal((await run({script:'document.title',frameId:childFrame})).value,'Child');
-  await run({script:'({el})=>el.addEventListener("click",()=>{window.clicked=(window.clicked||0)+1})',format:'function',ref:find('Child button').ref});
-  await tools.run('browser_click',{ref:find('Child button').ref},target,async()=>{},signal);
-  assert.equal((await run({script:'window.clicked',frameId:childFrame})).value,1);
-  const hover=await tools.run('browser_hover',{ref:find('Child button').ref},target,async()=>{},signal);
-  const outer=(await run({script:'const f=document.querySelector("iframe");const r=f.getBoundingClientRect();return {x:r.left+f.clientLeft,y:r.top+f.clientTop};'})).value;
-  const inner=(await run({script:'({el})=>{const r=el.getBoundingClientRect();return {x:r.left+r.width/2,y:r.top+r.height/2}}',format:'function',ref:find('Child button').ref})).value;
-  assert.ok(Math.abs(hover.x-outer.x-inner.x)<=1);assert.ok(Math.abs(hover.y-outer.y-inner.y)<=1);
-  assert.ok(permissions.some(([scope])=>scope===`web:http://localhost:${server.address().port}`));
-  assert.deepEqual((await run({script:'({refs,args})=>[refs.first.textContent,refs.second.textContent,args.limit]',format:'function',refs:{first:find('Main button').ref,second:find('Shadow button').ref},args:{limit:2}})).value,['Main button','Shadow button',2]);
-  await assert.rejects(run({script:'1',refs:{a:find('Main button').ref,b:find('Child button').ref}}),e=>e.code==='EVAL_CROSS_FRAME'&&e.executionStarted===false);
-  snapshot=await tools.run('browser_read',{selector:'button'},target,async()=>{},signal);
-  assert.equal((await run({script:'({el})=>el.textContent',format:'function',ref:find('Child button').ref})).value,'Child button');
-  const oldSame=find('Same button').ref;
-  await run({script:'await new Promise(resolve=>{const f=document.getElementById("same-frame");f.onload=resolve;f.src="/same?reloaded";}); return true;'});
-  await assert.rejects(run({script:'el.textContent',ref:oldSame}),e=>e.code==='EVAL_STALE_CONTEXT'&&!e.executionStarted);
-  const oldMain=find('Main button').ref;
-  await run({script:'document.getElementById("main").remove()'});
-  await assert.rejects(run({script:'el.textContent',ref:oldMain}),e=>e.executionStarted===false);
-  await assert.rejects(run({script:'throw new TypeError("diagnostic error")'}),e=>e.code==='EVAL_SCRIPT_ERROR'&&e.scriptStack.includes('dv-browser-eval-'));
-  const special=await run({script:'const a={n:12n}; a.self=a; Object.defineProperty(a,"bad",{enumerable:true,get(){throw Error("getter invoked")}}); return a;'});
-  assert.equal(special.value.n,'12n');assert.equal(special.value.self,'[Circular]');assert.equal(special.value.bad,'[Getter]');
-  assert.equal((await run({script:'new Date("2026-01-01T00:00:00Z")'})).value,'2026-01-01T00:00:00.000Z');
-  const map=(await run({script:'new Map([["a",1]])'})).value;
-  assert.equal(map.type,'map');assert.equal(map.entries[0].key,'a');assert.equal(map.entries[0].value,1);
-  const set=(await run({script:'new Set([1,2])'})).value;
-  assert.equal(set.type,'set');assert.equal(set.entries.length,2);
-  assert.equal((await run({script:'document.querySelectorAll("iframe")'})).value.length,2);
-  const node=await run({script:'document.getElementById("shadow")'});assert.equal(node.value.tag,'div');
-  const escaped=await run({script:'for(let i=0;i<20;i++)console.log("\\u0000".repeat(800)); return "x".repeat(60000);'});
-  assert.ok(Buffer.byteLength(JSON.stringify(escaped))<=65536);
-  const textSnapshot=await tools.run('browser_read',{include:['text']},target,async()=>{},signal);
-  const textFrame=textSnapshot.frames.find(f=>f.url.includes('localhost'));
-  assert.equal((await run({script:'document.title',frameId:textFrame.frameId})).value,'Child');
-  assert.equal((await run({script:'"x".repeat(100000)'})).truncated,true);
-  await assert.rejects(run({script:'window.evalCount=(window.evalCount||0)+1; await new Promise(()=>{});',timeoutMs:500}),e=>e.code==='EVAL_TIMEOUT'&&e.executionStarted);
-  try{assert.equal((await run({script:'window.evalCount'})).value,1);}catch(error){assert.equal(error.code,'EVAL_BUSY');}
-  await page.executeJavaScript("history.pushState({}, '', '#spa')");
-  revision++;
-  await assert.rejects(run({script:'1'}),e=>e.code==='EVAL_BUSY');
-  const reload=async()=>{const loaded=new Promise(r=>page.once('did-finish-load',r));page.reload();await loaded;};
-  await reload();
-  assert.equal((await run({script:'1+1'})).value,2);
-  await assert.rejects(run({script:'while(true){}',timeoutMs:500}),e=>e.code==='EVAL_TIMEOUT');
-  await reload();
-  assert.equal((await run({script:'2+2'})).value,4);
-  const before=permissions.length;
-  await assert.rejects(run({script:'const a = (;'}),e=>e.executionStarted===false);
-  assert.equal(permissions.length,before);
-  page.debugger.attach('1.3');
-  await assert.rejects(run({script:'1'}),e=>e.code==='CDP_BUSY'&&!e.executionStarted);
-  assert.equal(page.debugger.isAttached(),true);page.debugger.detach();
-  assert.equal(page.debugger.listenerCount('message'),0);
-  console.log('browser_eval Electron smoke passed');
+  const childRef=extractRef(snap,/Child button/);
+  await call('browser_click',{target:childRef});
+  await call('browser_hover',{target:childRef});
+
+  // 3. Blocked unsafe tool rejected before execution
+  await assert.rejects(
+    call('browser_run_code_unsafe',{code:'1+1'}),
+    e=>e.code==='TOOL_BLOCKED_BY_POLICY'&&e.executionStarted===false,
+  );
+
+  // 4. Script error reports failed phase
+  await assert.rejects(
+    call('browser_evaluate',{function:'() => { throw new TypeError("diagnostic error"); }'}),
+    e=>e.phase==='failed',
+  );
+
+  host.finish('eval-smoke');
+  console.log('browser_evaluate official Playwright MCP Electron smoke passed');
 }
-run().then(()=>{clearTimeout(deadline);window?.destroy();server?.close();app.exit(0)},error=>{console.error(error);clearTimeout(deadline);window?.destroy();server?.close();app.exit(1)});
+run().then(async()=>{clearTimeout(deadline);if(mcpHost)await mcpHost.dispose().catch(()=>{});window?.destroy();server?.close();app.exit(0);},async error=>{console.error(error);clearTimeout(deadline);if(mcpHost)await mcpHost.dispose().catch(()=>{});window?.destroy();server?.close();app.exit(1);});

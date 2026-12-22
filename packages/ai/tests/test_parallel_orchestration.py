@@ -19,7 +19,7 @@ class TestParallelOrchestration(unittest.IsolatedAsyncioTestCase):
             return {}
 
         for name, cls in (
-            ("browser_read", "readonly"),
+            ("browser_snapshot", "readonly"),
             ("browser_tabs", "readonly"),
             ("web_fetch", "readonly"),
             ("browser_click", "side_effect"),
@@ -33,9 +33,9 @@ class TestParallelOrchestration(unittest.IsolatedAsyncioTestCase):
         worker_reg = build_worker_registry(reg)
         self.assertEqual(set(worker_reg.entries.keys()), {"web_fetch", "mcp_figma_read"})
 
-        # Custom profile can still opt into browser_read when isolated tab support is added
+        # Custom profile can still opt into browser_snapshot when isolated tab support is added
         browser_worker_reg = build_worker_registry(reg, excluded_tools={"parallel_tasks"})
-        self.assertIn("browser_read", browser_worker_reg.entries)
+        self.assertIn("browser_snapshot", browser_worker_reg.entries)
 
     async def test_parent_cancellation_cancels_and_awaits_all_workers(self):
         started = asyncio.Event()

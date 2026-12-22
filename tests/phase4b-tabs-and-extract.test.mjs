@@ -133,7 +133,17 @@ test('host: sharedTabGrants allow cross-tab extraction and auto-revoke on origin
     },
   ]);
 
-  const host = new DesktopHost(tabs, () => {}, () => {}, () => false);
+  const host = new DesktopHost(tabs, () => {}, () => {}, () => false, undefined, undefined, () => true);
+  host.setBrowserProvider({
+    listTools: async () => [{ name: 'browser_snapshot', inputSchema: {} }],
+    call: async (target, name) => {
+      if (name === 'browser_snapshot' && target.tabId === 't2') {
+        return { source: 'official_playwright_mcp', tool: name, tabId: target.tabId, executionState: 'completed', content: [{ type: 'text', text: 'Plans: Pro $20' }] };
+      }
+      return { source: 'official_playwright_mcp', tool: name, tabId: target.tabId, executionState: 'completed', content: [{ type: 'text', text: 'Page A' }] };
+    },
+    release: async () => {},
+  });
   host.execute('run.register', {
     runId: 'r1',
     chatId: 'c1',
@@ -143,102 +153,49 @@ test('host: sharedTabGrants allow cross-tab extraction and auto-revoke on origin
 
   const ok = await host.execute('browser.run', {
     runId: 'r1',
-    name: 'browser_read',
-    args: { tabId: 't2', include: ['tables'] },
+    name: 'browser_snapshot',
+    args: { tabId: 't2' },
   });
-  assert.equal(ok.result.tables.length, 1);
-  assert.equal(ok.result.tables[0].caption, 'Plans');
+  assert.ok(ok.result.content[0].text.includes('Plans'));
   assert.equal(ok.tabId, 't1');
   assert.equal(ok.tabContext.some((t) => t.id === 't2' && t.shared), true);
 
-  // Unshared private tab is blocked from listing, selection, and cross-tab extraction
-  const listed = await host.execute('browser.run', { runId: 'r1', name: 'browser_tabs', args: {} });
-  assert.deepEqual(listed.result.map((t) => t.id).sort(), ['t1', 't2']);
+  // Unshared private tab is blocked from selection and cross-tab snapshot
   await assert.rejects(
-    host.execute('browser.run', { runId: 'r1', name: 'browser_select', args: { tabId: 't3' } }),
-    /未授权访问/,
+    host.execute('browser.run', { runId: 'r1', name: 'browser_tabs', args: { action: 'select', index: 2 } }),
+    /超出已授权范围|未授权/,
   );
   await assert.rejects(
-    host.execute('browser.run', { runId: 'r1', name: 'browser_read', args: { tabId: 't3', include: ['tables'] } }),
+    host.execute('browser.run', { runId: 'r1', name: 'browser_snapshot', args: { tabId: 't3' } }),
     /未授权/,
   );
 
   // Origin change automatically revokes t2 grant
   tabs.get('t2').url = 'https://evil.example.com/phish';
   await assert.rejects(
-    host.execute('browser.run', { runId: 'r1', name: 'browser_read', args: { tabId: 't2', include: ['tables'] } }),
+    host.execute('browser.run', { runId: 'r1', name: 'browser_snapshot', args: { tabId: 't2' } }),
     /自动失效/,
   );
   await assert.rejects(
-    host.execute('browser.run', { runId: 'r1', name: 'browser_select', args: { tabId: 't2' } }),
-    /自动失效/,
+    host.execute('browser.run', { runId: 'r1', name: 'browser_tabs', args: { action: 'select', index: 1 } }),
+    /超出已授权范围|自动失效/,
   );
 });
 
-test('browserTools: unified browser_read supports tables/links views, pagination, link dedup and recoverable selector errors', async () => {
-  const readTool = browserTools.find((t) => t.function.name === 'browser_read');
-  assert.ok(readTool);
-  assert.equal(browserTools.some((t) => t.function.name === 'browser_extract_tables' || t.function.name === 'browser_extract_links'), false);
-  assert.equal(readTool.function.parameters.additionalProperties, false);
-  assert.equal(readTool.function.parameters.properties.limit.maximum, 300);
-  assert.equal(readTool.function.parameters.properties.maxRows.maximum, 200);
-
-  const tabs = createMockTabs([
-    {
-      id: 't1',
-      url: 'https://docs.example.com/guide',
-      title: 'Docs',
-      scriptHandler: (code) => {
-        if (code.includes('invalidSelector') && code.includes('bad[[')) {
-          return { invalidSelector: true };
-        }
-        if (code.includes('tables:')) {
-          return {
-            url: 'https://docs.example.com/guide',
-            title: 'Docs',
-            tables: [
-              { headers: ['A'], rows: [['1']], totalRows: 1, truncated: false },
-              { headers: ['B'], rows: [['2']], totalRows: 1, truncated: false },
-            ],
-          };
-        }
-        return {
-          url: 'https://docs.example.com/guide',
-          title: 'Docs',
-          links: [
-            { text: 'Home', href: 'https://docs.example.com/', origin: 'https://docs.example.com' },
-            { text: 'Home Full', href: 'https://docs.example.com/', origin: 'https://docs.example.com' },
-            { text: 'GitHub', href: 'https://github.com/org/repo', origin: 'https://github.com' },
-          ],
-        };
-      },
-    },
+test('browserTools: unified catalog exposes official MCP tools without legacy duplicates', async () => {
+  const { buildUnifiedBrowserCatalog } = await import('../dist/desktop/browser-tools.js');
+  const unified = buildUnifiedBrowserCatalog([
+    { name: 'browser_snapshot', description: 'Page snapshot', inputSchema: { type: 'object', properties: {} } },
+    { name: 'browser_click', description: 'Click', inputSchema: { type: 'object', properties: { target: { type: 'string' } }, required: ['target'] } },
   ]);
-
-  const tools = new BrowserTools(tabs);
-  const tableRes = await tools.run(
-    'browser_read',
-    { include: ['tables'], offset: 0, limit: 1 },
-    { tabId: 't1' },
-    async () => {},
-  );
-  assert.equal(tableRes.totalMatched, 2);
-  assert.equal(tableRes.returnedCount, 1);
-  assert.equal(tableRes.hasMore, true);
-  assert.equal(tableRes.truncated, true);
-
-  const linkRes = await tools.run(
-    'browser_read',
-    { include: ['links'], sameOriginOnly: true },
-    { tabId: 't1' },
-    async () => {},
-  );
-  assert.equal(linkRes.totalMatched, 1);
-  assert.equal(linkRes.links[0].text, 'Home Full');
-  assert.equal(linkRes.links[0].isExternal, false);
-
-  await assert.rejects(
-    tools.run('browser_read', { include: ['links'], selector: 'bad[[' }, { tabId: 't1' }, async () => {}),
-    /无效 CSS 选择器/,
-  );
+  const names = unified.map((t) => t.function.name);
+  assert.equal(new Set(names).size, names.length, 'Catalog must not contain duplicate tool names');
+  assert.equal(names.includes('browser_snapshot'), true);
+  assert.equal(names.includes('browser_click'), true);
+  assert.equal(names.includes('web_search'), true);
+  assert.equal(names.includes('web_fetch'), true);
+  assert.equal(names.includes('readImage'), true);
+  assert.equal(names.includes('browser_read'), false);
+  assert.equal(names.includes('browser_extract_tables'), false);
+  assert.equal(names.includes('browser_extract_links'), false);
 });

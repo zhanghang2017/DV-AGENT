@@ -17,15 +17,21 @@ class StateIntegrityError(AppError):
 
 
 PAGE_MUTATING_TOOLS = {
-    "browser_eval",
+    # Official @playwright/mcp mutating tools
+    "browser_evaluate",
     "browser_click",
-    "browser_hover",
-    "browser_mouse",
-    "browser_drag",
-    "browser_input",
-    "browser_upload_file",
+    "browser_type",
+    "browser_fill_form",
     "browser_select_option",
-    "browser_press",
+    "browser_hover",
+    "browser_drag",
+    "browser_drop",
+    "browser_press_key",
+    "browser_file_upload",
+    "browser_handle_dialog",
+    "browser_resize",
+    "browser_emulate_media",
+    "browser_close",
 }
 
 
@@ -124,6 +130,7 @@ class RunBrowserState:
         has_new_images: bool = False,
         media: Any = None,
         round_idx: int | None = None,
+        capabilities: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Apply domain outcomes; failed means the trusted caller confirmed no effect.
 
@@ -131,9 +138,26 @@ class RunBrowserState:
         never sufficient to establish that a browser operation had no effect.
         has_new_images is retained for caller compatibility, not invalidation.
         """
-        is_mutating = tool_name in PAGE_MUTATING_TOOLS
-        is_navigation = tool_name in ("browser_open", "browser_navigate")
-        is_tab_select = tool_name == "browser_select"
+        caps = capabilities if isinstance(capabilities, dict) else {}
+        is_navigation = (
+            caps.get("access") == "navigation"
+            if "access" in caps
+            else tool_name in ("browser_navigate", "browser_navigate_back")
+        )
+        is_mutating = (
+            bool(caps["mutatesPage"]) and not is_navigation
+            if "mutatesPage" in caps
+            else tool_name in PAGE_MUTATING_TOOLS
+        )
+        if is_mutating and tool_name == "browser_evaluate" and status == "succeeded":
+            from .tool_executor import is_readonly_eval_call
+            if is_readonly_eval_call(args, result):
+                is_mutating = False
+        is_tab_select = (
+            tool_name == "browser_tabs"
+            and isinstance(args, dict)
+            and args.get("action") in ("select", "new")
+        )
         may_have_side_effect = (
             status == "succeeded"
             or status in ("cancelled", "unknown")
@@ -191,12 +215,15 @@ class RunBrowserState:
         last_url: str | None = None
 
         if status == "succeeded" and isinstance(result, dict):
-            read_page_key = result.pop("pageKey", None) if tool_name == "browser_read" else None
-            if tool_name == "browser_read":
+            is_page_read = tool_name in ("browser_read", "browser_snapshot", "browser_find")
+            read_page_key = result.pop("pageKey", None) if is_page_read else None
+            if is_page_read:
                 read_vs = get_visual_state(run, target_tab_id, create=False)
                 if isinstance(read_vs, dict) and read_vs.get("active"):
                     r_key = str(read_page_key or browser_url_key(result.get("url") or ""))
-                    r_rev = int(result["revision"]) if isinstance(result.get("revision"), int) else None
+                    r_rev = int(result["pageRevision"]) if isinstance(result.get("pageRevision"), int) else (
+                        int(result["revision"]) if isinstance(result.get("revision"), int) else None
+                    )
                     if sync_visual_target(read_vs, tab_id=target_tab_id, page_key=r_key or None, page_revision=r_rev):
                         mark_visual_evidence_stale(run, tab_id=target_tab_id)
                         reopen_stale_visual_todos(run, tab_id=target_tab_id)
@@ -214,17 +241,24 @@ class RunBrowserState:
                     run["pendingNavigationTarget"] = {"requestedUrl": req_url, "landedUrl": landed_url}
                 elif result.get("redirected") is False:
                     run.pop("pendingNavigationTarget", None)
-            elif tool_name == "browser_read" and isinstance(run.get("pendingNavigationTarget"), dict):
+            elif is_page_read and isinstance(run.get("pendingNavigationTarget"), dict):
                 if safe_browser_url(run["pendingNavigationTarget"].get("requestedUrl", "")) == safe_browser_url(result.get("url", "")):
                     run.pop("pendingNavigationTarget", None)
             elif tool_name in ("browser_handoff", "ask_user") and not result.get("cancelled"):
                 run.pop("pendingNavigationTarget", None)
 
-            if run.get("browserBlock") and (is_navigation or tool_name == "browser_read"):
+            if run.get("browserBlock") and (is_navigation or is_page_read):
                 trace["browserTabId"] = run["tabId"]
-                if tool_name == "browser_read" and result.get("url") and (
-                    str(result.get("text") or "").strip() or result.get("tables") or result.get("links")
-                ):
+                has_read_body = bool(
+                    str(result.get("text") or "").strip()
+                    or result.get("tables")
+                    or result.get("links")
+                    or (isinstance(result.get("content"), list) and any(
+                        isinstance(p, dict) and p.get("type") == "text" and str(p.get("text") or "").strip()
+                        for p in result["content"]
+                    ))
+                )
+                if is_page_read and result.get("url") and has_read_body:
                     trace["browserEvidence"] = {
                         "tabId": run["tabId"],
                         "url": safe_browser_url(result["url"]),

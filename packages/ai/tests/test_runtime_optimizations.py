@@ -1597,9 +1597,9 @@ class RuntimeOptimizationsTest(unittest.IsolatedAsyncioTestCase):
     def test_unknown_mcp_tool_does_not_mark_mutated(self):
         from dv_agent.tool_executor import _is_mutating_tool_call
 
-        self.assertFalse(_is_mutating_tool_call("mcp_94d1ba6174fd_0", {"url": "https://figma.com"}, "unknown", False))
-        self.assertFalse(_is_mutating_tool_call("figma_download_image", {"nodeId": "1:2"}, "side_effect", False))
-        self.assertFalse(_is_mutating_tool_call("browser_eval", {"script": "return window.__DVSDK__.getLayout()"}, "side_effect", False))
+        self.assertFalse(_is_mutating_tool_call("mcp_94d1ba6174fd_0", {"url": "https://example.com"}, "unknown", False))
+        self.assertFalse(_is_mutating_tool_call("mcp_export_asset", {"resourceId": "1:2"}, "side_effect", False, effect_type="read"))
+        self.assertFalse(_is_mutating_tool_call("browser_snapshot", {}, "readonly", False))
         self.assertTrue(_is_mutating_tool_call("browser_eval", {"script": "return window.__DVSDK__.setProps({})"}, "side_effect", False))
         self.assertTrue(_is_mutating_tool_call("browser_eval", {"script": "return 1", "files": {"a": "x.png"}}, "side_effect", False))
         self.assertTrue(_is_mutating_tool_call("artifact_write", {"name": "a.md"}, "side_effect", False))
@@ -1701,11 +1701,11 @@ class RuntimeOptimizationsTest(unittest.IsolatedAsyncioTestCase):
         def _img_part(tag: str) -> dict:
             return {"type": "image", "data": tag * 32, "mimeType": "image/png"}
 
-        # Active reference image (MCP)
+        # Active reference image (explicit normalized purpose metadata)
         buf.ingest_tool_result_details(
             "mcp_figma_export",
             "c0",
-            {"content": [_img_part("A")]},
+            {"purpose": "reference", "isReference": True, "content": [_img_part("A")]},
             round_idx=1,
         )
         # Three readImage calls across different rounds -> cap at 2 non-reference images
@@ -1762,7 +1762,7 @@ class RuntimeOptimizationsTest(unittest.IsolatedAsyncioTestCase):
         buf.ingest_tool_result_details(
             "mcp_figma_export",
             "ref-main",
-            {"content": [{"type": "image", "data": ref_b64, "mimeType": "image/png"}]},
+            {"purpose": "reference", "isReference": True, "content": [{"type": "image", "data": ref_b64, "mimeType": "image/png"}]},
             round_idx=1,
         )
         buf.ingest_tool_result_details(
@@ -1773,7 +1773,7 @@ class RuntimeOptimizationsTest(unittest.IsolatedAsyncioTestCase):
         )
 
         async def fake_host(method, payload, **_kw):
-            if method == "browser.run" and payload.get("name") == "browser_screenshot":
+            if method == "browser.run" and payload.get("name") == "browser_take_screenshot":
                 return {
                     "result": {
                         "url": "http://localhost:8080/designer",

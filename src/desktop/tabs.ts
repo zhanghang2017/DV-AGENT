@@ -199,7 +199,28 @@ export function buildTabContext(
 }
 
 export interface MainResponseInfo {url:string;statusCode:number;revision:number}
-export interface Tab {id:string;view:WebContentsView;title:string;url:string;favicon:string;revision:number;error:string;certError?:CertErrorInfo|null;insecure?:boolean;chatId?:string;sideOpen?:boolean;hidden?:boolean;agentWork?:boolean;agentWorkOrigin?:string;agentTargetGuard?:(url:string)=>void;transient?:boolean;agentNavigationGuards?:number;researchReady?:Promise<void>;lastMainResponse?:MainResponseInfo}
+export interface Tab {id:string;view:WebContentsView;title:string;url:string;favicon:string;revision:number;error:string;certError?:CertErrorInfo|null;insecure?:boolean;chatId?:string;sideOpen?:boolean;hidden?:boolean;agentWork?:boolean;agentWorkOrigin?:string;agentTargetGuard?:(url:string)=>void;transient?:boolean;agentNavigationGuards?:number;researchReady?:Promise<void>;lastMainResponse?:MainResponseInfo;cdpTargetId?:string}
+
+/** Resolves the authoritative Chromium CDP targetId for an Electron WebContents via Target.getTargetInfo. */
+export async function resolveWebContentsTargetId(wc: Electron.WebContents): Promise<string> {
+  if (!wc || wc.isDestroyed()) throw new Error('目标页面已销毁');
+  const alreadyAttached = wc.debugger.isAttached();
+  if (!alreadyAttached) wc.debugger.attach('1.3');
+  try {
+    const info = await wc.debugger.sendCommand('Target.getTargetInfo');
+    const targetId = typeof info?.targetInfo?.targetId === 'string' ? info.targetInfo.targetId.trim() : '';
+    if (!targetId) throw new Error('未能获取页面 CDP targetId');
+    return targetId;
+  } finally {
+    if (!alreadyAttached) {
+      try {
+        if (wc.debugger.isAttached()) wc.debugger.detach();
+      } catch {
+        /* Page may have closed. */
+      }
+    }
+  }
+}
 export class Tabs {
   items:Tab[]=[];active='';settings=false;findOpen=false;sideWidth=DEFAULT_SIDE_WIDTH;
   private faviconCache=new Map<string,string>();
@@ -213,6 +234,15 @@ export class Tabs {
   }
   state(){return this.items.filter(t=>!t.hidden).map(t=>({id:t.id,title:t.title,url:t.url,favicon:t.favicon,revision:t.revision,error:t.error,certError:t.certError??null,insecure:!!t.insecure,chatId:t.chatId??'',sideOpen:!!t.sideOpen,loading:t.view.webContents.isLoading(),back:t.view.webContents.navigationHistory.canGoBack(),forward:t.view.webContents.navigationHistory.canGoForward()}));}
   get(id=this.active){const t=this.items.find(t=>t.id===id);if(!t)throw new Error('目标标签已关闭');return t;}
+  async getCdpTargetId(id=this.active):Promise<string>{
+    const t=this.get(id);
+    const wc=t.view.webContents;
+    if(wc.isDestroyed())throw new Error('目标标签已关闭');
+    if(t.cdpTargetId)return t.cdpTargetId;
+    const targetId=await resolveWebContentsTargetId(wc);
+    t.cdpTargetId=targetId;
+    return targetId;
+  }
   create(url='',options?:{afterId?:string;chatId?:string;sideOpen?:boolean;activate?:boolean;hidden?:boolean;agentWork?:boolean;anonymousWork?:boolean;researchOrigins?:ReadonlySet<string>;researchUrls?:ReadonlySet<string>}) {
     const research=options?.researchOrigins;
     const partition=research||options?.anonymousWork?`task-${randomUUID()}`:this.getPartition();
@@ -229,7 +259,7 @@ export class Tabs {
       const session=wc.session;
       wc.setWebRTCIPHandlingPolicy('disable_non_proxied_udp');
       const network=startResearchNetwork(session,research,async targetUrl=>this.win.webContents.session.resolveProxy(targetUrl));
-      t.researchReady=network.ready;
+      t.researchReady=network.ready.then(()=>wc.isDestroyed()?undefined:wc.loadURL('about:blank').catch(()=>{}));
       session.setPermissionRequestHandler((_contents,_permission,answer)=>answer(false));
       session.setPermissionCheckHandler(()=>false);
       session.on('will-download',event=>event.preventDefault());

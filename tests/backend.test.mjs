@@ -12,7 +12,7 @@ import {DesktopApplication} from '../dist/desktop/application.js';
 import {BackendBridge} from '../dist/desktop/backend.js';
 import {DesktopHost} from '../dist/desktop/host.js';
 import {DownloadManager} from '../dist/desktop/downloads.js';
-import {browserTools} from '../dist/desktop/browser-tools.js';
+import {buildUnifiedBrowserCatalog} from '../dist/desktop/browser-tools.js';
 import electron from 'electron';
 import {createHash} from 'node:crypto';
 import {DatabaseSync} from 'node:sqlite';
@@ -36,12 +36,42 @@ async function kernelHttp(t,handler){
     return handler(Object.assign(Readable.from([JSON.stringify(data)]),{headers:req.headers,url:req.url}),res);
   });
 }
+const officialTestTools=buildUnifiedBrowserCatalog([
+  {name:'browser_navigate',description:'Navigate to a URL',inputSchema:{type:'object',properties:{url:{type:'string'}},required:['url']}},
+  {name:'browser_snapshot',description:'Page snapshot',inputSchema:{type:'object',properties:{}}},
+  {name:'browser_click',description:'Click',inputSchema:{type:'object',properties:{target:{type:'string'}},required:['target']}},
+  {name:'browser_take_screenshot',description:'Take a screenshot',inputSchema:{type:'object',properties:{scale:{type:'string'}},required:['scale']}},
+  {name:'browser_evaluate',description:'Evaluate JavaScript',inputSchema:{type:'object',properties:{function:{type:'string'}},required:['function']}},
+  {name:'browser_tabs',description:'Manage tabs',inputSchema:{type:'object',properties:{action:{type:'string'}},required:['action']}},
+]);
 async function fixture(t,options={},prepareRuntime,downloads){
   const directory=await mkdtemp(path.join(tmpdir(),'dv-python-test-'));
   let mutations=0;
   const tabs={active:'first',get(id='first'){assert.equal(id,'first');return {id:'first',revision:1,view:{webContents:{getURL:()=> 'https://example.test/',executeJavaScriptInIsolatedWorld:async()=>{mutations++;return true;}}}};}};
   let bridge;
   const host=new DesktopHost(tabs,()=>{},(runId,waiting)=>{if(bridge.status==='ready')void bridge.request('run.permission',{runId,waiting}).catch(()=>{});},id=>repository.publicSettings().mcp.some(c=>c.id===id&&c.enabled),downloads);
+  host.setBrowserProvider({
+    listTools:async()=>[],
+    call:async(target,name,args)=>{
+      if(name==='browser_click'){mutations++;return {source:'official_playwright_mcp',tool:name,tabId:target.tabId,executionState:'completed',content:[{type:'text',text:'clicked'}]};}
+      if(name==='browser_navigate'){
+        if(typeof tabs.navigate==='function'){
+          const tabId=tabs.create?tabs.create():target.tabId;
+          await tabs.navigate(tabId,args.url);
+          return {source:'official_playwright_mcp',tool:name,tabId,url:args.url,executionState:'completed',content:[{type:'text',text:`navigated ${args.url}`}]};
+        }
+        return {source:'official_playwright_mcp',tool:name,tabId:target.tabId,url:args.url,executionState:'completed',content:[{type:'text',text:`navigated ${args.url}`}]};
+      }
+      if(name==='browser_snapshot'){
+        const tab=tabs.get(target.tabId);
+        const url=tab?.view?.webContents?.getURL?.()||tab?.url||'https://example.test/';
+        return {source:'official_playwright_mcp',tool:name,tabId:target.tabId,url,text:'Electron 官方文档',executionState:'completed',content:[{type:'text',text:'Electron 官方文档'}]};
+      }
+      return {source:'official_playwright_mcp',tool:name,tabId:target.tabId,executionState:'completed',content:[{type:'text',text:'ok'}]};
+    },
+    release:async()=>{},
+    invalidateTab:()=>{},
+  });
   const hostCall=async(method,args)=>{
     if(method==='secret.encrypt')return Buffer.from('fixture:'+args.value).toString('base64');
     if(method==='secret.decrypt'){const value=Buffer.from(args.value,'base64').toString();if(!value.startsWith('fixture:'))throw new Error('Invalid test cipher');return value.slice(8);}
@@ -49,7 +79,7 @@ async function fixture(t,options={},prepareRuntime,downloads){
   };
   const repository=new Repository(directory,{encrypt:value=>hostCall('secret.encrypt',{value}),decrypt:value=>hostCall('secret.decrypt',{value})},prepareRuntime);await repository.load();
   let transport;
-  transport=new BackendBridge({root:process.cwd(),profile:directory,packaged:false,resources:'',tools:browserTools,
+  transport=new BackendBridge({root:process.cwd(),profile:directory,packaged:false,resources:'',tools:officialTestTools,
     config:()=>repository.runtimeConfig(),host:(method,args)=>method.startsWith('credential.')||method==='run.checkpoint'?bridge.host(method,args):hostCall(method,args),
     event:event=>{void bridge.event(event);},changed:()=>{if(transport.status==='failed'){host.reset();void bridge.interrupted();}},
     ...(process.env.DV_AGENT_BACKEND_EXE?{command:[process.env.DV_AGENT_BACKEND_EXE]}:{}),...options});
@@ -232,7 +262,9 @@ test('bundled Figma reads and downloads with a private token, reconnects on rota
       assert.deepEqual(result,{
         filename:'figma-ABC123-12-34.png',
         path:path.join(downloadsDir,'figma-ABC123-12-34.png'),
-        origin:{source:'figma',fileKey:'ABC123',nodeId:'12:34',scale:1},
+        origin:{provider:'figma',source:'figma',resourceId:'ABC123:12:34',uri:'https://www.figma.com/design/ABC123/Dashboard?node-id=12-34',fileKey:'ABC123',nodeId:'12:34',scale:1},
+        transform:{scaleX:1,scaleY:1,offsetX:0,offsetY:0},
+        purpose:'reference',
         isReference:true,
       });
       sse(res,{content:'已下载 PNG'});
@@ -369,14 +401,14 @@ test('incompatible protocol is rejected before ready',async t=>{
 test('Python agent streams Chinese, uses original tab, requests permission and persists runId/default/ciphertext',async t=>{
   let requests=0,received='';
   const base=await kernelHttp(t,async(req,res)=>{let raw='';for await(const c of req)raw+=c;const data=JSON.parse(raw);assert.equal(req.headers.authorization,'Bearer fixture-key');requests++;
-    if(requests<3)sse(res,{tool_calls:[{index:0,id:'call'+requests,function:{name:'browser_scroll',arguments:JSON.stringify({pixels:100})}}]});
+    if(requests<3)sse(res,{tool_calls:[{index:0,id:'call'+requests,function:{name:'browser_click',arguments:JSON.stringify({target:'e'+requests})}}]});
     else sse(res,{content:'完成：你好'});
   });
   const f=await fixture(t);const ids=await configure(f.bridge,base);
-  const result=await f.bridge.request('chat.send',{...ids,text:'scroll',tabId:'first'});assert.ok(result.runId);
+  const result=await f.bridge.request('chat.send',{...ids,text:'click',tabId:'first'});assert.ok(result.runId);
   f.tabs.active='second';await wait(async()=>f.host.permission);assert.equal(f.mutations(),0);f.host.answer(f.host.permission.id,'session');
   await wait(async()=>(await inspect(f.bridge)).runs[0]?.status==='succeeded');
-  assert.equal((await inspect(f.bridge)).chats[0].traces.filter(t=>t.name==='browser_scroll').length,2);assert.equal(requests,3);assert.equal((await inspect(f.bridge)).chats[0].messages.at(-1).content,'完成：你好');
+  assert.equal((await inspect(f.bridge)).chats[0].traces.filter(t=>t.name==='browser_click').length,2);assert.equal(requests,3);assert.equal((await inspect(f.bridge)).chats[0].messages.at(-1).content,'完成：你好');
   assert.equal(f.repository.publicSettings().selectedModel,ids.modelId);assert.equal(await f.repository.secret('model',ids.modelId),'fixture-key');
   assert.ok(!storedCredential(f.directory,'model:'+ids.modelId).includes('fixture-key'));
   assert.equal(await f.bridge.request('model.key.get',{id:ids.modelId}),'fixture-key');
@@ -387,7 +419,7 @@ test('an incomplete model stream saves the partial reply without running its too
   const base=await http(t,async(req,res)=>{
     for await(const _ of req){}
     res.writeHead(200,{'Content-Type':'text/event-stream'});
-    const delta={content:'半截回复',tool_calls:[{index:0,id:'incomplete',function:{name:'browser_scroll',arguments:'{"pixels":10}'}}]};
+    const delta={content:'半截回复',tool_calls:[{index:0,id:'incomplete',function:{name:'browser_click',arguments:'{"target":"e1"}'}}]};
     res.end('data: '+JSON.stringify({choices:[{delta}]})+'\n\n');
   });
   const f=await fixture(t),ids=await configure(f.bridge,base);
@@ -430,10 +462,9 @@ test('Python agent opens and reads an explicit results URL after Bing permission
     }else if(results.length===1){
       assert.equal(results[0].tabId,resultTab.id);
       assert.equal(new URL(results[0].url).searchParams.get('q'),query);
-      call('browser_read',{});
+      call('browser_snapshot',{});
     }else{
-      assert.equal(results[1].url,resultTab.url);
-      assert.equal(results[1].text,query);
+      assert.ok(results[1].text===query||results[1].content?.[0]?.text===query);
       sse(res,{content:'已读取搜索结果'});
     }
   });
@@ -442,6 +473,9 @@ test('Python agent opens and reads an explicit results URL after Bing permission
   await wait(()=>f.host.permission);
   assert.equal(f.host.permission.scope,'web:https://www.bing.com');
   assert.equal(tabCreated,false);
+  const firstPermId=f.host.permission.id;
+  f.host.answer(firstPermId,'once');
+  await wait(()=>f.host.permission&&f.host.permission.id!==firstPermId);
   f.host.answer(f.host.permission.id,'once');
   await wait(async()=>(await inspect(f.bridge)).runs[0]?.status==='succeeded');
   assert.equal(tabCreated,true);
@@ -449,19 +483,19 @@ test('Python agent opens and reads an explicit results URL after Bing permission
 });
 
 test('denial and cancellation prevent browser mutations and clear authorization',async t=>{
-  const base=await kernelHttp(t,async(req,res)=>{let raw='';for await(const c of req)raw+=c;const data=JSON.parse(raw);if(data.messages.some(m=>m.role==='tool'))sse(res,{content:'已结束'});else sse(res,{tool_calls:[{index:0,id:'call',function:{name:'browser_scroll',arguments:'{"pixels":10}'}}]});});
+  const base=await kernelHttp(t,async(req,res)=>{let raw='';for await(const c of req)raw+=c;const data=JSON.parse(raw);if(data.messages.some(m=>m.role==='tool'))sse(res,{content:'已结束'});else sse(res,{tool_calls:[{index:0,id:'call',function:{name:'browser_click',arguments:'{"target":"e1"}'}}]});});
   const f=await fixture(t);const ids=await configure(f.bridge,base);
-  await f.bridge.request('chat.send',{...ids,text:'scroll',tabId:'first'});
+  await f.bridge.request('chat.send',{...ids,text:'click',tabId:'first'});
   await wait(()=>f.host.permission,'Denied run permission');
   f.host.answer(f.host.permission.id,'deny');
   await wait(()=>!f.bridge.busy,'Denied run finalization');
-  assert.equal(f.mutations(),0);assert.equal((await f.repository.chat(ids.chatId)).traces.find(t=>t.name==='browser_scroll').status,'失败');
-  const chatId=await f.bridge.request('chat.new');const cancelled=await f.bridge.request('chat.send',{modelId:ids.modelId,chatId,text:'scroll',tabId:'first'});
+  assert.equal(f.mutations(),0);assert.equal((await f.repository.chat(ids.chatId)).traces.find(t=>t.name==='browser_click').status,'失败');
+  const chatId=await f.bridge.request('chat.new');const cancelled=await f.bridge.request('chat.send',{modelId:ids.modelId,chatId,text:'click',tabId:'first'});
   await wait(()=>f.host.permission,'Cancelled run permission');
   await f.bridge.request('chat.stop',{runId:cancelled.runId});
   await wait(()=>!f.bridge.busy,'Cancelled run finalization');
   assert.equal(f.host.permission,undefined);assert.equal(f.mutations(),0);assert.equal((await f.repository.run(cancelled.runId)).status,'cancelled');
-  await assert.rejects(f.host.execute('browser.run',{runId:'expired',name:'browser_scroll',args:{pixels:10}}),/失效/);
+  await assert.rejects(f.host.execute('browser.run',{runId:'expired',name:'browser_click',args:{target:'e1'}}),/失效/);
 });
 
 test('model errors expose safe provider code, never raw response or key',async t=>{
@@ -471,7 +505,7 @@ test('model errors expose safe provider code, never raw response or key',async t
 });
 
 test('failed pre-tool checkpoint stops execution before browser mutation',async t=>{
-  const base=await http(t,async(req,res)=>{for await(const _ of req){}sse(res,{tool_calls:[{index:0,id:'write',function:{name:'browser_scroll',arguments:'{"pixels":20}'}}]});});
+  const base=await http(t,async(req,res)=>{for await(const _ of req){}sse(res,{tool_calls:[{index:0,id:'write',function:{name:'browser_click',arguments:'{"target":"e1"}'}}]});});
   const f=await fixture(t);const ids=await configure(f.bridge,base);
   const checkpoint=f.repository.checkpoint.bind(f.repository);
   f.repository.checkpoint=async args=>{if(args.chat.traces.some(t=>t.status==='执行中'))throw new Error('Injected disk failure');return checkpoint(args);};
@@ -481,7 +515,7 @@ test('failed pre-tool checkpoint stops execution before browser mutation',async 
 });
 
 test('restart after hard exit recovers interrupted run and does not replay browser writes',async t=>{
-  const base=await kernelHttp(t,async(req,res)=>{for await(const _ of req){}sse(res,{tool_calls:[{index:0,id:'write',function:{name:'browser_scroll',arguments:'{"pixels":20}'}}]});});
+  const base=await kernelHttp(t,async(req,res)=>{for await(const _ of req){}sse(res,{tool_calls:[{index:0,id:'write',function:{name:'browser_click',arguments:'{"target":"e1"}'}}]});});
   const f=await fixture(t);const ids=await configure(f.bridge,base);
   const run=await f.bridge.request('chat.send',{...ids,text:'scroll',tabId:'first'});await wait(async()=>f.host.permission);
   f.bridge.child.kill();await wait(async()=>f.bridge.status==='failed');assert.equal(f.host.permission,undefined);

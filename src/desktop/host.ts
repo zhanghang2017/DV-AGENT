@@ -7,10 +7,11 @@ import type {ChatImages} from './chat-images.js';
 import type {ToolResults} from './tool-results.js';
 import {type ArtifactsStore} from './artifacts.js';
 import {WorkspaceSandbox} from './workspace-exec.js';
-import {evalError} from './browser-eval.js';
 import {researchOrigin,researchUrl,matchesResearchSource} from './research-scope.js';
 import {handleWorkspaceHostMethod,WORKSPACE_HOST_METHODS} from './host-workspace.js';
 import {BROWSER_HOST_METHODS,handleBrowserHostMethod} from './host-browser.js';
+import {browserExecutionError,type BrowserExecutionProvider} from './browser-mcp-host.js';
+import {BuiltinMcpRegistry,type BuiltinMcpService} from './builtin-mcp.js';
 
 interface PngDownloads {
   directory():string;
@@ -18,7 +19,6 @@ interface PngDownloads {
 }
 interface EffectTicket {id:string;server:string;tool:string}
 const effectScopePrefix=(server:string)=>'mcp-effect:'+encodeURIComponent(server)+':';
-const researchTools=new Set(['browser_navigate','browser_read','browser_wait','browser_screenshot']);
 const toolScopeServer=(scope:string)=>{
   if(!scope.startsWith('mcp-tool:'))return undefined;
   try{return JSON.parse(scope.slice(9))[0];}catch{return undefined;}
@@ -27,6 +27,7 @@ const toolScopeServer=(scope:string)=>{
 interface ActiveRun {
   runId:string;
   chatId:string;
+  profileId:string;
   initialTabId:string;
   target:{tabId:string};
   workTabId?:string;
@@ -35,6 +36,7 @@ interface ActiveRun {
   sourcePreference?:{mode:'prefer'|'only';sources:string[]};
   researchUrls?:ReadonlySet<string>;
   workerTabs?:Map<string,string>;
+  workerControllers?:Map<string,AbortController>;
   researchOrigins?:ReadonlySet<string>;
   researchLocked?:boolean;
   sharedTabGrants:Map<string,string>;
@@ -65,8 +67,41 @@ export class DesktopHost {
   private owners=new Map<string,string>();
   private tabLocks=new Map<string,Promise<void>>();
   private tools:BrowserTools;
+  readonly builtinMcp=new BuiltinMcpRegistry();
+  private get browserProvider():BrowserExecutionProvider|undefined{
+    return this.builtinMcp.get('playwright') as BrowserExecutionProvider|undefined;
+  }
   constructor(private tabs:Tabs,private changed:()=>void,private waiting:(runId:string,waiting:boolean)=>void,private mcpEnabled:(id:string)=>boolean,
-    private downloads?:PngDownloads,private packages:readonly BuiltinSkillPackage[]=builtinPackages,private isFullAccess:()=>boolean=()=>false,private screenshotDirectory?:string,private images?:ChatImages,private toolResults?:ToolResults,private artifacts?:ArtifactsStore,readonly sandbox=new WorkspaceSandbox()){this.tools=new BrowserTools(tabs,screenshotDirectory);}
+    private downloads?:PngDownloads,private packages:readonly BuiltinSkillPackage[]=builtinPackages,private isFullAccess:()=>boolean=()=>false,private images?:ChatImages,private toolResults?:ToolResults,private artifacts?:ArtifactsStore,readonly sandbox=new WorkspaceSandbox()){this.tools=new BrowserTools(tabs);}
+  setBrowserProvider(provider?:BrowserExecutionProvider){
+    if(!provider){
+      this.builtinMcp.unregister('playwright');
+      return;
+    }
+    if(typeof (provider as Partial<BuiltinMcpService>).id==='string'){
+      this.builtinMcp.register(provider as unknown as BuiltinMcpService);
+      return;
+    }
+    const adapted:BuiltinMcpService&BrowserExecutionProvider={
+      id:'playwright',
+      name:'Playwright MCP',
+      version:'0.0.88',
+      status:'ready',
+      connect:async()=>{},
+      listTools:()=>provider.listTools(),
+      call:(target,name,args,signal,context)=>provider.call(target as any,name,args,signal,context as any),
+      release:(runId)=>provider.release(runId),
+      dispose:async()=>{},
+      ...(provider.hasTool?{hasTool:(name:string)=>provider.hasTool!(name)}:{}),
+      ...(provider.invalidateTab?{invalidateTab:(tabId:string,opts?:{clearQuarantine?:boolean})=>provider.invalidateTab!(tabId,opts)}:{}),
+      ...(provider.clearTabQuarantine?{clearTabQuarantine:(tabId:string)=>provider.clearTabQuarantine!(tabId)}:{}),
+      ...(provider.beginTabRecovery?{beginTabRecovery:(tabId:string)=>provider.beginTabRecovery!(tabId)}:{}),
+      ...(provider.completeTabRecovery?{completeTabRecovery:(tabId:string)=>provider.completeTabRecovery!(tabId)}:{}),
+      ...(provider.failTabRecovery?{failTabRecovery:(tabId:string)=>provider.failTabRecovery!(tabId)}:{}),
+      ...(provider.getRunOutputDir?{getRunOutputDir:(runId:string)=>provider.getRunOutputDir!(runId)}:{}),
+    };
+    this.builtinMcp.register(adapted);
+  }
   get active():ActiveRun|undefined{return this.actives.values().next().value;}
   get activeRuns():ActiveRun[]{return [...this.actives.values()];}
   ownerOf(tabId:string):ActiveRun|undefined{const owner=this.owners.get(tabId);return owner?this.actives.get(owner):undefined;}
@@ -95,15 +130,18 @@ export class DesktopHost {
         if(sanitizeOrigin(liveUrl)===grantedOrigin)sharedTabGrants.set(id,grantedOrigin);
       }
     }
+    const profileId=typeof args.profileId==='string'?args.profileId:'';
     this.actives.set(args.runId,{
       runId:args.runId,
       chatId:args.chatId,
+      profileId,
       initialTabId:args.tabId,
       target:{tabId:args.tabId},
       workTabId:undefined,
       agentTabs:new Set(),
       webResponses:new Map(),
       workerTabs:new Map(),
+      workerControllers:new Map(),
       sharedTabGrants,
       revokedSharedTabs:new Set(),
       controller:new AbortController(),
@@ -204,10 +242,34 @@ export class DesktopHost {
     try{return await fn();}
     finally{release();if(this.tabLocks.get(tabId)===next)this.tabLocks.delete(tabId);}
   }
+  private signalFor(active:ActiveRun,runId:string):AbortSignal{
+    if(runId===active.runId)return active.controller.signal;
+    if(!active.workerControllers)active.workerControllers=new Map();
+    let wc=active.workerControllers.get(runId);
+    if(!wc){
+      wc=new AbortController();
+      if(active.controller.signal.aborted){
+        wc.abort();
+      }else{
+        const onParentAbort=()=>wc!.abort();
+        active.controller.signal.addEventListener('abort',onParentAbort,{once:true});
+      }
+      active.workerControllers.set(runId,wc);
+    }
+    return wc.signal;
+  }
   cancel(runId:string){
     const active=this.get(runId);
+    if(runId!==active.runId&&runId.startsWith(active.runId+':worker:')){
+      const wc=active.workerControllers?.get(runId);
+      if(wc&&!wc.signal.aborted)wc.abort();
+      this.closeResearchTab(active,runId);
+      for(const p of [...this.permissions])if(p.runId===runId)p.resolve('deny');
+      return true;
+    }
     if(active.controller.signal.aborted)return true;
     active.controller.abort();
+    for(const wc of active.workerControllers?.values()??[])if(!wc.signal.aborted)wc.abort();
     if(active.agentTabs.has(active.target.tabId))active.target.tabId=active.initialTabId;
     for(const workerId of active.workerTabs?.keys()??[])this.closeResearchTab(active,workerId);
     for(const tabId of active.agentTabs){
@@ -240,22 +302,35 @@ export class DesktopHost {
     if(active.researchOrigins)active.researchLocked=false;
   }
   private closeResearchTab(active:ActiveRun,workerId:string){
+    const wc=active.workerControllers?.get(workerId);
+    if(wc&&!wc.signal.aborted)wc.abort();
+    active.workerControllers?.delete(workerId);
     const tabId=active.workerTabs?.get(workerId);
     if(!tabId)return;
     active.workerTabs?.delete(workerId);
     active.agentTabs.delete(tabId);
+    this.browserProvider?.invalidateTab?.(tabId,{clearQuarantine:true});
+    void this.releaseRunResources(workerId);
     if(this.owners.get(tabId)===active.runId)this.owners.delete(tabId);
     if(this.tabs.items.some(t=>t.id===tabId))this.tabs.close(tabId);
     this.changed();
   }
+  private releaseRunResources(runId:string):Promise<void>{
+    return this.builtinMcp.releaseRun(runId);
+  }
   finish(runId:string){
     const active=this.actives.get(runId);
     if(active){
+      const workerIds=[...(active.workerTabs?.keys()??[])];
       this.cancel(runId);
       this.actives.delete(runId);
       for(const [tabId,owner] of this.owners)if(owner===runId)this.owners.delete(tabId);
       const prefix=runId+':worker:';
       this.permissions=this.permissions.filter(p=>p.runId!==runId&&!p.runId.startsWith(prefix));
+      for(const workerId of workerIds){
+        void this.releaseRunResources(workerId);
+      }
+      void this.releaseRunResources(runId);
       this.changed();
     }
     return true;
@@ -263,10 +338,11 @@ export class DesktopHost {
   reset(){
     for(const runId of [...this.actives.keys()])this.finish(runId);
     this.grants.clear();this.permissions=[];this.tabLocks.clear();
-    void this.tools.clearImages();this.tools=new BrowserTools(this.tabs,this.screenshotDirectory);this.changed();
+    this.tools=new BrowserTools(this.tabs);this.changed();
   }
-  clearImages(){return this.tools.clearImages();}
-  forget(tabId:string){this.tools.forget(tabId);}
+  forget(tabId:string){
+    this.browserProvider?.invalidateTab?.(tabId);
+  }
   revokeMcp(id:string){
     for(const grants of this.grants.values()){
       grants.delete('mcp:'+id);
@@ -287,7 +363,7 @@ export class DesktopHost {
   }
   grantPending(){for(const p of [...this.permissions])if(!p.critical)p.resolve('once');}
   private async authorize(runId:string,scope:string,detail:string,options?:{critical?:boolean}){
-    const active=this.get(runId),signal=active.controller.signal;signal.throwIfAborted();
+    const active=this.get(runId),signal=this.signalFor(active,runId);signal.throwIfAborted();
     this.assertBrowserAvailable(active);
     const critical=Boolean(options?.critical);
     if(!critical&&this.isFullAccess())return true;
@@ -353,12 +429,25 @@ export class DesktopHost {
         let currentOrigin='';
         if(currentUrl)currentOrigin=new URL(currentUrl).origin;
         if(!resume)return {tabId:tab.id,currentUrl,currentOrigin,title:tab.title||'',revision:tab.revision};
-        this.tools.clearTabSnapshots(tab.id);
-        await this.tools.clearImages(tab.id);
-        if(!this.tabs.items.includes(tab)||wc.isDestroyed?.()||this.owners.get(tab.id)!==active.runId){
-          throw Object.assign(new Error('接管标签页已关闭或已不属于当前任务'),{code:'HANDOFF_TAB_UNAVAILABLE'});
+        this.browserProvider?.beginTabRecovery?.(tab.id);
+        try{
+          this.browserProvider?.invalidateTab?.(tab.id);
+          if(!this.tabs.items.includes(tab)||wc.isDestroyed?.()||this.owners.get(tab.id)!==active.runId){
+            this.browserProvider?.invalidateTab?.(tab.id,{clearQuarantine:true});
+            throw Object.assign(new Error('接管标签页已关闭或已不属于当前任务'),{code:'HANDOFF_TAB_UNAVAILABLE'});
+          }
+          if(this.browserProvider?.completeTabRecovery){
+            this.browserProvider.completeTabRecovery(tab.id);
+          }else{
+            this.browserProvider?.clearTabQuarantine?.(tab.id);
+          }
+          return {tabId:tab.id,currentUrl,currentOrigin,title:tab.title||'',revision:tab.revision};
+        }catch(error){
+          if(this.tabs.items.includes(tab)&&!wc.isDestroyed?.()){
+            this.browserProvider?.failTabRecovery?.(tab.id);
+          }
+          throw error;
         }
-        return {tabId:tab.id,currentUrl,currentOrigin,title:tab.title||'',revision:tab.revision};
       });
     }finally{
       if(resume||!active.handoffTab){
@@ -371,8 +460,8 @@ export class DesktopHost {
 
   execute(method:string,args:any):Promise<any>{
     return this.executeInner(method,args).catch(error=>{
-      if(method==='browser.run'&&args?.name==='browser_eval'&&error?.executionStarted===undefined){
-        throw evalError(typeof error?.code==='string'?error.code:'EVAL_NOT_STARTED',error instanceof Error?error.message:String(error),false,{executionState:'not_started'});
+      if(method==='browser.run'&&args?.name==='browser_evaluate'&&error?.executionStarted===undefined){
+        throw browserExecutionError(typeof error?.code==='string'?error.code:'EVAL_NOT_STARTED',error instanceof Error?error.message:String(error),'not_started');
       }
       throw error;
     });
@@ -382,6 +471,19 @@ export class DesktopHost {
     if(method==='run.register')return this.register(args);
     if(method==='run.cancel')return this.cancel(args.runId);
     if(method==='run.end')return this.finish(args.runId);
+    if(method==='browser.listTools'){
+      if(!this.builtinMcp.get('playwright'))return {tools:[]};
+      return {tools:await this.builtinMcp.listTools('playwright')};
+    }
+    if(method==='mcp.builtin.status'){
+      return {services:this.builtinMcp.statusSnapshot()};
+    }
+    if(method==='mcp.builtin.reconnect'){
+      const id=typeof args?.id==='string'&&args.id?args.id:'playwright';
+      const tools=await this.builtinMcp.reconnect(id);
+      this.changed();
+      return {id,tools,services:this.builtinMcp.statusSnapshot()};
+    }
     const active=this.get(args.runId);active.controller.signal.throwIfAborted();
     if(method==='run.handoff.pending'||method==='browser.handoff_state')return this.handoff(active,method==='browser.handoff_state',args.tabId);
     if(WORKSPACE_HOST_METHODS.has(method)){
@@ -403,6 +505,7 @@ export class DesktopHost {
         {
           tabs:this.tabs,
           tools:this.tools,
+          builtinMcp:this.builtinMcp,
           images:this.images,
           get:runId=>this.get(runId),
           assertBrowserAvailable:runActive=>this.assertBrowserAvailable(runActive),
@@ -417,6 +520,7 @@ export class DesktopHost {
           assertSharedTabAccess:(runActive,tabId)=>this.assertSharedTabAccess(runActive,tabId),
           isTabAllowed:(runActive,tabId)=>this.isTabAllowed(runActive,tabId),
           liveTabContext:(tabId,runActive)=>this.liveTabContext(tabId,runActive),
+          signalFor:(runActive,runId)=>this.signalFor(runActive,runId),
           changed:()=>this.changed(),
         },
         active,
@@ -450,7 +554,16 @@ export class DesktopHost {
       delete active.effectTicket;
       const transfer=effect.transfer(args.result);
       const saved=await this.downloads.save(transfer.url,transfer.filename,active.controller.signal);
-      return transfer.origin&&saved&&typeof saved==='object'?{...(saved as Record<string,unknown>),origin:transfer.origin,isReference:true}:saved;
+      if(saved&&typeof saved==='object'&&(transfer.origin||transfer.transform)){
+        return {
+          ...(saved as Record<string,unknown>),
+          ...(transfer.origin?{origin:transfer.origin}:{}),
+          ...(transfer.transform?{transform:transfer.transform}:{}),
+          purpose:'reference',
+          isReference:true,
+        };
+      }
+      return saved;
     }
     throw new Error('不支持的桌面能力');
   }

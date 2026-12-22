@@ -13,7 +13,11 @@ from uuid import uuid4
 
 from PIL import Image
 
+from .compat import normalize_crop_coordinate_space
 from .errors import AppError
+
+_VALID_IMAGE_KINDS = frozenset({"original", "screenshot", "sample", "derived"})
+_VALID_IMAGE_PURPOSES = frozenset({"reference", "observation", "sample", "asset"})
 
 
 def _normalize_media_path(raw: Any) -> str:
@@ -98,21 +102,75 @@ def _purpose_from_kind(image_kind: str, tool_name: str = "") -> str:
         return "reference"
     if kind in ("skill_sample", "sample") or tool_name == "skill_image_read":
         return "sample"
-    if kind in ("browser_screenshot", "observation") or tool_name in ("browser_screenshot", "browser_visual_compare"):
+    if kind in ("browser_screenshot", "screenshot", "observation") or tool_name in ("browser_screenshot", "browser_take_screenshot", "browser_visual_compare"):
         return "observation"
-    return "other"
+    return "asset"
 
 
-def _extract_embedded_origin(cleaned: Any) -> dict[str, Any] | None:
-    """Extract normalized image origin metadata from a cleaned tool result or its JSON text part."""
+def _resource_kind_from_legacy(image_kind: str, tool_name: str = "") -> str:
+    kind = str(image_kind or "").strip()
+    if kind in _VALID_IMAGE_KINDS:
+        return kind
+    if kind in ("browser_screenshot",) or tool_name in ("browser_screenshot", "browser_take_screenshot"):
+        return "screenshot"
+    if kind in ("skill_sample",) or tool_name == "skill_image_read":
+        return "sample"
+    if kind in ("design_crop",) or tool_name == "image_crop":
+        return "derived"
+    return "original"
+
+
+def _normalize_origin(raw: Any) -> dict[str, Any] | None:
+    if not isinstance(raw, dict) or not raw:
+        return None
+    normalized = dict(raw)
+    provider = normalized.get("provider") or normalized.get("source")
+    if isinstance(provider, str) and provider.strip():
+        normalized["provider"] = provider.strip()
+    return normalized
+
+
+def _normalize_transform(
+    raw_transform: Any,
+    origin: dict[str, Any] | None = None,
+    width: int = 0,
+    height: int = 0,
+) -> dict[str, float] | None:
+    if isinstance(raw_transform, dict):
+        sx = raw_transform.get("scaleX")
+        sy = raw_transform.get("scaleY")
+        if isinstance(sx, (int, float)) and sx > 0 and isinstance(sy, (int, float)) and sy > 0:
+            ox = float(raw_transform.get("offsetX") or 0.0) if isinstance(raw_transform.get("offsetX"), (int, float)) else 0.0
+            oy = float(raw_transform.get("offsetY") or 0.0) if isinstance(raw_transform.get("offsetY"), (int, float)) else 0.0
+            return {"scaleX": float(sx), "scaleY": float(sy), "offsetX": ox, "offsetY": oy}
+    if isinstance(origin, dict):
+        sx = origin.get("scaleX")
+        sy = origin.get("scaleY")
+        if isinstance(sx, (int, float)) and sx > 0 and isinstance(sy, (int, float)) and sy > 0:
+            ox = float(origin.get("offsetX") or 0.0) if isinstance(origin.get("offsetX"), (int, float)) else 0.0
+            oy = float(origin.get("offsetY") or 0.0) if isinstance(origin.get("offsetY"), (int, float)) else 0.0
+            return {"scaleX": float(sx), "scaleY": float(sy), "offsetX": ox, "offsetY": oy}
+        scale_val = origin.get("scale") if isinstance(origin.get("scale"), (int, float)) and origin["scale"] > 0 else origin.get("dpr")
+        if isinstance(scale_val, (int, float)) and scale_val > 0:
+            s = float(scale_val)
+            return {"scaleX": s, "scaleY": s, "offsetX": 0.0, "offsetY": 0.0}
+        sw = origin.get("sourceWidth")
+        sh = origin.get("sourceHeight")
+        if (
+            width > 0
+            and height > 0
+            and isinstance(sw, (int, float))
+            and sw > 0
+            and isinstance(sh, (int, float))
+            and sh > 0
+        ):
+            return {"scaleX": width / float(sw), "scaleY": height / float(sh), "offsetX": 0.0, "offsetY": 0.0}
+    return None
+
+
+def _extract_embedded_json(cleaned: Any) -> dict[str, Any] | None:
     if not isinstance(cleaned, dict):
         return None
-    direct = cleaned.get("origin")
-    if isinstance(direct, dict) and direct:
-        return dict(direct)
-    preview = cleaned.get("preview")
-    if isinstance(preview, dict) and isinstance(preview.get("origin"), dict) and preview["origin"]:
-        return dict(preview["origin"])
     content = cleaned.get("content")
     if isinstance(content, list):
         for part in content:
@@ -122,22 +180,58 @@ def _extract_embedded_origin(cleaned: Any) -> dict[str, Any] | None:
                     try:
                         import json as _json
                         parsed = _json.loads(text)
+                        if isinstance(parsed, dict):
+                            return parsed
                     except Exception:
-                        parsed = None
-                    if isinstance(parsed, dict):
-                        if isinstance(parsed.get("origin"), dict) and parsed["origin"]:
-                            return dict(parsed["origin"])
-                        if isinstance(parsed.get("preview"), dict) and isinstance(parsed["preview"].get("origin"), dict):
-                            return dict(parsed["preview"]["origin"])
-                        if isinstance(parsed.get("fileKey"), str) and isinstance(parsed.get("nodeId"), str):
-                            return {
-                                "source": "figma",
-                                "fileKey": parsed["fileKey"],
-                                "nodeId": parsed["nodeId"],
-                                **({"scale": parsed["scale"]} if isinstance(parsed.get("scale"), (int, float)) else {}),
-                                **({"sourceWidth": parsed["sourceWidth"]} if isinstance(parsed.get("sourceWidth"), (int, float)) else {}),
-                                **({"sourceHeight": parsed["sourceHeight"]} if isinstance(parsed.get("sourceHeight"), (int, float)) else {}),
-                            }
+                        pass
+    return None
+
+
+def _extract_embedded_origin(cleaned: Any) -> dict[str, Any] | None:
+    """Extract normalized generic image origin metadata from a cleaned tool result or its JSON text part."""
+    if not isinstance(cleaned, dict):
+        return None
+    direct = _normalize_origin(cleaned.get("origin"))
+    if direct:
+        return direct
+    preview = cleaned.get("preview")
+    if isinstance(preview, dict):
+        preview_origin = _normalize_origin(preview.get("origin"))
+        if preview_origin:
+            return preview_origin
+    parsed = _extract_embedded_json(cleaned)
+    if isinstance(parsed, dict):
+        parsed_origin = _normalize_origin(parsed.get("origin"))
+        if parsed_origin:
+            return parsed_origin
+        if isinstance(parsed.get("preview"), dict):
+            nested = _normalize_origin(parsed["preview"].get("origin"))
+            if nested:
+                return nested
+    return None
+
+
+def _extract_embedded_transform(cleaned: Any) -> dict[str, float] | None:
+    """Extract normalized coordinate transform metadata from a cleaned tool result or its JSON text part."""
+    if not isinstance(cleaned, dict):
+        return None
+    direct = _normalize_transform(cleaned.get("transform"))
+    if direct:
+        return direct
+    preview = cleaned.get("preview")
+    if isinstance(preview, dict):
+        pt = _normalize_transform(preview.get("transform"))
+        if pt:
+            return pt
+    parsed = _extract_embedded_json(cleaned)
+    if isinstance(parsed, dict):
+        pt = _normalize_transform(parsed.get("transform"))
+        if pt:
+            return pt
+        if isinstance(parsed.get("preview"), dict):
+            nested = _normalize_transform(parsed["preview"].get("transform"))
+            if nested:
+                return nested
     return None
 
 
@@ -146,6 +240,8 @@ class MediaIngestResult:
     cleaned_result: Any
     new_image_count: int
     reference_replaced: bool = False
+    replaced_reference_ids: tuple[str, ...] = ()
+    updated_resource_ids: tuple[str, ...] = ()
 
 
 def _is_live_screenshot_slot(key: str) -> bool:
@@ -161,9 +257,10 @@ def _is_any_screenshot_slot(key: str) -> bool:
 
 
 class RunMediaBuffer:
-    """Isolated per-run buffer for direct attachments, tool screenshots, and reference images."""
+    """Isolated per-run buffer separating ImageResource, ImageContextSlot, and ImageBinding."""
 
     MAX_LIVE_SCREENSHOT_TABS = 2
+    MAX_UNPINNED_SCREENSHOT_RESOURCES = 12
 
     def __init__(self, image_store: dict[str, dict[str, Any]] | None = None) -> None:
         self.image_store: dict[str, dict[str, Any]] = image_store if isinstance(image_store, dict) else {}
@@ -174,22 +271,131 @@ class RunMediaBuffer:
         self.screenshot_tab_by_id: dict[str, str] = {}
         self.screenshot_tab_by_path: dict[str, str] = {}
         self.path_origins: dict[str, dict[str, Any]] = {}
+        # Model 3: ImageBinding — per-target ("targetId") and task-level ("__task__") purpose bindings.
+        self.image_bindings: dict[str, dict[str, str]] = {}
+        # Backward-compatible flat alias for task-level bindings.
+        self.task_purposes: dict[str, str] = {}
+        # Resources pinned by visual targets or bindings (protected from screenshot/cache eviction).
+        self.pinned_resources: set[str] = set()
+        # Context slot -> backing ImageResource ID pointer (e.g. "browser_screenshot:tab:t1" -> "shot_abc").
+        self.slot_to_resource: dict[str, str] = {}
+
+    def pin_resource(self, image_id: str) -> None:
+        key = str(image_id or "").strip()
+        if not key:
+            return
+        resolved = self.slot_to_resource.get(key, key)
+        self.pinned_resources.add(resolved)
+
+    def is_resource_pinned(self, image_id: str) -> bool:
+        key = str(image_id or "").strip()
+        if not key:
+            return False
+        if key in self.pinned_resources or key in self.task_purposes:
+            return True
+        return any(key in bindings for bindings in self.image_bindings.values())
+
+    def bind_image_purpose(
+        self,
+        image_id: str,
+        purpose: str,
+        *,
+        target_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Explicitly bind an image resource to a task or target-specific purpose."""
+        norm_purpose = str(purpose or "").strip().lower()
+        if norm_purpose not in _VALID_IMAGE_PURPOSES:
+            raise AppError("图片用途仅支持 reference / observation / sample / asset", "INVALID_ARGUMENT")
+        resolved_id, entry = self._resolve_source_entry(image_id)
+        scope = str(target_id or "").strip() or "__task__"
+        self.image_bindings.setdefault(scope, {})[resolved_id] = norm_purpose
+        self.pinned_resources.add(resolved_id)
+        if scope == "__task__":
+            self.task_purposes[resolved_id] = norm_purpose
+            entry["purpose"] = norm_purpose
+        return self.get_image_resource(resolved_id, target_id=target_id)
+
+    def effective_purpose(self, image_id: str, *, target_id: str | None = None) -> str:
+        """Resolve image purpose: target binding > task binding > tool metadata > default 'asset'."""
+        raw_key = str(image_id or "").strip()
+        key = self.slot_to_resource.get(raw_key, raw_key)
+        norm_target = str(target_id or "").strip()
+        if norm_target:
+            target_map = self.image_bindings.get(norm_target)
+            if isinstance(target_map, dict) and key in target_map:
+                return target_map[key]
+        task_map = self.image_bindings.get("__task__")
+        if isinstance(task_map, dict) and key in task_map:
+            return task_map[key]
+        if key in self.task_purposes:
+            return self.task_purposes[key]
+        entry = self.image_store.get(key)
+        if isinstance(entry, dict):
+            raw = str(entry.get("purpose") or "").strip()
+            if raw in _VALID_IMAGE_PURPOSES:
+                return raw
+            return _purpose_from_kind(str(entry.get("imageKind") or entry.get("kind") or ""), str(entry.get("tool") or ""))
+        return "asset"
+
+    def get_image_resource(self, image_id: str, *, target_id: str | None = None) -> dict[str, Any]:
+        """Return unified ImageResource metadata without binary image bytes."""
+        resolved_id, entry = self._resolve_source_entry(image_id)
+        width = int(entry.get("width") or 0)
+        height = int(entry.get("height") or 0)
+        if width <= 0 or height <= 0:
+            width, height = _infer_image_dimensions(entry["b64"])
+        kind = _resource_kind_from_legacy(str(entry.get("kind") or entry.get("imageKind") or ""), str(entry.get("tool") or ""))
+        purpose = self.effective_purpose(resolved_id, target_id=target_id)
+        resource: dict[str, Any] = {
+            "id": resolved_id,
+            "version": str(entry.get("version") or f"{resolved_id}:r0"),
+            "mimeType": str(entry.get("mimeType") or "image/png"),
+            "width": width,
+            "height": height,
+            "kind": kind,
+            "purpose": purpose,
+        }
+        if isinstance(entry.get("origin"), dict) and entry["origin"]:
+            resource["origin"] = dict(entry["origin"])
+        if isinstance(entry.get("transform"), dict) and entry["transform"]:
+            resource["transform"] = dict(entry["transform"])
+        return resource
+
+    def list_reference_candidates(self) -> list[dict[str, Any]]:
+        """List all image resources currently eligible as task references."""
+        candidates: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        for key in reversed(list(self.image_store.keys())):
+            if key in seen or _is_any_screenshot_slot(key):
+                continue
+            entry = self.image_store.get(key)
+            if not isinstance(entry, dict) or not entry.get("b64"):
+                continue
+            if self.effective_purpose(key) != "reference":
+                continue
+            seen.add(key)
+            candidates.append(self.get_image_resource(key))
+        return candidates
 
     def register_path_origin(
         self,
         raw_path: Any,
         *,
         origin: dict[str, Any] | None = None,
+        transform: dict[str, float] | None = None,
         purpose: str = "reference",
         image_kind: str = "design_reference",
+        kind: str = "original",
     ) -> None:
         norm = _normalize_media_path(raw_path)
         if not norm:
             return
         self.path_origins[norm] = {
             **({"origin": dict(origin)} if isinstance(origin, dict) and origin else {}),
+            **({"transform": dict(transform)} if isinstance(transform, dict) and transform else {}),
             "purpose": purpose,
             "imageKind": image_kind,
+            "kind": kind if kind in _VALID_IMAGE_KINDS else "original",
         }
 
     def lookup_path_origin(self, raw_path: Any) -> dict[str, Any] | None:
@@ -228,10 +434,12 @@ class RunMediaBuffer:
         if width <= 0 or height <= 0:
             width, height = _infer_image_dimensions(entry["b64"])
         image_kind = str(entry.get("imageKind") or "other")
-        purpose = str(entry.get("purpose") or _purpose_from_kind(image_kind, str(entry.get("tool") or "")))
+        kind = _resource_kind_from_legacy(str(entry.get("kind") or image_kind), str(entry.get("tool") or ""))
+        purpose = self.effective_purpose(resolved_id)
         origin = entry.get("origin") if isinstance(entry.get("origin"), dict) else None
+        transform = entry.get("transform") if isinstance(entry.get("transform"), dict) else None
         provenance = entry.get("provenance") if isinstance(entry.get("provenance"), dict) else None
-        is_reference = purpose == "reference" and image_kind == "design_reference"
+        is_reference = purpose == "reference" and kind in ("original", "derived") and image_kind != "design_crop"
         already_loaded = (
             resolved_id in self.transient_images
             or f"active_reference:{resolved_id}" in self.transient_images
@@ -249,11 +457,13 @@ class RunMediaBuffer:
         return {
             "imageId": resolved_id,
             "version": str(entry.get("version") or f"{resolved_id}:r0"),
+            "kind": kind,
             "imageKind": image_kind,
             "purpose": purpose,
             "isReference": is_reference,
             "deduplicatedInContext": already_loaded,
             **({"origin": dict(origin)} if origin else {}),
+            **({"transform": dict(transform)} if transform else {}),
             **({"provenance": dict(provenance)} if provenance else {}),
             "meta": meta,
             "content": [{"type": "image", "mimeType": mime_type, "data": entry["b64"]}],
@@ -273,14 +483,17 @@ class RunMediaBuffer:
                     if raw_b64:
                         width, height = _infer_image_dimensions(raw_b64, meta)
                         entry: dict[str, Any] = {
+                            "id": att_id,
                             "b64": raw_b64,
                             "mimeType": mime_type,
                             "width": width,
                             "height": height,
                             "version": f"{att_id}:r0",
                             "tool": "direct_attachment",
+                            "kind": "original",
                             "imageKind": "design_reference",
-                            "purpose": "reference",
+                            "purpose": "asset",
+                            "content_hash": hashlib.sha256(raw_b64.encode("ascii", "ignore")).hexdigest()[:16],
                         }
                         if isinstance(meta.get("path"), str) and meta["path"]:
                             entry["path"] = meta["path"]
@@ -293,29 +506,58 @@ class RunMediaBuffer:
     def ingest_tool_result_details(self, tool_name: str, call_id: str, result: Any, round_idx: int) -> MediaIngestResult:
         cleaned, new_images = extract_tool_images(result)
         embedded_origin = _extract_embedded_origin(cleaned)
+        embedded_transform = _extract_embedded_transform(cleaned)
         if not new_images:
             if isinstance(cleaned, dict) and isinstance(cleaned.get("path"), str) and cleaned["path"]:
-                if embedded_origin or "figma" in tool_name.lower():
+                declared_purpose = (
+                    cleaned.get("purpose")
+                    if isinstance(cleaned.get("purpose"), str) and cleaned["purpose"] in _VALID_IMAGE_PURPOSES
+                    else ("reference" if cleaned.get("isReference") is True else None)
+                )
+                if embedded_origin or embedded_transform or declared_purpose:
                     self.register_path_origin(
                         cleaned["path"],
-                        origin=embedded_origin or {"source": "figma"},
-                        purpose="reference",
-                        image_kind="design_reference",
+                        origin=embedded_origin,
+                        transform=embedded_transform,
+                        purpose=declared_purpose or "reference",
+                        image_kind="design_reference" if (declared_purpose or "reference") == "reference" else "other",
+                        kind=str(cleaned.get("kind") or "original"),
                     )
             return MediaIngestResult(cleaned, 0)
 
+        declared_purpose = (
+            str(cleaned.get("purpose")).strip().lower()
+            if isinstance(cleaned, dict) and isinstance(cleaned.get("purpose"), str) and cleaned["purpose"].strip().lower() in _VALID_IMAGE_PURPOSES
+            else None
+        )
         declared_reference = cleaned.get("isReference") if isinstance(cleaned, dict) else None
+        is_screenshot_tool = (
+            tool_name in ("browser_take_screenshot", "browser_screenshot")
+            or (
+                isinstance(cleaned, dict)
+                and cleaned.get("source") == "official_playwright_mcp"
+                and cleaned.get("tool") == "browser_take_screenshot"
+            )
+        )
         is_ref_image = (
-            declared_reference if isinstance(declared_reference, bool) else tool_name.startswith("mcp_")
-        ) and tool_name not in ("browser_screenshot", "browser_visual_compare")
+            (declared_purpose == "reference" or declared_reference is True)
+            and declared_reference is not False
+            and not is_screenshot_tool
+            and tool_name != "browser_visual_compare"
+        )
         meta = cleaned.get("meta") if isinstance(cleaned, dict) else None
         shot_tab_id = ""
-        if tool_name == "browser_screenshot" and isinstance(cleaned, dict):
+        shot_att_id = ""
+        shot_page_rev = None
+        if is_screenshot_tool and isinstance(cleaned, dict):
             raw_tab = cleaned.get("tabId")
             if isinstance(raw_tab, str) and raw_tab.strip():
                 shot_tab_id = raw_tab.strip()
+            if isinstance(cleaned.get("pageRevision"), int):
+                shot_page_rev = cleaned["pageRevision"]
             att_id = cleaned.get("attachmentId")
             if isinstance(att_id, str) and att_id:
+                shot_att_id = att_id
                 self.screenshot_attachment_ids.add(att_id)
                 if shot_tab_id:
                     self.screenshot_tab_by_id[att_id] = shot_tab_id
@@ -324,7 +566,7 @@ class RunMediaBuffer:
                 self.screenshot_paths.add(norm_path)
                 if shot_tab_id:
                     self.screenshot_tab_by_path[norm_path] = shot_tab_id
-            # A fresh live screenshot supersedes only the same tab's older inspected screenshot slot.
+            # A fresh live screenshot supersedes only the same tab's older inspected screenshot context slot.
             if shot_tab_id:
                 self.drop_slot(f"browser_screenshot:inspected:{shot_tab_id}", drop_store=True)
             else:
@@ -346,14 +588,18 @@ class RunMediaBuffer:
                 or (self.screenshot_tab_by_path.get(meta_path) if meta_path else None)
                 or ""
             )
-        if tool_name == "browser_screenshot":
-            image_id = f"browser_screenshot:tab:{shot_tab_id}" if shot_tab_id else "browser_screenshot:latest"
+        # Separate Model 1 (stable ImageResource ID) from Model 2 (ImageContextSlot key).
+        if is_screenshot_tool:
+            slot_key = f"browser_screenshot:tab:{shot_tab_id}" if shot_tab_id else "browser_screenshot:latest"
+            image_id = shot_att_id or f"shot_{call_id}"
         elif is_inspected_screenshot:
-            image_id = f"browser_screenshot:inspected:{inspected_tab_id}" if inspected_tab_id else "browser_screenshot:inspected"
+            slot_key = f"browser_screenshot:inspected:{inspected_tab_id}" if inspected_tab_id else "browser_screenshot:inspected"
+            image_id = meta_id or call_id
         else:
             image_id = meta_id or call_id
+            slot_key = image_id
 
-        if tool_name == "browser_screenshot" or is_inspected_screenshot:
+        if is_screenshot_tool or is_inspected_screenshot:
             image_kind = "browser_screenshot"
             purpose = "observation"
         elif tool_name == "skill_image_read":
@@ -361,15 +607,16 @@ class RunMediaBuffer:
             purpose = "sample"
         elif tool_name == "image_crop":
             image_kind = str((cleaned.get("imageKind") if isinstance(cleaned, dict) else "") or "design_crop")
-            purpose = str((cleaned.get("purpose") if isinstance(cleaned, dict) else "") or _purpose_from_kind(image_kind, tool_name))
+            purpose = declared_purpose or _purpose_from_kind(image_kind, tool_name)
         elif is_ref_image:
             image_kind = "design_reference"
             purpose = "reference"
         else:
             image_kind = str((cleaned.get("imageKind") if isinstance(cleaned, dict) else "") or "other")
-            purpose = str((cleaned.get("purpose") if isinstance(cleaned, dict) else "") or _purpose_from_kind(image_kind, tool_name))
+            purpose = declared_purpose or "asset"
 
         existing_entry = self.image_store.get(image_id) if isinstance(image_id, str) else None
+        prev_content_hash = str(existing_entry.get("content_hash") or "") if isinstance(existing_entry, dict) else ""
         preserved_version = (
             str(existing_entry.get("version"))
             if tool_name in ("readImage", "readimage") and isinstance(existing_entry, dict) and existing_entry.get("version")
@@ -380,9 +627,20 @@ class RunMediaBuffer:
             if isinstance(existing_entry, dict) and isinstance(existing_entry.get("origin"), dict)
             else None
         )
+        preserved_transform = (
+            dict(existing_entry["transform"])
+            if isinstance(existing_entry, dict) and isinstance(existing_entry.get("transform"), dict)
+            else None
+        )
         effective_origin = embedded_origin or preserved_origin
+        effective_transform_raw = embedded_transform or preserved_transform
+        resource_kind = _resource_kind_from_legacy(
+            str((cleaned.get("kind") if isinstance(cleaned, dict) else "") or image_kind),
+            tool_name,
+        )
 
         first_b64 = ""
+        updated_resource_ids: list[str] = []
         for idx_img, part in enumerate(new_images):
             url_val = (part.get("image_url") or {}).get("url") or ""
             mime_type, raw_b64 = _parse_data_url(url_val)
@@ -391,29 +649,9 @@ class RunMediaBuffer:
                     first_b64 = raw_b64
                 store_id = image_id if idx_img == 0 else f"{image_id}:{idx_img}"
                 width, height = _infer_image_dimensions(raw_b64, meta if idx_img == 0 else None)
-                entry_meta: dict[str, Any] = {
-                    "b64": raw_b64,
-                    "mimeType": mime_type,
-                    "width": width,
-                    "height": height,
-                    "version": preserved_version if (idx_img == 0 and preserved_version) else f"{store_id}:r{round_idx}",
-                    "tool": (
-                        existing_entry.get("tool", tool_name)
-                        if (idx_img == 0 and tool_name in ("readImage", "readimage") and isinstance(existing_entry, dict))
-                        else tool_name
-                    ),
-                    "imageKind": image_kind,
-                    "purpose": purpose,
-                }
-                if isinstance(cleaned, dict):
-                    if isinstance(cleaned.get("path"), str) and cleaned["path"]:
-                        entry_meta["path"] = cleaned["path"]
-                    elif isinstance(meta, dict) and isinstance(meta.get("path"), str) and meta["path"]:
-                        entry_meta["path"] = meta["path"]
-                    if isinstance(cleaned.get("provenance"), dict):
-                        entry_meta["provenance"] = dict(cleaned["provenance"])
-                    elif idx_img == 0 and isinstance(existing_entry, dict) and isinstance(existing_entry.get("provenance"), dict):
-                        entry_meta["provenance"] = dict(existing_entry["provenance"])
+                part_hash = hashlib.sha256(raw_b64.encode("ascii", "ignore")).hexdigest()[:16]
+                prev_part = self.image_store.get(store_id) if isinstance(self.image_store.get(store_id), dict) else None
+                origin_copy: dict[str, Any] | None = None
                 if idx_img == 0 and effective_origin:
                     origin_copy = dict(effective_origin)
                     if width > 0 and height > 0:
@@ -423,27 +661,92 @@ class RunMediaBuffer:
                         if isinstance(scale_val, (int, float)) and scale_val > 0:
                             origin_copy.setdefault("sourceWidth", int(round(width / float(scale_val))))
                             origin_copy.setdefault("sourceHeight", int(round(height / float(scale_val))))
+                norm_transform = (
+                    _normalize_transform(effective_transform_raw, origin_copy, width, height)
+                    if idx_img == 0
+                    else None
+                )
+                same_content_and_meta = (
+                    prev_part is not None
+                    and bool(prev_part.get("version"))
+                    and str(prev_part.get("content_hash") or "") == part_hash
+                    and str(prev_part.get("mimeType") or "") == mime_type
+                    and int(prev_part.get("width") or 0) == width
+                    and int(prev_part.get("height") or 0) == height
+                    and prev_part.get("origin") == origin_copy
+                    and prev_part.get("transform") == norm_transform
+                )
+                if same_content_and_meta:
+                    version_str = str(prev_part["version"])
+                else:
+                    version_str = f"{store_id}:r{round_idx}"
+                    if prev_part is not None:
+                        updated_resource_ids.append(store_id)
+                entry_meta: dict[str, Any] = {
+                    "id": store_id,
+                    "b64": raw_b64,
+                    "mimeType": mime_type,
+                    "width": width,
+                    "height": height,
+                    "version": version_str,
+                    "content_hash": part_hash,
+                    "tool": (
+                        existing_entry.get("tool", tool_name)
+                        if (idx_img == 0 and tool_name in ("readImage", "readimage") and isinstance(existing_entry, dict))
+                        else tool_name
+                    ),
+                    "kind": resource_kind,
+                    "imageKind": image_kind,
+                    "purpose": self.effective_purpose(store_id) if store_id in self.task_purposes else purpose,
+                }
+                if shot_tab_id:
+                    entry_meta["tabId"] = shot_tab_id
+                if shot_page_rev is not None:
+                    entry_meta["pageRevision"] = shot_page_rev
+                if isinstance(cleaned, dict):
+                    if isinstance(cleaned.get("path"), str) and cleaned["path"]:
+                        entry_meta["path"] = cleaned["path"]
+                    elif isinstance(meta, dict) and isinstance(meta.get("path"), str) and meta["path"]:
+                        entry_meta["path"] = meta["path"]
+                    if isinstance(cleaned.get("provenance"), dict):
+                        entry_meta["provenance"] = dict(cleaned["provenance"])
+                    elif idx_img == 0 and isinstance(existing_entry, dict) and isinstance(existing_entry.get("provenance"), dict):
+                        entry_meta["provenance"] = dict(existing_entry["provenance"])
+                if origin_copy is not None:
                     entry_meta["origin"] = origin_copy
                     if isinstance(cleaned, dict) and "origin" not in cleaned:
                         cleaned["origin"] = origin_copy
+                if norm_transform:
+                    entry_meta["transform"] = norm_transform
+                    if isinstance(cleaned, dict) and "transform" not in cleaned:
+                        cleaned["transform"] = norm_transform
                 self.image_store[store_id] = entry_meta
+                if idx_img == 0 and isinstance(cleaned, dict):
+                    cleaned.setdefault("imageId", store_id)
+                    cleaned.setdefault("imageVersion", version_str)
+
+        if slot_key != image_id:
+            self.slot_to_resource[slot_key] = image_id
 
         content_hash = hashlib.sha256(first_b64.encode("ascii", "ignore")).hexdigest()[:16] if first_b64 else ""
         display_label = _extract_image_label(cleaned)
 
-        reference_replaced = False
+        # P0-3: Only an existing resource whose content or metadata actually changed triggers version invalidation.
+        # Reloading identical content & metadata preserves version; loading a second independent reference never invalidates others.
+        reference_replaced = bool(updated_resource_ids)
+        replaced_ref_ids = list(updated_resource_ids)
+
         if is_ref_image:
             for old_key in [
                 k
                 for k, v in list(self.transient_images.items())
                 if v.get("is_active_reference") and v.get("round") != round_idx
             ]:
-                old_entry = self.transient_images.pop(old_key, None)
-                if isinstance(old_entry, dict) and old_entry.get("content_hash") != content_hash:
-                    reference_replaced = True
+                self.transient_images.pop(old_key, None)
             active_key = f"active_reference:{image_id}"
             self.transient_images[active_key] = {
                 "parts": new_images[:1],
+                "resource_id": image_id,
                 "tool": tool_name,
                 "round": round_idx,
                 "is_new": True,
@@ -455,8 +758,8 @@ class RunMediaBuffer:
                 cleaned["referenceId"] = image_id
                 cleaned["referenceVersion"] = self.image_store[image_id]["version"]
         else:
-            self.transient_images.pop(image_id, None)
-            if content_hash and not _is_any_screenshot_slot(image_id):
+            self.transient_images.pop(slot_key, None)
+            if content_hash and not _is_any_screenshot_slot(slot_key):
                 for dup_key in [
                     k
                     for k, v in list(self.transient_images.items())
@@ -466,8 +769,9 @@ class RunMediaBuffer:
                     and v.get("content_hash") == content_hash
                 ]:
                     self.transient_images.pop(dup_key, None)
-            self.transient_images[image_id] = {
+            self.transient_images[slot_key] = {
                 "parts": new_images,
+                "resource_id": image_id,
                 "tool": tool_name,
                 "round": round_idx,
                 "is_new": True,
@@ -481,11 +785,11 @@ class RunMediaBuffer:
                 (
                     k
                     for k, v in self.transient_images.items()
-                    if _is_live_screenshot_slot(k) and k != image_id and v.get("round") != round_idx
+                    if _is_live_screenshot_slot(k) and k != slot_key and v.get("round") != round_idx
                 ),
                 None,
             ) or next(
-                (k for k in self.transient_images if _is_live_screenshot_slot(k) and k != image_id),
+                (k for k in self.transient_images if _is_live_screenshot_slot(k) and k != slot_key),
                 None,
             )
             if oldest_live is None:
@@ -511,27 +815,55 @@ class RunMediaBuffer:
                 break
             self.drop_slot(oldest_key)
 
-        return MediaIngestResult(cleaned, len(new_images), reference_replaced=reference_replaced)
+        # Bounded cache GC for unpinned screenshot resources so memory stays bounded.
+        unpinned_shots = [
+            k
+            for k, v in self.image_store.items()
+            if isinstance(v, dict)
+            and v.get("kind") == "screenshot"
+            and k != image_id
+            and not self.is_resource_pinned(k)
+            and k not in self.slot_to_resource.values()
+        ]
+        while len(unpinned_shots) > self.MAX_UNPINNED_SCREENSHOT_RESOURCES:
+            evict_id = unpinned_shots.pop(0)
+            self.image_store.pop(evict_id, None)
+
+        return MediaIngestResult(
+            cleaned,
+            len(new_images),
+            reference_replaced=reference_replaced,
+            replaced_reference_ids=tuple(replaced_ref_ids),
+            updated_resource_ids=tuple(updated_resource_ids),
+        )
 
     def _drop_image_store_for_slot(self, slot_key: str) -> None:
-        """Remove primary and multi-part image_store entries backing a transient slot."""
+        """Remove unpinned backing image_store entries for a context slot; pinned resources survive."""
         if not slot_key:
             return
-        prefix = f"{slot_key}:"
-        for store_key in [k for k in list(self.image_store.keys()) if k == slot_key or k.startswith(prefix)]:
-            self.image_store.pop(store_key, None)
+        mapped_id = self.slot_to_resource.pop(slot_key, None)
+        if mapped_id and not self.is_resource_pinned(mapped_id):
+            prefix = f"{mapped_id}:"
+            for store_key in [k for k in list(self.image_store.keys()) if k == mapped_id or k.startswith(prefix)]:
+                if not self.is_resource_pinned(store_key):
+                    self.image_store.pop(store_key, None)
+        if not self.is_resource_pinned(slot_key):
+            prefix = f"{slot_key}:"
+            for store_key in [k for k in list(self.image_store.keys()) if k == slot_key or k.startswith(prefix)]:
+                if not self.is_resource_pinned(store_key):
+                    self.image_store.pop(store_key, None)
 
     def drop_slot(self, slot_key: str, *, drop_store: bool = False) -> None:
-        """Evict a transient slot and synchronize backing image_store cleanup for screenshots."""
+        """Evict a transient context slot; never evict pinned ImageResources."""
         self.transient_images.pop(slot_key, None)
         if drop_store or _is_any_screenshot_slot(slot_key):
             self._drop_image_store_for_slot(slot_key)
 
     def clear_all_screenshots(self) -> None:
-        """Evict all live and inspected browser screenshot slots and their backing image_store data."""
+        """Evict all live and inspected browser screenshot slots and unpinned screenshot resources."""
         for key in [k for k in list(self.transient_images.keys()) if _is_any_screenshot_slot(k)]:
             self.drop_slot(key, drop_store=True)
-        for key in [k for k in list(self.image_store.keys()) if _is_any_screenshot_slot(k)]:
+        for key in [k for k in list(self.image_store.keys()) if _is_any_screenshot_slot(k) and not self.is_resource_pinned(k)]:
             self.image_store.pop(key, None)
 
     def invalidate_latest_screenshot(self, *, round_idx: int | None = None, tab_id: str | None = None) -> None:
@@ -619,20 +951,22 @@ class RunMediaBuffer:
         return {"role": "user", "content": image_parts}
 
     def _resolve_source_entry(self, image_id: str) -> tuple[str, dict[str, Any]]:
-        """Resolve an image entry from image_store, direct_images, or on-disk path."""
-        key = str(image_id or "").strip()
-        if not key:
+        """Resolve an image entry from image_store, slot_to_resource, direct_images, or on-disk path."""
+        raw_key = str(image_id or "").strip()
+        if not raw_key:
             raise AppError("请提供有效的 imageId", "INVALID_ARGUMENT")
-        entry = self.image_store.get(key)
+        key = self.slot_to_resource.get(raw_key, raw_key)
+        entry = self.image_store.get(key) or self.image_store.get(raw_key)
         if isinstance(entry, dict):
+            resolved_key = key if key in self.image_store else raw_key
             b64 = entry.get("b64")
             if isinstance(b64, str) and b64:
-                return key, entry
+                return resolved_key, entry
             disk_path = entry.get("path")
             if isinstance(disk_path, str) and disk_path and Path(disk_path).is_file():
                 restored_b64 = base64.b64encode(Path(disk_path).read_bytes()).decode("ascii")
                 entry["b64"] = restored_b64
-                return key, entry
+                return resolved_key, entry
         if key in self.direct_images:
             parts = self.direct_images[key]
             if isinstance(parts, list) and parts:
@@ -665,10 +999,12 @@ class RunMediaBuffer:
         normalized: bool = False,
         coordinate_space: str | None = None,
         scale: float | None = None,
+        scale_x: float | None = None,
+        scale_y: float | None = None,
         label: str = "",
         round_idx: int = 0,
     ) -> dict[str, Any]:
-        """Crop a sub-region from a registered image and record full provenance."""
+        """Crop a sub-region from a registered image and record full provenance and composed transform."""
         src_id, src_entry = self._resolve_source_entry(image_id)
         try:
             raw_bytes = base64.b64decode(src_entry["b64"])
@@ -676,16 +1012,17 @@ class RunMediaBuffer:
         except Exception as err:
             raise AppError(f"无法解码源图片 {src_id}：{err}", "INVALID_ARGUMENT") from err
         src_w, src_h = img.size
-        raw_space = str(coordinate_space or "").strip().lower()
+        raw_space = normalize_crop_coordinate_space(coordinate_space or "")
         if raw_space:
-            if raw_space not in ("pixel", "normalized", "figma"):
-                raise AppError("coordinateSpace 仅支持 pixel / normalized / figma", "INVALID_ARGUMENT")
+            if raw_space not in ("pixel", "normalized", "source"):
+                raise AppError("coordinateSpace 仅支持 pixel / normalized / source", "INVALID_ARGUMENT")
             if normalized and raw_space != "normalized":
                 raise AppError("normalized=true 与 coordinateSpace 冲突，请统一使用 coordinateSpace", "INVALID_ARGUMENT")
             space = raw_space
         else:
             space = "normalized" if normalized else "pixel"
         src_origin = src_entry.get("origin") if isinstance(src_entry.get("origin"), dict) else None
+        src_transform = _normalize_transform(src_entry.get("transform"), src_origin, src_w, src_h)
         if space == "normalized":
             if not (0.0 <= x < 1.0 and 0.0 <= y < 1.0 and width > 0.0 and height > 0.0):
                 raise AppError("归一化裁剪坐标必须在 [0, 1] 范围内且宽高为正", "INVALID_ARGUMENT")
@@ -695,20 +1032,30 @@ class RunMediaBuffer:
             top = int(round(y * src_h))
             right = int(round(min(1.0, x + width) * src_w))
             bottom = int(round(min(1.0, y + height) * src_h))
-        elif space == "figma":
-            if x < 0 or y < 0 or width <= 0 or height <= 0:
-                raise AppError("Figma 相对画板裁剪坐标必须非负且宽高为正", "INVALID_ARGUMENT")
-            eff_scale = float(scale) if isinstance(scale, (int, float)) and scale > 0 else None
-            if eff_scale is None and isinstance(src_origin, dict) and isinstance(src_origin.get("scale"), (int, float)) and src_origin["scale"] > 0:
-                eff_scale = float(src_origin["scale"])
-            if eff_scale is None and isinstance(src_origin, dict) and isinstance(src_origin.get("sourceWidth"), (int, float)) and src_origin["sourceWidth"] > 0:
-                eff_scale = src_w / float(src_origin["sourceWidth"])
-            if eff_scale is None:
-                raise AppError("源图片缺少 Figma 导出比例 metadata，请传入 scale 参数或使用 pixel/normalized 坐标", "INVALID_ARGUMENT")
-            px_x, px_y, px_w, px_h = x * eff_scale, y * eff_scale, width * eff_scale, height * eff_scale
-            if px_x >= src_w or px_y >= src_h or (px_x + px_w) > src_w + 1.0 or (px_y + px_h) > src_h + 1.0:
+        elif space == "source":
+            if width <= 0 or height <= 0:
+                raise AppError("源坐标裁剪宽高必须为正", "INVALID_ARGUMENT")
+            eff_sx = float(scale_x) if isinstance(scale_x, (int, float)) and scale_x > 0 else (
+                float(scale) if isinstance(scale, (int, float)) and scale > 0 else (
+                    src_transform["scaleX"] if src_transform else None
+                )
+            )
+            eff_sy = float(scale_y) if isinstance(scale_y, (int, float)) and scale_y > 0 else (
+                float(scale) if isinstance(scale, (int, float)) and scale > 0 else (
+                    src_transform["scaleY"] if src_transform else None
+                )
+            )
+            eff_ox = src_transform["offsetX"] if src_transform else 0.0
+            eff_oy = src_transform["offsetY"] if src_transform else 0.0
+            if eff_sx is None or eff_sy is None:
+                raise AppError("源图片缺少坐标变换 transform 元数据，请传入 scale/scaleX/scaleY 或使用 pixel/normalized 坐标", "INVALID_ARGUMENT")
+            px_x = (x - eff_ox) * eff_sx
+            px_y = (y - eff_oy) * eff_sy
+            px_w = width * eff_sx
+            px_h = height * eff_sy
+            if px_x < -1e-6 or px_y < -1e-6 or px_x >= src_w or px_y >= src_h or (px_x + px_w) > src_w + 1.0 or (px_y + px_h) > src_h + 1.0:
                 raise AppError(
-                    f"换算后的裁剪区域超出源图范围（源图 {src_w}x{src_h}，scale={eff_scale}，换算后 x={px_x:.1f}, y={px_y:.1f}, w={px_w:.1f}, h={px_h:.1f}）",
+                    f"换算后的裁剪区域超出源图范围（源图 {src_w}x{src_h}，scaleX={eff_sx}, scaleY={eff_sy}, offset=({eff_ox},{eff_oy})，换算后 x={px_x:.1f}, y={px_y:.1f}, w={px_w:.1f}, h={px_h:.1f}）",
                     "INVALID_ARGUMENT",
                 )
             left = max(0, int(round(px_x)))
@@ -736,7 +1083,7 @@ class RunMediaBuffer:
         crop_w, crop_h = cropped.size
         crop_id = f"crop_{uuid4().hex[:10]}"
         src_kind = str(src_entry.get("imageKind") or "other")
-        src_purpose = str(src_entry.get("purpose") or _purpose_from_kind(src_kind, str(src_entry.get("tool") or "")))
+        src_purpose = self.effective_purpose(src_id)
         if src_purpose == "reference":
             crop_kind = "design_crop"
         elif src_purpose == "sample":
@@ -750,6 +1097,25 @@ class RunMediaBuffer:
         root_source_id = str(src_prov.get("rootSourceId") or src_prov.get("sourceId") or src_id) if src_prov else src_id
         root_source_version = str(src_prov.get("rootSourceVersion") or src_prov.get("sourceVersion") or src_version) if src_prov else src_version
         prev_chain = list(src_prov.get("cropChain") or []) if src_prov and isinstance(src_prov.get("cropChain"), list) else []
+        # Compose transform so multi-level crops preserve exact original-source coordinate mapping.
+        base_sx = src_transform["scaleX"] if src_transform else (
+            float(scale_x) if isinstance(scale_x, (int, float)) and scale_x > 0 else (
+                float(scale) if isinstance(scale, (int, float)) and scale > 0 else 1.0
+            )
+        )
+        base_sy = src_transform["scaleY"] if src_transform else (
+            float(scale_y) if isinstance(scale_y, (int, float)) and scale_y > 0 else (
+                float(scale) if isinstance(scale, (int, float)) and scale > 0 else 1.0
+            )
+        )
+        base_ox = src_transform["offsetX"] if src_transform else 0.0
+        base_oy = src_transform["offsetY"] if src_transform else 0.0
+        child_transform = {
+            "scaleX": base_sx,
+            "scaleY": base_sy,
+            "offsetX": round(base_ox + left / base_sx, 6),
+            "offsetY": round(base_oy + top / base_sy, 6),
+        }
         crop_box = {
             "x": left,
             "y": top,
@@ -768,21 +1134,25 @@ class RunMediaBuffer:
             "cropChain": [*prev_chain, {"sourceId": src_id, "sourceVersion": src_version, "cropBox": crop_box}],
         }
         self.image_store[crop_id] = {
+            "id": crop_id,
             "b64": crop_b64,
             "mimeType": "image/png",
             "version": f"{crop_id}:r{round_idx}",
             "tool": "image_crop",
+            "kind": "derived",
             "imageKind": crop_kind,
             "purpose": src_purpose,
             "width": crop_w,
             "height": crop_h,
             **({"origin": dict(src_origin)} if src_origin else {}),
+            "transform": child_transform,
             "provenance": provenance,
         }
         display_name = label.strip() if isinstance(label, str) and label.strip() else f"{crop_id}.png"
         return {
             "imageId": crop_id,
             "cropId": crop_id,
+            "kind": "derived",
             "imageKind": crop_kind,
             "purpose": src_purpose,
             "mimeType": "image/png",
@@ -793,6 +1163,7 @@ class RunMediaBuffer:
             "sourceHeight": src_h,
             "coordinateSpace": space,
             **({"origin": dict(src_origin)} if src_origin else {}),
+            "transform": child_transform,
             "provenance": provenance,
             "meta": {"id": crop_id, "name": display_name, "width": crop_w, "height": crop_h},
             "content": [{"type": "image", "mimeType": "image/png", "data": crop_b64}],
@@ -819,9 +1190,11 @@ class RunMediaBuffer:
                 "height": height,
                 "version": entry.get("version") or f"{resolved_id}:r0",
                 "tool": entry.get("tool") or "parent_image_ref",
+                "kind": _resource_kind_from_legacy(str(entry.get("kind") or image_kind), str(entry.get("tool") or "")),
                 "imageKind": image_kind,
-                "purpose": purpose,
+                "purpose": self.effective_purpose(resolved_id),
                 **({"origin": dict(entry["origin"])} if isinstance(entry.get("origin"), dict) else {}),
+                **({"transform": dict(entry["transform"])} if isinstance(entry.get("transform"), dict) else {}),
                 **({"provenance": dict(entry["provenance"])} if isinstance(entry.get("provenance"), dict) else {}),
             }
         return snapshot
@@ -855,6 +1228,10 @@ class RunMediaBuffer:
         self.screenshot_tab_by_id.clear()
         self.screenshot_tab_by_path.clear()
         self.path_origins.clear()
+        self.task_purposes.clear()
+        self.image_bindings.clear()
+        self.pinned_resources.clear()
+        self.slot_to_resource.clear()
 
 
 def ensure_media_buffer(rt: Any) -> RunMediaBuffer:

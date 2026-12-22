@@ -254,7 +254,12 @@ class ExecutionLedger:
 
     def record_tool_streak(self, identity, args=None):
         streak_key = self._call_key(identity, args) if identity == "workspace_exec" and args is not None else identity
-        if self.last_tool_identity == "browser_eval" and streak_key in ("browser_screenshot", "browser_read"):
+        if self.last_tool_identity in ("browser_evaluate", "browser_eval") and streak_key in (
+            "browser_take_screenshot",
+            "browser_snapshot",
+            "browser_screenshot",
+            "browser_read",
+        ):
             return False
         if streak_key == self.last_tool_identity:
             self.tool_streak += 1

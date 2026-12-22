@@ -535,7 +535,7 @@ export async function runWebSearch(
           searchUrl: finalUrl,
           results: [],
           httpStatus: response.status,
-          note: `${providerNote ? providerNote + ' ' : ''}搜索引擎返回 HTTP ${response.status}（可能触发限流或反爬拦截），如需继续可用 browser_open 打开 searchUrl 并用 browser_read 读取。`,
+          note: `${providerNote ? providerNote + ' ' : ''}搜索引擎返回 HTTP ${response.status}（可能触发限流或反爬拦截），如需继续可用 browser_navigate 打开 searchUrl 并用 browser_snapshot 读取。`,
         };
         continue;
       }
@@ -557,7 +557,7 @@ export async function runWebSearch(
         engine,
         searchUrl: finalUrl,
         results: [],
-        note: `${providerNote ? providerNote + ' ' : ''}后台检索未解析到结构化搜索结果（可能触发站点反爬或需要 JS 渲染），如需继续可用 browser_open 打开 searchUrl 并用 browser_read 读取。`,
+        note: `${providerNote ? providerNote + ' ' : ''}后台检索未解析到结构化搜索结果（可能触发站点反爬或需要 JS 渲染），如需继续可用 browser_navigate 打开 searchUrl 并用 browser_snapshot 读取。`,
       };
     } finally {
       cleanup();

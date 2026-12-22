@@ -260,15 +260,8 @@ def _normalize_todos_payload(
         if visit_state.get(t["id"], 0) == 0:
             _dfs(t["id"])
     if any(isinstance(t, dict) and t.get("verification") == "visual" for t in normalized):
-        from .state_machine import activate_visual_verification_policy, ensure_task_requirement
+        from .state_machine import activate_visual_verification_policy
         activate_visual_verification_policy(run)
-        ensure_task_requirement(
-            run,
-            req_id="req-mutation",
-            kind="mutation",
-            description="完成目标页面的实际搭建或修改",
-            required=True,
-        )
     return normalized
 
 
@@ -331,11 +324,30 @@ _TODO_SCHEMA = {
     "additionalProperties": False,
 }
 
+_REQUIREMENTS_SCHEMA = {
+    "type": "array",
+    "maxItems": 30,
+    "description": "可选：显式登记的任务交付要求（answer / mutation / artifact / verification）",
+    "items": {
+        "type": "object",
+        "properties": {
+            "id": {"type": "string"},
+            "kind": {"type": "string", "enum": ["answer", "mutation", "artifact", "verification"]},
+            "resourceId": {"type": "string", "description": "可选：绑定的目标资源 ID（如标签页 ID、文件路径或视觉目标 ID）"},
+            "description": {"type": "string"},
+            "required": {"type": "boolean"},
+        },
+        "required": ["kind", "description"],
+        "additionalProperties": False,
+    },
+}
+
 _PLAN_SCHEMA = {
     "type": "object",
     "properties": {
         "summary": {"type": "string", "description": "计划总览与目标说明"},
         "deliverables": deliverables.SCHEMA,
+        "requirements": _REQUIREMENTS_SCHEMA,
         "researchOrigins": {
             "type": "array", "minItems": 1, "maxItems": 12, "items": {"type": "string"},
             "description": "公开网页调研的来源网站，用户确认后才能启动后台调研",
@@ -364,16 +376,16 @@ def register_plan_control_tools(registry, session, run: dict) -> None:
         if not isinstance(args, dict) or not args:
             raise AppError("请提供任务笔记或交付要求", "INVALID_ARGUMENT")
         note_keys = set(empty_notes())
-        allowed_keys = {"state", "deliverables"} | note_keys
+        allowed_keys = {"state", "deliverables", "requirements"} | note_keys
         if set(args) - allowed_keys:
             raise AppError(
-                "存在不支持的字段；请传入 state（含 goal/currentStep/completed/pending/blockers/references）或 deliverables",
+                "存在不支持的字段；请传入 state（含 goal/currentStep/completed/pending/blockers/references）、deliverables 或 requirements",
                 "INVALID_ARGUMENT",
             )
         raw_state = args.get("state")
         if raw_state is None and any(k in args for k in note_keys):
             raw_state = {k: args[k] for k in empty_notes() if k in args}
-        if raw_state is None and "deliverables" not in args:
+        if raw_state is None and "deliverables" not in args and "requirements" not in args:
             raise AppError("请提供任务笔记或交付要求", "INVALID_ARGUMENT")
         if isinstance(raw_state, dict) and raw_state and set(raw_state) <= note_keys:
             base_notes = run.get("taskState") if isinstance(run.get("taskState"), dict) else empty_notes()
@@ -386,6 +398,9 @@ def register_plan_control_tools(registry, session, run: dict) -> None:
             if policy.require_plan_confirm or run.get("mode") == "plan" or (run.get("plan") or {}).get("status") == "approved":
                 raise AppError("请通过计划确认交付要求的变更", "INVALID_STATE")
             deliverables.apply(run, deliverables.validate(args["deliverables"]), require_clarification=True)
+        if "requirements" in args:
+            from .state_machine import register_task_requirements
+            register_task_requirements(run, args["requirements"])
         if state is not None:
             run["taskState"] = state
         await session.checkpoint()
@@ -393,6 +408,7 @@ def register_plan_control_tools(registry, session, run: dict) -> None:
             "state": copy.deepcopy(run["taskState"]),
             "source": "model",
             **({"deliverables": deliverables.snapshot(run)} if "deliverables" in run else {}),
+            **({"requirements": copy.deepcopy(run["taskRequirements"])} if "taskRequirements" in run else {}),
         }
 
     async def update_todos(args):
@@ -475,6 +491,9 @@ def register_plan_control_tools(registry, session, run: dict) -> None:
             run["plan"] = {"status": "approved", "approvalSource": "auto", **plan_details}
             if proposed is not None:
                 deliverables.apply(run, proposed)
+            if "requirements" in args:
+                from .state_machine import register_task_requirements
+                register_task_requirements(run, args["requirements"])
             await session.checkpoint()
             return {"approved": True, "message": "计划已自动确认，进入分步执行阶段。"}
         if sources is not None and hasattr(session, "host"):
@@ -513,6 +532,9 @@ def register_plan_control_tools(registry, session, run: dict) -> None:
             }
         if approved and proposed is not None:
             deliverables.apply(run, proposed)
+        if approved and "requirements" in args:
+            from .state_machine import register_task_requirements
+            register_task_requirements(run, args["requirements"])
         if feedback:
             run["plan"]["feedback"] = feedback
         await session.checkpoint()
@@ -521,7 +543,7 @@ def register_plan_control_tools(registry, session, run: dict) -> None:
         return {"approved": False, "feedback": feedback, "message": "用户未批准当前计划，请根据反馈调整计划或停止。"}
 
     for name, handler, description, parameters in (
-        ("task_state_update", update_notes, "更新本轮任务笔记或登记用户明确要求的必须文件 deliverables", {"type": "object", "properties": {"state": _NOTE_SCHEMA, "deliverables": deliverables.SCHEMA}, "additionalProperties": False}),
+        ("task_state_update", update_notes, "更新本轮任务笔记、交付要求 requirements 或登记用户明确要求的必须文件 deliverables", {"type": "object", "properties": {"state": _NOTE_SCHEMA, "deliverables": deliverables.SCHEMA, "requirements": _REQUIREMENTS_SCHEMA}, "additionalProperties": False}),
         ("todo_update", update_todos, "创建或实时更新当前任务的 Todo 步骤清单与进度；按已有 id 更新状态时可省略 title", _TODO_SCHEMA),
         ("plan_submit", submit_plan, "在 Plan 或 Craft 模式下使用：提交结构化执行计划（Plan 模式等待用户确认，Craft 模式自动批准并进入分步执行与重规划验收）", _PLAN_SCHEMA),
     ):

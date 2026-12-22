@@ -45,7 +45,7 @@ class TestBrowserState(unittest.TestCase):
 
         # 3. cancelled with zoneId -> conservatively invalidates ALL zones
         run3 = {"runId": "r3", "tabId": "t1", "visualState": _active_visual_state()}
-        bs.on_tool_outcome(run3, {}, "browser_input", {"zoneId": "z1"}, None, status="cancelled", media=media)
+        bs.on_tool_outcome(run3, {}, "browser_type", {"zoneId": "z1"}, None, status="cancelled", media=media)
         self.assertEqual(run3["visualState"]["verifiedZones"], {})
 
         # 4. failed (without unknown side effect) -> preserves existing verifiedZones
@@ -106,8 +106,8 @@ class TestBrowserState(unittest.TestCase):
         info = bs.on_tool_outcome(
             run,
             {},
-            "browser_select",
-            {"tabId": "tab-work"},
+            "browser_tabs",
+            {"action": "select", "index": 1},
             {"tabId": "tab-work", "active": True},
             status="succeeded",
             media=media,
@@ -117,13 +117,13 @@ class TestBrowserState(unittest.TestCase):
         self.assertIn("browser_screenshot:tab:tab-ref", media.transient_images)
         self.assertIn("browser_screenshot:tab:tab-work", media.transient_images)
 
-        # browser_eval on tab-work only invalidates tab-work, keeping tab-ref
+        # mutating browser_evaluate on tab-work only invalidates tab-work, keeping tab-ref
         bs.on_tool_outcome(
             run,
             {},
-            "browser_eval",
-            {"script": "() => 1"},
-            {"value": 1, "tabId": "tab-work"},
+            "browser_evaluate",
+            {"function": "() => { document.body.setAttribute('data-edited', '1'); return { applied: true }; }"},
+            {"value": {"applied": True}, "tabId": "tab-work"},
             status="succeeded",
             media=media,
             round_idx=4,

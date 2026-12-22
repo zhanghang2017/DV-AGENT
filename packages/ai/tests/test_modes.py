@@ -52,13 +52,13 @@ class ModeTests(unittest.IsolatedAsyncioTestCase):
         config = ExecutionConfig({"models": [{"id": "m1"}], "skills": [], "mcp": []}, secret)
         mcp = SimpleNamespace(tools=lambda: [])
         browser_tools = [
-            {"type": "function", "function": {"name": "browser_read", "description": "read", "parameters": {"type": "object", "properties": {"include": {"type": "array", "items": {"type": "string"}}, "limit": {"type": "number"}}}}},
+            {"type": "function", "function": {"name": "browser_snapshot", "description": "read", "parameters": {"type": "object", "properties": {"include": {"type": "array", "items": {"type": "string"}}, "limit": {"type": "number"}}}}},
             {"type": "function", "function": {"name": "web_search", "description": "search", "parameters": {"type": "object", "properties": {"query": {"type": "string"}}}}},
             {"type": "function", "function": {"name": "browser_open", "description": "open", "parameters": {"type": "object", "properties": {"url": {"type": "string"}}}}},
             {"type": "function", "function": {"name": "browser_navigate", "description": "navigate", "parameters": {"type": "object", "properties": {"url": {"type": "string"}}}}},
             {"type": "function", "function": {"name": "browser_click", "description": "click", "parameters": {"type": "object", "properties": {"ref": {"type": "string"}}}}},
             {"type": "function", "function": {"name": "browser_eval", "description": "eval", "parameters": {"type": "object", "properties": {"script": {"type": "string"}}}}},
-            {"type": "function", "function": {"name": "browser_screenshot", "description": "shot", "parameters": {"type": "object", "properties": {}}}},
+            {"type": "function", "function": {"name": "browser_take_screenshot", "description": "shot", "parameters": {"type": "object", "properties": {}}}},
         ]
         return TaskRuntime(config, model, mcp, host, event, changed, browser_tools)
 
@@ -77,7 +77,7 @@ class ModeTests(unittest.IsolatedAsyncioTestCase):
         session = rt.runs[res["runId"]]
         await session.task
         tools = model.seen_tools[0]
-        self.assertIn("browser_read", tools)
+        self.assertIn("browser_snapshot", tools)
         self.assertIn("web_search", tools)
         self.assertNotIn("browser_open", tools)
         self.assertIn("browser_navigate", tools)
@@ -154,7 +154,7 @@ class ModeTests(unittest.IsolatedAsyncioTestCase):
             if method == "tab.createIsolated":
                 return {"tabId": "research-tab"}
             if method == "browser.run":
-                self.assertEqual(args["name"], "browser_read")
+                self.assertEqual(args["name"], "browser_snapshot")
                 return {"tabId": "research-tab", "result": {"text": evidence["excerpt"], "researchEvidence": evidence}}
             return None
 
@@ -162,10 +162,10 @@ class ModeTests(unittest.IsolatedAsyncioTestCase):
             names = {item["function"]["name"] for item in tools}
             if turn == 0:
                 return tool_call("plan", "plan_submit", {"summary": "查证", "steps": ["读取报告"], "researchOrigins": [origin]})
-            if "browser_read" in names:
-                self.assertEqual(names, {"browser_read", "browser_navigate", "browser_screenshot"})
+            if "browser_snapshot" in names:
+                self.assertEqual(names, {"browser_snapshot", "browser_navigate", "browser_take_screenshot"})
                 if not any(msg.get("tool_call_id") == "read" for msg in messages):
-                    return tool_call("read", "browser_read", {})
+                    return tool_call("read", "browser_snapshot", {})
                 return {"content": "Verified result", "tool_calls": []}
             if "parallel_tasks" in names and not any(msg.get("tool_call_id") == "worker" for msg in messages):
                 return tool_call("worker", "parallel_tasks", {"tasks": [{"id": "one", "prompt": "读取报告"}]})
@@ -329,7 +329,7 @@ class ModeTests(unittest.IsolatedAsyncioTestCase):
             if turn == 4:
                 return tool_call("done2", "todo_update", {"todos": [todo("1", "抓数据", "done"), todo("r1-1", "补抓趋势", "done")]})
             if turn == 5:
-                return tool_call("proof", "browser_read", {})
+                return tool_call("proof", "browser_snapshot", {})
             if turn == 6:
                 return tool_call("verify2", "verification_submit", {"passed": True, "summary": "数据完整", "references": ["proof"]})
             return {"content": "最终报告完成", "tool_calls": []}
@@ -355,7 +355,7 @@ class ModeTests(unittest.IsolatedAsyncioTestCase):
             if turn == 0:
                 return {"content": "", "tool_calls": [{"id": "p1", "type": "function", "function": {"name": "plan_submit", "arguments": json.dumps({"summary": "点击", "steps": ["点按钮"]})}}]}
             if turn in (1, 2, 3):
-                return {"content": "", "tool_calls": [{"id": f"b{turn}", "type": "function", "function": {"name": "browser_read", "arguments": "{}"}}]}
+                return {"content": "", "tool_calls": [{"id": f"b{turn}", "type": "function", "function": {"name": "browser_snapshot", "arguments": "{}"}}]}
             if turn == 4:
                 return {"content": "换路径失败退出", "tool_calls": []}
             return {"content": "已重规划完成", "tool_calls": []}
@@ -470,7 +470,7 @@ class ModeTests(unittest.IsolatedAsyncioTestCase):
     async def test_malformed_tool_json_returns_precise_parse_feedback(self):
         async def handler(turn, _messages, _tools):
             if turn == 0:
-                return {"content": "", "tool_calls": [{"id": "bad1", "type": "function", "function": {"name": "browser_read", "arguments": "{\"bad\": "}}]}
+                return {"content": "", "tool_calls": [{"id": "bad1", "type": "function", "function": {"name": "browser_snapshot", "arguments": "{\"bad\": "}}]}
             return {"content": "已修正", "tool_calls": []}
 
         rt = self._make_runtime(FakeModel(handler))
@@ -489,15 +489,15 @@ class ModeTests(unittest.IsolatedAsyncioTestCase):
     async def test_ask_mode_exposes_structured_extract_via_browser_read_and_wraps_nonce(self):
         from dv_agent.tool_policy import builtin_classification
 
-        self.assertEqual(builtin_classification("browser_read"), "readonly")
+        self.assertEqual(builtin_classification("browser_snapshot"), "readonly")
 
         async def handler(turn, _messages, _tools):
             if turn == 0:
-                return tool_call("ext1", "browser_read", {"include": ["tables"], "limit": 5})
+                return tool_call("ext1", "browser_snapshot", {"include": ["tables"], "limit": 5})
             return {"content": "提取完成", "tool_calls": []}
 
         async def host_override(method, args):
-            if method == "browser.run" and args.get("name") == "browser_read":
+            if method == "browser.run" and args.get("name") == "browser_snapshot":
                 return {"tabId": "t1", "result": {"url": "https://example.com", "title": "T", "totalMatched": 1, "returnedCount": 1, "offset": 0, "hasMore": False, "truncated": False, "tables": [{"headers": ["H"], "rows": [["V"]], "totalRows": 1, "truncated": False}]}}
             return None
 
@@ -512,7 +512,7 @@ class ModeTests(unittest.IsolatedAsyncioTestCase):
         session = rt.runs[res["runId"]]
         await session.task
 
-        self.assertIn("browser_read", model.seen_tools[0])
+        self.assertIn("browser_snapshot", model.seen_tools[0])
         self.assertNotIn("browser_extract_tables", model.seen_tools[0])
         self.assertNotIn("browser_extract_links", model.seen_tools[0])
         tool_msgs = [m for m in session.context.chat["messages"] if m.get("role") == "tool"]

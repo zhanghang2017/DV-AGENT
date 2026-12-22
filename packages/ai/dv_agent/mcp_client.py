@@ -178,10 +178,24 @@ class MCPManager:
             record = self.connections.get(config["id"])
             if not config.get("enabled") or not record or not record["session"]:
                 continue
+            builtin_effects = (
+                config.get("builtinToolEffectTypes")
+                if config.get("builtinTrusted") is True and isinstance(config.get("builtinToolEffectTypes"), dict)
+                else {}
+            )
             for i, tool in enumerate(record["tools"]):
                 alias = "mcp_" + hashlib.sha256(config["id"].encode()).hexdigest()[:12] + "_" + str(i)
-                entries.append({"server": config["id"], "original": tool["name"], "limitKey": tool_limit_key(config["id"], tool["name"]), "classification": mcp_classification(config, tool), "definition": {"type": "function", "function": {
-                    "name": alias, "description": (config["name"] + ": " + tool.get("description", tool["name"]))[:2000], "parameters": tool["inputSchema"]}}})
+                raw_effect_type = builtin_effects.get(tool["name"])
+                effect_type = raw_effect_type if raw_effect_type in {"read", "mutation", "artifact", "navigation"} else None
+                entries.append({
+                    "server": config["id"],
+                    "original": tool["name"],
+                    "limitKey": tool_limit_key(config["id"], tool["name"]),
+                    "classification": mcp_classification(config, tool),
+                    "effectType": effect_type,
+                    "definition": {"type": "function", "function": {
+                        "name": alias, "description": (config["name"] + ": " + tool.get("description", tool["name"]))[:2000], "parameters": tool["inputSchema"]}},
+                })
         return entries
 
     async def call(self, server_id, name, args):

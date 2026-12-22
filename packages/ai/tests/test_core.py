@@ -766,10 +766,10 @@ class ContextClearAndDedupTests(unittest.TestCase):
 
         # Page mutating tools invalidate stale browser_screenshot:latest while preserving reference images
         from dv_agent.browser_state import PAGE_MUTATING_TOOLS
-        self.assertIn('browser_eval', PAGE_MUTATING_TOOLS)
-        self.assertNotIn('browser_read', PAGE_MUTATING_TOOLS)
+        self.assertIn('browser_evaluate', PAGE_MUTATING_TOOLS)
+        self.assertNotIn('browser_snapshot', PAGE_MUTATING_TOOLS)
         transient = {'figma_preview': [{'type': 'image_url'}], 'browser_screenshot:latest': [{'type': 'image_url'}]}
-        if 'browser_eval' in PAGE_MUTATING_TOOLS:
+        if 'browser_evaluate' in PAGE_MUTATING_TOOLS:
             transient.pop('browser_screenshot:latest', None)
         self.assertEqual(list(transient.keys()), ['figma_preview'])
 

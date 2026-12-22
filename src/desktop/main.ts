@@ -20,8 +20,9 @@ import { readAiServicePrefs, syncModalRuntime, syncSearchProviderRuntime } from 
 import { TabStore } from './tab-store.js';
 import { BackendBridge } from './backend.js';
 import { DesktopHost } from './host.js';
+import { BrowserMcpHost } from './browser-mcp-host.js';
 import { createWorkspaceSandbox, takeModalCredentials } from './workspace-exec.js';
-import { browserTools } from './browser-tools.js';
+import { buildUnifiedBrowserCatalog } from './browser-tools.js';
 import { dataDirectory } from './profile.js';
 import { attachDevelopment } from './development.js';
 import { DownloadManager } from './downloads.js';
@@ -69,6 +70,7 @@ let tabs: Tabs;
 let tabStore: TabStore;
 let backend: BackendBridge;
 let host: DesktopHost;
+let browserMcpHost: BrowserMcpHost | undefined;
 let service: DesktopApplication;
 let repository: Repository;
 let quitting = false;
@@ -264,11 +266,16 @@ app
     async function changeProfile<T>(change: () => Promise<T>): Promise<T> {
       if (profileChanging) throw new Error('正在切换身份，请稍后重试');
       if (service.busy) throw new Error('请先停止正在执行的 AI 任务');
+      const prevProfileId = currentProfile?.id ?? '';
       profileChanging = true;
       historyConfirmation.cancel();
       if (aiFloatWin && !aiFloatWin.isDestroyed()) aiFloatWin.webContents.send('app:event', { type: 'history-confirmation-cancel' });
       try {
-        return await change();
+        const result = await change();
+        if ((currentProfile?.id ?? '') !== prevProfileId) {
+          await browserMcpHost?.onProfileChanged(prevProfileId, currentProfile?.id ?? '');
+        }
+        return result;
       } finally {
         profileChanging = false;
       }
@@ -360,12 +367,48 @@ app
       { directory: () => activeDownloadDir(), save: (url, filename, signal) => downloads.savePng(url, filename, signal) },
       undefined,
       () => repository.publicSettings().approvalMode === 'full_access',
-      path.join(profile, 'screenshots'),
       images,
       toolResults,
       artifacts,
       createWorkspaceSandbox(process.env.DV_AGENT_SMOKE === '1' && process.env.DV_AGENT_TEST_MODAL !== '1' ? {} : modalCredentials, () => emit()),
     );
+    browserMcpHost = new BrowserMcpHost({
+      tabs,
+      outputDir: path.join(profile, 'playwright-mcp-output'),
+      disconnectWhenIdle: true,
+    });
+    host.setBrowserProvider(browserMcpHost);
+    const officialBrowserTools = await host.builtinMcp.listTools('playwright').catch(() => []);
+    let unifiedBrowserTools = buildUnifiedBrowserCatalog(officialBrowserTools);
+    let pendingBuiltinMcpSync = false;
+    let latestOfficialBrowserTools = officialBrowserTools;
+    const syncBuiltinBrowserTools = async (refreshedOfficialTools: any[]) => {
+      latestOfficialBrowserTools = refreshedOfficialTools;
+      unifiedBrowserTools = buildUnifiedBrowserCatalog(refreshedOfficialTools);
+      backend?.updateTools(unifiedBrowserTools);
+      if (backend?.status === 'ready') {
+        try {
+          const syncRes = await backend.request('builtinMcp.sync', { browserTools: unifiedBrowserTools });
+          const syncedCount = typeof syncRes?.count === 'number' ? syncRes.count : -1;
+          if (syncedCount !== unifiedBrowserTools.length) {
+            throw new Error(`工具目录同步数量不一致 (expected ${unifiedBrowserTools.length}, got ${syncedCount})`);
+          }
+          pendingBuiltinMcpSync = false;
+          host.builtinMcp.markSynced('playwright', refreshedOfficialTools.length);
+        } catch (error) {
+          pendingBuiltinMcpSync = true;
+          host.builtinMcp.markSyncFailed('playwright', error);
+        }
+      } else {
+        pendingBuiltinMcpSync = true;
+      }
+      emit();
+    };
+    host.builtinMcp.onToolsUpdated(async (id, tools) => {
+      if (id === 'playwright') {
+        await syncBuiltinBrowserTools(tools);
+      }
+    });
     await syncModalRuntime(repository, host, modalCredentials);
     const prepareModal = () => {
       if (!aiPrefs.modalEnabled) return;
@@ -373,7 +416,6 @@ app
     };
     tabs.selectionChanged = () => {
       if (tabs.side) prepareModal();
-      void host.clearImages();
       if (overlays.findOverlayOpen) overlays.setFindOverlayOpen(false);
       if (overlays.contextMenuOpen) overlays.setContextMenuOpen(false);
       emit();
@@ -384,13 +426,20 @@ app
       profile,
       packaged: app.isPackaged,
       resources: process.resourcesPath,
-      tools: browserTools,
+      tools: unifiedBrowserTools,
       config: () => repository.runtimeConfig(),
       event: (event) => {
         void service.event(event).catch(() => {});
         emit(event);
       },
       changed: () => {
+        if (backend.status === 'ready') {
+          if (pendingBuiltinMcpSync) {
+            void syncBuiltinBrowserTools(latestOfficialBrowserTools);
+          } else {
+            host.builtinMcp.markSynced('playwright', latestOfficialBrowserTools.length);
+          }
+        }
         if (backend.status === 'failed') {
           host.reset();
           if (service) void service.interrupted().catch((error) => dialog.showErrorBox('数据保存失败', error.message));
@@ -433,12 +482,17 @@ app
     );
     service.setProfileContext(currentProfile?.id ?? '');
 
-    const builtinTools = [
-      ...browserTools.map((t) => ({
+    const buildBuiltinToolsSnapshot = () => [
+      ...unifiedBrowserTools.map((t) => ({
         name: t.function.name,
         description: t.function.description,
-        sourceType: 'builtin',
-        sourceLabel: t.function.name === 'readImage' ? '内置 · 图片' : '内置 · 浏览器',
+        sourceType: (t as any).mcpSource === 'official_playwright_mcp' ? 'mcp' : 'builtin',
+        sourceLabel:
+          t.function.name === 'readImage'
+            ? '内置 · 图片'
+            : (t as any).mcpSource === 'official_playwright_mcp'
+              ? '官方 · Playwright MCP'
+              : '内置 · 浏览器',
       })),
       { name: 'skill_read', description: '按需读取已启用技能的 SKILL.md 或目录内文本资源', sourceType: 'builtin', sourceLabel: '内置 · 技能' },
       { name: 'tool_result_read', description: '按句柄分段读取或按关键词检索已外存的大型工具返回结果', sourceType: 'builtin', sourceLabel: '内置 · 任务' },
@@ -478,7 +532,8 @@ app
         bookmarked: !!activeTab?.url && !settingsOpen && bookmarkedUrls.has(activeTab.url),
         running,
         runs,
-        builtinTools,
+        builtinTools: buildBuiltinToolsSnapshot(),
+        builtinMcp: host.builtinMcp.statusSnapshot(),
         aiFloating: !!aiFloatWin && !aiFloatWin.isDestroyed(),
         aiFloatPinned,
         sandboxPreparation: host.sandbox.preparationStatus,
@@ -631,6 +686,8 @@ app.on('before-quit', (event) => {
     quitting = true;
     host?.reset();
     void (async () => {
+      if (host) await host.builtinMcp.dispose().catch(() => {});
+      else if (browserMcpHost) await browserMcpHost.dispose().catch(() => {});
       if (service) await service.stop();
       if (tabStore) await tabStore.save();
       if (repository) await repository.close();

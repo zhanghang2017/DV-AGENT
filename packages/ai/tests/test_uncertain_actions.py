@@ -92,7 +92,7 @@ class TestUncertainActionsBatchA(unittest.IsolatedAsyncioTestCase):
             classification="side_effect",
         )
         session.context.tools.register(
-            {"type": "function", "function": {"name": "browser_read", "parameters": {"type": "object", "properties": {}}}},
+            {"type": "function", "function": {"name": "browser_snapshot", "parameters": {"type": "object", "properties": {}}}},
             do_read,
             classification="readonly",
         )
@@ -105,7 +105,7 @@ class TestUncertainActionsBatchA(unittest.IsolatedAsyncioTestCase):
             if round_no == 1:
                 return {"content": "", "tool_calls": [{"id": "c_note", "type": "function", "function": {"name": "task_state_read", "arguments": "{}"}}], "reasoning": ""}
             if round_no == 2:
-                return {"content": "", "tool_calls": [{"id": "c_read", "type": "function", "function": {"name": "browser_read", "arguments": "{}"}}], "reasoning": ""}
+                return {"content": "", "tool_calls": [{"id": "c_read", "type": "function", "function": {"name": "browser_snapshot", "arguments": "{}"}}], "reasoning": ""}
             if round_no == 3:
                 return {"content": "", "tool_calls": [{"id": "c_res1", "type": "function", "function": {"name": "uncertain_action_resolve", "arguments": json.dumps({"actionId": "u1", "conclusion": "applied", "evidenceCallId": "c_note"})}}], "reasoning": ""}
             if round_no == 4:
@@ -140,7 +140,7 @@ class TestUncertainActionsBatchA(unittest.IsolatedAsyncioTestCase):
             return {"url": "https://example.com/pay", "text": "ok"}
 
         session.context.tools.register(
-            {"type": "function", "function": {"name": "browser_read", "parameters": {"type": "object", "properties": {}}}},
+            {"type": "function", "function": {"name": "browser_snapshot", "parameters": {"type": "object", "properties": {}}}},
             do_read,
             classification="readonly",
         )
@@ -156,7 +156,7 @@ class TestUncertainActionsBatchA(unittest.IsolatedAsyncioTestCase):
             nonlocal round_no
             round_no += 1
             if round_no == 1:
-                return {"content": "", "tool_calls": [{"id": "c_read", "type": "function", "function": {"name": "browser_read", "arguments": "{}"}}], "reasoning": ""}
+                return {"content": "", "tool_calls": [{"id": "c_read", "type": "function", "function": {"name": "browser_snapshot", "arguments": "{}"}}], "reasoning": ""}
             if round_no == 2:
                 return {"content": "", "tool_calls": [{"id": "c_r1", "type": "function", "function": {"name": "uncertain_action_resolve", "arguments": json.dumps({"actionId": "u1", "conclusion": "applied", "evidenceCallId": "c_read"})}}], "reasoning": ""}
             if round_no == 3:
@@ -191,7 +191,7 @@ class TestUncertainActionsBatchA(unittest.IsolatedAsyncioTestCase):
             classification="side_effect",
         )
         session.context.tools.register(
-            {"type": "function", "function": {"name": "browser_read", "parameters": {"type": "object", "properties": {}}}},
+            {"type": "function", "function": {"name": "browser_snapshot", "parameters": {"type": "object", "properties": {}}}},
             do_read,
             classification="readonly",
         )
@@ -202,7 +202,7 @@ class TestUncertainActionsBatchA(unittest.IsolatedAsyncioTestCase):
             nonlocal round_no
             round_no += 1
             if round_no == 1:
-                return {"content": "", "tool_calls": [{"id": "c_read", "type": "function", "function": {"name": "browser_read", "arguments": "{}"}}], "reasoning": ""}
+                return {"content": "", "tool_calls": [{"id": "c_read", "type": "function", "function": {"name": "browser_snapshot", "arguments": "{}"}}], "reasoning": ""}
             if round_no == 2:
                 return {"content": "", "tool_calls": [{"id": "c_res", "type": "function", "function": {"name": "uncertain_action_resolve", "arguments": json.dumps({"actionId": "u1", "conclusion": "applied", "evidenceCallId": "c_read"})}}], "reasoning": ""}
             if round_no == 3:
@@ -294,7 +294,7 @@ class TestUncertainActionsBatchA(unittest.IsolatedAsyncioTestCase):
             return {"url": "https://example.com/pay", "text": "ok"}
 
         session.context.tools.register(
-            {"type": "function", "function": {"name": "browser_read", "parameters": {"type": "object", "properties": {}}}},
+            {"type": "function", "function": {"name": "browser_snapshot", "parameters": {"type": "object", "properties": {}}}},
             do_read,
             classification="readonly",
         )
@@ -305,7 +305,7 @@ class TestUncertainActionsBatchA(unittest.IsolatedAsyncioTestCase):
             nonlocal round_no
             round_no += 1
             if round_no == 1:
-                return {"content": "", "tool_calls": [{"id": "c_read", "type": "function", "function": {"name": "browser_read", "arguments": "{}"}}], "reasoning": ""}
+                return {"content": "", "tool_calls": [{"id": "c_read", "type": "function", "function": {"name": "browser_snapshot", "arguments": "{}"}}], "reasoning": ""}
             if round_no == 2:
                 return {"content": "", "tool_calls": [{"id": "c_bad", "type": "function", "function": {"name": "uncertain_action_resolve", "arguments": json.dumps({"actionId": "u1", "conclusion": "not_applied", "evidenceCallId": "0"})}}], "reasoning": ""}
             if round_no == 3:

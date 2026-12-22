@@ -40,7 +40,7 @@ test('readImage supports attachments on a blank tab and requires authorization f
   assert.ok(names.includes('readImage'));assert.ok(!names.includes('readimage'));
   const {dir,images}=await fixture(t),meta=await images.save('c',png);
   const file=path.join(dir,'local.png');await writeFile(file,png);
-  const pauses=[],host=new DesktopHost({get:()=>({})},()=>{},(_,waiting)=>pauses.push(waiting),()=>false,undefined,undefined,()=>false,undefined,images);
+  const pauses=[],host=new DesktopHost({get:()=>({})},()=>{},(_,waiting)=>pauses.push(waiting),()=>false,undefined,undefined,()=>false,images);
   host.register({runId:'r',chatId:'c',tabId:'blank'});
   const read=source=>host.execute('browser.run',{runId:'r',name:'readImage',args:{source}});
   assert.equal((await read({type:'attachment',id:meta.id})).result.meta.id,meta.id);

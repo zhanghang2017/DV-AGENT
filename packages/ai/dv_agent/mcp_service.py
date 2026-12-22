@@ -88,4 +88,5 @@ class McpInvocationService:
                 protocol="mcp",
                 classification=entry.get("classification", "unknown"),
                 source=f"mcp:{entry['server']}",
+                effect_type=entry.get("effectType"),
             )

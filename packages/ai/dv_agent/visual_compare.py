@@ -368,12 +368,19 @@ def validate_visual_evidence(
     if expected_target_kind and ev_target_kind and ev_target_kind != expected_target_kind:
         return False, f"视觉对比目标类型（{ev_target_kind}）与要求（{expected_target_kind}）不一致", vs
     if ev_zone == "__full_page__":
-        if ev_scope == "viewport":
-            return False, "整页视觉验收不能使用仅可见区域（viewport）截图，请使用整页截图或目标画布容器 selector 重新对比", vs
-        if ev_target_kind == "full_page" and ev_scope != "full_page":
-            return False, "full_page 整页验收必须使用完整整页截图（fullPage: true）", vs
-        if ev_target_kind == "canvas" and not ev_scope.startswith("selector:"):
-            return False, "canvas 画布验收必须使用指定画布容器 selector 截图", vs
+        if ev_target_kind == "viewport":
+            pass
+        elif ev_target_kind == "element":
+            if not ev_scope.startswith("selector:"):
+                return False, "element 元素验收必须使用指定元素 selector 截图", vs
+        elif ev_target_kind == "canvas":
+            if not ev_scope.startswith("selector:"):
+                return False, "canvas 画布验收必须使用指定画布容器 selector 截图", vs
+        else:
+            if ev_scope == "viewport":
+                return False, "整页视觉验收不能使用仅可见区域（viewport）截图，请使用整页截图、目标元素/画布 selector 或显式指定 targetKind='viewport' 重新对比", vs
+            if ev_target_kind == "full_page" and ev_scope != "full_page":
+                return False, "full_page 整页验收必须使用完整整页截图（fullPage: true）", vs
 
     ev_ref_id = ev.get("referenceId")
     ev_ref_ver = ev.get("referenceVersion")
@@ -381,13 +388,35 @@ def validate_visual_evidence(
         latest_ref = image_store.get(ev_ref_id)
         if isinstance(latest_ref, dict):
             latest_purpose = str(latest_ref.get("purpose") or "")
-            if latest_purpose and latest_purpose != "reference":
-                return False, "非设计稿参考图不可用于视觉验收", vs
+            targets_map = run.get("visualTargets") if isinstance(run.get("visualTargets"), dict) else {}
+            ev_tid = str(ev.get("targetId") or "").strip()
+            bound_target = targets_map.get(ev_tid) if ev_tid else None
+            is_bound_target_ref = isinstance(bound_target, dict) and bound_target.get("referenceId") == ev_ref_id
+            if latest_purpose and latest_purpose != "reference" and not is_bound_target_ref:
+                return False, "非参考基准图不可用于视觉验收", vs
             if latest_ref.get("version") and latest_ref.get("version") != ev_ref_ver:
                 return False, "参考图已更新，旧对比证据已失效，请重新调用 browser_visual_compare 对比", vs
     if (req_ref_id and req_ref_id != ev_ref_id) or (req_ref_ver and req_ref_ver != ev_ref_ver):
         return False, "验收绑定与 compareTraceId 的参考图版本不一致", vs
     return True, "", vs
+
+
+def default_visual_target_id(
+    *,
+    tab_id: str,
+    kind: str,
+    zone_id: str,
+    selector: str,
+) -> str:
+    """Build a stable VisualTarget ID scoped by tab, kind, and selector/zone."""
+    norm_tab = _norm_tab_id(tab_id) or "default"
+    norm_kind = str(kind or "full_page").strip() or "full_page"
+    norm_sel = str(selector or "").strip()
+    norm_zone = str(zone_id or "__full_page__").strip() or "__full_page__"
+    scope = norm_sel if norm_sel else norm_zone
+    if norm_zone != "__full_page__" and norm_sel:
+        scope = f"{norm_zone}:{norm_sel}"
+    return f"target:{norm_tab}:{norm_kind}:{scope}"
 
 
 def register_or_validate_visual_target(
@@ -405,7 +434,13 @@ def register_or_validate_visual_target(
 ) -> tuple[bool, str, dict | None]:
     """Register or enforce an immutable VisualTarget scope on run['visualTargets']."""
     targets = run.setdefault("visualTargets", {})
-    norm_id = str(target_id or "").strip() or f"target:{tab_id or 'default'}:{zone_id}"
+    norm_tab = _norm_tab_id(tab_id)
+    norm_id = str(target_id or "").strip() or default_visual_target_id(
+        tab_id=norm_tab,
+        kind=kind,
+        zone_id=zone_id,
+        selector=selector,
+    )
     norm_parent = str(parent_target_id or "").strip()
     if norm_parent:
         parent_t = targets.get(norm_parent)
@@ -421,6 +456,9 @@ def register_or_validate_visual_target(
 
     existing = targets.get(norm_id)
     if isinstance(existing, dict):
+        existing_tab = _norm_tab_id(existing.get("tabId"))
+        if existing_tab and norm_tab and existing_tab != norm_tab:
+            return False, f"视觉目标 {norm_id} 已绑定标签页 {existing_tab}，禁止跨标签页复用到 {norm_tab}", None
         if existing.get("kind") != kind:
             return False, f"视觉目标 {norm_id} 已绑定类型为 {existing.get('kind')}，禁止临时改为 {kind}", None
         if existing.get("selector", "") != selector:
@@ -429,21 +467,67 @@ def register_or_validate_visual_target(
             return False, f"视觉目标 {norm_id} 已绑定参考图 {existing.get('referenceId')}，禁止临时切换参考图", None
         if norm_parent and existing.get("parentTargetId") and existing.get("parentTargetId") != norm_parent:
             return False, f"视觉目标 {norm_id} 已绑定父目标 {existing.get('parentTargetId')}，禁止修改层级关系", None
-        existing["referenceVersion"] = reference_version
+        if existing.get("referenceVersion") != reference_version:
+            existing["referenceVersion"] = reference_version
+            existing["revision"] = int(existing.get("revision", 0)) + 1
+            if existing.get("status") == "verified":
+                existing["status"] = "stale"
+        existing.setdefault("revision", 0)
+        existing.setdefault("status", "pending")
         return True, "", existing
 
     record = {
         "id": norm_id,
         "kind": kind,
-        "tabId": tab_id,
+        "tabId": norm_tab,
         "zoneId": zone_id,
         "selector": selector,
         "referenceId": reference_id,
         "referenceVersion": reference_version,
+        "revision": 0,
+        "status": "pending",
+        "evidenceRef": None,
         **({"parentTargetId": norm_parent} if norm_parent else {}),
     }
     targets[norm_id] = record
     return True, "", record
+
+
+def update_visual_target_status(
+    run: dict,
+    target_id: str,
+    *,
+    status: str,
+    evidence_ref: str | None = None,
+    bump_revision: bool = False,
+) -> dict | None:
+    """Update a VisualTarget's independent lifecycle status and cascade stale to parent targets."""
+    if not isinstance(run, dict) or not target_id:
+        return None
+    targets = run.get("visualTargets")
+    if not isinstance(targets, dict):
+        return None
+    target = targets.get(target_id)
+    if not isinstance(target, dict):
+        return None
+    target["status"] = status
+    if evidence_ref is not None:
+        target["evidenceRef"] = evidence_ref
+    if bump_revision:
+        target["revision"] = int(target.get("revision", 0)) + 1
+    if status in ("stale", "failed"):
+        parent_id = str(target.get("parentTargetId") or "").strip()
+        seen = {target_id}
+        while parent_id and parent_id not in seen:
+            seen.add(parent_id)
+            parent = targets.get(parent_id)
+            if not isinstance(parent, dict):
+                break
+            if parent.get("status") == "verified":
+                parent["status"] = "stale"
+                parent["revision"] = int(parent.get("revision", 0)) + 1
+            parent_id = str(parent.get("parentTargetId") or "").strip()
+    return target
 
 
 def record_visual_evidence(run: dict, ev: dict, *, status: str) -> dict:
@@ -482,6 +566,7 @@ def mark_visual_evidence_stale(
                 affected_parents.add(str(t["parentTargetId"]))
 
     marked = 0
+    affected_target_ids: set[str] = set()
     for rec in store.values():
         if not isinstance(rec, dict) or rec.get("status") not in ("compared", "verified"):
             continue
@@ -501,8 +586,70 @@ def mark_visual_evidence_stale(
             if not (is_target_zone or is_parent):
                 continue
         rec["status"] = "stale"
+        if rec_tid:
+            affected_target_ids.add(rec_tid)
         marked += 1
+
+    # Sync VisualTarget statuses and cascade stale to parents + reopen affected verification requirements.
+    for tid in affected_target_ids:
+        update_visual_target_status(run, tid, status="stale", bump_revision=True)
+    if isinstance(targets, dict):
+        for tid, target in targets.items():
+            if not isinstance(target, dict) or target.get("status") != "verified":
+                continue
+            if norm_ref and target.get("referenceId") != norm_ref:
+                continue
+            if norm_tab and _norm_tab_id(target.get("tabId")) != norm_tab:
+                continue
+            if norm_zone and target.get("zoneId") != norm_zone and target.get("zoneId") != "__full_page__" and tid not in affected_parents:
+                continue
+            if tid not in affected_target_ids:
+                update_visual_target_status(run, tid, status="stale", bump_revision=True)
+                affected_target_ids.add(tid)
+    if marked > 0 or affected_target_ids:
+        from .state_machine import reopen_task_requirement
+        for tid in affected_target_ids:
+            reopen_task_requirement(run, "verification", resource_id=tid)
+        reopen_task_requirement(run, "verification", req_id="req-visual-verification")
     return marked
+
+
+def invalidate_visual_states_for_reference(run: dict, reference_id: str) -> int:
+    """Invalidate only visual states/zones whose targets or evidence reference `reference_id`."""
+    norm_ref = str(reference_id or "").strip()
+    if not isinstance(run, dict) or not norm_ref:
+        return 0
+    ev_store = run.get("visualEvidence") if isinstance(run.get("visualEvidence"), dict) else {}
+    affected_tabs: set[str] = set()
+    affected_zones_by_tab: dict[str, set[str]] = {}
+    affected_full_tabs: set[str] = set()
+    for rec in ev_store.values():
+        if not isinstance(rec, dict):
+            continue
+        prov = rec.get("referenceProvenance") if isinstance(rec.get("referenceProvenance"), dict) else {}
+        root_ref = str(prov.get("rootSourceId") or prov.get("sourceId") or "")
+        if rec.get("referenceId") != norm_ref and root_ref != norm_ref:
+            continue
+        tab = _norm_tab_id(rec.get("tabId")) or "__default__"
+        zone = str(rec.get("zoneId") or "__full_page__").strip() or "__full_page__"
+        affected_tabs.add(tab)
+        if zone == "__full_page__":
+            affected_full_tabs.add(tab)
+        else:
+            affected_zones_by_tab.setdefault(tab, set()).add(zone)
+    count = 0
+    for tab in affected_tabs:
+        vs = get_visual_state(run, None if tab == "__default__" else tab, create=False)
+        if not isinstance(vs, dict) or not vs.get("active"):
+            continue
+        if tab in affected_full_tabs:
+            invalidate_visual_state(vs)
+            count += 1
+        else:
+            for z in affected_zones_by_tab.get(tab, ()):
+                invalidate_visual_state(vs, zone_id=z)
+                count += 1
+    return count
 
 
 def reopen_stale_visual_todos(
@@ -510,6 +657,7 @@ def reopen_stale_visual_todos(
     *,
     tab_id: str | None = None,
     zone_id: str | None = None,
+    reference_id: str | None = None,
     visual_compares: dict | None = None,
 ) -> int:
     """Mark affected visual todos as verificationStatus='stale' while preserving execution status & result."""
@@ -520,6 +668,7 @@ def reopen_stale_visual_todos(
         return 0
     norm_tab = _norm_tab_id(tab_id)
     norm_zone = zone_id.strip() if isinstance(zone_id, str) and zone_id.strip() else None
+    norm_ref = reference_id.strip() if isinstance(reference_id, str) and reference_id.strip() else None
     passed_by_cmp: dict[str, dict] = {}
     zv = run.get("zoneVerifications")
     if isinstance(zv, dict):
@@ -549,6 +698,11 @@ def reopen_stale_visual_todos(
         rec = passed_by_cmp.get(cmp_id) if cmp_id else None
         ev_tab = _norm_tab_id((ev or {}).get("tabId"))
         ev_zone = str((ev or {}).get("zoneId") or (rec or {}).get("zoneId") or todo.get("zoneId") or "").strip()
+        if norm_ref:
+            prov = (ev or {}).get("referenceProvenance") if isinstance((ev or {}).get("referenceProvenance"), dict) else {}
+            root_ref = str(prov.get("rootSourceId") or prov.get("sourceId") or "")
+            if (ev or {}).get("referenceId") != norm_ref and root_ref != norm_ref:
+                continue
         if norm_tab and ev_tab and ev_tab != norm_tab:
             continue
         if norm_zone and ev_zone and ev_zone != norm_zone and ev_zone != "__full_page__":

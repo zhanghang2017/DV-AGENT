@@ -1,7 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { configureSearchProvider, fetchWeb, htmlToReadableMarkdown, runWebFetch, runWebSearch, unwrapSearchRedirect } from '../dist/desktop/web-tools.js';
-import { captureAXSnapshot } from '../dist/desktop/browser-cdp.js';
 
 test('htmlToReadableMarkdown extracts article title, markdown, and table via Readability + Turndown', () => {
   const html = `
@@ -58,46 +57,6 @@ test('runWebSearch applies domain filter and falls back across engines when prim
   assert.equal(res.results.length, 1);
   assert.equal(res.results[0].url, 'https://www.stats.gov.cn/2025');
   assert.ok(seenUrls.some(u => u.includes('bing.com')));
-});
-
-test('captureAXSnapshot builds semantic tree with refs and redacts password fields', async () => {
-  let attached = false;
-  const fakePage = {
-    isDevToolsOpened: () => false,
-    debugger: {
-      isAttached: () => attached,
-      attach: () => { attached = true; },
-      detach: () => { attached = false; },
-      sendCommand: async (method, params) => {
-        if (method === 'Accessibility.enable') return {};
-        if (method === 'Accessibility.getFullAXTree') {
-          return {
-            nodes: [
-              { nodeId: '1', role: { value: 'RootWebArea' }, name: { value: '国家数据' }, childIds: ['2', '3', '4'] },
-              { nodeId: '2', role: { value: 'heading' }, name: { value: '宏观指标' }, properties: [{ name: 'level', value: { value: 2 } }], childIds: [] },
-              { nodeId: '3', role: { value: 'button' }, name: { value: '导出CSV' }, backendDOMNodeId: 101, childIds: [] },
-              { nodeId: '4', role: { value: 'textbox' }, name: { value: '密码' }, value: { value: 'secret123' }, backendDOMNodeId: 102, childIds: [] },
-            ],
-          };
-        }
-        if (method === 'DOM.getBoxModel' && params?.backendNodeId === 101) {
-          return { model: { border: [10, 20, 90, 20, 90, 50, 10, 50] } };
-        }
-        return {};
-      },
-    },
-  };
-
-  const snap = await captureAXSnapshot(fakePage, new AbortController().signal, { prefix: 'rev1' });
-  assert.equal(attached, false);
-  assert.equal(snap.elements.length, 2);
-  assert.equal(snap.elements[0].ref, 'rev1-ax-1');
-  assert.equal(snap.backendNodeIds.get('rev1-ax-1'), 101);
-  assert.equal(snap.boxes[0].width, 80);
-  assert.match(snap.text, /heading "宏观指标" \[level=2\]/);
-  assert.match(snap.text, /button "导出CSV" \[ref=rev1-ax-1\]/);
-  assert.doesNotMatch(snap.text, /secret123/);
-  assert.match(snap.text, /\[redacted\]/);
 });
 
 test('unwrapSearchRedirect decodes DuckDuckGo uddg and protocol-relative links', () => {
@@ -163,35 +122,6 @@ test('runWebFetch extracts portal directory links and flags SPA shells for brows
     async () => new Response(spaHtml, { status: 200, headers: { 'content-type': 'text/html' } }),
   );
   assert.equal(spaRes.needsBrowserRender, true);
-});
-
-test('captureAXSnapshot skips redundant StaticText children already covered by parent heading/link', async () => {
-  const fakePage = {
-    isDevToolsOpened: () => false,
-    debugger: {
-      isAttached: () => false,
-      attach: () => {},
-      detach: () => {},
-      sendCommand: async (method) => {
-        if (method === 'Accessibility.enable') return {};
-        if (method === 'Accessibility.getFullAXTree') {
-          return {
-            nodes: [
-              { nodeId: '1', role: { value: 'RootWebArea' }, name: { value: 'TechCrunch' }, childIds: ['2', '4'] },
-              { nodeId: '2', role: { value: 'link' }, name: { value: 'AI Agents Article' }, backendDOMNodeId: 201, childIds: ['3'] },
-              { nodeId: '3', role: { value: 'StaticText' }, name: { value: 'AI Agents Article' }, childIds: [] },
-              { nodeId: '4', role: { value: 'StaticText' }, name: { value: 'Standalone summary paragraph' }, childIds: [] },
-            ],
-          };
-        }
-        return {};
-      },
-    },
-  };
-  const snap = await captureAXSnapshot(fakePage, new AbortController().signal, { prefix: 'rev2' });
-  assert.match(snap.text, /link "AI Agents Article" \[ref=rev2-ax-1\]/);
-  assert.doesNotMatch(snap.text, /StaticText "AI Agents Article"/);
-  assert.match(snap.text, /StaticText "Standalone summary paragraph"/);
 });
 
 test('runWebSearch routes through Search Provider only when enabled toggle is on', async () => {

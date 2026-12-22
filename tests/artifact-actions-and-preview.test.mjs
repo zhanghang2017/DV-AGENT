@@ -264,7 +264,7 @@ test('ArtifactsStore.edit performs atomic multi-span replacements and DesktopHos
     ]), /重叠/);
 
     const { DesktopHost } = await import('../dist/desktop/host.js');
-    const host = new DesktopHost({ get: () => null }, () => {}, () => {}, () => false, undefined, undefined, undefined, undefined, undefined, undefined, store);
+    const host = new DesktopHost({ get: () => null }, () => {}, () => {}, () => false, undefined, undefined, undefined, undefined, undefined, store);
     host.register({ runId: 'r-list', chatId: 'chat-1', tabId: 't1' });
     const listed = await host.execute('artifact.list', { runId: 'r-list' });
     assert.deepEqual(listed.map(x => x.name), ['report.md']);

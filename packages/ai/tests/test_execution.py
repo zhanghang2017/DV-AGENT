@@ -127,7 +127,7 @@ class ExecutionTests(unittest.IsolatedAsyncioTestCase):
                 requests.append(copy.deepcopy(messages))
             return responses.pop(0)
         rt = TaskRuntime(ExecutionConfig({'skills': [], 'mcp': []}, host), SimpleNamespace(complete=complete), SimpleNamespace(tools=lambda: []), host, noop, noop,
-                         [{'type': 'function', 'function': {'name': 'browser_read'}}])
+                         [{'type': 'function', 'function': {'name': 'browser_snapshot'}}])
         await rt.start({'run': {'runId': 'r', 'kind': 'agent', 'chatId': 'c', 'status': 'pending', 'tabId': 't'},
                         'chat': {'id': 'c', 'messages': [{'role': 'user', 'content': 'go'}], 'traces': []}, 'model': {'id': 'm'},
                         'previousTaskState': previous, 'config': {'skills': [], 'mcp': [], 'executionLimits': limits or {'maxActiveMs': 0, 'maxModelRequests': 100}}})
@@ -136,7 +136,7 @@ class ExecutionTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_independent_generic_calls_use_one_round_in_order_without_notebook(self):
         requests = []
-        batch = [{'id': str(i), 'function': {'name': 'browser_read', 'arguments': json.dumps({'query': i})}} for i in range(2)]
+        batch = [{'id': str(i), 'function': {'name': 'browser_snapshot', 'arguments': json.dumps({'query': i})}} for i in range(2)]
         final, calls = await self.runtime([
             {'role': 'assistant', 'content': '', 'tool_calls': batch},
             {'role': 'assistant', 'content': 'done'},
@@ -145,7 +145,7 @@ class ExecutionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([call['args']['query'] for call in calls], [0, 1])
         self.assertEqual(final['run']['metrics']['toolCalls'], 2)
         records = final['run']['modelRequests']
-        self.assertEqual(records[0]['outputToolNames'], ['browser_read', 'browser_read'])
+        self.assertEqual(records[0]['outputToolNames'], ['browser_snapshot', 'browser_snapshot'])
         self.assertEqual(records[0]['outputToolCount'], 2)
         self.assertEqual(records[1]['outputToolCount'], 0)
         self.assertNotIn('没有可接续的历史任务笔记', requests[0][0]['content'])
@@ -154,7 +154,7 @@ class ExecutionTests(unittest.IsolatedAsyncioTestCase):
     async def test_cancellation_stops_remaining_batch_and_preserves_tool_pairs(self):
         async def cancel():
             raise asyncio.CancelledError()
-        batch = [{'id': str(i), 'function': {'name': 'browser_read', 'arguments': '{}'}} for i in range(2)]
+        batch = [{'id': str(i), 'function': {'name': 'browser_snapshot', 'arguments': '{}'}} for i in range(2)]
         final, calls = await self.runtime([{'role': 'assistant', 'content': '', 'tool_calls': batch}], on_call=cancel)
         self.assertEqual(final['run']['status'], 'cancelled')
         self.assertEqual(len(calls), 1)
@@ -165,7 +165,7 @@ class ExecutionTests(unittest.IsolatedAsyncioTestCase):
     async def test_denied_batch_calls_are_not_retried_automatically(self):
         async def deny():
             raise AppError('授权被拒绝', 'AUTHORIZATION_DENIED')
-        batch = [{'id': str(i), 'function': {'name': 'browser_read', 'arguments': '{}'}} for i in range(2)]
+        batch = [{'id': str(i), 'function': {'name': 'browser_snapshot', 'arguments': '{}'}} for i in range(2)]
         final, calls = await self.runtime([
             {'role': 'assistant', 'content': '', 'tool_calls': batch},
             {'role': 'assistant', 'content': 'stopped'},
@@ -182,7 +182,7 @@ class ExecutionTests(unittest.IsolatedAsyncioTestCase):
         def call(id, name, args):
             import json
             return {'id': id, 'function': {'name': name, 'arguments': json.dumps(args)}}
-        responses = [{'role': 'assistant', 'content': '', 'tool_calls': [call('note', 'task_state_update', {'state': notes}), call('first', 'browser_read', {}), call('skipped', 'browser_read', {})]}]
+        responses = [{'role': 'assistant', 'content': '', 'tool_calls': [call('note', 'task_state_update', {'state': notes}), call('first', 'browser_snapshot', {}), call('skipped', 'browser_snapshot', {})]}]
         fake_time = SimpleNamespace(monotonic=lambda: seconds)
         with patch('dv_agent.execution.time', fake_time), patch('dv_agent.timing.time', fake_time):
             final, calls = await self.runtime(responses, {'maxActiveMs': 1000, 'maxModelRequests': 100}, slow)

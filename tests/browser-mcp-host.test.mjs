@@ -1,0 +1,459 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { createServer } from 'node:http';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import path from 'node:path';
+import readline from 'node:readline';
+import electron from 'electron';
+import { DesktopHost } from '../dist/desktop/host.js';
+import { BrowserMcpHost } from '../dist/desktop/browser-mcp-host.js';
+
+const PNG_MAGIC = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+
+function startFixtureServer() {
+  return new Promise((resolve, reject) => {
+    const server = createServer((req, res) => {
+      const url = new URL(req.url || '/', 'http://127.0.0.1');
+      res.setHeader('Content-Type', 'text/html; charset=utf-8');
+      if (url.pathname === '/same-url') {
+        res.end(`<!doctype html><title>Shared URL Page</title>
+          <h1 id="heading">Shared URL Page</h1>
+          <input id="note" aria-label="Session Note" type="text" value="" />
+          <button id="save-token" onclick="localStorage.setItem('session_token', document.getElementById('note').value); document.getElementById('token-out').textContent = localStorage.getItem('session_token') || '';">Save Token</button>
+          <div id="token-out"></div>
+          <input id="file-input" aria-label="Upload File" type="file" />
+          <div id="file-result"></div>
+          <script>
+            document.getElementById('token-out').textContent = localStorage.getItem('session_token') || '';
+            document.getElementById('file-input').addEventListener('change', async (e) => {
+              const f = e.target.files && e.target.files[0];
+              if (f) document.getElementById('file-result').textContent = f.name + ':' + (await f.text());
+            });
+          </script>`);
+        return;
+      }
+      res.end('<!doctype html><title>Blank</title><h1>Blank</h1>');
+    });
+    server.once('error', reject);
+    server.listen(0, () => resolve(server));
+  });
+}
+
+function launchElectronHarness(profileDir) {
+  return new Promise((resolve, reject) => {
+    const env = { ...process.env, DV_AGENT_DATA_DIR: profileDir, DV_AGENT_TEST_CDP_PORT: '0' };
+    delete env.ELECTRON_RUN_AS_NODE;
+    const child = spawn(
+      electron,
+      ['--remote-debugging-address=127.0.0.1', '--remote-debugging-port=0', path.resolve('tests/helpers/playwright-electron-harness.cjs')],
+      { env, stdio: ['ignore', 'pipe', 'pipe', 'ipc'], windowsHide: true },
+    );
+
+    let wsEndpoint = '';
+    let readyInfo = null;
+    let settled = false;
+    const pending = new Map();
+    let seq = 0;
+
+    const tryResolve = () => {
+      if (!settled && wsEndpoint && readyInfo) {
+        settled = true;
+        resolve({
+          child,
+          wsEndpoint,
+          readyInfo,
+          call(cmd, params = {}) {
+            return new Promise((res, rej) => {
+              const id = ++seq;
+              pending.set(id, { res, rej });
+              child.send({ id, cmd, params });
+            });
+          },
+        });
+      }
+    };
+
+    child.on('message', (msg) => {
+      if (!msg || typeof msg !== 'object') return;
+      if (msg.ready) { readyInfo = msg; tryResolve(); return; }
+      if (msg.id && pending.has(msg.id)) {
+        const { res, rej } = pending.get(msg.id);
+        pending.delete(msg.id);
+        if (msg.ok) res(msg.result); else rej(new Error(msg.error));
+      }
+    });
+
+    const stderrRl = readline.createInterface({ input: child.stderr });
+    stderrRl.on('line', (line) => {
+      const m = line.match(/DevTools listening on (ws:\/\/127\.0\.0\.1:\d+\/devtools\/browser\/[^\s]+)/);
+      if (m) { wsEndpoint = m[1]; tryResolve(); }
+    });
+
+    child.once('error', (err) => { if (!settled) { settled = true; reject(err); } });
+    child.once('exit', (code) => {
+      for (const { rej } of pending.values()) rej(new Error(`Electron exited early: ${code}`));
+      pending.clear();
+      if (!settled) { settled = true; reject(new Error(`Electron exited before ready: ${code}`)); }
+    });
+  });
+}
+
+function getText(result) {
+  return (result?.content || []).filter((c) => c.type === 'text').map((c) => c.text).join('\n');
+}
+
+function extractRef(snapshotText, pattern) {
+  for (const line of snapshotText.split(/\r?\n/)) {
+    if (pattern.test(line)) {
+      const m = line.match(/\[ref=([^\]]+)\]/);
+      if (m) return m[1];
+    }
+  }
+  return null;
+}
+
+test('Phase 1.1: Policy boundaries - blocked unsafe tool, shared read-only tab, stale revision during auth wait', async () => {
+  await mkdir('artifacts', { recursive: true });
+  const tmpDir = await mkdtemp(path.resolve('artifacts/mcp-host-p1-policy-'));
+  let providerCalls = 0;
+
+  try {
+    const tabMain = { id: 'tab-main', url: 'https://a.example/app', revision: 1, hidden: false, view: { webContents: { getURL: () => 'https://a.example/app', isDestroyed: () => false } } };
+    const tabShared = { id: 'tab-shared', url: 'https://b.example/doc', revision: 1, hidden: false, view: { webContents: { getURL: () => 'https://b.example/doc', isDestroyed: () => false } } };
+    const tabOther = { id: 'tab-other', url: 'https://c.example/secret', revision: 1, hidden: false, view: { webContents: { getURL: () => 'https://c.example/secret', isDestroyed: () => false } } };
+    const tabsMap = new Map([[tabMain.id, tabMain], [tabShared.id, tabShared], [tabOther.id, tabOther]]);
+    const tabsProxy = {
+      items: [tabMain, tabShared, tabOther],
+      active: tabMain.id,
+      get(id) {
+        const found = tabsMap.get(id);
+        if (!found) throw new Error('目标标签已关闭');
+        return found;
+      },
+      async getCdpTargetId(id) { return `target-${id}`; },
+    };
+
+    const mcpHost = new BrowserMcpHost({
+      tabs: tabsProxy,
+      endpoint: 'http://127.0.0.1:1',
+      outputDir: path.join(tmpDir, 'out'),
+    });
+
+    // 1. Catalog excludes browser_run_code_unsafe by default
+    const host = new DesktopHost(tabsProxy, () => {}, () => {}, () => false, undefined, undefined, () => false);
+    host.setBrowserProvider(mcpHost);
+
+    const { tools } = await host.execute('browser.listTools', {});
+    assert.ok(tools.length >= 20, `Expected official tools, got ${tools.length}`);
+    assert.equal(tools.some((t) => t.name === 'browser_run_code_unsafe'), false, 'browser_run_code_unsafe must be excluded by default');
+    assert.equal(tools.some((t) => t.name === 'browser_click'), true);
+
+    // Replace with counting mock provider for policy checks (verifying zero calls on rejected operations)
+    host.setBrowserProvider({
+      async listTools() { return tools; },
+      async call(_target, name, _args, _signal, ctx) {
+        ctx?.verifyTarget?.();
+        providerCalls++;
+        return { source: 'official_playwright_mcp', tool: name, executionState: 'completed', content: [{ type: 'text', text: 'ok' }] };
+      },
+      async release() {},
+      invalidateTab() {},
+    });
+
+    host.register({
+      runId: 'run-1',
+      chatId: 'chat-1',
+      tabId: tabMain.id,
+      profileId: 'persist:profile-a',
+      sharedTabGrants: [{ id: tabShared.id, grantedOrigin: 'https://b.example' }],
+    });
+
+    // 2. browser_run_code_unsafe rejected before execution
+    await assert.rejects(
+      host.execute('browser.run', { runId: 'run-1', name: 'browser_run_code_unsafe', args: { code: '1+1' } }),
+      (err) => err.code === 'TOOL_BLOCKED_BY_POLICY' && err.executionStarted === false && err.phase === 'not_started',
+    );
+
+    // 3. Shared read-only tab blocks browser_evaluate
+    await assert.rejects(
+      host.execute('browser.run', { runId: 'run-1', name: 'browser_evaluate', args: { tabId: tabShared.id, function: '() => 1' } }),
+      (err) => err.code === 'EVAL_TAB_FORBIDDEN' && err.executionStarted === false && err.phase === 'not_started',
+    );
+
+    // 4. Unauthorized tab blocks browser_snapshot
+    await assert.rejects(
+      host.execute('browser.run', { runId: 'run-1', name: 'browser_snapshot', args: { tabId: tabOther.id } }),
+      /未授权|失效/,
+    );
+
+    // 5. Navigation during authorization wait triggers STALE_PAGE_REVISION before MCP dispatch
+    const pendingCall = host.execute('browser.run', { runId: 'run-1', name: 'browser_click', args: { target: 'e1' } });
+    let perm;
+    for (let i = 0; i < 50; i++) {
+      perm = host.permissionFor(tabMain.id, 'chat-1');
+      if (perm) break;
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    assert.ok(perm, 'Expected origin permission prompt');
+    tabMain.revision = 2; // Simulate navigation while awaiting user approval
+    host.answer(perm.id, 'once');
+
+    await assert.rejects(
+      pendingCall,
+      (err) => err.code === 'STALE_PAGE_REVISION' && err.executionStarted === false && err.phase === 'not_started',
+    );
+    assert.equal(providerCalls, 0, 'Provider must never be invoked when policy or revision check fails');
+
+    // 5b. Phase 2 security checks: file:// navigation, output filename traversal, isolatedContext, shared tab close
+    await assert.rejects(
+      host.execute('browser.run', { runId: 'run-1', name: 'browser_navigate', args: { url: 'file:///C:/Windows/win.ini' } }),
+      (err) => err.code === 'FORBIDDEN_URL_SCHEME' && err.executionStarted === false,
+    );
+    await assert.rejects(
+      host.execute('browser.run', { runId: 'run-1', name: 'browser_take_screenshot', args: { filename: '../escape.png' } }),
+      (err) => err.code === 'INVALID_OUTPUT_FILENAME' && err.executionStarted === false,
+    );
+    await assert.rejects(
+      host.execute('browser.run', { runId: 'run-1', name: 'browser_tabs', args: { action: 'new', isolatedContext: true } }),
+      (err) => err.code === 'FORBIDDEN_ISOLATED_CONTEXT' && err.executionStarted === false,
+    );
+    await assert.rejects(
+      host.execute('browser.run', { runId: 'run-1', name: 'browser_tabs', args: { action: 'close', tabId: tabShared.id } }),
+      (err) => err.code === 'TAB_CLOSE_FORBIDDEN' && err.executionStarted === false,
+    );
+
+    // 5c. Phase 2 sensitive data redaction on official MCP snapshot/network outputs
+    host.setBrowserProvider({
+      async listTools() { return tools; },
+      async call(_target, name) {
+        return {
+          source: 'official_playwright_mcp',
+          tool: name,
+          executionState: 'completed',
+          content: [{ type: 'text', text: 'Authorization: Bearer secret_tok_123\nCookie: sid=xyz999\n"password":"my-password-42"' }],
+        };
+      },
+      async release() {},
+      invalidateTab() {},
+    });
+    const redactedRes = host.execute('browser.run', { runId: 'run-1', name: 'browser_network_requests', args: {} });
+    let netPerm;
+    for (let i = 0; i < 50; i++) {
+      netPerm = host.permissionFor(tabMain.id, 'chat-1');
+      if (netPerm) break;
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    if (netPerm) host.answer(netPerm.id, 'once');
+    const netText = getText((await redactedRes).result);
+    assert.equal(netText.includes('secret_tok_123'), false, 'Bearer token must be redacted');
+    assert.equal(netText.includes('sid=xyz999'), false, 'Cookie must be redacted');
+    assert.equal(netText.includes('my-password-42'), false, 'Password value must be redacted');
+
+    host.finish('run-1');
+    await mcpHost.dispose();
+  } finally {
+    await rm(tmpDir, { recursive: true, force: true, maxRetries: 15, retryDelay: 100 });
+  }
+});
+
+test('Phase 1.2: Real Electron + DesktopHost + BrowserMcpHost concurrent profiles, screenshot staging, critical upload, cancel quarantine', { timeout: 60000 }, async (t) => {
+  await mkdir('artifacts', { recursive: true });
+  const profileDir = await mkdtemp(path.resolve('artifacts/mcp-host-p1-real-'));
+  const uploadFile = path.join(profileDir, 'secret-upload.txt');
+  await writeFile(uploadFile, 'critical-upload-content', 'utf8');
+
+  const server = await startFixtureServer();
+  const baseUrl = `http://127.0.0.1:${server.address().port}`;
+  let harness;
+  let mcpHost;
+
+  try {
+    harness = await launchElectronHarness(profileDir);
+    const sameUrl = `${baseUrl}/same-url`;
+    const tabA1 = await harness.call('createTab', { url: sameUrl, partition: 'persist:profile-a', activate: true });
+    const tabA2 = await harness.call('createTab', { url: sameUrl, partition: 'persist:profile-a', activate: false });
+    const tabB1 = await harness.call('createTab', { url: sameUrl, partition: 'persist:profile-b', hidden: true, activate: false });
+
+    const tabMeta = new Map([
+      [tabA1.tabId, { id: tabA1.tabId, url: sameUrl, title: 'Shared URL Page', revision: 1, hidden: false, view: { webContents: { getURL: () => sameUrl, isDestroyed: () => false } } }],
+      [tabA2.tabId, { id: tabA2.tabId, url: sameUrl, title: 'Shared URL Page', revision: 1, hidden: false, view: { webContents: { getURL: () => sameUrl, isDestroyed: () => false } } }],
+      [tabB1.tabId, { id: tabB1.tabId, url: sameUrl, title: 'Shared URL Page', revision: 1, hidden: true, view: { webContents: { getURL: () => sameUrl, isDestroyed: () => false } } }],
+    ]);
+    const tabsProxy = {
+      items: [...tabMeta.values()],
+      active: tabA1.tabId,
+      get(id) {
+        const found = tabMeta.get(id);
+        if (!found) throw new Error('目标标签已关闭');
+        return found;
+      },
+      async getCdpTargetId(id) {
+        return (await harness.call('getTargetId', { tabId: id })).targetId;
+      },
+    };
+
+    mcpHost = new BrowserMcpHost({
+      tabs: tabsProxy,
+      endpoint: harness.wsEndpoint,
+      outputDir: path.join(profileDir, 'mcp-out'),
+      disconnectWhenIdle: true,
+    });
+
+    const savedImages = [];
+    const mockImages = {
+      async save(chatId, bytes, name) {
+        assert.ok(bytes.subarray(0, 8).equals(PNG_MAGIC), 'Staged screenshot must be valid PNG');
+        const meta = { id: `img-${savedImages.length + 1}`, name, mimeType: 'image/png', bytes: bytes.length, width: 800, height: 600, modelWidth: 800, modelHeight: 600 };
+        savedImages.push({ chatId, meta });
+        return meta;
+      },
+    };
+
+    const host = new DesktopHost(tabsProxy, () => {}, () => {}, () => false, undefined, undefined, () => true, mockImages);
+    host.setBrowserProvider(mcpHost);
+
+    host.register({ runId: 'run-a', chatId: 'chat-a', tabId: tabA1.tabId, profileId: 'persist:profile-a' });
+    host.register({ runId: 'run-b', chatId: 'chat-b', tabId: tabB1.tabId, profileId: 'persist:profile-b' });
+
+    // 1. Scoped browser_tabs(list) sees ONLY authorized tab per run
+    const tabsA = getText((await host.execute('browser.run', { runId: 'run-a', name: 'browser_tabs', args: { action: 'list' } })).result);
+    const tabsB = getText((await host.execute('browser.run', { runId: 'run-b', name: 'browser_tabs', args: { action: 'list' } })).result);
+    assert.equal(tabsA.includes('DV-AGENT Shell'), false);
+    assert.equal((tabsA.match(/Shared URL Page/g) || []).length, 1);
+    assert.equal(tabsB.includes('DV-AGENT Shell'), false);
+    assert.equal((tabsB.match(/Shared URL Page/g) || []).length, 1);
+
+    // 2. Concurrent writes across Profile A (foreground) and Profile B (hidden background)
+    const snapA = getText((await host.execute('browser.run', { runId: 'run-a', name: 'browser_snapshot', args: {} })).result);
+    const snapB = getText((await host.execute('browser.run', { runId: 'run-b', name: 'browser_snapshot', args: {} })).result);
+    const noteRefA = extractRef(snapA, /textbox "Session Note"/i);
+    const saveRefA = extractRef(snapA, /button "Save Token"/i);
+    const fileRefA = extractRef(snapA, /Upload File/i);
+    const noteRefB = extractRef(snapB, /textbox "Session Note"/i);
+    const saveRefB = extractRef(snapB, /button "Save Token"/i);
+    assert.ok(noteRefA && saveRefA && fileRefA && noteRefB && saveRefB);
+
+    await Promise.all([
+      (async () => {
+        await host.execute('browser.run', { runId: 'run-a', name: 'browser_type', args: { target: noteRefA, text: 'p1-token-a', submit: false } });
+        await host.execute('browser.run', { runId: 'run-a', name: 'browser_click', args: { target: saveRefA } });
+      })(),
+      (async () => {
+        await host.execute('browser.run', { runId: 'run-b', name: 'browser_type', args: { target: noteRefB, text: 'p1-token-b', submit: false } });
+        await host.execute('browser.run', { runId: 'run-b', name: 'browser_click', args: { target: saveRefB } });
+      })(),
+    ]);
+
+    // 3. Screenshot returns trusted envelope + stages attachmentId
+    const shotRes = (await host.execute('browser.run', { runId: 'run-a', name: 'browser_take_screenshot', args: { scale: 'css' } })).result;
+    assert.equal(shotRes.source, 'official_playwright_mcp');
+    assert.equal(shotRes.executionState, 'completed');
+    assert.equal(shotRes.attachmentId, 'img-1');
+    assert.equal(savedImages.length, 1);
+
+    // 4. browser_file_upload requires critical confirmation even in full_access mode
+    await host.execute('browser.run', { runId: 'run-a', name: 'browser_click', args: { target: fileRefA } });
+    const uploadPromise = host.execute('browser.run', { runId: 'run-a', name: 'browser_file_upload', args: { paths: [uploadFile] } });
+    let uploadPerm;
+    for (let i = 0; i < 100; i++) {
+      uploadPerm = host.permissionFor(tabA1.tabId, 'chat-a');
+      if (uploadPerm) break;
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    assert.ok(uploadPerm && uploadPerm.critical === true, 'browser_file_upload must require critical confirmation even in full_access mode');
+    assert.ok(uploadPerm.detail.includes('sha256:'), 'upload confirmation must show staged file SHA-256 fingerprint');
+    host.answer(uploadPerm.id, 'once');
+    await uploadPromise;
+
+    // All-tool sensitive output redaction (including browser_evaluate)
+    const redactedEval = getText((await host.execute('browser.run', {
+      runId: 'run-a',
+      name: 'browser_evaluate',
+      args: { function: '() => "Authorization: Bearer super-secret-jwt-token-12345"' },
+    })).result);
+    assert.equal(redactedEval.includes('super-secret-jwt-token-12345'), false, 'browser_evaluate output must be redacted');
+    assert.ok(redactedEval.includes('[REDACTED]'));
+
+    // browser_tabs contract: isolatedContext="default" allowed, non-default rejected
+    const defaultCtxList = await host.execute('browser.run', {
+      runId: 'run-a',
+      name: 'browser_tabs',
+      args: { action: 'list', isolatedContext: 'default' },
+    });
+    assert.equal(defaultCtxList.result.action, 'list');
+    await assert.rejects(
+      host.execute('browser.run', { runId: 'run-a', name: 'browser_tabs', args: { action: 'new', isolatedContext: 'sneaky' } }),
+      (err) => err.code === 'FORBIDDEN_ISOLATED_CONTEXT',
+    );
+
+    const uploadVerify = getText((await host.execute('browser.run', {
+      runId: 'run-a',
+      name: 'browser_evaluate',
+      args: { function: '() => document.getElementById("file-result").textContent' },
+    })).result);
+    assert.ok(uploadVerify.includes('secret-upload.txt:critical-upload-content'));
+
+    // 5. Cancellation while async browser_evaluate is running -> 5-state lifecycle (outcome_unknown -> recovering -> idle)
+    const slowEval = host.execute('browser.run', {
+      runId: 'run-b',
+      name: 'browser_evaluate',
+      args: { function: '() => new Promise((r) => setTimeout(() => r("late-write"), 1200))' },
+    });
+    await new Promise((r) => setTimeout(r, 150));
+    host.cancel('run-b');
+    await assert.rejects(
+      slowEval,
+      (err) => err.code === 'EXECUTION_ABORTED_UNKNOWN' && err.phase === 'unknown' && err.executionState === 'unknown' && err.executionStarted === true,
+    );
+    assert.equal(mcpHost.isTabQuarantined(tabB1.tabId), true, 'Aborted in-flight tab must be quarantined until settled');
+    assert.equal(mcpHost.getTabExecutionState(tabB1.tabId).state, 'outcome_unknown');
+    // Reconnect must NOT clear quarantine on surviving tab
+    await host.builtinMcp.reconnect('playwright');
+    assert.equal(mcpHost.isTabQuarantined(tabB1.tabId), true, 'reconnect must preserve outcome_unknown quarantine');
+    // Subsequent call must be rejected with TAB_QUARANTINED until explicitly recovered
+    await assert.rejects(
+      mcpHost.call({ runId: 'run-c', profileId: 'persist:profile-b', tabId: tabB1.tabId, pageRevision: 1 }, 'browser_click', { target: 'e1' }, new AbortController().signal),
+      (err) => err.code === 'TAB_QUARANTINED' && err.phase === 'not_started',
+    );
+    mcpHost.beginTabRecovery(tabB1.tabId);
+    assert.equal(mcpHost.getTabExecutionState(tabB1.tabId).state, 'recovering');
+    mcpHost.completeTabRecovery(tabB1.tabId);
+    assert.equal(mcpHost.getTabExecutionState(tabB1.tabId).state, 'idle');
+    assert.equal(mcpHost.isTabQuarantined(tabB1.tabId), false, 'Trusted verification/handoff clears tab quarantine');
+
+    // BuiltinMcpRegistry full API check
+    assert.equal(host.builtinMcp.getStatus('playwright')?.id, 'playwright');
+    let syncedCount = 0;
+    const unsub = host.builtinMcp.onToolsUpdated((_id, tools) => { syncedCount = tools.length; });
+    await host.builtinMcp.reconnect('playwright');
+    unsub();
+    assert.ok(syncedCount > 0, 'onToolsUpdated listener should receive refreshed catalog on reconnect');
+
+    // Finish runs & verify Electron tabs, persistent logins survive, and runOutputDir is cleaned up
+    const runAOutDir = mcpHost.getRunOutputDir('run-a');
+    host.finish('run-a');
+    host.finish('run-b');
+    await new Promise((r) => setTimeout(r, 200));
+    const { existsSync } = await import('node:fs');
+    assert.equal(existsSync(runAOutDir), false, 'Per-run temporary outputDir must be cleaned up on finish/release');
+
+    const state = await harness.call('inspectState');
+    assert.equal(state.windowDestroyed, false);
+    assert.equal(state.activeTabId, tabA1.tabId, 'Background operations must not steal foreground focus');
+    const liveA1 = state.tabs.find((item) => item.tabId === tabA1.tabId);
+    const liveA2 = state.tabs.find((item) => item.tabId === tabA2.tabId);
+    const liveB1 = state.tabs.find((item) => item.tabId === tabB1.tabId);
+    assert.equal(liveA1?.storageToken, 'p1-token-a');
+    assert.equal(liveA2?.storageToken, 'p1-token-a'); // same partition localStorage, untouched DOM
+    assert.equal(liveB1?.storageToken, 'p1-token-b');
+
+    await harness.call('quit');
+  } finally {
+    if (mcpHost) await mcpHost.dispose().catch(() => {});
+    if (harness && harness.child.exitCode === null) harness.child.kill('SIGKILL');
+    server.closeAllConnections?.();
+    server.close();
+    await rm(profileDir, { recursive: true, force: true, maxRetries: 15, retryDelay: 100 });
+  }
+});

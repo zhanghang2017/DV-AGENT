@@ -57,12 +57,12 @@ class RuntimeStallAndOffloadTests(unittest.IsolatedAsyncioTestCase):
                 round_idx=kw.get("round_idx"),
             ),
         )
-        trace = {"id": "c2", "runId": "r-exc", "name": "browser_eval", "status": "执行中"}
+        trace = {"id": "c2", "runId": "r-exc", "name": "browser_evaluate", "status": "执行中"}
         ledger.begin(trace, "tool")
         svc._handle_tool_exception(
             error=AppError("script failed", "EVAL_SCRIPT_ERROR"),
-            tool_name="browser_eval",
-            args={"script": "throw 1"},
+            tool_name="browser_evaluate",
+            args={"function": "() => { throw 1; }"},
             dispatched=True,
             tracks_uncertain=True,
             desc=desc,
@@ -246,10 +246,10 @@ class RuntimeStallAndOffloadTests(unittest.IsolatedAsyncioTestCase):
         await mgr.wait_ready(timeout=1.0)
         self.assertTrue(fut_inflight.done())
 
-    def test_browser_select_does_not_count_as_mutating_progress(self):
+    def test_browser_tabs_select_does_not_count_as_mutating_progress(self):
         from dv_agent.tool_executor import _is_mutating_tool_call
 
-        self.assertFalse(_is_mutating_tool_call("browser_select", {"tabId": "t2"}, "side_effect", False))
+        self.assertFalse(_is_mutating_tool_call("browser_tabs", {"action": "select", "index": 1}, "side_effect", False))
         self.assertTrue(_is_mutating_tool_call("browser_click", {"ref": "r1"}, "side_effect", True))
 
 

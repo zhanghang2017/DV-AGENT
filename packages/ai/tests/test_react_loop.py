@@ -69,16 +69,16 @@ class TestReactLoopBatchD(unittest.IsolatedAsyncioTestCase):
             nonlocal step
             step += 1
             if step == 1:
-                return {"content": "", "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "browser_read", "arguments": "{}"}}], "reasoning": ""}
+                return {"content": "", "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "browser_snapshot", "arguments": "{}"}}], "reasoning": ""}
             if step == 2:
                 return {"content": "node1 done", "tool_calls": [], "reasoning": ""}
             if step == 3:
-                return {"content": "", "tool_calls": [{"id": "c2", "type": "function", "function": {"name": "browser_read", "arguments": "{}"}}], "reasoning": ""}
+                return {"content": "", "tool_calls": [{"id": "c2", "type": "function", "function": {"name": "browser_snapshot", "arguments": "{}"}}], "reasoning": ""}
             return {"content": "node2 done", "tool_calls": [], "reasoning": ""}
 
         runner, context, _run, _chat, _events = _make_runner_env(complete)
         context.tools.register(
-            {"type": "function", "function": {"name": "browser_read", "parameters": {"type": "object", "properties": {}}}},
+            {"type": "function", "function": {"name": "browser_snapshot", "parameters": {"type": "object", "properties": {}}}},
             do_read,
             classification="readonly",
         )
@@ -86,12 +86,12 @@ class TestReactLoopBatchD(unittest.IsolatedAsyncioTestCase):
 
         await runner.run(context)
         self.assertEqual(runner.total_tool_rounds, 1)
-        self.assertEqual(runner.tool_counts["browser_read"], 1)
+        self.assertEqual(runner.tool_counts["browser_snapshot"], 1)
         self.assertIn("ref1", runner.media.image_store)
 
         await runner.run(context)
         self.assertEqual(runner.total_tool_rounds, 2)
-        self.assertEqual(runner.tool_counts["browser_read"], 2)
+        self.assertEqual(runner.tool_counts["browser_snapshot"], 2)
         self.assertIn("ref1", runner.media.image_store)
 
     async def test_offloading_and_untrusted_wrapping_and_state_integrity_propagation(self):
@@ -110,12 +110,12 @@ class TestReactLoopBatchD(unittest.IsolatedAsyncioTestCase):
             step += 1
             if step == 1:
                 await delta("thinking...")
-                return {"content": "", "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "browser_read", "arguments": "{}"}}], "reasoning": ""}
+                return {"content": "", "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "browser_snapshot", "arguments": "{}"}}], "reasoning": ""}
             return {"content": "done", "tool_calls": [], "reasoning": ""}
 
         runner, context, _run, chat, events = _make_runner_env(complete)
         context.tools.register(
-            {"type": "function", "function": {"name": "browser_read", "parameters": {"type": "object", "properties": {}}}},
+            {"type": "function", "function": {"name": "browser_snapshot", "parameters": {"type": "object", "properties": {}}}},
             do_read,
             classification="readonly",
         )

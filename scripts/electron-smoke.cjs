@@ -520,12 +520,12 @@ app.whenReady().then(async()=>{
     const png=nativeImage.createFromBitmap(Buffer.from([0,0,255,255]),{width:1,height:1}).toPNG().toString('base64');
     clipboardBackup=await Promise.all((await clipboard.read()).map(async item=>new ClipboardItem(Object.fromEntries(await Promise.all(item.types.map(async type=>[type,await item.getType(type)]))))));
     await clipboard.write([new ClipboardItem({'image/png':new Blob([Buffer.from(png,'base64')],{type:'image/png'})})]);
-    win.show();win.focus();win.webContents.focus();
+    win.show();win.moveTop?.();win.focus();win.webContents.focus();
     await evaluate(`document.getElementById('prompt').addEventListener('paste',e=>{window.imagePasteDiagnostic={types:[...e.clipboardData.types],files:[...e.clipboardData.files].map(f=>({name:f.name,size:f.size,type:f.type}))};},{once:true});document.getElementById('prompt').focus();new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)))`);
     assert.equal(await clipboard.has('image/png'),true);
     const point=await evaluate(`(()=>{const r=document.getElementById('prompt').getBoundingClientRect();return {x:Math.round(r.x+20),y:Math.round(r.y+20)};})()`);
     win.webContents.sendInputEvent({type:'mouseDown',...point,button:'left',clickCount:1});win.webContents.sendInputEvent({type:'mouseUp',...point,button:'left',clickCount:1});
-    await waitFor(()=>evaluate('document.activeElement.id==="prompt"'));
+    await waitFor(async()=>{win.webContents.focus();return evaluate('document.getElementById("prompt").focus();document.activeElement.id==="prompt"');});
     win.webContents.paste();
     await waitFor(()=>evaluate('document.querySelectorAll("#image-attachments .image-attachment").length===1')).catch(async error=>{console.error('Image paste diagnostic',await evaluate('({paste:window.imagePasteDiagnostic,toast:document.getElementById("toast").textContent,pending:document.getElementById("image-attachments").textContent})'));throw error;});
     const paste=async(count,text='')=>evaluate(`(()=>{const dt=new DataTransfer();const bytes=Uint8Array.from(atob(${JSON.stringify(png)}),c=>c.charCodeAt(0));for(let i=0;i<${count};i++)dt.items.add(new File([bytes],'paste-'+i+'.png',{type:'image/png'}));dt.setData('text/plain',${JSON.stringify(text)});document.getElementById('prompt').dispatchEvent(new ClipboardEvent('paste',{clipboardData:dt,bubbles:true,cancelable:true}));})()`);

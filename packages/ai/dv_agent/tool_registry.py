@@ -2,13 +2,13 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Callable
 
 from .browser_state import wrap_untrusted_content
 from .errors import AppError
 from .skills import parse_skill_document
-from .tool_policy import builtin_classification, is_deferred_tool
+from .tool_policy import builtin_classification, classification_from_capabilities, is_deferred_tool
 
 
 @dataclass
@@ -22,6 +22,8 @@ class ToolDescriptor:
     limit_key: str
     original_name: str
     deferred: bool
+    capabilities: dict[str, Any] = field(default_factory=dict)
+    effect_type: str | None = None
     untrusted_output: bool = False
     allow_offload: bool = True
     allow_in_final_reply_with_deliverables: bool = False
@@ -109,6 +111,7 @@ def default_browser_domain_update(
     has_new_images: bool,
     media: Any,
     round_idx: int | None = None,
+    capabilities: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Default domain update adapter delegating browser outcomes to RunBrowserState."""
     return browser_state.on_tool_outcome(
@@ -121,6 +124,7 @@ def default_browser_domain_update(
         has_new_images=has_new_images,
         media=media,
         round_idx=round_idx,
+        capabilities=capabilities,
     )
 
 
@@ -155,6 +159,8 @@ class ToolRegistry:
         deferred=None,
         source=None,
         *,
+        capabilities=None,
+        effect_type=None,
         untrusted_output=None,
         allow_offload=None,
         allow_in_final_reply_with_deliverables=None,
@@ -168,13 +174,32 @@ class ToolRegistry:
         name = definition["function"]["name"]
         if name in self.entries:
             raise AppError("工具名称重复")
-        resolved_cls = classification or ("unknown" if protocol == "mcp" else builtin_classification(name))
-        resolved_deferred = is_deferred_tool(name, protocol) if deferred is None else bool(deferred)
-        resolved_source = source or ("mcp" if protocol == "mcp" else "builtin")
+        raw_caps = capabilities if isinstance(capabilities, dict) else (
+            definition.get("capabilities") if isinstance(definition.get("capabilities"), dict) else None
+        )
+        resolved_caps = dict(raw_caps) if isinstance(raw_caps, dict) else {}
+        resolved_source = source or definition.get("mcpSource") or ("mcp" if protocol == "mcp" else "builtin")
+        caps_cls = classification_from_capabilities(resolved_caps) if resolved_caps else None
+        resolved_cls = classification or caps_cls or (
+            builtin_classification(name)
+            if resolved_source == "official_playwright_mcp"
+            else ("unknown" if protocol == "mcp" else builtin_classification(name))
+        )
+        if deferred is not None:
+            resolved_deferred = bool(deferred)
+        elif "deferred" in resolved_caps:
+            resolved_deferred = bool(resolved_caps["deferred"])
+        else:
+            resolved_deferred = is_deferred_tool(name, protocol, resolved_source)
         resolved_limit_key = limit_key or name
         resolved_orig = legacy_name
 
-        self.entries[name] = (definition, handler, resolved_limit_key, resolved_orig)
+        clean_definition = (
+            {"type": definition.get("type", "function"), "function": definition["function"]}
+            if any(k in definition for k in ("capabilities", "mcpSource", "annotations"))
+            else definition
+        )
+        self.entries[name] = (clean_definition, handler, resolved_limit_key, resolved_orig)
         self.protocols[name] = protocol
         self.classifications[name] = resolved_cls
         self.deferred[name] = resolved_deferred
@@ -185,6 +210,32 @@ class ToolRegistry:
         if normalize_result is None and name == "workspace_exec":
             normalize_result = default_workspace_normalize_result
 
+        if untrusted_output is not None:
+            resolved_untrusted = bool(untrusted_output)
+        elif "resultTrust" in resolved_caps:
+            resolved_untrusted = resolved_caps["resultTrust"] in ("untrusted_page", "untrusted_script")
+        else:
+            resolved_untrusted = name in {
+                "browser_snapshot",
+                "browser_find",
+                "browser_evaluate",
+                "browser_console_messages",
+                "browser_network_requests",
+                "browser_network_request",
+                "web_search",
+                "web_fetch",
+            }
+
+        if evidence_eligible is not None:
+            resolved_evidence = bool(evidence_eligible)
+        elif "evidenceEligible" in resolved_caps:
+            resolved_evidence = bool(resolved_caps["evidenceEligible"])
+        else:
+            resolved_evidence = (
+                (resolved_cls == "readonly")
+                and name not in {"task_state_read", "tool_result_read", "skill_read", "parallel_tasks", "uncertain_action_resolve"}
+            )
+
         self.descriptors[name] = ToolDescriptor(
             name=name,
             category=resolved_cls,
@@ -193,11 +244,9 @@ class ToolRegistry:
             limit_key=resolved_limit_key,
             original_name=resolved_orig or name,
             deferred=resolved_deferred,
-            untrusted_output=(
-                name in {"browser_read", "browser_eval", "web_search", "web_fetch"}
-                if untrusted_output is None
-                else bool(untrusted_output)
-            ),
+            capabilities=resolved_caps,
+            effect_type=effect_type if effect_type in {"read", "mutation", "artifact", "navigation"} else None,
+            untrusted_output=resolved_untrusted,
             allow_offload=(
                 name not in {"skill_read", "tool_result_read", "task_state_read", "task_state_update"}
                 if allow_offload is None
@@ -208,12 +257,7 @@ class ToolRegistry:
                 if allow_in_final_reply_with_deliverables is None
                 else bool(allow_in_final_reply_with_deliverables)
             ),
-            evidence_eligible=(
-                (resolved_cls == "readonly")
-                and name not in {"task_state_read", "tool_result_read", "skill_read", "parallel_tasks", "uncertain_action_resolve"}
-                if evidence_eligible is None
-                else bool(evidence_eligible)
-            ),
+            evidence_eligible=resolved_evidence,
             streak_scoped=(name.startswith("browser_") if streak_scoped is None else bool(streak_scoped)),
             visibility_check=visibility_check,
             pre_dispatch=pre_dispatch,
@@ -367,7 +411,16 @@ def register_tool_result_read(registry: ToolRegistry, run: dict, host) -> None:
         res = await host("toolResult.read", payload, timeout=0)
         if (
             isinstance(res, dict)
-            and res.get("tool") in ("browser_read", "browser_eval", "web_search", "web_fetch")
+            and res.get("tool") in (
+                "browser_snapshot",
+                "browser_find",
+                "browser_evaluate",
+                "browser_console_messages",
+                "browser_network_requests",
+                "browser_network_request",
+                "web_search",
+                "web_fetch",
+            )
             and isinstance(res.get("content"), str)
         ):
             res = {**res, "content": wrap_untrusted_content(res["content"])}

@@ -26,6 +26,16 @@ export const figmaPackage:BuiltinSkillPackage={
         return value.trim();
       },
     },
+    toolClassifications:{
+      figma_list_frames:'readonly',
+      figma_outline:'readonly',
+      figma_render_preview:'readonly',
+      figma_read_frame:'readonly',
+      figma_download_image:'side_effect',
+    },
+    toolEffectTypes:{
+      figma_download_image:'read',
+    },
     effects:{figma_download_image:exportPng},
   },
 };

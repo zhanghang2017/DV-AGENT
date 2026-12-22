@@ -45,12 +45,14 @@ class TestMediaPipeline(unittest.IsolatedAsyncioTestCase):
         }
         cleaned = buf.ingest_tool_result("browser_screenshot", "call_1", multi, round_idx=1)
         self.assertEqual(cleaned["_attachedImages"], 2)
-        self.assertIn("browser_screenshot:latest", buf.image_store)
-        self.assertIn("browser_screenshot:latest:1", buf.image_store)
+        shot_id = cleaned["imageId"]
+        self.assertIn(shot_id, buf.image_store)
+        self.assertIn(f"{shot_id}:1", buf.image_store)
+        self.assertEqual(buf.slot_to_resource.get("browser_screenshot:latest"), shot_id)
 
-        # Two MCP reference images in round 1 must both survive in round 1
-        r1 = buf.ingest_tool_result("mcp_figma_read", "call_ref_1", _img_result("cmVmMQ=="), round_idx=1)
-        r2 = buf.ingest_tool_result("mcp_figma_read", "call_ref_2", _img_result("cmVmMg=="), round_idx=1)
+        # Two explicit reference images in round 1 must both survive in round 1
+        r1 = buf.ingest_tool_result("mcp_figma_read", "call_ref_1", {**_img_result("cmVmMQ=="), "isReference": True}, round_idx=1)
+        r2 = buf.ingest_tool_result("mcp_figma_read", "call_ref_2", {**_img_result("cmVmMg=="), "isReference": True}, round_idx=1)
         self.assertEqual(r1["referenceId"], "call_ref_1")
         self.assertEqual(r1["referenceVersion"], "call_ref_1:r1")
         self.assertEqual(r2["referenceId"], "call_ref_2")
@@ -64,11 +66,13 @@ class TestMediaPipeline(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(any("[本轮工具新产出图像] 图片 ID: active_reference:call_ref_2" in t for t in texts1))
         self.assertFalse(any(v["is_new"] for v in buf.transient_images.values()))
 
-        # Round 2 reference evicts round 1 active_references
-        buf.ingest_tool_result("mcp_figma_read", "call_ref_3", _img_result("cmVmMw=="), round_idx=2)
+        # Round 2 reference evicts round 1 active_references from context slots while keeping resources in image_store
+        buf.ingest_tool_result("mcp_figma_read", "call_ref_3", {**_img_result("cmVmMw=="), "isReference": True}, round_idx=2)
         self.assertNotIn("active_reference:call_ref_1", buf.transient_images)
         self.assertNotIn("active_reference:call_ref_2", buf.transient_images)
         self.assertIn("active_reference:call_ref_3", buf.transient_images)
+        self.assertIn("call_ref_1", buf.image_store)
+        self.assertIn("call_ref_2", buf.image_store)
 
         msg2 = buf.build_visual_context_message()
         texts2 = [p["text"] for p in msg2["content"] if p["type"] == "text"]
@@ -116,7 +120,7 @@ class TestMediaPipeline(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("att-shot-2", buf.transient_images)
 
         # Compaction prune keeps active reference and latest screenshot, drops old inspected/readImage entries
-        buf.ingest_tool_result("mcp_figma", "c_ref", _img_result("cmVm"), round_idx=9)
+        buf.ingest_tool_result("mcp_figma", "c_ref", {**_img_result("cmVm"), "isReference": True}, round_idx=9)
         buf.ingest_tool_result("readImage", "c_other", _img_result("b3RoZXI=", meta_id="file-1"), round_idx=9)
         buf.prune_for_compaction()
         self.assertIn("active_reference:c_ref", buf.transient_images)
@@ -318,11 +322,11 @@ class TestMediaPipeline(unittest.IsolatedAsyncioTestCase):
             buf.build_visual_context_message()
 
         live_transient = [k for k in buf.transient_images if k.startswith("browser_screenshot:tab:")]
-        live_store = [k for k in buf.image_store if k.startswith("browser_screenshot:tab:")]
+        live_store = [k for k in buf.image_store if isinstance(buf.image_store[k], dict) and buf.image_store[k].get("kind") == "screenshot"]
         self.assertEqual(len(live_transient), 2)
         self.assertEqual(len(live_store), 2)
         self.assertEqual(set(live_transient), {"browser_screenshot:tab:tab-4", "browser_screenshot:tab:tab-5"})
-        self.assertEqual(set(live_store), {"browser_screenshot:tab:tab-4", "browser_screenshot:tab:tab-5"})
+        self.assertEqual(set(live_store), {"att-4", "att-5"})
 
         # Same-round capture then mutation: shown once with stale note, then auto-dropped from both buffers
         shot6 = {**_img_result("c2hvdC02"), "tabId": "tab-6", "attachmentId": "att-6"}
@@ -332,7 +336,7 @@ class TestMediaPipeline(unittest.IsolatedAsyncioTestCase):
         msg = buf.build_visual_context_message()
         self.assertIsNotNone(msg)
         self.assertNotIn("browser_screenshot:tab:tab-6", buf.transient_images)
-        self.assertNotIn("browser_screenshot:tab:tab-6", buf.image_store)
+        self.assertNotIn("att-6", buf.image_store)
 
 
 if __name__ == "__main__":

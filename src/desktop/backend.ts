@@ -17,6 +17,7 @@ export class BackendBridge {
   private writes=Promise.resolve();
   private starting?:Promise<void>;
   constructor(private options:{root:string;profile:string;packaged:boolean;resources:string;tools:any[];host:(method:string,args:any)=>Promise<any>;event:(event:any)=>void;changed:()=>void;command?:string[];restoreMcp?:boolean;config?:()=>any}){}
+  updateTools(tools:any[]){this.options.tools=tools;}
   private change(status:typeof this.status,message=''){this.status=status;this.message=message;this.options.changed();}
   private fail(message:string,generation:number){
     if(generation!==this.generation)return;

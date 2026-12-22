@@ -193,7 +193,7 @@ class Phase4AInteractionsTest(unittest.IsolatedAsyncioTestCase):
         for _ in range(5):
             self.assertFalse(ledger.record_tool_streak("browser_eval"))
         self.assertFalse(ledger.record_tool_streak("browser_screenshot"))
-        self.assertFalse(ledger.record_tool_streak("browser_read"))
+        self.assertFalse(ledger.record_tool_streak("browser_snapshot"))
         self.assertTrue(ledger.record_tool_streak("browser_eval"))
         self.assertEqual(ledger.tool_streak, 6)
 
@@ -289,7 +289,7 @@ class Phase4AInteractionsTest(unittest.IsolatedAsyncioTestCase):
             classification="side_effect",
         )
         session.context.tools.register(
-            {"type": "function", "function": {"name": "browser_read", "parameters": {"type": "object", "properties": {}}}},
+            {"type": "function", "function": {"name": "browser_snapshot", "parameters": {"type": "object", "properties": {}}}},
             do_read,
             classification="readonly",
         )
@@ -304,7 +304,7 @@ class Phase4AInteractionsTest(unittest.IsolatedAsyncioTestCase):
             if round_no == 1:
                 return {"content": "", "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "browser_click", "arguments": "{\"selector\":\"#other\"}"}}], "reasoning": ""}
             if round_no == 2:
-                return {"content": "", "tool_calls": [{"id": "c2", "type": "function", "function": {"name": "browser_read", "arguments": "{}"}}], "reasoning": ""}
+                return {"content": "", "tool_calls": [{"id": "c2", "type": "function", "function": {"name": "browser_snapshot", "arguments": "{}"}}], "reasoning": ""}
             if round_no == 3:
                 return {"content": "", "tool_calls": [{"id": "c3", "type": "function", "function": {"name": "uncertain_action_resolve", "arguments": json.dumps({"actionId": "call_1", "conclusion": "not_applied", "evidenceCallId": "c2"})}}], "reasoning": ""}
             if round_no == 4:
@@ -333,7 +333,7 @@ class Phase4AInteractionsTest(unittest.IsolatedAsyncioTestCase):
             return {"ok": True}
 
         session.context.tools.register(
-            {"type": "function", "function": {"name": "browser_read", "parameters": {"type": "object", "properties": {}}}},
+            {"type": "function", "function": {"name": "browser_snapshot", "parameters": {"type": "object", "properties": {}}}},
             step_one,
             classification="readonly",
         )
@@ -352,7 +352,7 @@ class Phase4AInteractionsTest(unittest.IsolatedAsyncioTestCase):
                 return {
                     "content": "",
                     "tool_calls": [
-                        {"id": "c1", "type": "function", "function": {"name": "browser_read", "arguments": "{}"}},
+                        {"id": "c1", "type": "function", "function": {"name": "browser_snapshot", "arguments": "{}"}},
                         {"id": "c2", "type": "function", "function": {"name": "browser_click", "arguments": "{}"}},
                     ],
                     "reasoning": "",
@@ -391,7 +391,7 @@ class Phase4AInteractionsTest(unittest.IsolatedAsyncioTestCase):
             return {"url": destination, "text": "Current account bio"}
 
         for name, handler, classification in (
-            ("browser_navigate", nav, "navigation"), ("browser_read", read, "readonly"),
+            ("browser_navigate", nav, "navigation"), ("browser_snapshot", read, "readonly"),
         ):
             session.context.tools.register(
                 {"type": "function", "function": {"name": name, "parameters": {"type": "object"}}},
@@ -399,7 +399,7 @@ class Phase4AInteractionsTest(unittest.IsolatedAsyncioTestCase):
             )
 
         calls = iter([
-            ("old", "browser_read", {"old": True}),
+            ("old", "browser_snapshot", {"old": True}),
             ("navigate", "browser_navigate", {"url": destination}),
             ("first_handoff", "browser_handoff", {"reason": "Please sign in"}),
             ("format", "ask_user", {"question": "Output format?", "options": [{"id": "md", "label": "Markdown"}, {"id": "txt", "label": "Text"}]}),
@@ -407,7 +407,7 @@ class Phase4AInteractionsTest(unittest.IsolatedAsyncioTestCase):
             ("early", "todo_update", {"todos": [{"id": "profile", "status": "done", "result": "Old profile", "references": ["old"]}]}),
             ("stale", "browser_task_resolve", {"summary": "Old profile", "references": ["old"]}),
             ("retry", "browser_handoff", {"reason": "Please finish 2FA"}),
-            ("read", "browser_read", {}),
+            ("read", "browser_snapshot", {}),
             ("resolve", "browser_task_resolve", {"summary": "Current account bio", "references": ["read"]}),
             ("done", "todo_update", {"todos": [{"id": "profile", "status": "done", "result": "Current account bio", "references": ["read"]}]}),
         ])
@@ -467,14 +467,14 @@ class Phase4AInteractionsTest(unittest.IsolatedAsyncioTestCase):
                     nav, classification="navigation",
                 )
                 session.context.tools.register(
-                    {"type": "function", "function": {"name": "browser_read", "parameters": {"type": "object"}}},
+                    {"type": "function", "function": {"name": "browser_snapshot", "parameters": {"type": "object"}}},
                     read, classification="readonly",
                 )
                 responses = iter([
                     _tool_response("nav", "browser_navigate", {"url": dest}),
                     {"content": "请先登录。", "tool_calls": [], "reasoning": ""},
                     _tool_response("ho", "browser_handoff", {"reason": "请完成登录或扫码"}),
-                    _tool_response("rd", "browser_read", {}),
+                    _tool_response("rd", "browser_snapshot", {}),
                     _tool_response("res", "browser_task_resolve", {"summary": "Profile content", "references": ["rd"]}),
                 ])
 

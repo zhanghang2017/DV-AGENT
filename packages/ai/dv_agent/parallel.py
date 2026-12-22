@@ -21,19 +21,23 @@ from .skills import read_skill
 
 WORKER_ISOLATED_BROWSER_TOOLS = frozenset({
     "browser_navigate",
-    "browser_read",
-    "browser_wait",
-    "browser_screenshot",
+    "browser_snapshot",
+    "browser_find",
+    "browser_wait_for",
+    "browser_take_screenshot",
 })
 
 WORKER_EXCLUDED_TOOLS = PAGE_MUTATING_TOOLS | {
     "browser_navigate",
-    "browser_open",
-    "browser_read",
-    "browser_scroll",
+    "browser_navigate_back",
+    "browser_snapshot",
+    "browser_find",
+    "browser_wait_for",
+    "browser_take_screenshot",
+    "browser_console_messages",
+    "browser_network_requests",
+    "browser_network_request",
     "browser_tabs",
-    "browser_wait",
-    "browser_screenshot",
     "parallel_tasks",
     "task_state_update",
     "task_state_read",
@@ -121,18 +125,30 @@ def build_worker_registry(
     excluded = WORKER_EXCLUDED_TOOLS if excluded_tools is None else excluded_tools
     worker_registry = cls()
     for name, (definition, handler, limit_key, legacy_name) in source_registry.entries.items():
-        if allow_isolated_browser and name not in WORKER_ISOLATED_BROWSER_TOOLS:
+        desc = source_registry.descriptor(name) if hasattr(source_registry, "descriptor") else None
+        caps = desc.capabilities if desc and isinstance(desc.capabilities, dict) else {}
+        worker_browser_ok = (
+            bool(caps["workerAllowed"]) and name.startswith("browser_")
+            if "workerAllowed" in caps
+            else name in WORKER_ISOLATED_BROWSER_TOOLS
+        )
+        if allow_isolated_browser and not worker_browser_ok:
             continue
-        if not allow_isolated_browser and name in excluded:
+        if not allow_isolated_browser and (
+            name in excluded
+            or (excluded_tools is None and name.startswith("browser_"))
+            or caps.get("mutatesPage") is True
+        ):
             continue
         cls_name = source_registry.classifications.get(name)
-        if allow_isolated_browser and name in WORKER_ISOLATED_BROWSER_TOOLS:
-            target_cls = "navigation" if name == "browser_navigate" else "readonly"
+        if allow_isolated_browser and worker_browser_ok:
+            target_cls = "navigation" if (caps.get("access") == "navigation" or name == "browser_navigate") else "readonly"
         elif cls_name == "readonly":
             target_cls = "readonly"
         else:
             continue
         protocol = source_registry.protocols.get(name, "builtin")
+        source = source_registry.sources.get(name)
         worker_registry.register(
             definition,
             handler,
@@ -140,6 +156,8 @@ def build_worker_registry(
             legacy_name,
             protocol=protocol,
             classification=target_cls,
+            source=source,
+            capabilities=caps or None,
         )
     return worker_registry
 

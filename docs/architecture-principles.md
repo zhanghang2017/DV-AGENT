@@ -32,6 +32,8 @@
 - UI 组件、下拉选择、弹窗与素雅风格严格遵循 [ui-conventions.md](./ui-conventions.md)。
 - 核心逻辑、桌面端工具与 Python 执行内核改动必须配套自动化测试，并经过构建（`npm run build`）与后端测试（`npm run backend:test`）验证后方可交付。
 
-## 5. 页面脚本执行边界
+## 5. 官方 Playwright MCP 浏览器自动化边界
 
-- `browser_eval` 的契约、CDP 上下文与资源生命周期、权限和不确定结果处理见 [页面脚本执行](./browser-eval.md)。静态分析只辅助授权，不替代标签页控制权和执行阶段约束；已开始执行的操作不得自动换引擎或重试。
+- 浏览器自动化工具统一由固定版本的官方 `@playwright/mcp`（当前锁定 `0.0.88`）通过内置 MCP 服务注册表（`BuiltinMcpRegistry`）动态发现并按 `protocol="mcp"` 统一托管；模型能力集中仅保留这一套官方浏览器自动化工具与少量产品独立能力（`web_search`、`web_fetch`、`readImage`），禁止重复维护自研 DOM 自动化工具或平行 JSON Schema。
+- 生产环境禁止暴露无认证的全浏览器 `--remote-debugging-port`；`DesktopHost` 通过受保护的进程内 `ProtectedElectronCdpBridge`（基于 `webContents.debugger` 与 256-bit 随机令牌认证）和 Host-scoped `BrowserContext` 托管官方 MCP 会话，严格按权威 `targetId` 绑定目标页签，关闭 `allowUnrestrictedFileAccess`，屏蔽 `browser_run_code_unsafe`，并在宿主层统一执行按操作细分的标签页权限、文件隔离与高危上传确认、敏感输出脱敏、以及基于生命周期（非固定计时器）的取消隔离机制。
+- 任意页面 JS（`browser_evaluate`）及外部 MCP 返回的文本/JSON 均为不可信数据，不能替代宿主可信执行阶段、视觉对比或读回证据；已开始执行的操作不得自动换引擎或重试。

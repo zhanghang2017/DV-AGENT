@@ -23,17 +23,26 @@ app.whenReady().then(async()=>{
   const originalLookup=dns.lookup,originalRequest=http.request;
   dns.lookup=(host,options)=>sites.has(host)?Promise.resolve([{address:sites.get(host),family:4}]):originalLookup(host,options);
   http.request=(options,callback)=>{
+    if(!sites.has(options?.headers?.host))return originalRequest(options,callback);
     assert.equal(options.hostname,sites.get(options.headers.host));
     return originalRequest({...options,hostname:'127.0.0.1',port:fixture.address().port},callback);
   };
   syncBuiltinESMExports();
   const {Tabs}=await import('../dist/desktop/tabs.js');
   const {DesktopHost}=await import('../dist/desktop/host.js');
+  const {BrowserMcpHost}=await import('../dist/desktop/browser-mcp-host.js');
+  const path=require('node:path');
   const win=new BrowserWindow({show:false});
   await win.webContents.session.setProxy({mode:'direct'});
   const tabs=new Tabs(win,{tabs:{items:[]},save:async()=>{}},()=>{},()=>{});
   const front=tabs.create();
+  const mcpHost=new BrowserMcpHost({
+    tabs,
+    outputDir:path.join(process.env.DV_AGENT_DATA_DIR,'mcp-out'),
+    disconnectWhenIdle:true,
+  });
   const host=new DesktopHost(tabs,()=>{},()=>{},()=>false);
+  host.setBrowserProvider(mcpHost);
   host.register({runId:'research',chatId:'research',tabId:front});
   host.setResearchScope('research',['http://one.example','http://two.example']);
   const workers=['research:worker:one','research:worker:two'];
@@ -44,7 +53,7 @@ app.whenReady().then(async()=>{
     assert.notEqual(views[0].session,views[1].session);
     assert.equal(views[0].session.isPersistent(),false);
     assert.equal(views[1].session.isPersistent(),false);
-    await assert.rejects(run(workers[0],'browser_read',{tabId:second.tabId}),/自己的后台标签页/);
+    await assert.rejects(run(workers[0],'browser_snapshot',{tabId:second.tabId}),/自己的后台标签页/);
     await assert.rejects(run(workers[1],'browser_navigate',{url:'http://outside.example/'}),/超出已确认/);
     for(const extra of [{target:'new'},{activate:true},{showInTabBar:true}]){
       await assert.rejects(run(workers[0],'browser_navigate',{url:'http://one.example/',...extra}),/自己的后台标签页/);
@@ -53,7 +62,7 @@ app.whenReady().then(async()=>{
     }
     await assert.rejects(run(workers[0],'browser_navigate',{url:'http://one.example/redirect'}));
     await Promise.all(workers.map((worker,i)=>run(worker,'browser_navigate',{url:i?'http://two.example/':'http://one.example/'})));
-    const results=await Promise.all(workers.map(worker=>run(worker,'browser_read',{})));
+    const results=await Promise.all(workers.map(worker=>run(worker,'browser_snapshot',{})));
     assert.deepEqual(results.map(r=>r.result.researchEvidence.origin),['http://one.example','http://two.example']);
     for(const result of results)assert.match(result.result.researchEvidence.excerpt,/Verified public source/);
     assert.equal(tabs.active,front);
@@ -66,8 +75,9 @@ app.whenReady().then(async()=>{
     await host.execute('tab.createIsolated',{runId:exactWorker});
     await assert.rejects(run(exactWorker,'browser_navigate',{url:'http://one.example/other'}),/超出已确认/);
     await run(exactWorker,'browser_navigate',{url:'http://one.example/public'});
-    assert.ok((await run(exactWorker,'browser_read',{})).result.researchEvidence);
+    assert.ok((await run(exactWorker,'browser_snapshot',{})).result.researchEvidence);
     host.finish('exact');
+    await mcpHost.dispose().catch(()=>{});
 
     const local=`http://127.0.0.1:${fixture.address().port}`;
     await tabs.navigate(front,local+'/form');
@@ -75,9 +85,8 @@ app.whenReady().then(async()=>{
     await frontPage.executeJavaScript("document.body.innerHTML='<input id=draft>';document.querySelector('#draft').value='unsaved';document.querySelector('#draft').focus()");
     const ordinary=new DesktopHost(tabs,()=>{},()=>{},()=>false,undefined,[],()=>true);
     ordinary.register({runId:'open',chatId:'open',tabId:front,allowUserTab:true,requestedOpenUrl:local+'/reference'});
-    const opened=await ordinary.execute('browser.run',{runId:'open',name:'browser_navigate',args:{url:local+'/reference',showInTabBar:true}});
-    assert.equal(opened.result.userTab,true);
-    assert.equal(opened.result.active,false);
+    const opened=await ordinary.execute('browser.run',{runId:'open',name:'browser_tabs',args:{action:'new',url:local+'/reference'}});
+    assert.equal(opened.result.action,'new');
     assert.equal(tabs.active,front);
     assert.equal(frontPage.getURL(),local+'/form');
     assert.equal(await frontPage.executeJavaScript('document.activeElement.value'),'unsaved');

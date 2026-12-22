@@ -680,9 +680,24 @@ async def compact_history(chat, system, model_client, model_config, api_key, *, 
                 "limit": context_limit(model_config), "compacted": bool(summary)}
     changed = manual or compacted_now or chat.get("context") != next_ctx
     chat["context"] = next_ctx
+    from .compat import normalize_legacy_browser_tool_name
+
     messages = []
     for message in assembled:
         clean = {k: v for k, v in message.items() if k in ('role', 'content', 'tool_calls', 'tool_call_id', 'name')}
+        if isinstance(clean.get('name'), str):
+            clean['name'] = normalize_legacy_browser_tool_name(clean['name'])
+        if isinstance(clean.get('tool_calls'), list):
+            normalized_calls = []
+            for tc in clean['tool_calls']:
+                if isinstance(tc, dict) and isinstance(tc.get('function'), dict):
+                    fn_name = tc['function'].get('name')
+                    if isinstance(fn_name, str):
+                        mapped = normalize_legacy_browser_tool_name(fn_name)
+                        if mapped != fn_name:
+                            tc = {**tc, 'function': {**tc['function'], 'name': mapped}}
+                normalized_calls.append(tc)
+            clean['tool_calls'] = normalized_calls
         if message.get('attachments'):
             clean['content'] = (clean.get('content') or '') + '\n[图片附件，可用 readImage 按 ID 读取]\n' + json.dumps(message['attachments'], ensure_ascii=False)
         messages.append(clean)

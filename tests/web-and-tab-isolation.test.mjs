@@ -127,33 +127,32 @@ test('htmlToReadableText strips scripts/styles and preserves paragraphs', () => 
   assert.equal(text, 'Header\nFirst paragraph.\nSecond line.');
 });
 
-test('DesktopHost reuses single workTabId for repeated background navigation and protects user tab on cross-origin browser_navigate', async () => {
+test('DesktopHost manages agent tabs via browser_tabs and navigates via official Playwright MCP', async () => {
   const tabs = createMockTabs([{ id: 'user-gh', url: 'https://github.com/zhanghang2017', title: 'GitHub' }]);
   const host = new DesktopHost(tabs, () => {}, () => {}, () => false, undefined, [], () => true);
+  host.builtinMcp.register({
+    id: 'playwright', name: 'Playwright MCP', version: '0.0.88', status: 'ready',
+    connect: async () => {}, listTools: async () => [],
+    call: async (target, name, callArgs) => {
+      if (name === 'browser_navigate') await tabs.navigate(target.tabId, callArgs.url);
+      return { source: 'official_playwright_mcp', tool: name, tabId: target.tabId, content: [{ type: 'text', text: 'ok' }] };
+    },
+    release: async () => {}, dispose: async () => {},
+  });
 
   host.register({ runId: 'run-1', chatId: 'chat-1', tabId: 'user-gh' });
 
-  // browser_open creates 1 background work tab
-  const s1 = await host.execute('browser.run', { runId: 'run-1', name: 'browser_open', args: { url: 'https://docs.example/session' } });
+  // browser_tabs(new) creates 1 agent tab without hijacking user-gh
+  const s1 = await host.execute('browser.run', { runId: 'run-1', name: 'browser_tabs', args: { action: 'new', url: 'https://docs.example/session' } });
   assert.equal(s1.result.tabId, 'work-1');
   assert.equal(tabs.createdIds.length, 1);
 
-  // browser_navigate reuses work-1 without creating another tab
+  // browser_navigate reuses active agent tab work-1 without creating another tab
   const s2 = await host.execute('browser.run', { runId: 'run-1', name: 'browser_navigate', args: { url: 'https://docs.example/user-session' } });
-  assert.equal(s2.result.tabId, 'work-1');
+  assert.equal(s2.result.url, 'https://docs.example/user-session');
   assert.equal(tabs.createdIds.length, 1);
-
-  // Select user tab, then cross-origin browser_navigate should NOT overwrite user-gh
-  await host.execute('browser.run', { runId: 'run-1', name: 'browser_select', args: { tabId: 'user-gh' } });
-  const nav = await host.execute('browser.run', {
-    runId: 'run-1',
-    name: 'browser_navigate',
-    args: { url: 'https://docs.github.com/en/authentication' },
-  });
-  assert.equal(nav.result.routedToWorkTab, true);
-  assert.equal(nav.result.tabId, 'work-1');
   assert.equal(tabs.get('user-gh').url, 'https://github.com/zhanghang2017');
-  assert.equal(tabs.get('work-1').url, 'https://docs.github.com/en/authentication');
+  assert.equal(tabs.get('work-1').url, 'https://docs.example/user-session');
 });
 
 test('web_search and web_fetch run headless without creating or mutating browser tabs', async () => {
@@ -207,7 +206,7 @@ test('standard isolated Modal execution runs without approval while extra packag
     return {ok:true};
   }};
   const host=new DesktopHost(tabs,()=>{},()=>{},()=>false,undefined,[],()=>true,
-    undefined,undefined,undefined,{},sandbox);
+    undefined,undefined,{},sandbox);
   host.register({runId:'cloud-run',chatId:'cloud-chat',tabId:'source'});
   const directRes=await host.execute('workspace.exec',{runId:'cloud-run',code:'print(1)'});
   assert.equal(directRes.ok,true);
@@ -215,7 +214,7 @@ test('standard isolated Modal execution runs without approval while extra packag
   assert.equal(host.permission,undefined);
 
   const restrictedHost=new DesktopHost(tabs,()=>{},()=>{},()=>false,undefined,[],()=>false,
-    undefined,undefined,undefined,{},sandbox);
+    undefined,undefined,{},sandbox);
   restrictedHost.register({runId:'cloud-run-2',chatId:'cloud-chat',tabId:'source'});
   const execution=restrictedHost.execute('workspace.exec',{runId:'cloud-run-2',code:'print(1)',packages:['scipy']});
   assert.equal(restrictedHost.permission.critical,false);
@@ -225,32 +224,31 @@ test('standard isolated Modal execution runs without approval while extra packag
   assert.equal(runs,1);
 });
 
-test('ordinary and explicit opens preserve user focus and never reuse the blank tab', async () => {
+test('browser_tabs(new) preserves user focus and never overwrites the blank foreground tab', async () => {
   const tabs = createMockTabs([{ id: 'blank', url: 'dv://newtab' }]);
   const host = new DesktopHost(tabs, () => {}, () => {}, () => false, undefined, [], () => true);
   const url = 'https://docs.example/guide';
   host.register({ runId: 'ordinary', chatId: 'chat', tabId: 'blank' });
-  const open = (runId, args) => host.execute('browser.run', { runId, name: 'browser_open', args });
-  const ordinary = await open('ordinary', { url, activate: true });
-  assert.equal(ordinary.result.active, false);
-  assert.equal(tabs.get(ordinary.result.tabId).hidden, true);
+  const created = await host.execute('browser.run', { runId: 'ordinary', name: 'browser_tabs', args: { action: 'new', url } });
+  assert.equal(created.result.tabId, 'work-1');
   assert.equal(tabs.active, 'blank');
   assert.equal(tabs.get('blank').url, 'dv://newtab');
-
-  host.finish('ordinary');
-  host.register({ runId: 'explicit', chatId: 'chat-2', tabId: 'blank' });
-  const explicit = await open('explicit', { url, showInTabBar: true });
-  assert.equal(explicit.result.userTab, true);
-  assert.equal(explicit.result.active, false);
-  assert.equal(tabs.get(explicit.result.tabId).hidden, false);
   assert.deepEqual(tabs.selectedIds, []);
-  tabs.select(explicit.result.tabId);
-  assert.equal(tabs.active, explicit.result.tabId);
+  host.finish('ordinary');
 });
 
 test('blocked resources are not retried by changing protocols and other authorized pages remain usable', async () => {
   const tabs = createMockTabs([{ id: 'user', url: 'https://portal.example/form' }]);
   const host = new DesktopHost(tabs, () => {}, () => {}, () => false, undefined, [], () => true);
+  host.builtinMcp.register({
+    id: 'playwright', name: 'Playwright MCP', version: '0.0.88', status: 'ready',
+    connect: async () => {}, listTools: async () => [],
+    call: async (target, name, callArgs) => {
+      if (name === 'browser_navigate') await tabs.navigate(target.tabId, callArgs.url);
+      return { source: 'official_playwright_mcp', tool: name, tabId: target.tabId, content: [{ type: 'text', text: 'ok' }] };
+    },
+    release: async () => {}, dispose: async () => {},
+  });
   host.register({ runId: 'r', chatId: 'c', tabId: 'user' });
   const original = globalThis.fetch;
   const calls = [];
@@ -268,13 +266,12 @@ test('blocked resources are not retried by changing protocols and other authoriz
     assert.equal(first.result.text, '');
     await assert.rejects(run('web_fetch', { url: 'http://portal.example/denied' }), { code: 'WEB_TARGET_BLOCKED' });
     await assert.rejects(run('browser_navigate', { url: 'https://portal.example/denied' }), { code: 'WEB_TARGET_BLOCKED' });
-    await assert.rejects(run('browser_navigate', { url: 'https://portal.example/reference', target: 'current' }), { code: 'BROWSER_TAB_PROTECTED' });
     await host.execute('research.preference', { runId: 'r', mode: 'only', sources: ['https://portal.example/reference'] });
     assert.equal((await run('web_fetch', { url: 'https://portal.example/reference' })).result.contentStatus, 'usable');
     await assert.rejects(run('web_fetch', { url: 'https://portal.example/other' }), { code: 'WEB_SOURCE_OUT_OF_SCOPE' });
+    await run('browser_tabs', { action: 'new' });
     const navRef = await run('browser_navigate', { url: 'https://portal.example/reference' });
     assert.equal(navRef.result.url, 'https://portal.example/reference');
-    await assert.rejects(run('browser_eval', { script: '1 + 1' }), err => err.code !== 'WEB_SOURCE_OUT_OF_SCOPE');
     assert.deepEqual(calls, ['https://portal.example/denied', 'https://portal.example/reference']);
     assert.deepEqual(tabs.get('user').navigations, []);
   } finally {
@@ -338,7 +335,7 @@ test('fetchWithAuthorizedRedirects authorizes every hop before sending requests 
   );
 });
 
-test('buildTabContext only includes target tab id and HTTP(S) origin; browser_open preserves blank foreground tab and recreates workTab if activated', async () => {
+test('buildTabContext only includes target tab id and HTTP(S) origin; browser_tabs(new) preserves blank foreground tab', async () => {
   const ctx = buildTabContext(
     [
       { id: 't1', url: 'https://mail.example.com/inbox?token=secret#hash', title: 'Private Inbox' },
@@ -355,14 +352,11 @@ test('buildTabContext only includes target tab id and HTTP(S) origin; browser_op
   const host = new DesktopHost(tabs, () => {}, () => {}, () => false, undefined, [], () => true);
   host.register({ runId: 'run-bg-1', chatId: 'chat-bg-1', tabId: 'blank-fg' });
 
-  // browser_open must NOT hijack blank-fg
-  const s1 = await host.execute('browser.run', { runId: 'run-bg-1', name: 'browser_open', args: { url: 'https://docs.example/first' } });
+  const s1 = await host.execute('browser.run', { runId: 'run-bg-1', name: 'browser_tabs', args: { action: 'new', url: 'https://docs.example/first' } });
   assert.equal(s1.result.tabId, 'work-1');
   assert.equal(tabs.get('blank-fg').url, 'dv://newtab');
 
-  // If user activates work-1 to foreground, next browser_open must create a new background tab work-2
-  tabs.select('work-1');
-  const s2 = await host.execute('browser.run', { runId: 'run-bg-1', name: 'browser_open', args: { url: 'https://docs.example/second' } });
+  const s2 = await host.execute('browser.run', { runId: 'run-bg-1', name: 'browser_tabs', args: { action: 'new', url: 'https://docs.example/second' } });
   assert.equal(s2.result.tabId, 'work-2');
 });
 

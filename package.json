@@ -27,7 +27,6 @@
   },
   "main": "dist/desktop/main.js",
   "devDependencies": {
-    "@modelcontextprotocol/sdk": "^1.32.2",
     "@modelcontextprotocol/server-filesystem": "2.4.1",
     "@types/node": "^22.0.0",
     "@types/sanitize-html": "^2.16.2",
@@ -39,6 +38,7 @@
   "build": {
     "appId": "com.dvagent.browser",
     "productName": "DV-AGENT",
+    "npmRebuild": false,
     "files": [
       "dist/**/*",
       "!dist/mcp/**/*",
@@ -82,13 +82,16 @@
     ]
   },
   "dependencies": {
+    "@modelcontextprotocol/sdk": "1.32.2",
     "@mozilla/readability": "^0.6.0",
+    "@playwright/mcp": "0.0.88",
     "@types/turndown": "^5.0.6",
     "acorn": "^8.19.2",
     "dompurify": "^3.5.0",
     "linkedom": "^0.18.15",
     "marked": "^18.3.0",
     "modal": "0.12.0",
+    "playwright": "1.67.0-alpha-2026-12-17",
     "sanitize-html": "^2.18.2",
     "turndown": "^7.2.5"
   }

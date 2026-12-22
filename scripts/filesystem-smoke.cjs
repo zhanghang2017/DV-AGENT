@@ -39,7 +39,8 @@ app.whenReady().then(async()=>{
   await evaluate('document.querySelector("[data-section=tools]").click()');
   await wait(()=>evaluate('document.querySelectorAll("#tool-list article").length===5'));
   await evaluate('document.getElementById("tools-source").click();document.querySelector("[data-source=mcp]").click()');
-  const toolCount=state.mcp.find(c=>c.id===server.id).tools.length;
+  const builtinMcpCount=(state.builtinTools||[]).filter(t=>t.sourceType==='mcp').length;
+  const toolCount=state.mcp.find(c=>c.id===server.id).tools.length+builtinMcpCount;
   await wait(()=>evaluate(`document.getElementById("tools-count").textContent.startsWith("${toolCount} / ")`));
   if(phase==='restore'){
     await invoke('mcp.toggle',{id:server.id,enabled:false});

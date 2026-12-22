@@ -70,12 +70,12 @@ class TestToolContractBatchE(unittest.IsolatedAsyncioTestCase):
             return {"content": "ok", "tool_calls": [], "reasoning": ""}
 
         browser_defs = [
-            {"type": "function", "function": {"name": "browser_read", "parameters": {"type": "object", "properties": {}}}},
+            {"type": "function", "function": {"name": "browser_snapshot", "parameters": {"type": "object", "properties": {}}}},
             {"type": "function", "function": {"name": "browser_click", "parameters": {"type": "object", "properties": {}}}},
         ]
         runner, context, run, _chat, registry = _make_env(complete, browser_defs=browser_defs)
 
-        read_desc = registry.descriptor("browser_read")
+        read_desc = registry.descriptor("browser_snapshot")
         self.assertTrue(read_desc.untrusted_output)
         self.assertTrue(read_desc.evidence_eligible)
         self.assertTrue(read_desc.streak_scoped)

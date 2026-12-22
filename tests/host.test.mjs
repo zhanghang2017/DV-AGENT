@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {mkdtemp,rm} from 'node:fs/promises';
+import {mkdtemp,rm,writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import path from 'node:path';
 import {DesktopHost} from '../dist/desktop/host.js';
@@ -21,16 +21,19 @@ test('host rejects unknown and stale run ids and disallows unregistered capabili
   await assert.rejects(host.execute('browser.run',{runId:'r',name:'browser_read',args:{}}),/失效/);
 });
 test('browser_tabs keeps authorized tab metadata while excluding favicons and unshared tabs',async()=>{
-  const metadata=[
-    {id:'t',title:'Dashboard',url:'https://example.test',error:'',loading:false,back:true,forward:false},
-    {id:'second',title:'Design',url:'https://example.test/design',error:'',loading:true,back:false,forward:false}
+  const items=[
+    {id:'t',title:'Dashboard',url:'https://example.test',revision:1,view:{webContents:{getURL:()=>'https://example.test',getTitle:()=>'Dashboard'}}},
+    {id:'second',title:'Design',url:'https://example.test/design',revision:1,view:{webContents:{getURL:()=>'https://example.test/design',getTitle:()=>'Design'}}},
   ];
-  const state=metadata.map(tab=>({...tab,favicon:'data:image/png;base64,'+'A'.repeat(40000)}));
-  const host=new DesktopHost({...tabs(),state:()=>state},()=>{},()=>{},()=>false);
+  const host=new DesktopHost({items,get:id=>{const found=items.find(x=>x.id===id);if(!found)throw new Error('closed');return found;}},()=>{},()=>{},()=>false);
   host.register({runId:'tabs-run',chatId:'c',tabId:'t'});
-  const response=await host.execute('browser.run',{runId:'tabs-run',name:'browser_tabs',args:{}});
-  assert.deepEqual(JSON.parse(JSON.stringify(response).slice(0,30000)),{tabId:'t',result:[metadata[0]],tabContext:[{id:'t',origin:'https://example.test',active:true}]});
-  assert.equal(state.filter(tab=>tab.favicon).length,2);
+  const response=await host.execute('browser.run',{runId:'tabs-run',name:'browser_tabs',args:{action:'list'}});
+  assert.equal(response.tabId,'t');
+  assert.equal(response.result.action,'list');
+  assert.equal(response.result.tabs.length,1);
+  assert.equal(response.result.tabs[0].tabId,'t');
+  assert.equal(response.result.tabs[0].title,'Dashboard');
+  assert.equal('favicon' in response.result.tabs[0],false);
 });
 test('session permission is revoked on backend reset and abort clears pending authorization',async()=>{
   const host=new DesktopHost(tabs(),()=>{},()=>{},()=>true);
@@ -154,7 +157,7 @@ test('cross-origin redirect during browser_navigate stops before an unapproved r
     if(host.permission){scopes.push(host.permission.scope);host.answer(host.permission.id,'once');}
   },()=>{},()=>false);
   host.register({runId:'r',chatId:'c',tabId:'t'});
-  await assert.rejects(host.execute('browser.run',{runId:'r',name:'browser_navigate',args:{url:'https://start.test/page'}}),
+  await assert.rejects(host.execute('browser.run',{runId:'r',name:'browser_tabs',args:{action:'new',url:'https://start.test/page'}}),
     {code:'WEB_REDIRECT_OUT_OF_SCOPE'});
   assert.deepEqual(scopes,['web:https://start.test']);
   assert.equal(user.url,'https://start.test/page');
@@ -204,67 +207,81 @@ test('retired browser_search cannot prompt for permission or navigate the user t
   assert.equal(tab.url,'https://example.test/');
 });
 
-test('browser_eval uses CDP with origin authorization, validation and stale-page checks',async()=>{
+test('browser_evaluate uses official Playwright MCP provider with origin authorization and stale-page checks',async()=>{
   const f=evalPage();
   const tab={id:'t',revision:1,view:{webContents:f.page}};
-  const host=new DesktopHost({get:()=>tab},()=>{},()=>{},()=>false);
+  const tabsMock={
+    items:[tab],
+    get:()=>tab,
+    getCdpTargetId:async()=>'cdp-t',
+  };
+  const host=new DesktopHost(tabsMock,()=>{},()=>{},()=>false);
+  host.setBrowserProvider({
+    listTools:async()=>[{name:'browser_evaluate',inputSchema:{type:'object',properties:{function:{type:'string'}},required:['function']}}],
+    call:async(target,name,args,_signal,context)=>{
+      context?.verifyTarget?.();
+      if(args.function==='() => document.title')return {source:'official_playwright_mcp',tool:name,tabId:target.tabId,executionState:'completed',content:[{type:'text',text:'Fixture'}]};
+      if(args.function==='() => 42')return {source:'official_playwright_mcp',tool:name,tabId:target.tabId,executionState:'completed',content:[{type:'text',text:'42'}]};
+      throw Object.assign(new Error('sdk missing'),{code:'PLAYWRIGHT_MCP_TOOL_ERROR',phase:'failed',executionStarted:true});
+    },
+    release:async()=>{},
+    invalidateTab:()=>{},
+  });
   host.register({runId:'eval-run',chatId:'c',tabId:'t'});
-  const execute=args=>host.execute('browser.run',{runId:'eval-run',name:'browser_eval',args});
-  for(const bad of [{},{script:''},{script:'a'.repeat(20001)},{script:'const x = (;'}]){
-    await assert.rejects(execute(bad),/JavaScript/);
-    assert.equal(host.permission,undefined);
-  }
-  const pending=execute({script:'document.title'});
-  assert.equal(host.permission.scope,'web:https://designer.test');
+  const execute=args=>host.execute('browser.run',{runId:'eval-run',name:'browser_evaluate',args});
+
+  const pending=execute({function:'() => document.title'});
+  await new Promise(r=>setTimeout(r,10));
+  assert.equal(host.permission.scope,'web-eval:https://designer.test');
   assert.equal(Boolean(host.permission.critical),false);
   host.answer(host.permission.id,'session');
   const result=await pending;
-  assert.equal(result.result.value,'Fixture');
-  assert.equal(result.result.executionState,'completed');
-  assert.equal(f.calls[0].userGesture,false);
-  assert.equal((await execute({script:'return 42;'})).result.value,42);
-  const iife=execute({script:'(()=>42)()'});
-  host.answer(host.permission.id,'once');
-  assert.equal((await iife).result.value,42);
-  const risky=execute({script:'window.sdk.getState()'});
-  assert.equal(host.permission.scope,'web-eval:https://designer.test');
-  assert.equal(Boolean(host.permission.critical),false);
-  host.answer(host.permission.id,'session');
-  await assert.rejects(risky,e=>e.code==='EVAL_SCRIPT_ERROR'&&e.executionStarted===true);
-  const highRisk=execute({script:'fetch("/")'});
-  assert.equal(host.permission.scope,'web-eval:https://designer.test');
-  assert.equal(host.permission.critical,true);
-  host.answer(host.permission.id,'deny');
-  await assert.rejects(highRisk,/拒绝/);
+  assert.equal(result.result.content[0].text,'Fixture');
+  assert.equal((await execute({function:'() => 42'})).result.content[0].text,'42');
+  await assert.rejects(execute({function:'() => window.sdk.getState()'}),e=>e.executionStarted===true);
+
   host.finish('eval-run');
   host.register({runId:'stale',chatId:'new-chat',tabId:'t'});
-  const stale=host.execute('browser.run',{runId:'stale',name:'browser_eval',args:{script:'1+1'}});
+  const stale=host.execute('browser.run',{runId:'stale',name:'browser_evaluate',args:{function:'() => 1+1'}});
+  await new Promise(r=>setTimeout(r,10));
   tab.revision++;
   host.answer(host.permission.id,'once');
-  await assert.rejects(stale,e=>e.executionStarted===false&&e.code==='EVAL_STALE_CONTEXT');
+  await assert.rejects(stale,e=>e.executionStarted===false&&e.code==='STALE_PAGE_REVISION');
 });
 
-test('full_access skips routine and sdk eval authorization but confirms high-risk irreversible scripts',async()=>{
+test('full_access skips routine eval authorization but confirms critical file uploads',async t=>{
   const f=evalPage();
   let fullAccess=false;
+  const dir=await mkdtemp(path.join(tmpdir(),'dv-fa-upload-'));
+  t.after(()=>rm(dir,{recursive:true,force:true}));
+  const uploadFile=path.join(dir,'doc.txt');
+  await writeFile(uploadFile,'payload','utf8');
   const tab={id:'t',revision:1,view:{webContents:f.page}};
-  const host=new DesktopHost({get:()=>tab},()=>{},()=>{},()=>true,undefined,undefined,()=>fullAccess);
+  const tabsMock={items:[tab],get:()=>tab,getCdpTargetId:async()=>'cdp-t'};
+  const host=new DesktopHost(tabsMock,()=>{},()=>{},()=>true,undefined,undefined,()=>fullAccess);
+  host.setBrowserProvider({
+    listTools:async()=>[{name:'browser_evaluate',inputSchema:{}},{name:'browser_file_upload',inputSchema:{}}],
+    call:async(target,name,args,_signal,context)=>{
+      context?.verifyTarget?.();
+      return {source:'official_playwright_mcp',tool:name,tabId:target.tabId,executionState:'completed',content:[{type:'text',text:JSON.stringify(args)}]};
+    },
+    release:async()=>{},
+    invalidateTab:()=>{},
+  });
   host.register({runId:'fa-run',chatId:'c',tabId:'t'});
   const routine=host.execute('authorization.request',{runId:'fa-run',scope:'mcp:fixture',detail:'fixture'});
   assert.ok(host.permission);fullAccess=true;host.grantPending();await routine;
   assert.equal(host.permission,undefined);
-  const execute=args=>host.execute('browser.run',{runId:'fa-run',name:'browser_eval',args});
-  assert.equal((await execute({script:'1+1'})).result.value,2);
+  assert.equal((await host.execute('browser.run',{runId:'fa-run',name:'browser_evaluate',args:{function:'() => 2'}})).result.executionState,'completed');
   assert.equal(host.permission,undefined);
-  assert.equal((await execute({script:'window.count=1; return 7;'})).result.value,7);
-  assert.equal(host.permission,undefined);
-  const pending=execute({script:'eval("7")'});
-  assert.equal(host.permission.scope,'web-eval:https://designer.test');
+  const pendingUpload=host.execute('browser.run',{runId:'fa-run',name:'browser_file_upload',args:{paths:[uploadFile]}});
+  await new Promise(r=>setTimeout(r,20));
+  assert.ok(host.permission?.scope.startsWith('file-upload:https://designer.test'));
   assert.equal(host.permission.critical,true);
   host.grantPending();
   assert.ok(host.permission);
   host.answer(host.permission.id,'once');
-  assert.equal((await pending).result.value,7);
+  assert.equal((await pendingUpload).result.executionState,'completed');
   fullAccess=false;
   const promptAgain=host.execute('authorization.request',{runId:'fa-run',scope:'mcp:another',detail:'fixture'});
   assert.ok(host.permission);host.answer(host.permission.id,'deny');await assert.rejects(promptAgain);
@@ -274,7 +291,7 @@ test('host offloads large tool results, supports slicing/querying and isolates a
   const dir=await mkdtemp(path.join(tmpdir(),'dv-tool-results-'));
   t.after(()=>rm(dir,{recursive:true,force:true}));
   const store=new ToolResults(dir);
-  const host=new DesktopHost(tabs(),()=>{},()=>{},()=>false,undefined,undefined,()=>true,undefined,undefined,store);
+  const host=new DesktopHost(tabs(),()=>{},()=>{},()=>false,undefined,undefined,()=>true,undefined,store);
   host.register({runId:'r1',chatId:'chat-a',tabId:'t'});
   const body='prefix '.repeat(500)+'TARGET_COLOR:#ea8c26 '+'suffix '.repeat(500);
   const saved=await host.execute('toolResult.save',{runId:'r1',tool:'figma_get_node',content:body});
@@ -305,7 +322,7 @@ test('host permissionFor isolates pending prompts per tab and chat and opens sea
   };
   const host=new DesktopHost(fakeTabs,()=>{},()=>{},()=>false);
   host.register({runId:'run-1',chatId:'chat-1',tabId:'tab-1'});
-  const pending=host.execute('browser.run',{runId:'run-1',name:'browser_open',args:{url:'https://bg.example/'}});
+  const pending=host.execute('browser.run',{runId:'run-1',name:'browser_tabs',args:{action:'new',url:'https://bg.example/'}});
   await new Promise(resolve=>setImmediate(resolve));
   assert.equal(host.permissionFor('tab-1','chat-1')?.runId,'run-1');
   assert.equal(host.permissionFor('tab-2','chat-2'),undefined);
@@ -313,7 +330,7 @@ test('host permissionFor isolates pending prompts per tab and chat and opens sea
   host.answer(host.permission.id,'once');
   const res=await pending;
   assert.equal(res.tabId,'bg-tab');
-  assert.deepEqual(createCalls,[{url:'',options:{activate:false,hidden:true,agentWork:true,anonymousWork:true}}]);
+  assert.deepEqual(createCalls,[{url:'',options:{activate:false,agentWork:true}}]);
   assert.equal(host.permissionFor('tab-1','chat-1'),undefined);
   host.finish('run-1');
 });
@@ -339,6 +356,16 @@ test('host tab.createIsolated isolates worker browser.run and cleans up via tab.
     select:()=>{throw new Error('should not switch foreground tab');},
   };
   const host=new DesktopHost(fakeTabs,()=>{if(host.permission)host.answer(host.permission.id,'once');},()=>{},()=>false);
+  host.builtinMcp.register({
+    id:'playwright',name:'Playwright MCP',version:'0.0.88',status:'ready',
+    connect:async()=>{},
+    listTools:async()=>[{name:'browser_navigate',inputSchema:{}},{name:'browser_snapshot',inputSchema:{}}],
+    call:async(target,name,callArgs)=>{
+      if(name==='browser_navigate')await fakeTabs.navigate(target.tabId,callArgs.url);
+      return {source:'official_playwright_mcp',tool:name,tabId:target.tabId,content:[{type:'text',text:'ok'}]};
+    },
+    release:async()=>{},dispose:async()=>{},
+  });
   host.register({runId:'run-iso',chatId:'chat-iso',tabId:'tab-main'});
 
   await assert.rejects(host.execute('tab.createIsolated',{runId:'run-iso:worker:w1'}),/先确认/);
@@ -358,12 +385,12 @@ test('host tab.createIsolated isolates worker browser.run and cleans up via tab.
   assert.equal(nav1.tabId,iso1.tabId);
   assert.equal(nav2.tabId,iso2.tabId);
   assert.equal(items.find(t=>t.id==='tab-main')?.url,'https://main.test/');
-  await assert.rejects(host.execute('browser.run',{runId:'run-iso:worker:w1',name:'browser_read',args:{tabId:iso2.tabId}}),/自己的后台标签页/);
-  await assert.rejects(host.execute('browser.run',{runId:'run-iso:worker:w1',name:'browser_read',args:{tabId:'tab-main'}}),/自己的后台标签页/);
+  await assert.rejects(host.execute('browser.run',{runId:'run-iso:worker:w1',name:'browser_snapshot',args:{tabId:iso2.tabId}}),/自己的后台标签页/);
+  await assert.rejects(host.execute('browser.run',{runId:'run-iso:worker:w1',name:'browser_snapshot',args:{tabId:'tab-main'}}),/自己的后台标签页/);
   await assert.rejects(host.execute('browser.run',{runId:'run-iso:worker:w1',name:'browser_navigate',args:{url:'https://outside.example/'}}),/超出已确认/);
 
   await host.execute('tab.closeIsolated',{runId:'run-iso:worker:w1'});
-  await assert.rejects(host.execute('browser.run',{runId:'run-iso:worker:w1',name:'browser_read',args:{}}),/已分配调研标签页/);
+  await assert.rejects(host.execute('browser.run',{runId:'run-iso:worker:w1',name:'browser_snapshot',args:{}}),/已分配调研标签页/);
   assert.deepEqual(closed,[iso1.tabId]);
   host.finish('run-iso');
   assert.deepEqual(closed,[iso1.tabId,iso2.tabId]);
@@ -409,6 +436,16 @@ test('host research.lock blocks web tools despite existing session permissions a
     select:()=>{throw new Error('should not switch foreground tab');},
   };
   const host=new DesktopHost(fakeTabs,()=>{if(host.permission)host.answer(host.permission.id,'session');},()=>{},()=>false);
+  host.builtinMcp.register({
+    id:'playwright',name:'Playwright MCP',version:'0.0.88',status:'ready',
+    connect:async()=>{},
+    listTools:async()=>[],
+    call:async(target,name,callArgs)=>{
+      if(name==='browser_navigate')await fakeTabs.navigate(target.tabId,callArgs.url);
+      return {url:fakeTabs.get(target.tabId).url,title:'Doc Page',text:'GET and HEAD comparison body text.'};
+    },
+    release:async()=>{},dispose:async()=>{},
+  });
   host.register({runId:'run-lock',chatId:'chat-lock',tabId:'tab-main'});
 
   // Pre-grant session permission on one.example via an initial read before research lock
@@ -416,7 +453,7 @@ test('host research.lock blocks web tools despite existing session permissions a
   // Lock research before confirmation -> all web/browser tools + tab.createIsolated must be blocked
   await host.execute('research.lock',{runId:'run-lock',locked:true});
   await assert.rejects(host.execute('tab.createIsolated',{runId:'run-lock:worker:w1'}),/先确认/);
-  await assert.rejects(host.execute('browser.run',{runId:'run-lock',name:'browser_read',args:{}}),/确认前已锁定/);
+  await assert.rejects(host.execute('browser.run',{runId:'run-lock',name:'browser_snapshot',args:{}}),/确认前已锁定/);
   await assert.rejects(host.execute('browser.run',{runId:'run-lock',name:'web_search',args:{query:'MDN GET HEAD'}}),/确认前已锁定/);
 
   // Approve scope -> unlock & allow isolated worker tab
@@ -426,26 +463,26 @@ test('host research.lock blocks web tools despite existing session permissions a
 
   // 2xx response produces researchEvidence with statusCode & revision
   await host.execute('browser.run',{runId:'run-lock:worker:w1',name:'browser_navigate',args:{url:'https://one.example/ok'}});
-  const okRead=await host.execute('browser.run',{runId:'run-lock:worker:w1',name:'browser_read',args:{}});
+  const okRead=await host.execute('browser.run',{runId:'run-lock:worker:w1',name:'browser_snapshot',args:{}});
   assert.equal(okRead.result.researchEvidence?.statusCode,200);
   assert.equal(okRead.result.researchEvidence?.origin,'https://one.example');
   assert.equal(okRead.result.researchEvidence?.revision,tab.revision);
 
   // 404 / 403 responses do NOT produce researchEvidence
   await host.execute('browser.run',{runId:'run-lock:worker:w1',name:'browser_navigate',args:{url:'https://one.example/404'}});
-  const notFoundRead=await host.execute('browser.run',{runId:'run-lock:worker:w1',name:'browser_read',args:{}});
+  const notFoundRead=await host.execute('browser.run',{runId:'run-lock:worker:w1',name:'browser_snapshot',args:{}});
   assert.equal(notFoundRead.result.researchEvidence,undefined);
   assert.match(notFoundRead.result.evidenceError,/404/);
 
   await host.execute('browser.run',{runId:'run-lock:worker:w1',name:'browser_navigate',args:{url:'https://one.example/403'}});
-  const forbiddenRead=await host.execute('browser.run',{runId:'run-lock:worker:w1',name:'browser_read',args:{}});
+  const forbiddenRead=await host.execute('browser.run',{runId:'run-lock:worker:w1',name:'browser_snapshot',args:{}});
   assert.equal(forbiddenRead.result.researchEvidence,undefined);
   assert.match(forbiddenRead.result.evidenceError,/403/);
 
   // Stale revision (mismatch between tab.revision and lastMainResponse.revision) does NOT produce researchEvidence
   await host.execute('browser.run',{runId:'run-lock:worker:w1',name:'browser_navigate',args:{url:'https://one.example/ok2'}});
   tab.lastMainResponse={url:'https://one.example/ok2',statusCode:200,revision:tab.revision-1};
-  const staleRead=await host.execute('browser.run',{runId:'run-lock:worker:w1',name:'browser_read',args:{}});
+  const staleRead=await host.execute('browser.run',{runId:'run-lock:worker:w1',name:'browser_snapshot',args:{}});
   assert.equal(staleRead.result.researchEvidence,undefined);
   assert.match(staleRead.result.evidenceError,/有效 HTTP 响应/);
 
@@ -503,15 +540,17 @@ test('host routes browser_screenshot(tabId) to explicit target tab and normalize
     get:id=>{const t=tabMap.get(id);if(!t)throw new Error('no tab');return t;},
   };
   const host=new DesktopHost(fakeTabs,()=>{},()=>{},()=>false,undefined,undefined,()=>true);
-  host.tools={
-    run:async(name,toolArgs,target)=>{
+  host.setBrowserProvider({
+    listTools:async()=>[],
+    call:async(target,name,toolArgs)=>{
       capturedTargets.push({name,tabId:target.tabId,argTabId:toolArgs.tabId});
       return {path:'/tmp/shot-b.png',url:'https://b.example/',tabId:target.tabId,content:[]};
     },
-  };
+    release:async()=>{},
+  });
   host.register({runId:'r-shot-route',chatId:'c-shot',tabId:'tab-a'});
   host.actives.get('r-shot-route').sharedTabGrants.set('tab-b','https://b.example');
-  const res=await host.execute('browser.run',{runId:'r-shot-route',name:'browser_screenshot',args:{tabId:'tab-b'}});
+  const res=await host.execute('browser.run',{runId:'r-shot-route',name:'browser_take_screenshot',args:{tabId:'tab-b',scale:'css'}});
   assert.equal(capturedTargets.length,1);
   assert.equal(capturedTargets[0].tabId,'tab-b');
   assert.equal(res.result.tabId,'tab-b');
@@ -519,7 +558,7 @@ test('host routes browser_screenshot(tabId) to explicit target tab and normalize
   // Unshared tab-c must be rejected
   tabMap.set('tab-c',{id:'tab-c',revision:1,view:{webContents:{getURL:()=>'https://c.example/'}}});
   await assert.rejects(
-    host.execute('browser.run',{runId:'r-shot-route',name:'browser_screenshot',args:{tabId:'tab-c'}}),
+    host.execute('browser.run',{runId:'r-shot-route',name:'browser_take_screenshot',args:{tabId:'tab-c',scale:'css'}}),
     /未授权|只允许|共享/
   );
   host.finish('r-shot-route');
@@ -543,26 +582,28 @@ test('host revalidates shared tab grant inside tab lock to prevent navigation ra
   let shotCount=0;
   // fullAccess = () => true
   const host=new DesktopHost(fakeTabs,()=>{},()=>{},()=>true,undefined,undefined,()=>true);
-  host.tools={
-    run:async(name,toolArgs,target)=>{
-      if(name==='browser_read'){
+  host.setBrowserProvider({
+    listTools:async()=>[],
+    call:async(target,name)=>{
+      if(name==='browser_snapshot'){
         releaseFirst();
         await firstGate;
-        return {url:tabBUrl,text:'ok'};
+        return {url:tabBUrl,content:[{type:'text',text:'ok'}]};
       }
       shotCount++;
       return {path:'/tmp/shot-b.png',url:tabBUrl,tabId:target.tabId,content:[]};
     },
-  };
+    release:async()=>{},
+  });
   host.register({runId:'r-race',chatId:'c-race',tabId:'tab-a'});
   host.actives.get('r-race').sharedTabGrants.set('tab-b','https://b.example');
 
   // 1. First request acquires tab-b lock
-  const p1=host.execute('browser.run',{runId:'r-race',name:'browser_read',args:{tabId:'tab-b'}});
+  const p1=host.execute('browser.run',{runId:'r-race',name:'browser_snapshot',args:{tabId:'tab-b'}});
   await firstEntered;
 
   // 2. Second request passes pre-lock check and queues on tab-b lock
-  const p2=host.execute('browser.run',{runId:'r-race',name:'browser_screenshot',args:{tabId:'tab-b'}});
+  const p2=host.execute('browser.run',{runId:'r-race',name:'browser_take_screenshot',args:{tabId:'tab-b',scale:'css'}});
 
   // 3. While p2 waits on the lock, tab-b navigates to another origin
   tabBUrl='https://evil.other/secret';
@@ -577,13 +618,12 @@ test('host revalidates shared tab grant inside tab lock to prevent navigation ra
   // After revocation, ALL browser tools targeting the revoked shared tab are blocked even in full_access mode
   host.actives.get('r-race').target.tabId='tab-b';
   for(const [toolName,toolArgs] of [
-    ['browser_click',{selector:'#btn'}],
-    ['browser_scroll',{direction:'down'}],
+    ['browser_click',{target:'e1'}],
     ['browser_navigate',{url:'https://evil.other/next'}],
-    ['browser_wait',{ms:10}],
-    ['browser_eval',{script:'() => 1'}],
-    ['browser_read',{}],
-    ['browser_screenshot',{}],
+    ['browser_wait_for',{time:1}],
+    ['browser_evaluate',{function:'() => 1'}],
+    ['browser_snapshot',{}],
+    ['browser_take_screenshot',{scale:'css'}],
   ]){
     await assert.rejects(
       host.execute('browser.run',{runId:'r-race',name:toolName,args:toolArgs}),
@@ -633,4 +673,99 @@ test('tab.state returns live revision, sha256 pageKey, closed and revoked status
   assert.equal(stClosed.closed,true);
   assert.equal(stClosed.accessible,false);
   host.finish('r-state');
+});
+
+test('Phase 1: DesktopHost pins official Playwright MCP backend per run, enforces authorization/revocation/handoff, and never falls back to legacy',async()=>{
+  const {browserExecutionError}=await import('../dist/desktop/browser-mcp-host.js');
+  let tabAUrl='https://a.example/form';
+  let tabBUrl='https://b.example/doc';
+  const tabA={id:'tab-a',url:tabAUrl,revision:1,view:{webContents:{getURL:()=>tabAUrl,isDestroyed:()=>false}}};
+  const tabB={id:'tab-b',url:tabBUrl,revision:2,view:{webContents:{getURL:()=>tabBUrl,isDestroyed:()=>false}}};
+  const tabC={id:'tab-c',url:'https://c.example/private',revision:1,view:{webContents:{getURL:()=>'https://c.example/private',isDestroyed:()=>false}}};
+  const tabs={
+    items:[tabA,tabB,tabC],
+    active:'tab-a',
+    get:id=>{const t=tabs.items.find(item=>item.id===id);if(!t)throw new Error('目标标签已关闭');return t;},
+    getCdpTargetId:async id=>`cdp-${id}`,
+  };
+
+  let legacyCalls=0;
+  let providerCalls=0;
+  const released=[];
+  const invalidated=[];
+  const provider={
+    listTools:async()=>[{name:'browser_snapshot'},{name:'browser_click'}],
+    call:async(target,name,args,signal,context)=>{
+      providerCalls++;
+      context?.verifyTarget?.();
+      if(args.failUnknown){
+        throw browserExecutionError('EXECUTION_DISCONNECTED_UNKNOWN','Playwright 断线，执行结果未知','unknown');
+      }
+      return {ok:true,backend:'playwright',target,name,args};
+    },
+    release:async runId=>{released.push(runId);},
+    invalidateTab:tabId=>{invalidated.push(tabId);},
+  };
+
+  const host=new DesktopHost(tabs,()=>{},()=>{},()=>false);
+  host.tools={run:async()=>{legacyCalls++;return {ok:true,backend:'legacy'};}};
+  host.setBrowserProvider(provider);
+
+  // 1. Unauthorized tab is rejected BEFORE Playwright provider is invoked
+  host.register({runId:'r-pw-1',chatId:'c-pw-1',tabId:'tab-a',profileId:'profile-a'});
+  await assert.rejects(
+    host.execute('browser.run',{runId:'r-pw-1',name:'browser_snapshot',args:{tabId:'tab-c'}}),
+    /未授权|只允许|共享/
+  );
+  assert.equal(providerCalls,0,'Unauthorized target must be rejected before calling Playwright');
+
+  // 2. Authorization + navigation race inside lock: page navigates while awaiting user authorization -> rejected with STALE_PAGE_REVISION
+  const pendingNavCall=host.execute('browser.run',{runId:'r-pw-1',name:'browser_click',args:{selector:'#submit'}});
+  assert.ok(host.permission,'Authorization prompt should be created for web:https://a.example');
+  tabA.revision=2;
+  host.answer(host.permission.id,'once');
+  await assert.rejects(pendingNavCall,err=>err.code==='STALE_PAGE_REVISION'&&err.executionStarted===false);
+  assert.equal(providerCalls,0,'Stale revision after authorization must abort before Playwright executes');
+
+  // 3. Authorized call succeeds with authoritative BrowserTarget (runId/profileId/tabId/pageRevision)
+  const okCall=host.execute('browser.run',{runId:'r-pw-1',name:'browser_click',args:{selector:'#submit'}});
+  host.answer(host.permission.id,'session');
+  const res=await okCall;
+  assert.equal(res.result.backend,'playwright');
+  assert.deepEqual(res.result.target,{runId:'r-pw-1',profileId:'profile-a',tabId:'tab-a',pageRevision:2});
+  assert.equal(legacyCalls,0);
+
+  // 4. Execution failure/unknown NEVER retries or falls back to legacy
+  const callsBefore=providerCalls;
+  await assert.rejects(
+    host.execute('browser.run',{runId:'r-pw-1',name:'browser_click',args:{selector:'#pay',failUnknown:true}}),
+    err=>err.code==='EXECUTION_DISCONNECTED_UNKNOWN'&&err.executionStarted===true&&err.phase==='unknown'
+  );
+  assert.equal(providerCalls,callsBefore+1,'Must not blindly retry an unknown-outcome call');
+  assert.equal(legacyCalls,0,'Must never fall back to legacy backend after Playwright starts');
+
+  // 5. Call during user handoff/takeover is blocked with HANDOFF_PENDING
+  await host.execute('run.handoff.pending',{runId:'r-pw-1',tabId:'tab-a'});
+  const callsBeforeHandoff=providerCalls;
+  await assert.rejects(
+    host.execute('browser.run',{runId:'r-pw-1',name:'browser_click',args:{selector:'#submit'}}),
+    err=>err.code==='HANDOFF_PENDING'
+  );
+  assert.equal(providerCalls,callsBeforeHandoff);
+
+  // 6. Second concurrent chat runs on tab-b in parallel without interfering with r-pw-1
+  host.register({runId:'r-pw-2',chatId:'c-pw-2',tabId:'tab-b',profileId:'profile-b'});
+  const chat2Call=host.execute('browser.run',{runId:'r-pw-2',name:'browser_snapshot',args:{}});
+  host.answer(host.permissionFor('tab-b','c-pw-2').id,'once');
+  const res2=await chat2Call;
+  assert.equal(res2.result.target.tabId,'tab-b');
+  assert.equal(res2.result.target.profileId,'profile-b');
+
+  // 7. Releasing runs calls provider.release(runId) without closing user tabs
+  host.finish('r-pw-1');
+  host.finish('r-pw-2');
+  assert.ok(released.includes('r-pw-1')&&released.includes('r-pw-2'));
+  assert.equal(tabs.items.length,3,'Releasing Playwright runs must preserve all user tabs');
+  host.forget('tab-a');
+  assert.ok(invalidated.includes('tab-a'));
 });

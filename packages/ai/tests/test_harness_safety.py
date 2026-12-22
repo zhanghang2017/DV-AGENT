@@ -166,10 +166,10 @@ class HarnessSafetyTests(unittest.IsolatedAsyncioTestCase):
         run, chat = session.running, session.context.chat
         run["graphNode"] = "verify_node"
         chat["traces"] = [
-            {"id": "old", "name": "browser_read", "runId": run["runId"], "invocationStatus": "succeeded"},
+            {"id": "old", "name": "browser_snapshot", "runId": run["runId"], "invocationStatus": "succeeded"},
             {"id": "write", "name": "browser_click", "runId": run["runId"], "invocationStatus": "succeeded"},
-            {"id": "foreign", "name": "browser_read", "runId": "previous", "invocationStatus": "succeeded"},
-            {"id": "fresh", "name": "browser_read", "runId": run["runId"], "invocationStatus": "succeeded"},
+            {"id": "foreign", "name": "browser_snapshot", "runId": "previous", "invocationStatus": "succeeded"},
+            {"id": "fresh", "name": "browser_snapshot", "runId": run["runId"], "invocationStatus": "succeeded"},
         ]
         for refs in ([], ["invented"], ["old"], ["write"], ["foreign"]):
             with self.subTest(refs=refs), self.assertRaises(AppError) as ctx:
@@ -186,7 +186,7 @@ class HarnessSafetyTests(unittest.IsolatedAsyncioTestCase):
         run, chat = session.running, session.context.chat
         run["graphNode"] = "verify_node"
         chat["traces"] = [
-            {"id": "old", "name": "browser_read", "runId": run["runId"], "invocationStatus": "succeeded"},
+            {"id": "old", "name": "browser_snapshot", "runId": run["runId"], "invocationStatus": "succeeded"},
             {"id": "write", "name": "browser_click", "runId": run["runId"], "invocationStatus": "succeeded"},
         ]
         with self.assertRaises(AppError) as ctx:

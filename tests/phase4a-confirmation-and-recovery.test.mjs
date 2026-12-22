@@ -139,54 +139,6 @@ test('repair marks waiting_user as interrupted and clears pendingInteraction', (
   });
 });
 
-test('same-page form field mutation invalidates critical confirmation fingerprint', async () => {
-  const tabs = createMockTabs([{ id: 't1', url: 'https://mail.example.com/compose', title: 'Compose' }]);
-  let fieldRecipient = 'alice@example.com';
-  const tab = tabs.get('t1');
-  tab.view.webContents.executeJavaScriptInIsolatedWorld = async (_world, scripts) => {
-    const code = scripts[0]?.code ?? '';
-    if (code.includes('__agentElements.set') || code.includes('document.querySelectorAll')) {
-      const m = code.match(/const ref = ("[^"]+")/);
-      const prefix = m ? JSON.parse(m[1]) : 'e1';
-      return {
-        url: tab.url,
-        title: tab.title,
-        text: 'Compose',
-        elements: [{ ref: `${prefix}-1`, tag: 'button', type: 'submit', label: 'Send', value: '', rect: { x: 10, y: 10, w: 50, h: 20 }, inViewport: true }],
-      };
-    }
-    if (code.includes('formAction')) {
-      return {
-        found: true,
-        critical: true,
-        tag: 'button',
-        type: 'submit',
-        label: 'Send',
-        formAction: '/send',
-        fields: [{ name: 'To', value: fieldRecipient }],
-      };
-    }
-    return { done: true };
-  };
-  const { BrowserTools } = await import('../dist/desktop/browser-tools.js');
-  const bt = new BrowserTools(tabs);
-  const readRes = await bt.run('browser_read', {}, { tabId: 't1' }, async () => {});
-  const ref = readRes.elements[0].ref;
-  // Simulate attacker/page mutating recipient while user is confirming
-  let sawCritical = false;
-  await assert.rejects(
-    bt.run('browser_click', { ref }, { tabId: 't1' }, async (_scope, detail, opts) => {
-      if (opts?.critical) {
-        sawCritical = true;
-        assert.match(detail, /alice@example\.com/);
-        fieldRecipient = 'attacker@evil.com';
-      }
-    }),
-    /目标页面、收件人或表单内容已变化/
-  );
-  assert.equal(sawCritical, true);
-});
-
 test('validateData accepts waiting_user status in saved runs', () => {
   const data = emptyData();
   data.chats.push({ id: 'c1', title: 'Test', modelId: 'm1', messages: [], traces: [], updated: 1 });
@@ -219,28 +171,24 @@ test('browser_navigate reports objective requestedUrl and redirected flag on cro
   };
   const { BrowserTools } = await import('../dist/desktop/browser-tools.js');
   const bt = new BrowserTools(tabs);
-  const redirectedRes = await bt.run(
-    'browser_navigate',
-    { url: 'https://github.com/settings/profile' },
-    { tabId: 't1' },
-    async () => {},
+  const redirectedNav = await bt.navigateWithMetadata(
+    't1',
+    'https://github.com/settings/profile',
     new AbortController().signal,
-    { isAgentTab: () => true }
   );
+  const redirectedRes = await bt.navigationResult(redirectedNav, new AbortController().signal, {});
   assert.equal(redirectedRes.requestedUrl, 'https://github.com/settings/profile');
   assert.equal(redirectedRes.url, 'https://github.com/login');
   assert.equal(redirectedRes.tabId, 't1');
   assert.equal(redirectedRes.revision, 1);
   assert.equal(redirectedRes.redirected, true);
 
-  const directRes = await bt.run(
-    'browser_navigate',
-    { url: 'https://github.com/explore/' },
-    { tabId: 't1' },
-    async () => {},
+  const directNav = await bt.navigateWithMetadata(
+    't1',
+    'https://github.com/explore/',
     new AbortController().signal,
-    { isAgentTab: () => true }
   );
+  const directRes = await bt.navigationResult(directNav, new AbortController().signal, {});
   assert.equal(directRes.requestedUrl, 'https://github.com/explore/');
   assert.equal(directRes.redirected, false);
   assert.equal(wc.listenerCount('did-redirect-navigation'), 0);
@@ -252,17 +200,23 @@ test('handoff drains the active call, rejects queued calls, and never falls back
     { id: 'task', url: 'https://example.com/start' },
   ]);
   const host = new DesktopHost(tabs, () => {}, () => {}, () => false, undefined, undefined, () => true);
-  host.register({ runId: 'r1', chatId: 'c1', tabId: 'task' });
-  const active = host.activeRuns[0];
-  active.agentTabs.add('task');
   let inProgress, finishNavigation;
   const started = new Promise(resolve => { inProgress = resolve; });
   const release = new Promise(resolve => { finishNavigation = resolve; });
-  tabs.navigate = async (id, url) => {
-    inProgress();
-    await release;
-    tabs.get(id).url = url;
-  };
+  host.builtinMcp.register({
+    id: 'playwright', name: 'Playwright MCP', version: '0.0.88', status: 'ready',
+    connect: async () => {}, listTools: async () => [],
+    call: async (target, _name, callArgs) => {
+      inProgress();
+      await release;
+      tabs.get(target.tabId).url = callArgs.url;
+      return { content: [{ type: 'text', text: 'ok' }] };
+    },
+    release: async () => {}, dispose: async () => {},
+  });
+  host.register({ runId: 'r1', chatId: 'c1', tabId: 'task' });
+  const active = host.activeRuns[0];
+  active.agentTabs.add('task');
   const running = host.execute('browser.run', { runId: 'r1', name: 'browser_navigate', args: { url: 'https://example.com/next' } });
   await started;
   const queued = assert.rejects(
@@ -279,74 +233,6 @@ test('handoff drains the active call, rejects queued calls, and never falls back
   tabs.items.pop();
   await assert.rejects(host.execute('browser.handoff_state', { runId: 'r1', tabId: 'task' }), { code: 'HANDOFF_TAB_UNAVAILABLE' });
   assert.deepEqual(tabs.selectedIds, []);
-});
-
-test('captureScreenshot supports hidden fullPage and falls back to CDP when capturePage throws UnknownVizError', async () => {
-  const { captureScreenshot } = await import('../dist/desktop/browser-screenshot.js');
-  const os = await import('node:os');
-  const { mkdtemp, rm } = await import('node:fs/promises');
-  const dir = await mkdtemp(path.join(os.tmpdir(), 'dv-shot-'));
-  const tinyPngBase64 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=';
-  try {
-    let detached = 0;
-    let attached = false;
-    const cdpCalls = [];
-    const mockPage = {
-      isDevToolsOpened: () => false,
-      debugger: {
-        isAttached: () => attached,
-        attach: () => { attached = true; },
-        detach: () => { attached = false; detached++; },
-        sendCommand: async (method, params) => {
-          cdpCalls.push({ method, params });
-          if (method === 'Page.getLayoutMetrics') {
-            return { cssContentSize: { x: 0, y: 0, width: 800, height: 1200 } };
-          }
-          if (method === 'Page.captureScreenshot') {
-            return { data: tinyPngBase64 };
-          }
-          return {};
-        },
-      },
-      executeJavaScriptInIsolatedWorld: async (_world, scripts) => {
-        const code = scripts[0].code;
-        if (code.includes('querySelector')) {
-          return { viewport: { x: 10, y: 20, width: 200, height: 100 }, page: { x: 10, y: 520, width: 200, height: 100 } };
-        }
-        return 'hidden';
-      },
-      capturePage: async () => {
-        throw new Error('UnknownVizError');
-      },
-    };
-    const resSelector = await captureScreenshot({
-      page: mockPage,
-      directory: dir,
-      fullPage: false,
-      selector: '#c2',
-      url: 'https://example.com',
-      signal: new AbortController().signal,
-      checkPage: () => {},
-    });
-    assert.equal(resSelector.selector, '#c2');
-    assert.equal(detached, 1);
-    assert.ok(cdpCalls.some(c => c.method === 'Page.captureScreenshot' && c.params.clip.y === 520));
-
-    cdpCalls.length = 0;
-    const resFull = await captureScreenshot({
-      page: mockPage,
-      directory: dir,
-      fullPage: true,
-      url: 'https://example.com',
-      signal: new AbortController().signal,
-      checkPage: () => {},
-    });
-    assert.equal(resFull.fullPage, true);
-    assert.equal(detached, 2);
-    assert.ok(cdpCalls.some(c => c.method === 'Page.captureScreenshot' && c.params.captureBeyondViewport === true));
-  } finally {
-    await rm(dir, { recursive: true, force: true });
-  }
 });
 
 test('hidden worker tab stays off visible tab strip until handoff and closes on run finish', async () => {
@@ -401,13 +287,16 @@ test('hidden worker tab stays off visible tab strip until handoff and closes on 
 
   const host = new DesktopHost(tabs, () => {}, () => {}, () => false, undefined, undefined, () => true);
   host.register({ runId: 'r-hidden', chatId: 'c-hidden', tabId: 't-user' });
-  await host.execute('browser.run', { runId: 'r-hidden', name: 'browser_open', args: { url: 'https://docs.example/frontend' } });
+  const workId = tabs.create('', { activate: false, hidden: true, agentWork: true });
   const activeRun = host.activeRuns.find(r => r.runId === 'r-hidden');
+  host.claimTab('r-hidden', workId);
+  activeRun.agentTabs.add(workId);
+  activeRun.target.tabId = workId;
   assert.equal(tabs.state().length, 1);
   assert.equal(activeRun.browserVisibleActive, undefined);
 
   const handoffInfo = await host.execute('run.handoff.pending', { runId: 'r-hidden' });
-  assert.equal(handoffInfo.tabId, 't-work-1');
+  assert.equal(handoffInfo.tabId, workId);
   assert.equal(tabs.state().length, 2);
   assert.equal(activeRun.browserVisibleActive, true);
   assert.equal(tabs.active, 't-user');
