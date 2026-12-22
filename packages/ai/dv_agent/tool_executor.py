@@ -756,6 +756,14 @@ class ToolExecutionService:
                     if value_status:
                         trace["contentStatus"] = value_status
                         evidence_available = value_status == "usable"
+                    if result.get("requestStatus"):
+                        trace["requestStatus"] = result["requestStatus"]
+                    if isinstance(result.get("executed"), bool):
+                        trace["executed"] = result["executed"]
+                    if result.get("failureReason"):
+                        trace["failureReason"] = result["failureReason"]
+                    if isinstance(result.get("recovery"), dict):
+                        trace["webRecovery"] = result["recovery"]
                     if isinstance(result.get("items"), list) and canonical_name == "web_fetch":
                         evidence_available = any(
                             (item.get("result") or {}).get("contentStatus") == "usable" for item in result["items"]

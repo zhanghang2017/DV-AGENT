@@ -399,16 +399,30 @@ test('incompatible protocol is rejected before ready',async t=>{
 });
 
 test('Python agent streams Chinese, uses original tab, requests permission and persists runId/default/ciphertext',async t=>{
-  let requests=0,received='';
+  let requests=0;
   const base=await kernelHttp(t,async(req,res)=>{let raw='';for await(const c of req)raw+=c;const data=JSON.parse(raw);assert.equal(req.headers.authorization,'Bearer fixture-key');requests++;
-    if(requests<3)sse(res,{tool_calls:[{index:0,id:'call'+requests,function:{name:'browser_click',arguments:JSON.stringify({target:'e'+requests})}}]});
-    else sse(res,{content:'完成：你好'});
+    if(requests===1){
+      assert.ok(!data.tools.some(tool=>tool.function.name==='browser_click'),'browser_click must be deferred before run-level authorization');
+      sse(res,{tool_calls:[{index:0,id:'search1',function:{name:'tool_search',arguments:JSON.stringify({names:['browser_click']})}}]});
+    }else if(requests<4){
+      sse(res,{tool_calls:[{index:0,id:'call'+(requests-1),function:{name:'browser_click',arguments:JSON.stringify({target:'e'+(requests-1)})}}]});
+    }else sse(res,{content:'完成：你好'});
   });
   const f=await fixture(t);const ids=await configure(f.bridge,base);
   const result=await f.bridge.request('chat.send',{...ids,text:'click',tabId:'first'});assert.ok(result.runId);
-  f.tabs.active='second';await wait(async()=>f.host.permission);assert.equal(f.mutations(),0);f.host.answer(f.host.permission.id,'session');
+  f.tabs.active='second';
+  // First prompt: run-level browser operation confirmation during tool_search activation
+  await wait(async()=>f.host.permission);
+  assert.equal(f.host.permission.scope,'browser-op:interact');
+  assert.equal(f.mutations(),0);
+  const opPermId=f.host.permission.id;
+  f.host.answer(opPermId,'once');
+  // Second prompt: site origin authorization on first browser_click
+  await wait(async()=>f.host.permission&&f.host.permission.id!==opPermId);
+  assert.equal(f.mutations(),0);
+  f.host.answer(f.host.permission.id,'session');
   await wait(async()=>(await inspect(f.bridge)).runs[0]?.status==='succeeded');
-  assert.equal((await inspect(f.bridge)).chats[0].traces.filter(t=>t.name==='browser_click').length,2);assert.equal(requests,3);assert.equal((await inspect(f.bridge)).chats[0].messages.at(-1).content,'完成：你好');
+  assert.equal((await inspect(f.bridge)).chats[0].traces.filter(t=>t.name==='browser_click').length,2);assert.equal(requests,4);assert.equal((await inspect(f.bridge)).chats[0].messages.at(-1).content,'完成：你好');
   assert.equal(f.repository.publicSettings().selectedModel,ids.modelId);assert.equal(await f.repository.secret('model',ids.modelId),'fixture-key');
   assert.ok(!storedCredential(f.directory,'model:'+ids.modelId).includes('fixture-key'));
   assert.equal(await f.bridge.request('model.key.get',{id:ids.modelId}),'fixture-key');
@@ -456,23 +470,30 @@ test('Python agent opens and reads an explicit results URL after Bing permission
     const call=(name,args)=>sse(res,{tool_calls:[{index:0,id:name,function:{name,arguments:JSON.stringify(args)}}]});
     if(!results.length){
       assert.ok(!data.tools.some(tool=>tool.function.name==='browser_search'));
+      assert.ok(!data.tools.some(tool=>tool.function.name==='browser_navigate'),'browser_navigate must be deferred until run-level authorization');
+      call('tool_search',{names:['browser_navigate']});
+    }else if(results.length===1){
       const definition=data.tools.find(tool=>tool.function.name==='browser_navigate');
       assert.deepEqual(definition.function.parameters.required,['url']);
       call('browser_navigate',{url:'https://www.bing.com/search?q='+encodeURIComponent(query)});
-    }else if(results.length===1){
-      assert.equal(results[0].tabId,resultTab.id);
-      assert.equal(new URL(results[0].url).searchParams.get('q'),query);
+    }else if(results.length===2){
+      assert.equal(results[1].tabId,resultTab.id);
+      assert.equal(new URL(results[1].url).searchParams.get('q'),query);
       call('browser_snapshot',{});
     }else{
-      assert.ok(results[1].text===query||results[1].content?.[0]?.text===query);
+      assert.ok(results[2].text===query||results[2].content?.[0]?.text===query);
       sse(res,{content:'已读取搜索结果'});
     }
   });
   const ids=await configure(f.bridge,base);
   await f.bridge.request('chat.send',{...ids,text:'打开指定的 Bing 搜索结果页面并读取正文',tabId:'first'});
   await wait(()=>f.host.permission);
-  assert.equal(f.host.permission.scope,'web:https://www.bing.com');
+  assert.equal(f.host.permission.scope,'browser-op:navigate');
   assert.equal(tabCreated,false);
+  const opPermId=f.host.permission.id;
+  f.host.answer(opPermId,'once');
+  await wait(()=>f.host.permission&&f.host.permission.id!==opPermId);
+  assert.equal(f.host.permission.scope,'web:https://www.bing.com');
   const firstPermId=f.host.permission.id;
   f.host.answer(firstPermId,'once');
   await wait(()=>f.host.permission&&f.host.permission.id!==firstPermId);
@@ -483,13 +504,14 @@ test('Python agent opens and reads an explicit results URL after Bing permission
 });
 
 test('denial and cancellation prevent browser mutations and clear authorization',async t=>{
-  const base=await kernelHttp(t,async(req,res)=>{let raw='';for await(const c of req)raw+=c;const data=JSON.parse(raw);if(data.messages.some(m=>m.role==='tool'))sse(res,{content:'已结束'});else sse(res,{tool_calls:[{index:0,id:'call',function:{name:'browser_click',arguments:'{"target":"e1"}'}}]});});
+  const base=await kernelHttp(t,async(req,res)=>{let raw='';for await(const c of req)raw+=c;const data=JSON.parse(raw);if(data.messages.some(m=>m.role==='tool'))sse(res,{content:'已结束'});else sse(res,{tool_calls:[{index:0,id:'call',function:{name:'tool_search',arguments:'{"names":["browser_click"]}'}}]});});
   const f=await fixture(t);const ids=await configure(f.bridge,base);
   await f.bridge.request('chat.send',{...ids,text:'click',tabId:'first'});
   await wait(()=>f.host.permission,'Denied run permission');
+  assert.equal(f.host.permission.scope,'browser-op:interact');
   f.host.answer(f.host.permission.id,'deny');
   await wait(()=>!f.bridge.busy,'Denied run finalization');
-  assert.equal(f.mutations(),0);assert.equal((await f.repository.chat(ids.chatId)).traces.find(t=>t.name==='browser_click').status,'失败');
+  assert.equal(f.mutations(),0);
   const chatId=await f.bridge.request('chat.new');const cancelled=await f.bridge.request('chat.send',{modelId:ids.modelId,chatId,text:'click',tabId:'first'});
   await wait(()=>f.host.permission,'Cancelled run permission');
   await f.bridge.request('chat.stop',{runId:cancelled.runId});
@@ -515,7 +537,7 @@ test('failed pre-tool checkpoint stops execution before browser mutation',async 
 });
 
 test('restart after hard exit recovers interrupted run and does not replay browser writes',async t=>{
-  const base=await kernelHttp(t,async(req,res)=>{for await(const _ of req){}sse(res,{tool_calls:[{index:0,id:'write',function:{name:'browser_click',arguments:'{"target":"e1"}'}}]});});
+  const base=await kernelHttp(t,async(req,res)=>{for await(const _ of req){}sse(res,{tool_calls:[{index:0,id:'write',function:{name:'tool_search',arguments:'{"names":["browser_click"]}'}}]});});
   const f=await fixture(t);const ids=await configure(f.bridge,base);
   const run=await f.bridge.request('chat.send',{...ids,text:'scroll',tabId:'first'});await wait(async()=>f.host.permission);
   f.bridge.child.kill();await wait(async()=>f.bridge.status==='failed');assert.equal(f.host.permission,undefined);

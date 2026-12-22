@@ -127,9 +127,21 @@ test('htmlToReadableText strips scripts/styles and preserves paragraphs', () => 
   assert.equal(text, 'Header\nFirst paragraph.\nSecond line.');
 });
 
+function autoApproveBrowserOps(hostRef) {
+  return () => {
+    const h = hostRef.current;
+    if (!h) return;
+    for (const p of h.pendingPermissions()) {
+      if (p.scope.startsWith('browser-op:')) h.answer(p.id, 'once');
+    }
+  };
+}
+
 test('DesktopHost manages agent tabs via browser_tabs and navigates via official Playwright MCP', async () => {
   const tabs = createMockTabs([{ id: 'user-gh', url: 'https://github.com/zhanghang2017', title: 'GitHub' }]);
-  const host = new DesktopHost(tabs, () => {}, () => {}, () => false, undefined, [], () => true);
+  const ref = { current: null };
+  const host = new DesktopHost(tabs, autoApproveBrowserOps(ref), () => {}, () => false, undefined, [], () => true);
+  ref.current = host;
   host.builtinMcp.register({
     id: 'playwright', name: 'Playwright MCP', version: '0.0.88', status: 'ready',
     connect: async () => {}, listTools: async () => [],
@@ -153,6 +165,52 @@ test('DesktopHost manages agent tabs via browser_tabs and navigates via official
   assert.equal(tabs.createdIds.length, 1);
   assert.equal(tabs.get('user-gh').url, 'https://github.com/zhanghang2017');
   assert.equal(tabs.get('work-1').url, 'https://docs.example/user-session');
+});
+
+test('runtime research and explicit opening bind official navigation to separate tabs', async () => {
+  for (const environment of ['work', 'open']) {
+    const tabs = createMockTabs([{id: 'source', url: 'https://example.org/reading'}]);
+    const ref = {current: null};
+    const host = new DesktopHost(tabs, autoApproveBrowserOps(ref), () => {}, () => false, undefined, [], () => true);
+    ref.current = host;
+    host.builtinMcp.register({
+      id: 'playwright', name: 'Playwright MCP', version: 'test', status: 'ready',
+      connect: async () => {}, listTools: async () => [], release: async () => {}, dispose: async () => {},
+      call: async (target, name, args) => {
+        await tabs.navigate(target.tabId, args.url);
+        return {content: []};
+      },
+    });
+    host.register({runId: 'context-test', chatId: 'chat', tabId: 'source'});
+    const response = await host.execute('browser.run', {runId: 'context-test', environment,
+      name: 'browser_navigate', args: {url: 'https://www.stats.gov.cn/'}});
+    assert.equal(tabs.get('source').url, 'https://example.org/reading');
+    assert.equal(tabs.get(response.tabId).url, 'https://www.stats.gov.cn/');
+    assert.equal(tabs.active, environment === 'open' ? response.tabId : 'source');
+    assert.equal(Boolean(tabs.get(response.tabId).hidden), environment === 'work');
+  }
+});
+
+test('batch rendering reuses one hidden tab and preserves per-page content and HTTP failures', async t => {
+  const tabs = createMockTabs([{id: 'source', url: 'https://example.org/reading'}]);
+  const host = new DesktopHost(tabs, () => {}, () => {}, () => false, undefined, [], () => true);
+  host.register({runId: 'batch', chatId: 'chat', tabId: 'source'});
+  t.mock.method(globalThis, 'fetch', async url => String(url).endsWith('/403')
+    ? new Response('Forbidden', {status: 403})
+    : new Response('<div id="app"></div><script src="/app.js"></script>', {headers: {'content-type': 'text/html'}}));
+  const create = tabs.create.bind(tabs);
+  t.mock.method(tabs, 'create', (...args) => {
+    const id = create(...args);
+    const tab = tabs.get(id);
+    tab.view.webContents.executeJavaScriptInIsolatedWorld = async () => '<article>Rendered ' + tab.url + '</article>';
+    return id;
+  });
+  const urls = ['a','403','b'].map(path => 'https://example.org/' + path);
+  const response = await host.execute('browser.run', {runId: 'batch', name: 'web_fetch', args: {urls}});
+  assert.equal(tabs.active, 'source');
+  assert.equal(tabs.createdIds.length, 1);
+  assert.deepEqual(response.result.items.map(item => item.result.contentStatus), ['usable','blocked','usable']);
+  for (const index of [0,2]) assert.ok(response.result.items[index].result.text.includes(urls[index]));
 });
 
 test('web_search and web_fetch run headless without creating or mutating browser tabs', async () => {
@@ -226,7 +284,9 @@ test('standard isolated Modal execution runs without approval while extra packag
 
 test('browser_tabs(new) preserves user focus and never overwrites the blank foreground tab', async () => {
   const tabs = createMockTabs([{ id: 'blank', url: 'dv://newtab' }]);
-  const host = new DesktopHost(tabs, () => {}, () => {}, () => false, undefined, [], () => true);
+  const ref = { current: null };
+  const host = new DesktopHost(tabs, autoApproveBrowserOps(ref), () => {}, () => false, undefined, [], () => true);
+  ref.current = host;
   const url = 'https://docs.example/guide';
   host.register({ runId: 'ordinary', chatId: 'chat', tabId: 'blank' });
   const created = await host.execute('browser.run', { runId: 'ordinary', name: 'browser_tabs', args: { action: 'new', url } });
@@ -239,7 +299,9 @@ test('browser_tabs(new) preserves user focus and never overwrites the blank fore
 
 test('blocked resources are not retried by changing protocols and other authorized pages remain usable', async () => {
   const tabs = createMockTabs([{ id: 'user', url: 'https://portal.example/form' }]);
-  const host = new DesktopHost(tabs, () => {}, () => {}, () => false, undefined, [], () => true);
+  const ref = { current: null };
+  const host = new DesktopHost(tabs, autoApproveBrowserOps(ref), () => {}, () => false, undefined, [], () => true);
+  ref.current = host;
   host.builtinMcp.register({
     id: 'playwright', name: 'Playwright MCP', version: '0.0.88', status: 'ready',
     connect: async () => {}, listTools: async () => [],
@@ -349,7 +411,9 @@ test('buildTabContext only includes target tab id and HTTP(S) origin; browser_ta
     { id: 'blank-fg', url: 'dv://newtab', title: '新标签页' },
     { id: 'other-bg', url: 'https://secret.internal/path?k=1', title: 'Secret' },
   ]);
-  const host = new DesktopHost(tabs, () => {}, () => {}, () => false, undefined, [], () => true);
+  const ref = { current: null };
+  const host = new DesktopHost(tabs, autoApproveBrowserOps(ref), () => {}, () => false, undefined, [], () => true);
+  ref.current = host;
   host.register({ runId: 'run-bg-1', chatId: 'chat-bg-1', tabId: 'blank-fg' });
 
   const s1 = await host.execute('browser.run', { runId: 'run-bg-1', name: 'browser_tabs', args: { action: 'new', url: 'https://docs.example/first' } });
@@ -376,5 +440,67 @@ test('WorkspaceSandbox manifest includes CJK fonts and rejects unsafe package sp
     }),
     /packages 仅允许合法的 PyPI 包名/,
   );
+});
+
+test('run-level browser operation auth is required even on blank tab and full_access, expires on finish, and honors Retry-After', async () => {
+  const tabs = createMockTabs([{ id: 'blank', url: '', title: '新标签页' }]);
+  const host = new DesktopHost(tabs, () => {}, () => {}, () => false, undefined, [], () => true);
+  let providerCalls = 0;
+  host.builtinMcp.register({
+    id: 'playwright', name: 'Playwright MCP', version: '0.0.88', status: 'ready',
+    connect: async () => {}, listTools: async () => [],
+    call: async (target, name, callArgs) => {
+      providerCalls++;
+      if (name === 'browser_navigate') await tabs.navigate(target.tabId, callArgs.url);
+      return { source: 'official_playwright_mcp', tool: name, tabId: target.tabId, content: [{ type: 'text', text: 'ok' }] };
+    },
+    release: async () => {}, dispose: async () => {},
+  });
+
+  // 1. Blank tab + full_access still requires run-level browser-op confirmation; deny returns not_started
+  host.register({ runId: 'r-op-1', chatId: 'c-op-1', tabId: 'blank', profileId: 'p1' });
+  const deniedNav = host.execute('browser.run', { runId: 'r-op-1', name: 'browser_navigate', args: { url: 'https://docs.example/a' } });
+  await new Promise(r => setImmediate(r));
+  assert.equal(host.permission?.scope, 'browser-op:navigate');
+  assert.equal(host.permission?.critical, true);
+  host.answer(host.permission.id, 'deny');
+  await assert.rejects(deniedNav, e => e.code === 'BROWSER_OP_AUTH_DENIED' && e.executionStarted === false);
+  assert.equal(providerCalls, 0);
+
+  // 2. Approving once grants for current run only; expires after finish
+  const okNav = host.execute('browser.run', { runId: 'r-op-1', name: 'browser_navigate', args: { url: 'https://docs.example/a' } });
+  await new Promise(r => setImmediate(r));
+  assert.equal(host.permission?.scope, 'browser-op:navigate');
+  host.answer(host.permission.id, 'once');
+  await okNav;
+  assert.equal(providerCalls, 1);
+  // Second navigation in same run reuses run-level grant without re-prompting
+  await host.execute('browser.run', { runId: 'r-op-1', name: 'browser_navigate', args: { url: 'https://docs.example/b' } });
+  assert.equal(providerCalls, 2);
+  host.finish('r-op-1');
+
+  // New run requires fresh confirmation again
+  host.register({ runId: 'r-op-2', chatId: 'c-op-1', tabId: 'blank', profileId: 'p1' });
+  const secondRunNav = host.execute('browser.run', { runId: 'r-op-2', name: 'browser_navigate', args: { url: 'https://docs.example/c' } });
+  await new Promise(r => setImmediate(r));
+  assert.equal(host.permission?.scope, 'browser-op:navigate');
+  host.answer(host.permission.id, 'deny');
+  await assert.rejects(secondRunNav, { code: 'BROWSER_OP_AUTH_DENIED' });
+
+  // 3. Retry-After on 503 blocks immediate retry and is cleared on cancel
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async () => new Response('Busy', { status: 503, headers: { 'Retry-After': '30' } });
+  try {
+    const r503 = await host.execute('browser.run', { runId: 'r-op-2', name: 'web_fetch', args: { url: 'https://api.example/busy' } });
+    assert.equal(r503.result.status, 503);
+    assert.equal(r503.result.retryAfterMs, 30_000);
+    await assert.rejects(
+      host.execute('browser.run', { runId: 'r-op-2', name: 'web_fetch', args: { url: 'https://api.example/busy' } }),
+      { code: 'WEB_TARGET_RATE_LIMITED' },
+    );
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+  host.finish('r-op-2');
 });
 

@@ -560,9 +560,6 @@ class PlanExecuteStateMachine:
 
     @staticmethod
     def _craft_completion_gate(run: dict, response: dict) -> tuple[bool, str | None]:
-        ok, reason = PlanExecuteStateMachine._todo_completion_gate(run, response)
-        if not ok:
-            return False, reason
         unfulfilled = PlanExecuteStateMachine._unfulfilled_requirements(run)
         if unfulfilled:
             desc = "、".join(str(r.get("description") or r.get("kind") or r.get("id")) for r in unfulfilled[:3])
@@ -577,6 +574,9 @@ class PlanExecuteStateMachine:
                 f"此前请求访问 {pending_nav.get('requestedUrl')}，当前停留在 {pending_nav.get('landedUrl')}；"
                 "如需用户接管可调用 browser_handoff，或通过 todo_update 明确收尾。",
             )
+        ok, reason = PlanExecuteStateMachine._todo_completion_gate(run, response)
+        if not ok:
+            return False, reason
         return True, None
 
     @staticmethod
@@ -584,6 +584,32 @@ class PlanExecuteStateMachine:
         todos = run.get("todos") or []
         incomplete = [t for t in todos if t.get("status") in ("pending", "in_progress")]
         if not incomplete:
+            return True, None
+        content = str((response or {}).get("content") or "").strip()
+        if (
+            len(incomplete) == 1
+            and incomplete[0].get("status") == "in_progress"
+            and incomplete[0].get("verification") != "visual"
+            and len(content) >= 80
+        ):
+            final_step = incomplete[0]
+            final_step["status"] = "done"
+            if not final_step.get("result"):
+                final_step["result"] = "已在最终回复中交付结果"
+            task_state = run.get("taskState")
+            if isinstance(task_state, dict):
+                title = str(final_step.get("title") or "").strip()
+                completed = list(task_state.get("completed") or [])
+                if title and title not in completed:
+                    completed.append(title)
+                task_state["completed"] = completed
+                task_state["currentStep"] = ""
+                task_state["pending"] = [
+                    str(t.get("title") or "").strip()
+                    for t in todos
+                    if t.get("status") in ("pending", "in_progress") and str(t.get("title") or "").strip()
+                ]
+            run["_autoClosedFinalTodo"] = True
             return True, None
         titles = "、".join(str(t.get("title") or t.get("id") or "") for t in incomplete[:4])
         suffix = f" 等 {len(incomplete)} 项" if len(incomplete) > 4 else ""

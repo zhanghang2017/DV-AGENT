@@ -310,7 +310,15 @@ test('Phase 1.2: Real Electron + DesktopHost + BrowserMcpHost concurrent profile
       },
     };
 
-    const host = new DesktopHost(tabsProxy, () => {}, () => {}, () => false, undefined, undefined, () => true, mockImages);
+    const hostRef = { current: null };
+    const host = new DesktopHost(tabsProxy, () => {
+      const h = hostRef.current;
+      if (!h) return;
+      for (const p of h.pendingPermissions()) {
+        if (p.scope.startsWith('browser-op:')) h.answer(p.id, 'once');
+      }
+    }, () => {}, () => false, undefined, undefined, () => true, mockImages);
+    hostRef.current = host;
     host.setBrowserProvider(mcpHost);
 
     host.register({ runId: 'run-a', chatId: 'chat-a', tabId: tabA1.tabId, profileId: 'persist:profile-a' });

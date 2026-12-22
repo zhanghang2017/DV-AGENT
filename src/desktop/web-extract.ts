@@ -118,8 +118,128 @@ function extractDirectoryLinks(document: Document, baseUrl?: string): string {
 }
 
 export function looksLikeSpaShell(html: string, extractedTextLen: number): boolean {
+  if (extractedTextLen === 0 && /<script\b/i.test(html)) return true;
   if (html.length < 1200 || extractedTextLen >= 220) return false;
   return /<script\b|id=["'](?:root|app|__next)["']|__NEXT_DATA__|data-reactroot/i.test(html);
+}
+
+function stripAtMediaBlocks(css: string): string {
+  let out = '';
+  let i = 0;
+  while (i < css.length) {
+    const mediaIdx = css.indexOf('@media', i);
+    if (mediaIdx === -1) {
+      out += css.slice(i);
+      break;
+    }
+    out += css.slice(i, mediaIdx);
+    const openBrace = css.indexOf('{', mediaIdx);
+    if (openBrace === -1) break;
+    let depth = 1;
+    let pos = openBrace + 1;
+    while (pos < css.length && depth > 0) {
+      if (css[pos] === '{') depth++;
+      else if (css[pos] === '}') depth--;
+      pos++;
+    }
+    i = pos;
+  }
+  return out;
+}
+
+function pruneHiddenElements(document: Document): void {
+  const hiddenClasses = new Set<string>();
+  const styles = Array.from(document.querySelectorAll('style'));
+  for (const styleEl of styles) {
+    const rawCss = (styleEl.textContent || '').replace(/\/\*[\s\S]*?\*\//g, '');
+    const topLevelCss = stripAtMediaBlocks(rawCss);
+    const ruleRe = /([^{}]+)\{([^{}]+)\}/g;
+    let match: RegExpExecArray | null;
+    while ((match = ruleRe.exec(topLevelCss)) !== null) {
+      if (!/(?:^|;)\s*display\s*:\s*none\b/i.test(match[2])) continue;
+      for (const selector of match[1].split(',')) {
+        const trimmed = selector.trim();
+        if (/^\.[a-zA-Z_-][a-zA-Z0-9_-]*$/.test(trimmed)) {
+          hiddenClasses.add(trimmed.slice(1));
+        }
+      }
+    }
+  }
+
+  const candidates = Array.from(document.querySelectorAll('[hidden], [aria-hidden="true"], [style]'));
+  for (const el of candidates) {
+    if (el.hasAttribute('hidden') || el.getAttribute('aria-hidden') === 'true') {
+      el.remove();
+      continue;
+    }
+    const inlineStyle = el.getAttribute('style') || '';
+    if (/(?:^|;)\s*(?:display\s*:\s*none|visibility\s*:\s*hidden)\b/i.test(inlineStyle)) {
+      el.remove();
+    }
+  }
+
+  for (const cls of hiddenClasses) {
+    try {
+      for (const el of Array.from(document.querySelectorAll(`.${cls}`))) {
+        el.remove();
+      }
+    } catch {
+      /* Ignore invalid class selectors. */
+    }
+  }
+}
+
+export function deduplicateRepeatedSections(text: string): string {
+  const lines = text.split('\n');
+  if (lines.length < 6) return text;
+  const norm = lines.map((line) => line.replace(/\s+/g, ' ').trim());
+  const nonEmptyIndices: number[] = [];
+  for (let i = 0; i < norm.length; i++) {
+    if (norm[i].length > 0) nonEmptyIndices.push(i);
+  }
+  if (nonEmptyIndices.length < 6) return text;
+
+  const SHINGLE = 3;
+  const MIN_DUP_CHARS = 160;
+  const firstSeen = new Map<string, number>();
+  const skipLine = new Array<boolean>(lines.length).fill(false);
+
+  let pos = 0;
+  while (pos + SHINGLE <= nonEmptyIndices.length) {
+    const key = `${norm[nonEmptyIndices[pos]]}\u0000${norm[nonEmptyIndices[pos + 1]]}\u0000${norm[nonEmptyIndices[pos + 2]]}`;
+    const anchor = firstSeen.get(key);
+    if (anchor !== undefined && anchor + SHINGLE <= pos) {
+      let matched = 0;
+      let chars = 0;
+      while (
+        pos + matched < nonEmptyIndices.length &&
+        anchor + matched < pos &&
+        norm[nonEmptyIndices[pos + matched]] === norm[nonEmptyIndices[anchor + matched]]
+      ) {
+        chars += norm[nonEmptyIndices[pos + matched]].length;
+        matched++;
+      }
+      if (matched >= SHINGLE && chars >= MIN_DUP_CHARS) {
+        const startLine = nonEmptyIndices[pos];
+        const endLine = nonEmptyIndices[pos + matched - 1];
+        for (let lineIdx = startLine; lineIdx <= endLine; lineIdx++) {
+          skipLine[lineIdx] = true;
+        }
+        pos += matched;
+        continue;
+      }
+    } else if (anchor === undefined) {
+      firstSeen.set(key, pos);
+    }
+    pos++;
+  }
+
+  if (!skipLine.some(Boolean)) return text;
+  return lines
+    .filter((_, idx) => !skipLine[idx])
+    .join('\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
 }
 
 function extractReadable(
@@ -137,10 +257,11 @@ function extractReadable(
       }
     }
     const pageTitle = (document.title || '').trim();
+    pruneHiddenElements(document as unknown as Document);
     const reader = new Readability(document as unknown as Document);
     const article = reader.parse();
     if (article && article.content) {
-      const body = convert(article.content);
+      const body = deduplicateRepeatedSections(convert(article.content));
       if (body) {
         if (body.length < 220) {
           const dirLinks = extractDirectoryLinks(document as unknown as Document, url);
@@ -159,7 +280,8 @@ function extractReadable(
   } catch {
     /* Fall back to lightweight HTML stripping if Readability fails. */
   }
-  return stripHtmlFallback(html);
+  const fallback = stripHtmlFallback(html);
+  return { title: fallback.title, text: deduplicateRepeatedSections(fallback.text) };
 }
 
 export function htmlToReadableMarkdown(html: string, url?: string): { title: string; text: string } {

@@ -159,7 +159,7 @@ test('cross-origin redirect during browser_navigate stops before an unapproved r
   host.register({runId:'r',chatId:'c',tabId:'t'});
   await assert.rejects(host.execute('browser.run',{runId:'r',name:'browser_tabs',args:{action:'new',url:'https://start.test/page'}}),
     {code:'WEB_REDIRECT_OUT_OF_SCOPE'});
-  assert.deepEqual(scopes,['web:https://start.test']);
+  assert.deepEqual(scopes,['browser-op:tabs','web:https://start.test']);
   assert.equal(user.url,'https://start.test/page');
 });
 
@@ -232,6 +232,10 @@ test('browser_evaluate uses official Playwright MCP provider with origin authori
 
   const pending=execute({function:'() => document.title'});
   await new Promise(r=>setTimeout(r,10));
+  assert.equal(host.permission.scope,'browser-op:interact');
+  assert.equal(Boolean(host.permission.critical),true);
+  host.answer(host.permission.id,'once');
+  await new Promise(r=>setTimeout(r,10));
   assert.equal(host.permission.scope,'web-eval:https://designer.test');
   assert.equal(Boolean(host.permission.critical),false);
   host.answer(host.permission.id,'session');
@@ -272,8 +276,17 @@ test('full_access skips routine eval authorization but confirms critical file up
   const routine=host.execute('authorization.request',{runId:'fa-run',scope:'mcp:fixture',detail:'fixture'});
   assert.ok(host.permission);fullAccess=true;host.grantPending();await routine;
   assert.equal(host.permission,undefined);
-  assert.equal((await host.execute('browser.run',{runId:'fa-run',name:'browser_evaluate',args:{function:'() => 2'}})).result.executionState,'completed');
+  // Even in full_access mode, run-level browser operation confirmation is still required once per run
+  const evalPromise=host.execute('browser.run',{runId:'fa-run',name:'browser_evaluate',args:{function:'() => 2'}});
+  await new Promise(r=>setTimeout(r,20));
+  assert.equal(host.permission?.scope,'browser-op:interact');
+  assert.equal(host.permission.critical,true);
+  host.grantPending();
+  assert.ok(host.permission,'grantPending must not bypass run-level browser-op confirmation');
+  host.answer(host.permission.id,'once');
+  assert.equal((await evalPromise).result.executionState,'completed');
   assert.equal(host.permission,undefined);
+  // Subsequent interact in the same run reuses the run-level grant, while critical file upload still prompts
   const pendingUpload=host.execute('browser.run',{runId:'fa-run',name:'browser_file_upload',args:{paths:[uploadFile]}});
   await new Promise(r=>setTimeout(r,20));
   assert.ok(host.permission?.scope.startsWith('file-upload:https://designer.test'));
@@ -325,8 +338,12 @@ test('host permissionFor isolates pending prompts per tab and chat and opens sea
   const pending=host.execute('browser.run',{runId:'run-1',name:'browser_tabs',args:{action:'new',url:'https://bg.example/'}});
   await new Promise(resolve=>setImmediate(resolve));
   assert.equal(host.permissionFor('tab-1','chat-1')?.runId,'run-1');
+  assert.equal(host.permissionFor('tab-1','chat-1')?.scope,'browser-op:tabs');
   assert.equal(host.permissionFor('tab-2','chat-2'),undefined);
   assert.equal(host.permissionFor('tab-2'),undefined);
+  host.answer(host.permission.id,'once');
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(host.permissionFor('tab-1','chat-1')?.scope,'web:https://bg.example');
   host.answer(host.permission.id,'once');
   const res=await pending;
   assert.equal(res.tabId,'bg-tab');
@@ -729,6 +746,10 @@ test('Phase 1: DesktopHost pins official Playwright MCP backend per run, enforce
 
   // 3. Authorized call succeeds with authoritative BrowserTarget (runId/profileId/tabId/pageRevision)
   const okCall=host.execute('browser.run',{runId:'r-pw-1',name:'browser_click',args:{selector:'#submit'}});
+  assert.equal(host.permission?.scope,'browser-op:interact');
+  host.answer(host.permission.id,'once');
+  await new Promise(r=>setImmediate(r));
+  assert.equal(host.permission?.scope,'web:https://a.example');
   host.answer(host.permission.id,'session');
   const res=await okCall;
   assert.equal(res.result.backend,'playwright');

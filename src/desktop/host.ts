@@ -12,6 +12,8 @@ import {handleWorkspaceHostMethod,WORKSPACE_HOST_METHODS} from './host-workspace
 import {BROWSER_HOST_METHODS,handleBrowserHostMethod} from './host-browser.js';
 import {browserExecutionError,type BrowserExecutionProvider} from './browser-mcp-host.js';
 import {BuiltinMcpRegistry,type BuiltinMcpService} from './builtin-mcp.js';
+import type {BrowserOperationScope} from './tool-capabilities.js';
+import {classifyHttpResponse} from './web-tools.js';
 
 interface PngDownloads {
   directory():string;
@@ -24,6 +26,13 @@ const toolScopeServer=(scope:string)=>{
   try{return JSON.parse(scope.slice(9))[0];}catch{return undefined;}
 };
 
+interface BrowserOpGrant {
+  scope: BrowserOperationScope;
+  profileId: string;
+  tabId: string;
+  grantedAt: number;
+}
+
 interface ActiveRun {
   runId:string;
   chatId:string;
@@ -31,8 +40,10 @@ interface ActiveRun {
   initialTabId:string;
   target:{tabId:string};
   workTabId?:string;
+  workerWorkTabs?:Map<string,string>;
   agentTabs:Set<string>;
-  webResponses:Map<string,{status:number;retryAt?:number}>;
+  browserOpGrants:Map<string,BrowserOpGrant>;
+  webResponses:Map<string,{status:number;retryAt?:number;requestStatus?:string;contentStatus?:string;retryable?:boolean;retryAfterMs?:number;attempts?:number;blockedReason?:string}>;
   sourcePreference?:{mode:'prefer'|'only';sources:string[]};
   researchUrls?:ReadonlySet<string>;
   workerTabs?:Map<string,string>;
@@ -139,6 +150,7 @@ export class DesktopHost {
       target:{tabId:args.tabId},
       workTabId:undefined,
       agentTabs:new Set(),
+      browserOpGrants:new Map(),
       webResponses:new Map(),
       workerTabs:new Map(),
       workerControllers:new Map(),
@@ -147,32 +159,54 @@ export class DesktopHost {
       controller:new AbortController(),
     });return true;
   }
-  private webTargetKey(raw:string){
+  private webTargetKey(raw:string,profileId=''){
     const url=new URL(raw);
-    return ['http:','https:'].includes(url.protocol)?url.host+url.pathname+url.search:undefined;
+    return ['http:','https:'].includes(url.protocol)?`${profileId}|${url.host}${url.pathname}${url.search}`:undefined;
   }
   private webPolicy(active:ActiveRun){
+    const profileId=active.profileId||'';
     return {
       assertWebTarget:(raw:string)=>{
-        const key=this.webTargetKey(raw);
+        const key=this.webTargetKey(raw,profileId);
         if(!key)return;
         const preference=active.sourcePreference;
         if(preference?.mode==='only'&&!matchesResearchSource(raw,preference.sources)){
-          throw Object.assign(new Error('网页超出用户确认的来源范围'),{code:'WEB_SOURCE_OUT_OF_SCOPE'});
+          throw Object.assign(new Error('网页超出用户确认的来源范围'),{code:'WEB_SOURCE_OUT_OF_SCOPE',executed:false});
         }
         const state=active.webResponses.get(key);
         if(state?.status===401||state?.status===403){
-          throw Object.assign(new Error(`此任务已收到 HTTP ${state.status}，请使用其他授权来源`),{code:'WEB_TARGET_BLOCKED'});
+          throw Object.assign(new Error(`此任务已收到 HTTP ${state.status}，请使用其他授权来源`),{code:'WEB_TARGET_BLOCKED',executed:false});
         }
-        if(state?.status===429&&(state.retryAt??0)>Date.now()){
-          throw Object.assign(new Error('目标站点要求等待后再读取'),{code:'WEB_TARGET_RATE_LIMITED'});
+        if((state?.status===429||state?.status===503)&&(state.retryAt??0)>Date.now()){
+          const remainingMs=Math.max(0,(state.retryAt??0)-Date.now());
+          throw Object.assign(new Error('目标站点要求等待后再读取'),{code:'WEB_TARGET_RATE_LIMITED',retryAfterMs:remainingMs,executed:false});
+        }
+        if(state&&(state.attempts??0)>=3&&state.status>=400&&state.retryable){
+          throw Object.assign(new Error(`目标地址已连续失败 ${state.attempts} 次（HTTP ${state.status}），已停止重试`),{code:'WEB_TARGET_RETRY_EXHAUSTED',executed:false});
         }
       },
-      recordWebResponse:(requested:string,actual:string,status:number,retryAfterMs?:number)=>{
-        if(status!==401&&status!==403&&status!==429)return;
+      recordWebResponse:(requested:string,actual:string,status:number,retryAfterMs?:number,headers?:Headers)=>{
+        const classified=classifyHttpResponse(status,headers);
+        if(status<400)return;
+        const effectiveRetryAfter=retryAfterMs??classified.retryAfterMs;
         for(const raw of [requested,actual]){
-          const key=this.webTargetKey(raw);
-          if(key)active.webResponses.set(key,{status,...(status===429?{retryAt:Date.now()+(retryAfterMs??30_000)}:{})});
+          const key=this.webTargetKey(raw,profileId);
+          if(!key)continue;
+          const prev=active.webResponses.get(key);
+          const attempts=(prev?.attempts??0)+1;
+          const retryAt=(status===429||status===503)
+            ?Date.now()+(effectiveRetryAfter??(status===429?30_000:5_000))
+            :undefined;
+          active.webResponses.set(key,{
+            status,
+            requestStatus:classified.requestStatus,
+            contentStatus:classified.contentStatus,
+            retryable:classified.retryable,
+            ...(effectiveRetryAfter!==undefined?{retryAfterMs:effectiveRetryAfter}:{}),
+            ...(retryAt!==undefined?{retryAt}:{}),
+            attempts,
+            ...(classified.failureReason?{blockedReason:classified.failureReason}:{}),
+          });
         }
       },
     };
@@ -269,12 +303,14 @@ export class DesktopHost {
     }
     if(active.controller.signal.aborted)return true;
     active.controller.abort();
+    active.browserOpGrants.clear();
+    active.webResponses.clear();
     for(const wc of active.workerControllers?.values()??[])if(!wc.signal.aborted)wc.abort();
     if(active.agentTabs.has(active.target.tabId))active.target.tabId=active.initialTabId;
     for(const workerId of active.workerTabs?.keys()??[])this.closeResearchTab(active,workerId);
     for(const tabId of active.agentTabs){
       const tab=this.tabs.items?.find(item=>item.id===tabId);
-      if(tab?.hidden||tab?.transient)this.tabs.close(tabId);
+      if(tab?.hidden||(tab?.transient&&!active.handedOffTabs?.has(tabId)&&tab.agentWork!==false))this.tabs.close(tabId);
     }
     const prefix=runId+':worker:';
     for(const p of [...this.permissions])if(p.runId===runId||p.runId.startsWith(prefix))p.resolve('deny');
@@ -305,6 +341,18 @@ export class DesktopHost {
     const wc=active.workerControllers?.get(workerId);
     if(wc&&!wc.signal.aborted)wc.abort();
     active.workerControllers?.delete(workerId);
+    const workId=active.workerWorkTabs?.get(workerId);
+    if(workId){
+      active.workerWorkTabs?.delete(workerId);
+      const work=this.tabs.items.find(tab=>tab.id===workId);
+      if(work?.hidden){
+        active.agentTabs.delete(workId);
+        if(this.owners.get(workId)===active.runId)this.owners.delete(workId);
+        this.browserProvider?.invalidateTab?.(workId,{clearQuarantine:true});
+        this.tabs.close(workId);
+      }
+      void this.releaseRunResources(workerId);
+    }
     const tabId=active.workerTabs?.get(workerId);
     if(!tabId)return;
     active.workerTabs?.delete(workerId);
@@ -320,8 +368,12 @@ export class DesktopHost {
   }
   finish(runId:string){
     const active=this.actives.get(runId);
+    if(!active&&runId.includes(':worker:')){
+      const parent=this.actives.get(this.resolveRootRunId(runId));
+      if(parent)this.closeResearchTab(parent,runId);
+    }
     if(active){
-      const workerIds=[...(active.workerTabs?.keys()??[])];
+      const workerIds=new Set([...(active.workerTabs?.keys()??[]),...(active.workerWorkTabs?.keys()??[])]);
       this.cancel(runId);
       this.actives.delete(runId);
       for(const [tabId,owner] of this.owners)if(owner===runId)this.owners.delete(tabId);
@@ -342,6 +394,11 @@ export class DesktopHost {
   }
   forget(tabId:string){
     this.browserProvider?.invalidateTab?.(tabId);
+    for(const active of this.actives.values()){
+      for(const [key,grant] of active.browserOpGrants.entries()){
+        if(grant.tabId===tabId)active.browserOpGrants.delete(key);
+      }
+    }
   }
   revokeMcp(id:string){
     for(const grants of this.grants.values()){
@@ -362,6 +419,89 @@ export class DesktopHost {
     perm.resolve(choice);return true;
   }
   grantPending(){for(const p of [...this.permissions])if(!p.critical)p.resolve('once');}
+  private async authorizeBrowserOperation(
+    runId:string,
+    scope:BrowserOperationScope,
+    detail:string,
+    tabId?:string,
+  ):Promise<boolean>{
+    const active=this.get(runId),signal=this.signalFor(active,runId);
+    signal.throwIfAborted();
+    this.assertBrowserAvailable(active);
+    const boundTabId=typeof tabId==='string'&&tabId.trim()?tabId.trim():(active.target.tabId||'');
+    let existingTab:ReturnType<Tabs['get']>|undefined;
+    if(boundTabId){
+      if(!this.isTabAllowed(active,boundTabId)){
+        throw browserExecutionError('TAB_ACCESS_DENIED','目标标签页未授权或不存在','not_started');
+      }
+      try{existingTab=this.tabs.get(boundTabId);}catch{existingTab=undefined;}
+      if(!existingTab||existingTab.view?.webContents?.isDestroyed?.()){
+        throw browserExecutionError('TAB_CLOSED','目标标签页已关闭或不可用','not_started');
+      }
+    }else if(scope!=='tabs'){
+      throw browserExecutionError('NO_ACTIVE_TAB','当前任务没有可操作的已授权标签页','not_started');
+    }
+    const profileId=active.profileId||'';
+    const expectedRevision=existingTab&&typeof existingTab.revision==='number'?existingTab.revision:0;
+    const expectedUrl=existingTab?(existingTab.view?.webContents?.getURL?.()||existingTab.url||''):'';
+    const expectedOrigin=/^https?:/.test(expectedUrl)?new URL(expectedUrl).origin:'';
+    const grantKey=`${scope}:${profileId}:${boundTabId}`;
+    const existingGrant=active.browserOpGrants.get(grantKey);
+    if(existingGrant&&existingGrant.profileId===profileId&&existingGrant.tabId===boundTabId){
+      return true;
+    }
+    if(this.permissions.some(p=>p.runId===runId))throw new Error('已有待确认操作');
+    this.waiting(runId,true);
+    const id=randomUUID();
+    const scopeLabel=scope==='navigate'?'页面导航':scope==='tabs'?'标签页管理':'页面交互操作';
+    const promptDetail=`本轮浏览器操作确认（${scopeLabel}）\n${detail}`;
+    try{
+      const choice=await new Promise<string>(resolve=>{
+        const abort=()=>resolve('deny');
+        signal.addEventListener('abort',abort,{once:true});
+        this.permissions.push({
+          id,
+          runId,
+          tabId:boundTabId,
+          chatId:active.chatId,
+          scope:`browser-op:${scope}`,
+          detail:promptDetail,
+          critical:true,
+          resolve:value=>{signal.removeEventListener('abort',abort);resolve(value);},
+        });
+        this.changed();
+      });
+      signal.throwIfAborted();
+      this.assertBrowserAvailable(active);
+      if(choice==='deny'){
+        throw browserExecutionError('BROWSER_OP_AUTH_DENIED','用户拒绝本轮浏览器操作授权','not_started');
+      }
+      if((active.profileId||'')!==profileId){
+        throw browserExecutionError('STALE_PROFILE_CONTEXT','授权期间身份上下文已变化，已取消操作','not_started');
+      }
+      if(boundTabId){
+        let liveTab:ReturnType<Tabs['get']>|undefined;
+        try{liveTab=this.tabs.get(boundTabId);}catch{liveTab=undefined;}
+        if(!liveTab||liveTab.view?.webContents?.isDestroyed?.()){
+          throw browserExecutionError('TAB_CLOSED','授权期间目标标签页已关闭，已取消操作','not_started');
+        }
+        if(typeof liveTab.revision==='number'&&liveTab.revision!==expectedRevision){
+          throw browserExecutionError('STALE_PAGE_REVISION','授权后目标页面已导航变化，已取消执行','not_started');
+        }
+        const currentUrl=liveTab.view?.webContents?.getURL?.()||liveTab.url||'';
+        const currentOrigin=/^https?:/.test(currentUrl)?new URL(currentUrl).origin:'';
+        if(expectedOrigin&&currentOrigin&&currentOrigin!==expectedOrigin){
+          throw browserExecutionError('STALE_PAGE_ORIGIN','授权后目标页面来源已变化，已取消执行','not_started');
+        }
+      }
+      active.browserOpGrants.set(grantKey,{scope,profileId,tabId:boundTabId,grantedAt:Date.now()});
+      return true;
+    }finally{
+      this.permissions=this.permissions.filter(p=>p.id!==id);
+      this.waiting(runId,false);
+      this.changed();
+    }
+  }
   private async authorize(runId:string,scope:string,detail:string,options?:{critical?:boolean}){
     const active=this.get(runId),signal=this.signalFor(active,runId);signal.throwIfAborted();
     this.assertBrowserAvailable(active);
@@ -400,6 +540,7 @@ export class DesktopHost {
   private async handoff(active:ActiveRun,resume:boolean,tabId?:string){
     if(!resume){
       active.handoffPending=true;
+      active.browserOpGrants.clear();
       delete active.effectTicket;
       for(const permission of this.permissions)if(permission.runId===active.runId)permission.resolve('deny');
       this.changed();
@@ -500,6 +641,16 @@ export class DesktopHost {
         args,
       );
     }
+    if(method==='browser.authorizeOperation'){
+      const scope=args?.scope;
+      if(scope!=='navigate'&&scope!=='interact'&&scope!=='tabs'){
+        throw browserExecutionError('INVALID_ARGUMENT','无效的浏览器操作授权范围','not_started');
+      }
+      const detail=String(args?.detail??`请求启用 ${scope} 浏览器操作权限`).slice(0,4000);
+      const tabId=typeof args?.tabId==='string'&&args.tabId.trim()?args.tabId.trim():active.target.tabId;
+      await this.authorizeBrowserOperation(args.runId,scope,detail,tabId);
+      return {authorized:true,scope,tabId,profileId:active.profileId||''};
+    }
     if(BROWSER_HOST_METHODS.has(method)){
       return handleBrowserHostMethod(
         {
@@ -511,6 +662,7 @@ export class DesktopHost {
           assertBrowserAvailable:runActive=>this.assertBrowserAvailable(runActive),
           withTabLock:(key,fn)=>this.withTabLock(key,fn),
           authorize:(runId,scope,detail,options)=>this.authorize(runId,scope,detail,options),
+          authorizeBrowserOperation:(runId,scope,detail,tabId)=>this.authorizeBrowserOperation(runId,scope,detail,tabId),
           webPolicy:runActive=>this.webPolicy(runActive),
           setResearchLock:(runId,locked)=>this.setResearchLock(runId,locked),
           claimTab:(runId,tabId)=>this.claimTab(runId,tabId),

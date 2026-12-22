@@ -68,6 +68,16 @@ def should_classify_intent(user_text: str) -> bool:
     return bool(_RESEARCH_LOOKUP_RE.search(text) and _RESEARCH_SYNTHESIS_RE.search(text))
 
 
+def browser_environment(text: str) -> str:
+    if re.search(r"当前页|本页|这个页面|当前标签|this (?:page|tab)|current (?:page|tab)", text, re.I):
+        return "user"
+    if re.search(r"^(?:请|帮我|请帮我)?(?:打开|访问)|^(?:please )?open\b", text.strip(), re.I):
+        return "open"
+    if _RESEARCH_LOOKUP_RE.search(text) or re.search(r"采集|搜索|检索|查找|收集|\b(?:search|gather|collect)\b", text, re.I):
+        return "work"
+    return "user"
+
+
 might_need_research_routing = should_classify_intent
 
 
@@ -120,7 +130,8 @@ async def classify_conversation_intent(
             "role": "system",
             "content": (
                 "你是任务路由分类器。请根据用户输入和当前标签页 URL，判断应进入哪种执行路径，仅输出 JSON 对象：\n"
-                '{"intent":"current_page|qa_or_quick|public_research","reason":"简短原因"}\n'
+                "Use open_site for an explicit request to display a website and external_lookup for ordinary external data gathering.\n"
+                '{"intent":"current_page|qa_or_quick|public_research|external_lookup|open_site","reason":"简短原因"}\n'
                 "判定规则：\n"
                 "1. current_page：用户明确针对当前打开的网页提问、总结、提取、整理笔记或操作当前页面。\n"
                 "2. public_research：用户要求查阅外部公开网站、官方资料或多来源信息，并进行对比、综合分析、整理对照或要求附上来源引用。\n"
@@ -144,7 +155,7 @@ async def classify_conversation_intent(
         result = await _complete_json(model_client, model, api_key, messages)
         parsed = _extract_json_object(str(result.get("content") or ""))
         intent = (parsed or {}).get("intent")
-        if intent in ("current_page", "qa_or_quick", "public_research"):
+        if intent in ("current_page", "qa_or_quick", "public_research", "external_lookup", "open_site"):
             return {
                 "intent": intent,
                 "explicitUrls": explicit_urls,

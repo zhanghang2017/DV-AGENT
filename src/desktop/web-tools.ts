@@ -45,6 +45,51 @@ const MAX_SEARCH_RESULTS = 10;
 const MAX_BATCH_ITEMS = 5;
 const MAX_BATCH_CONCURRENCY = 3;
 
+export type WebRequestStatus =
+  | 'succeeded'
+  | 'http_error'
+  | 'timeout'
+  | 'network_error'
+  | 'dns_error'
+  | 'cancelled'
+  | 'blocked_by_policy';
+
+export type WebContentStatus =
+  | 'usable'
+  | 'empty'
+  | 'needs_render'
+  | 'blocked'
+  | 'rate_limited'
+  | 'parse_failed'
+  | 'unsupported_content'
+  | 'failed';
+
+export type WebRecoveryAction =
+  | 'none'
+  | 'wait_and_retry'
+  | 'use_authorized_source'
+  | 'adjust_query'
+  | 'paginate'
+  | 'abort';
+
+export interface WebRecoveryState {
+  retryable: boolean;
+  retryAfterMs?: number;
+  nextAction: WebRecoveryAction;
+  reason: string;
+  executed: boolean;
+}
+
+export interface WebClassification {
+  requestStatus: WebRequestStatus;
+  contentStatus: WebContentStatus;
+  retryable: boolean;
+  retryAfterMs?: number;
+  failureReason?: string;
+  executed: boolean;
+  recovery: WebRecoveryState;
+}
+
 export interface WebSearchResponse {
   query: string;
   engine: string;
@@ -53,41 +98,269 @@ export interface WebSearchResponse {
   answer?: string;
   httpStatus?: number;
   note?: string;
+  requestStatus?: WebRequestStatus;
+  contentStatus?: WebContentStatus;
+  retryable?: boolean;
+  retryAfterMs?: number;
+  executed?: boolean;
+  failureReason?: string;
+  recovery?: WebRecoveryState;
 }
 
-export type WebContentStatus = 'usable' | 'empty' | 'needs_render' | 'blocked' | 'rate_limited' | 'failed';
+const MAX_RETRY_AFTER_MS = 120_000;
+
+export function parseRetryAfterMs(headers?: Headers): number | undefined {
+  const raw = headers?.get('retry-after')?.trim();
+  if (!raw) return undefined;
+  let delay: number;
+  if (/^\d+$/.test(raw)) {
+    delay = Number(raw) * 1000;
+  } else {
+    const parsed = Date.parse(raw);
+    if (!Number.isFinite(parsed)) return undefined;
+    delay = parsed - Date.now();
+  }
+  if (!Number.isFinite(delay)) return undefined;
+  return Math.max(0, Math.min(MAX_RETRY_AFTER_MS, Math.round(delay)));
+}
+
+export function classifyHttpResponse(status: number, headers?: Headers): WebClassification {
+  const retryAfterMs = parseRetryAfterMs(headers);
+  if (status >= 100 && status < 200) {
+    return {
+      requestStatus: 'succeeded',
+      contentStatus: 'empty',
+      retryable: true,
+      executed: true,
+      failureReason: `HTTP ${status} 临时响应`,
+      recovery: { retryable: true, nextAction: 'wait_and_retry', reason: `HTTP ${status} 临时响应`, executed: true },
+    };
+  }
+  if (status >= 200 && status < 300) {
+    return {
+      requestStatus: 'succeeded',
+      contentStatus: 'usable',
+      retryable: false,
+      executed: true,
+      recovery: { retryable: false, nextAction: 'none', reason: '请求成功', executed: true },
+    };
+  }
+  if (status >= 300 && status < 400) {
+    const reason = `HTTP ${status} 重定向未完成`;
+    return {
+      requestStatus: 'http_error',
+      contentStatus: 'failed',
+      retryable: false,
+      executed: true,
+      failureReason: reason,
+      recovery: { retryable: false, nextAction: 'abort', reason, executed: true },
+    };
+  }
+  if (status === 401 || status === 403) {
+    const reason = `HTTP ${status} 访问被拒绝`;
+    return {
+      requestStatus: 'http_error',
+      contentStatus: 'blocked',
+      retryable: false,
+      executed: true,
+      failureReason: reason,
+      recovery: { retryable: false, nextAction: 'use_authorized_source', reason, executed: true },
+    };
+  }
+  if (status === 404 || status === 410) {
+    const reason = `HTTP ${status} 目标资源不存在`;
+    return {
+      requestStatus: 'http_error',
+      contentStatus: 'failed',
+      retryable: false,
+      executed: true,
+      failureReason: reason,
+      recovery: { retryable: false, nextAction: 'adjust_query', reason, executed: true },
+    };
+  }
+  if (status === 408) {
+    const reason = 'HTTP 408 请求超时';
+    return {
+      requestStatus: 'timeout',
+      contentStatus: 'failed',
+      retryable: true,
+      ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
+      executed: true,
+      failureReason: reason,
+      recovery: { retryable: true, ...(retryAfterMs !== undefined ? { retryAfterMs } : {}), nextAction: 'wait_and_retry', reason, executed: true },
+    };
+  }
+  if (status === 429) {
+    const reason = 'HTTP 429 触发限流';
+    return {
+      requestStatus: 'http_error',
+      contentStatus: 'rate_limited',
+      retryable: true,
+      ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
+      executed: true,
+      failureReason: reason,
+      recovery: { retryable: true, ...(retryAfterMs !== undefined ? { retryAfterMs } : {}), nextAction: 'wait_and_retry', reason, executed: true },
+    };
+  }
+  if (status >= 400 && status < 500) {
+    const reason = `HTTP ${status} 客户端请求错误`;
+    return {
+      requestStatus: 'http_error',
+      contentStatus: 'failed',
+      retryable: false,
+      executed: true,
+      failureReason: reason,
+      recovery: { retryable: false, nextAction: 'abort', reason, executed: true },
+    };
+  }
+  if (status === 503) {
+    const reason = 'HTTP 503 服务暂不可用';
+    return {
+      requestStatus: 'http_error',
+      contentStatus: 'failed',
+      retryable: true,
+      ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
+      executed: true,
+      failureReason: reason,
+      recovery: { retryable: true, ...(retryAfterMs !== undefined ? { retryAfterMs } : {}), nextAction: 'wait_and_retry', reason, executed: true },
+    };
+  }
+  if (status === 500 || status === 502 || status === 504) {
+    const reason = `HTTP ${status} 服务端临时错误`;
+    return {
+      requestStatus: 'http_error',
+      contentStatus: 'failed',
+      retryable: true,
+      ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
+      executed: true,
+      failureReason: reason,
+      recovery: { retryable: true, ...(retryAfterMs !== undefined ? { retryAfterMs } : {}), nextAction: 'wait_and_retry', reason, executed: true },
+    };
+  }
+  const reason = `HTTP ${status} 服务端错误`;
+  return {
+    requestStatus: 'http_error',
+    contentStatus: 'failed',
+    retryable: false,
+    executed: true,
+    failureReason: reason,
+    recovery: { retryable: false, nextAction: 'abort', reason, executed: true },
+  };
+}
+
+export function classifyNetworkError(error: unknown): WebClassification {
+  const message = error instanceof Error ? error.message : String(error ?? '');
+  const code = String((error as { code?: unknown; cause?: { code?: unknown } } | null)?.code
+    ?? (error as { cause?: { code?: unknown } } | null)?.cause?.code ?? '');
+  if (code === 'WEB_AUTH_DENIED' || code === 'BROWSER_OP_AUTH_DENIED' || code === 'WEB_TARGET_BLOCKED' || code === 'WEB_SOURCE_OUT_OF_SCOPE' || code === 'WEB_INVALID_URL') {
+    return {
+      requestStatus: 'blocked_by_policy',
+      contentStatus: 'blocked',
+      retryable: false,
+      executed: false,
+      failureReason: message || code,
+      recovery: { retryable: false, nextAction: 'use_authorized_source', reason: message || code, executed: false },
+    };
+  }
+  if (code === 'WEB_TARGET_RATE_LIMITED') {
+    const retryAfterMs = typeof (error as { retryAfterMs?: unknown })?.retryAfterMs === 'number'
+      ? (error as { retryAfterMs: number }).retryAfterMs
+      : undefined;
+    return {
+      requestStatus: 'blocked_by_policy',
+      contentStatus: 'rate_limited',
+      retryable: true,
+      ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
+      executed: false,
+      failureReason: message || code,
+      recovery: { retryable: true, ...(retryAfterMs !== undefined ? { retryAfterMs } : {}), nextAction: 'wait_and_retry', reason: message || code, executed: false },
+    };
+  }
+  if (code === 'WEB_UNSUPPORTED_CONTENT') {
+    return {
+      requestStatus: 'succeeded',
+      contentStatus: 'unsupported_content',
+      retryable: false,
+      executed: true,
+      failureReason: message || code,
+      recovery: { retryable: false, nextAction: 'abort', reason: message || code, executed: true },
+    };
+  }
+  if (code === 'WEB_TIMEOUT' || /超时|timed?\s*out/i.test(message)) {
+    return {
+      requestStatus: 'timeout',
+      contentStatus: 'failed',
+      retryable: true,
+      executed: true,
+      failureReason: message || '请求超时',
+      recovery: { retryable: true, nextAction: 'wait_and_retry', reason: message || '请求超时', executed: true },
+    };
+  }
+  if (code === 'ABORT_ERR' || (error as { name?: unknown })?.name === 'AbortError' || /abort|取消/i.test(message)) {
+    return {
+      requestStatus: 'cancelled',
+      contentStatus: 'failed',
+      retryable: false,
+      executed: false,
+      failureReason: message || '请求已取消',
+      recovery: { retryable: false, nextAction: 'abort', reason: message || '请求已取消', executed: false },
+    };
+  }
+  if (code === 'ENOTFOUND' || code === 'EAI_AGAIN' || /ENOTFOUND|EAI_AGAIN|getaddrinfo/i.test(message)) {
+    return {
+      requestStatus: 'dns_error',
+      contentStatus: 'failed',
+      retryable: false,
+      executed: true,
+      failureReason: message || 'DNS 解析失败',
+      recovery: { retryable: false, nextAction: 'adjust_query', reason: message || 'DNS 解析失败', executed: true },
+    };
+  }
+  return {
+    requestStatus: 'network_error',
+    contentStatus: 'failed',
+    retryable: true,
+    executed: true,
+    failureReason: message || '网络请求异常',
+    recovery: { retryable: true, nextAction: 'wait_and_retry', reason: message || '网络请求异常', executed: true },
+  };
+}
 
 export function fetchResponseState(status: number, headers?: Headers): {
-  contentStatus: WebContentStatus; retryable: boolean; retryAfterMs?: number;
+  contentStatus: WebContentStatus;
+  retryable: boolean;
+  retryAfterMs?: number;
+  requestStatus: WebRequestStatus;
+  failureReason?: string;
+  executed: boolean;
+  recovery: WebRecoveryState;
 } {
-  if (status === 401 || status === 403) return {contentStatus: 'blocked', retryable: false};
-  if (status === 429) {
-    const retryAfter = headers?.get('retry-after');
-    const delay = retryAfter && (/^\d+$/.test(retryAfter) ? Number(retryAfter) * 1000 : Date.parse(retryAfter) - Date.now());
-    return {contentStatus: 'rate_limited', retryable: true,
-      ...(typeof delay === 'number' && Number.isFinite(delay) ? {retryAfterMs: Math.max(0, delay)} : {})};
-  }
-  if (status < 200 || status >= 300) return {contentStatus: 'failed', retryable: status >= 500};
-  return {contentStatus: 'usable', retryable: false};
+  return classifyHttpResponse(status, headers);
 }
 
 interface FetchPolicy {
+  renderPage?: (page: WebFetchResponse, limit: number, offset: number) => Promise<WebFetchResponse>;
   assertTarget?: (url: string) => void;
-  recordResponse?: (requested: string, actual: string, status: number, retryAfterMs?: number) => void;
+  recordResponse?: (requested: string, actual: string, status: number, retryAfterMs?: number, headers?: Headers) => void;
 }
 
 export interface WebFetchResponse {
   url: string;
   status: number;
   contentType: string;
+  requestStatus?: WebRequestStatus;
   contentStatus: WebContentStatus;
   retryable: boolean;
   retryAfterMs?: number;
+  failureReason?: string;
+  executed?: boolean;
+  recovery?: WebRecoveryState;
   title: string;
   text: string;
   truncated: boolean;
   totalChars?: number;
   offset?: number;
+  rendered?: boolean;
   needsBrowserRender?: boolean;
 }
 
@@ -96,19 +369,20 @@ type AuthorizeFn = (scope: string, detail: string) => Promise<void>;
 function batchFailure(error: unknown) {
   const message = error instanceof Error ? error.message : String(error);
   const code = (error as {code?: string} | null)?.code;
-  if (code === 'WEB_AUTH_DENIED') return {code: 'permission_denied', message};
-  if (code === 'WEB_UNSUPPORTED_CONTENT') return {code: 'unsupported_content', message};
-  if (code === 'WEB_TARGET_BLOCKED') return {code: 'access_blocked', message};
-  if (code === 'WEB_TARGET_RATE_LIMITED') return {code: 'rate_limited', message};
-  if (code === 'WEB_SOURCE_OUT_OF_SCOPE') return {code: 'source_out_of_scope', message};
-  if (code === 'WEB_INVALID_URL') return {code: 'invalid_url', message};
-  if (code === 'WEB_TIMEOUT' || /超时|timed out/i.test(message)) return {code: 'timeout', message};
-  return {code: 'request_failed', message};
+  const classified = classifyNetworkError(error);
+  if (code === 'WEB_AUTH_DENIED' || code === 'BROWSER_OP_AUTH_DENIED') return {code: 'permission_denied', message, ...classified};
+  if (code === 'WEB_UNSUPPORTED_CONTENT') return {code: 'unsupported_content', message, ...classified};
+  if (code === 'WEB_TARGET_BLOCKED') return {code: 'access_blocked', message, ...classified};
+  if (code === 'WEB_TARGET_RATE_LIMITED') return {code: 'rate_limited', message, ...classified};
+  if (code === 'WEB_SOURCE_OUT_OF_SCOPE') return {code: 'source_out_of_scope', message, ...classified};
+  if (code === 'WEB_INVALID_URL') return {code: 'invalid_url', message, ...classified};
+  if (code === 'WEB_TIMEOUT' || /超时|timed out/i.test(message)) return {code: 'timeout', message, ...classified};
+  return {code: 'request_failed', message, ...classified};
 }
 
 function httpFailure(status: number) {
   const code = status === 429 ? 'rate_limited' : status === 401 || status === 403 ? 'access_blocked' : 'http_error';
-  return {code, message: `HTTP ${status}`};
+  return {code, message: `HTTP ${status}`, ...classifyHttpResponse(status)};
 }
 
 async function runBatch<T>(
@@ -188,7 +462,16 @@ export function searchWeb(
   if (args.query !== undefined) throw new Error('query 和 queries 只能指定一个');
   return runBatch(args.queries, signal, query => runWebSearch({ query, domain }, authorize, signal, fetchImpl), result =>
     result.httpStatus ? httpFailure(result.httpStatus) : result.results.length ? undefined :
-      {code: 'no_results', message: result.note ?? '没有搜索结果'});
+      {
+        code: 'no_results',
+        message: result.note ?? '没有搜索结果',
+        requestStatus: result.requestStatus ?? 'succeeded',
+        contentStatus: result.contentStatus ?? 'empty',
+        retryable: Boolean(result.retryable),
+        executed: result.executed ?? true,
+        failureReason: result.failureReason ?? (result.note ?? '没有搜索结果'),
+        recovery: result.recovery ?? { retryable: false, nextAction: 'adjust_query', reason: result.note ?? '没有搜索结果', executed: true },
+      });
 }
 
 function projectJsonValue(value: unknown, tree: Record<string, any>): unknown {
@@ -230,7 +513,15 @@ function projectJsonFields(value: unknown, rawPaths: unknown): unknown {
 }
 
 export function fetchWeb(args: {url?: unknown; urls?: unknown; maxChars?: unknown; offset?: unknown; jsonFields?: unknown}, authorize: AuthorizeFn, signal: AbortSignal, fetchImpl: FetchImpl = fetch, policy?: FetchPolicy) {
-  if (args.urls === undefined) return runWebFetch(args, authorize, signal, fetchImpl, policy);
+  async function readPage(input: Parameters<typeof runWebFetch>[0]) {
+    const page = await runWebFetch(input, authorize, signal, fetchImpl, policy);
+    if (page.contentStatus !== 'needs_render' || !policy?.renderPage) return page;
+    const limit = typeof input.maxChars === 'number' && Number.isFinite(input.maxChars)
+      ? Math.max(500, Math.min(50_000, Math.floor(input.maxChars))) : DEFAULT_MAX_CHARS;
+    const offset = typeof input.offset === 'number' && Number.isFinite(input.offset) ? Math.max(0, Math.floor(input.offset)) : 0;
+    return policy.renderPage(page, limit, offset);
+  }
+  if (args.urls === undefined) return readPage(args);
   if (args.url !== undefined) throw new Error('url 和 urls 只能指定一个');
   if (typeof args.offset === 'number' && Number.isFinite(args.offset) && args.offset > 0) {
     throw new Error('批量模式不支持 offset，请改用单 url 分段读取');
@@ -238,7 +529,7 @@ export function fetchWeb(args: {url?: unknown; urls?: unknown; maxChars?: unknow
   // Keep the entire batch within the normal single-page response ceiling.
   const requested = typeof args.maxChars === 'number' && Number.isFinite(args.maxChars) ? args.maxChars : DEFAULT_MAX_CHARS;
   const maxChars = Math.min(requested, 10_000);
-  return runBatch(args.urls, signal, url => runWebFetch({url, maxChars, jsonFields: args.jsonFields}, authorize, signal, fetchImpl, policy), result =>
+  return runBatch(args.urls, signal, url => readPage({url, maxChars, jsonFields: args.jsonFields}), result =>
     result.status >= 400 ? httpFailure(result.status) : undefined);
 }
 
@@ -529,13 +820,21 @@ export async function runWebSearch(
     try {
       signal.throwIfAborted();
       if (!response.ok) {
+        const classified = classifyHttpResponse(response.status, response.headers);
         lastResponse = {
           query: effectiveQuery,
           engine,
           searchUrl: finalUrl,
           results: [],
           httpStatus: response.status,
-          note: `${providerNote ? providerNote + ' ' : ''}搜索引擎返回 HTTP ${response.status}（可能触发限流或反爬拦截），如需继续可用 browser_navigate 打开 searchUrl 并用 browser_snapshot 读取。`,
+          requestStatus: classified.requestStatus,
+          contentStatus: classified.contentStatus,
+          retryable: classified.retryable,
+          ...(classified.retryAfterMs !== undefined ? { retryAfterMs: classified.retryAfterMs } : {}),
+          executed: true,
+          failureReason: classified.failureReason,
+          recovery: classified.recovery,
+          note: `${providerNote ? providerNote + ' ' : ''}搜索引擎返回 HTTP ${response.status}（${classified.failureReason || '请求受限或失败'}）。请调整检索词、限定来源站点或更换公开权威来源。`,
         };
         continue;
       }
@@ -550,14 +849,30 @@ export async function runWebSearch(
       }
       results = filterSearchResults(results, domain, effectiveQuery);
       if (results.length) {
-        return { query: effectiveQuery, engine, searchUrl: finalUrl, results };
+        return {
+          query: effectiveQuery,
+          engine,
+          searchUrl: finalUrl,
+          results,
+          requestStatus: 'succeeded',
+          contentStatus: 'usable',
+          retryable: false,
+          executed: true,
+          recovery: { retryable: false, nextAction: 'none', reason: '检索成功', executed: true },
+        };
       }
       lastResponse = {
         query: effectiveQuery,
         engine,
         searchUrl: finalUrl,
         results: [],
-        note: `${providerNote ? providerNote + ' ' : ''}后台检索未解析到结构化搜索结果（可能触发站点反爬或需要 JS 渲染），如需继续可用 browser_navigate 打开 searchUrl 并用 browser_snapshot 读取。`,
+        requestStatus: 'succeeded',
+        contentStatus: 'empty',
+        retryable: false,
+        executed: true,
+        failureReason: '未解析到结构化搜索结果',
+        recovery: { retryable: false, nextAction: 'adjust_query', reason: '未解析到结构化搜索结果', executed: true },
+        note: `${providerNote ? providerNote + ' ' : ''}后台检索未解析到结构化搜索结果（可能无匹配或页面结构受限），建议调整关键词或更换公开权威来源。`,
       };
     } finally {
       cleanup();
@@ -568,7 +883,13 @@ export async function runWebSearch(
     engine: primaryEngine,
     searchUrl: engineSearchUrl(primaryEngine, effectiveQuery),
     results: [],
-    note: '后台检索未解析到结构化搜索结果（可能触发站点反爬或需要 JS 渲染）。',
+    requestStatus: 'succeeded',
+    contentStatus: 'empty',
+    retryable: false,
+    executed: true,
+    failureReason: '未解析到结构化搜索结果',
+    recovery: { retryable: false, nextAction: 'adjust_query', reason: '未解析到结构化搜索结果', executed: true },
+    note: '后台检索未解析到结构化搜索结果，建议调整关键词或更换公开权威来源。',
   };
 }
 
@@ -619,8 +940,8 @@ export async function runWebFetch(
     signal.throwIfAborted();
 
     const contentType = (response.headers.get('content-type') || 'text/plain').split(';')[0].trim().toLowerCase();
-    const responseState = fetchResponseState(response.status, response.headers);
-    policy?.recordResponse?.(parsed.href, finalUrl, response.status, responseState.retryAfterMs);
+    const responseState = classifyHttpResponse(response.status, response.headers);
+    policy?.recordResponse?.(parsed.href, finalUrl, response.status, responseState.retryAfterMs, response.headers);
     if (!response.ok) {
       await response.body?.cancel().catch(() => {});
       return {url: finalUrl, status: response.status, ...responseState, contentType, title: '', text: '', truncated: false};
@@ -653,7 +974,20 @@ export async function runWebFetch(
         const projected = projectJsonFields(parsedJson, args.jsonFields);
         text = JSON.stringify(projected, null, 2);
       } catch {
-        return {url: finalUrl, status: response.status, contentType, contentStatus: 'failed', retryable: false, title: '', text: '', truncated: false};
+        return {
+          url: finalUrl,
+          status: response.status,
+          contentType,
+          requestStatus: 'succeeded',
+          contentStatus: 'parse_failed',
+          retryable: false,
+          executed: true,
+          failureReason: 'JSON 响应解析失败',
+          recovery: { retryable: false, nextAction: 'abort', reason: 'JSON 响应解析失败', executed: true },
+          title: '',
+          text: '',
+          truncated: false,
+        };
       }
     }
 
@@ -661,14 +995,26 @@ export async function runWebFetch(
     const start = Math.min(offset, totalChars);
     const end = Math.min(start + maxChars, totalChars);
     const truncated = end < totalChars;
+    const slice = text.slice(start, end);
+    const contentStatus: WebContentStatus = needsBrowserRender
+      ? 'needs_render'
+      : slice.trim()
+        ? 'usable'
+        : 'empty';
+    const recovery: WebRecoveryState = contentStatus === 'empty'
+      ? { retryable: false, nextAction: 'adjust_query', reason: '页面返回空内容', executed: true }
+      : truncated
+        ? { retryable: false, nextAction: 'paginate', reason: '内容已截断，可通过 offset 分段读取剩余内容', executed: true }
+        : { retryable: false, nextAction: 'none', reason: '内容可用', executed: true };
     return {
       url: finalUrl,
       status: response.status,
       ...responseState,
-      contentStatus: needsBrowserRender ? 'needs_render' : text.slice(start, end).trim() ? 'usable' : 'empty',
+      contentStatus,
+      recovery,
       contentType,
       title,
-      text: text.slice(start, end),
+      text: slice,
       truncated,
       totalChars,
       offset: start,

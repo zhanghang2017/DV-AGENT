@@ -23,7 +23,7 @@ async function run(){
     const {askUserHTML,isAnswerFilled,saveAnswer,submitAnswer}=window.ask;
     const card=document.getElementById('card');
     const check=(condition,message)=>{if(!condition)throw new Error(message);};
-    const questions=[{id:'q1',question:'请确认上轮中断的未知操作 browser_eval 是否已经生效：'+('call_abc0123456789'.repeat(10)),options:[{id:'yes',label:'确认已生效（解除锁定，禁止自动重复提交）',description:'选项说明，应保持完整显示。'},{id:'no',label:'确认未生效（解除锁定，允许重新尝试）'},{id:'wait',label:'暂不解除／保持锁定'}]},{id:'q2',question:'补充说明',options:[]}];
+    const questions=[{id:'q1',question:'请确认上轮中断的未知操作 browser_eval 是否已经生效：'+('call_abc0123456789'.repeat(10)),options:[{id:'yes',label:'确认已生效（解除锁定，禁止自动重复提交）',description:'选项说明：'+('call_abc0123456789'.repeat(10))},{id:'no',label:'确认未生效（解除锁定，允许重新尝试）'},{id:'wait',label:'暂不解除／保持锁定'}]},{id:'q2',question:'补充说明',options:[]}];
     const wizard={id:'int1',step:0,questions,answers:questions.map(q=>({questionId:q.id,selectedIds:[],customText:''}))};
     const render=()=>card.innerHTML=askUserHTML(wizard);
     render();
@@ -38,7 +38,24 @@ async function run(){
         check(options[0].getBoundingClientRect().top>=question.bottom,'options must follow question');
         check(options[0].clientWidth>=card.querySelector('.interaction-options').clientWidth-2,'full width options');
         check(card.scrollWidth<=card.clientWidth+1,'card overflow');
-        for(const el of options)check(el.scrollWidth<=el.clientWidth+1,'option overflow');
+        for(const [index,el] of options.entries()){
+          check(el.scrollWidth<=el.clientWidth+1,'option overflow');
+          check(Math.abs(el.getBoundingClientRect().height/zoom-32)<=1,'compact single-row height');
+          const label=el.querySelector('.interaction-opt-label');
+          const desc=el.querySelector('.interaction-opt-desc');
+          const option=questions[0].options[index];
+          check(el.title===[option.label,option.description].filter(Boolean).join(String.fromCharCode(10)),'complete option tooltip');
+          for(const copy of el.querySelectorAll('.interaction-opt-label,.interaction-opt-desc')){
+            const style=getComputedStyle(copy);
+            check(style.whiteSpace==='nowrap'&&style.textOverflow==='ellipsis','single-line ellipsis');
+            check(copy.getBoundingClientRect().height<=parseFloat(style.lineHeight)*zoom+1,'text stays on one line');
+          }
+          if(desc){
+            const a=label.getBoundingClientRect(),b=desc.getBoundingClientRect();
+            check(b.left>=a.right&&Math.abs((a.top+a.bottom)-(b.top+b.bottom))<=2,'description beside label');
+            check(desc.scrollWidth>desc.clientWidth,'long description truncated');
+          }
+        }
         dimensions.push({width,zoom});
       }
     }

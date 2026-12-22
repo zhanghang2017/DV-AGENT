@@ -83,7 +83,15 @@ app.whenReady().then(async()=>{
     await tabs.navigate(front,local+'/form');
     const frontPage=tabs.get(front).view.webContents;
     await frontPage.executeJavaScript("document.body.innerHTML='<input id=draft>';document.querySelector('#draft').value='unsaved';document.querySelector('#draft').focus()");
-    const ordinary=new DesktopHost(tabs,()=>{},()=>{},()=>false,undefined,[],()=>true);
+    const ordinaryRef={current:null};
+    const ordinary=new DesktopHost(tabs,()=>{
+      const h=ordinaryRef.current;
+      if(!h)return;
+      for(const p of h.pendingPermissions()){
+        if(p.scope.startsWith('browser-op:'))h.answer(p.id,'once');
+      }
+    },()=>{},()=>false,undefined,[],()=>true);
+    ordinaryRef.current=ordinary;
     ordinary.register({runId:'open',chatId:'open',tabId:front,allowUserTab:true,requestedOpenUrl:local+'/reference'});
     const opened=await ordinary.execute('browser.run',{runId:'open',name:'browser_tabs',args:{action:'new',url:local+'/reference'}});
     assert.equal(opened.result.action,'new');

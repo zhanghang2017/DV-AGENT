@@ -290,6 +290,27 @@ class ToolRegistry:
         return await self.entries[name][1](args)
 
 
+def _browser_op_scope_for_tool(registry: ToolRegistry, tool_name: str) -> str | None:
+    desc = registry.descriptor(tool_name)
+    caps = (desc.capabilities if desc and isinstance(desc.capabilities, dict) else {}) or {}
+    if caps.get("requiresRunBrowserAuth") is True:
+        access = caps.get("access")
+        if access == "navigation":
+            return "navigate"
+        if access == "tab":
+            return "tabs"
+        return "interact"
+    if caps.get("requiresRunBrowserAuth") is False:
+        return None
+    if tool_name in {"browser_navigate", "browser_navigate_back"}:
+        return "navigate"
+    if tool_name == "browser_tabs":
+        return "tabs"
+    if tool_name.startswith("browser_") and desc and desc.category in {"mutating", "navigation"}:
+        return "interact"
+    return None
+
+
 def register_tool_search(registry: ToolRegistry, session, run: dict, host) -> None:
     """Register `tool_search` on the registry to discover and activate deferred tools."""
 
@@ -361,6 +382,32 @@ def register_tool_search(registry: ToolRegistry, session, run: dict, host) -> No
             if not status.get("available"):
                 unavailable["workspace_exec"] = status.get("message", "分析沙箱不可用")
                 matched = [item for item in matched if item["function"]["name"] != "workspace_exec"]
+        if host is not None and not run.get("parentRunId"):
+            scope_groups: dict[str, list[str]] = {}
+            for item in matched:
+                tname = item["function"]["name"]
+                op_scope = _browser_op_scope_for_tool(registry, tname)
+                if op_scope:
+                    scope_groups.setdefault(op_scope, []).append(tname)
+            denied_tools: set[str] = set()
+            for op_scope, group_names in scope_groups.items():
+                try:
+                    await host(
+                        "browser.authorizeOperation",
+                        {
+                            "runId": run["runId"],
+                            "scope": op_scope,
+                            "detail": f"启用浏览器操作工具：{', '.join(group_names)}",
+                        },
+                        timeout=0,
+                    )
+                except AppError as err:
+                    msg = str(err) or "用户拒绝本轮浏览器操作授权"
+                    for tname in group_names:
+                        unavailable[tname] = msg
+                        denied_tools.add(tname)
+            if denied_tools:
+                matched = [item for item in matched if item["function"]["name"] not in denied_tools]
         matched_names = [definition["function"]["name"] for definition in matched]
         activate_tools(run, registry, matched_names)
         return {
@@ -497,7 +544,9 @@ def seed_activated_tools(run: dict, chat: dict, registry: ToolRegistry) -> list[
     names = [
         trace["name"] for trace in (chat.get("traces") or [])
         if trace.get("invocationStatus") == "succeeded" and not trace.get("reportedError")
-        and isinstance(trace.get("name"), str) and trace["name"] not in {"workspace_exec", "browser_tabs", "artifact_list"}
+        and isinstance(trace.get("name"), str)
+        and trace["name"] not in {"workspace_exec", "browser_tabs", "artifact_list"}
+        and _browser_op_scope_for_tool(registry, trace["name"]) is None
     ]
     for item in (run.get("deliverables") or []):
         if not isinstance(item, dict):

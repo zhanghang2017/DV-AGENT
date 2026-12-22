@@ -209,3 +209,88 @@ test('runWebFetch supports offset pagination, totalChars, and jsonFields project
     /批量模式不支持 offset/,
   );
 });
+
+test('classifyHttpResponse and classifyNetworkError classify 1xx-5xx, Retry-After, and network/policy errors', async () => {
+  const { classifyHttpResponse, classifyNetworkError, parseRetryAfterMs } = await import('../dist/desktop/web-tools.js');
+
+  assert.equal(classifyHttpResponse(102).requestStatus, 'succeeded');
+  assert.equal(classifyHttpResponse(200).contentStatus, 'usable');
+  assert.equal(classifyHttpResponse(302).requestStatus, 'http_error');
+
+  const forbidden = classifyHttpResponse(403);
+  assert.equal(forbidden.contentStatus, 'blocked');
+  assert.equal(forbidden.retryable, false);
+  assert.equal(forbidden.recovery.nextAction, 'use_authorized_source');
+
+  const notFound = classifyHttpResponse(404);
+  assert.equal(notFound.retryable, false);
+  assert.equal(notFound.recovery.nextAction, 'adjust_query');
+
+  const rateLimited = classifyHttpResponse(429, new Headers({ 'Retry-After': '15' }));
+  assert.equal(rateLimited.contentStatus, 'rate_limited');
+  assert.equal(rateLimited.retryable, true);
+  assert.equal(rateLimited.retryAfterMs, 15_000);
+
+  const futureDate = new Date(Date.now() + 20_000).toUTCString();
+  const parsedDateMs = parseRetryAfterMs(new Headers({ 'Retry-After': futureDate }));
+  assert.ok(typeof parsedDateMs === 'number' && parsedDateMs >= 10_000 && parsedDateMs <= 25_000);
+
+  const unavailable = classifyHttpResponse(503, new Headers({ 'Retry-After': '10' }));
+  assert.equal(unavailable.retryable, true);
+  assert.equal(unavailable.retryAfterMs, 10_000);
+
+  assert.equal(classifyNetworkError(Object.assign(new Error('timed out'), { code: 'WEB_TIMEOUT' })).requestStatus, 'timeout');
+  assert.equal(classifyNetworkError(Object.assign(new Error('getaddrinfo ENOTFOUND'), { code: 'ENOTFOUND' })).requestStatus, 'dns_error');
+  assert.equal(classifyNetworkError(Object.assign(new Error('aborted'), { name: 'AbortError' })).requestStatus, 'cancelled');
+  const blocked = classifyNetworkError(Object.assign(new Error('blocked'), { code: 'WEB_TARGET_BLOCKED' }));
+  assert.equal(blocked.requestStatus, 'blocked_by_policy');
+  assert.equal(blocked.executed, false);
+});
+
+test('runWebSearch failures return structured status without suggesting browser_navigate', async () => {
+  const { runWebSearch, configureSearchProvider } = await import('../dist/desktop/web-tools.js');
+  configureSearchProvider(null);
+  const res = await runWebSearch(
+    { query: '国家统计局月度数据' },
+    async () => {},
+    new AbortController().signal,
+    async () => new Response('Rate limited', { status: 429, headers: { 'Retry-After': '5' } }),
+  );
+  assert.equal(res.httpStatus, 429);
+  assert.equal(res.contentStatus, 'rate_limited');
+  assert.equal(res.retryable, true);
+  assert.equal(res.retryAfterMs, 5_000);
+  assert.equal(res.executed, true);
+  assert.doesNotMatch(res.note || '', /browser_navigate|browser_snapshot/);
+});
+
+test('htmlToReadableText prunes hidden mobile containers and deduplicates repeated responsive article bodies', async () => {
+  const { htmlToReadableText, htmlToReadableMarkdown } = await import('../dist/desktop/web-extract.js');
+  const bodyParagraphs = `
+    <p>2026年11月份，全国规模以上工业增加值同比实际增长4.6%，环比增长0.31%。分三大门类看，采矿业增加值同比增长0.3%，制造业增长4.8%，电力热力燃气及水生产和供应业增长7.3%。</p>
+    <p>1—11月份，全国固定资产投资（不含农户）395107亿元，同比下降8.9%；其中高技术产业投资同比增长3.6%，信息服务业投资增长19.9%。</p>
+    <p>11月份，社会消费品零售总额44096亿元，同比增长0.5%。其中除汽车以外的消费品零售额40625亿元，同比增长2.8%。</p>
+  `;
+  const htmlWithCssHidden = `<!doctype html><html><head><title>统计发布</title>
+    <style>
+      .wap-only { display: none; }
+      @media (max-width: 768px) { .pc-only { display: none; } }
+    </style>
+  </head><body>
+    <article>
+      <div class="pc-only">${bodyParagraphs}</div>
+      <div class="wap-only">${bodyParagraphs}</div>
+    </article>
+  </body></html>`;
+  const extractedCss = htmlToReadableText(htmlWithCssHidden, 'https://www.stats.gov.cn/sj/zxfb/demo.html');
+  assert.equal((extractedCss.text.match(/全国规模以上工业增加值同比实际增长4\.6%/g) || []).length, 1);
+
+  const htmlWithUnstyledDup = `<!doctype html><html><head><title>统计发布</title></head><body>
+    <article>
+      <section>${bodyParagraphs}</section>
+      <section>${bodyParagraphs}</section>
+    </article>
+  </body></html>`;
+  const extractedDup = htmlToReadableMarkdown(htmlWithUnstyledDup, 'https://www.stats.gov.cn/sj/zxfb/demo2.html');
+  assert.equal((extractedDup.text.match(/全国规模以上工业增加值同比实际增长4\.6%/g) || []).length, 1);
+});

@@ -6,7 +6,7 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import readline from 'node:readline';
 import electron from 'electron';
-import { chromium } from 'playwright-core';
+import { chromium } from 'playwright';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
@@ -285,7 +285,7 @@ test('Phase 0.1: Official @playwright/mcp stdio standalone browser protocol & ca
       command: process.execPath,
       args: [
         OFFICIAL_MCP_CLI,
-        '--browser', 'chrome',
+        ...(process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH ? ['--executable-path', process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH] : ['--browser', 'chrome']),
         '--headless',
         '--isolated',
         '--no-webmcp',

@@ -1866,6 +1866,67 @@ class RuntimeOptimizationsTest(unittest.IsolatedAsyncioTestCase):
                     })
                 )
 
+    def test_craft_todo_gate_auto_closes_final_readonly_in_progress_step_only(self):
+        from dv_agent.state_machine import PlanExecuteStateMachine
+
+        long_reply = "已完成国家统计局 2026 年 11 月全部核心宏观指标抓取与结构化分析：" + "关键结论与数据对比详情。" * 8
+
+        # 1. Single remaining in_progress readonly step + substantive reply -> auto-closes and allows stop
+        run_ok = {
+            "todos": [
+                {"id": "t1", "title": "抓取数据", "status": "done", "verification": "readonly"},
+                {"id": "t2", "title": "汇总并输出分析结论", "status": "in_progress", "verification": "readonly"},
+            ],
+            "taskState": {"completed": ["抓取数据"], "currentStep": "汇总并输出分析结论", "pending": ["汇总并输出分析结论"]},
+        }
+        allow, reason = PlanExecuteStateMachine._craft_completion_gate(run_ok, {"content": long_reply})
+        self.assertTrue(allow, reason)
+        self.assertEqual(run_ok["todos"][1]["status"], "done")
+        self.assertTrue(run_ok.get("_autoClosedFinalTodo"))
+        self.assertIn("汇总并输出分析结论", run_ok["taskState"]["completed"])
+
+        # 2. Pending step or visual verification step or short reply -> still strictly blocked
+        for run_blocked, reply in [
+            ({"todos": [{"id": "t1", "title": "未开始步骤", "status": "pending", "verification": "readonly"}]}, long_reply),
+            ({"todos": [{"id": "t1", "title": "视觉验收", "status": "in_progress", "verification": "visual"}]}, long_reply),
+            ({"todos": [{"id": "t1", "title": "汇总结论", "status": "in_progress", "verification": "readonly"}]}, "好的"),
+        ]:
+            allow_b, _ = PlanExecuteStateMachine._craft_completion_gate(run_blocked, {"content": reply})
+            self.assertFalse(allow_b)
+
+    def test_browser_op_tools_require_run_auth_on_tool_search_and_never_seed_from_history(self):
+        from dv_agent.tool_registry import ToolRegistry, register_tool_search, seed_activated_tools
+        from dv_agent.errors import AppError
+
+        reg = ToolRegistry()
+        reg.register(
+            {
+                "type": "function",
+                "function": {"name": "browser_navigate", "description": "Navigate", "parameters": {"type": "object", "properties": {"url": {"type": "string"}}}},
+                "capabilities": {"access": "navigation", "deferred": True, "requiresRunBrowserAuth": True},
+            },
+            lambda args: args,
+            deferred=True,
+        )
+        run = {"runId": "r-auth", "activatedTools": []}
+        chat = {"traces": [{"name": "browser_navigate", "invocationStatus": "succeeded", "reportedError": False}]}
+        # History must NOT auto-seed browser_navigate
+        self.assertEqual(seed_activated_tools(run, chat, reg), [])
+
+        auth_calls = []
+        async def deny_host(method, payload, timeout=0):
+            auth_calls.append((method, payload))
+            if method == "browser.authorizeOperation":
+                raise AppError("用户拒绝本轮浏览器操作授权", "BROWSER_OP_AUTH_DENIED")
+            return {}
+
+        register_tool_search(reg, None, run, deny_host)
+        res = asyncio.run(reg.call("tool_search", {"names": ["browser_navigate"]}))
+        self.assertEqual(res["activated"], [])
+        self.assertIn("browser_navigate", res.get("unavailable", {}))
+        self.assertEqual(auth_calls[0][0], "browser.authorizeOperation")
+        self.assertEqual(auth_calls[0][1]["scope"], "navigate")
+
 
 if __name__ == "__main__":
     unittest.main()

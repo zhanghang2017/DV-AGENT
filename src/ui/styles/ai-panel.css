@@ -388,27 +388,28 @@
 .interaction-card .interaction-q-header { font-size: 11.5px; color: var(--muted); margin-bottom: 3px; }
 .interaction-card .interaction-question { font-size: 13.5px; font-weight: 500; line-height: 1.45; margin: 0 0 8px; }
 .interaction-card .interaction-question:focus { outline: none; }
-.interaction-card .interaction-options { display: flex; flex-direction: column; gap: 4px; }
+.interaction-card .interaction-options { display: flex; flex-direction: column; gap: 2px; }
 .interaction-card .interaction-opt {
   display: flex;
-  align-items: flex-start;
+  align-items: center;
   width: 100%;
   min-width: 0;
+  min-height: 32px;
   gap: 8px;
-  padding: 7px 10px;
-  border: 1px solid var(--line);
+  padding: 6px 8px;
   border-radius: 7px;
-  background: #fff;
   font-size: 13px;
   line-height: 1.35;
   cursor: pointer;
 }
-.interaction-card .interaction-opt input { flex: 0 0 auto; margin: 2px 0 0; accent-color: var(--accent); }
-.interaction-card .interaction-opt-copy { min-width: 0; flex: 1; }
-.interaction-card .interaction-opt-label { display: block; }
-.interaction-card .interaction-opt-desc { display: block; font-size: 11.5px; line-height: 1.35; color: var(--muted); margin-top: 1px; }
-.interaction-card .interaction-opt:hover { border-color: #9eb5af; }
-.interaction-card .interaction-opt:has(input:checked) { border-color: var(--accent); background: #edf5f2; }
+.interaction-card .interaction-opt input { flex: 0 0 auto; margin: 0; accent-color: var(--accent); }
+.interaction-card .interaction-opt-copy { display: flex; align-items: center; gap: 8px; min-width: 0; flex: 1; }
+.interaction-card .interaction-opt-label,
+.interaction-card .interaction-opt-desc { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.interaction-card .interaction-opt-copy:has(.interaction-opt-desc) .interaction-opt-label { max-width: 65%; }
+.interaction-card .interaction-opt-desc { flex: 1; font-size: 11.5px; line-height: 1.35; color: var(--muted); }
+.interaction-card .interaction-opt:hover { background: #eef2f3; }
+.interaction-card .interaction-opt:has(input:checked) { background: #edf5f2; color: var(--accent); }
 .interaction-card .interaction-opt:has(input:focus-visible),
 .interaction-card .interaction-custom:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .interaction-card .interaction-custom-field { display: block; margin-top: 8px; font-size: 11.5px; color: var(--muted); }

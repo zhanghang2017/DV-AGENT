@@ -199,7 +199,15 @@ test('handoff drains the active call, rejects queued calls, and never falls back
     { id: 'other', url: 'https://example.com/other' },
     { id: 'task', url: 'https://example.com/start' },
   ]);
-  const host = new DesktopHost(tabs, () => {}, () => {}, () => false, undefined, undefined, () => true);
+  const ref = { current: null };
+  const host = new DesktopHost(tabs, () => {
+    const h = ref.current;
+    if (!h) return;
+    for (const p of h.pendingPermissions()) {
+      if (p.scope.startsWith('browser-op:')) h.answer(p.id, 'once');
+    }
+  }, () => {}, () => false, undefined, undefined, () => true);
+  ref.current = host;
   let inProgress, finishNavigation;
   const started = new Promise(resolve => { inProgress = resolve; });
   const release = new Promise(resolve => { finishNavigation = resolve; });
@@ -285,7 +293,15 @@ test('hidden worker tab stays off visible tab strip until handoff and closes on 
     },
   };
 
-  const host = new DesktopHost(tabs, () => {}, () => {}, () => false, undefined, undefined, () => true);
+  const ref = { current: null };
+  const host = new DesktopHost(tabs, () => {
+    const h = ref.current;
+    if (!h) return;
+    for (const p of h.pendingPermissions()) {
+      if (p.scope.startsWith('browser-op:')) h.answer(p.id, 'once');
+    }
+  }, () => {}, () => false, undefined, undefined, () => true);
+  ref.current = host;
   host.register({ runId: 'r-hidden', chatId: 'c-hidden', tabId: 't-user' });
   const workId = tabs.create('', { activate: false, hidden: true, agentWork: true });
   const activeRun = host.activeRuns.find(r => r.runId === 'r-hidden');

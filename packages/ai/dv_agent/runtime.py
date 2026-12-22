@@ -23,7 +23,7 @@ from .skill_workflow import SkillDefinition, SkillWorkflowService
 from .media import RunMediaBuffer
 from .react_loop import ReactLoopRunner
 from .parallel import RunParallelTracker, register_parallel_tool, run_parallel_tasks
-from .research_intent import classify_conversation_intent, draft_research_plan, might_need_research_routing
+from .research_intent import browser_environment, classify_conversation_intent, draft_research_plan, might_need_research_routing
 from .tool_registry import ToolRegistry, activate_skill_tools, activate_tools, register_tool_result_read, register_tool_search
 from .control_tools import register_control_tools
 from .workspace_tools import _requested_document_targets, register_workspace_tools
@@ -131,9 +131,12 @@ class AgentExecutor:
             return
         user_text = str(getattr(context, "text", None) or current_user.get("content") or "")
         tab_url = getattr(context, "tab_url", None) or run.get("tabUrl") or ""
+        run["browserEnvironment"] = browser_environment(user_text)
         if not workflow and not context.skill and not run.get("parentRunId") and run.get("mode") == "craft" and might_need_research_routing(user_text):
             intent_info = await classify_conversation_intent(rt.model, context.model, context.key, user_text, tab_url)
             run["intent"] = intent_info["intent"]
+            environments = {"public_research": "work", "external_lookup": "work", "open_site": "open", "current_page": "user"}
+            run["browserEnvironment"] = environments.get(intent_info["intent"], run["browserEnvironment"])
             if intent_info["intent"] == "public_research":
                 run["researchAuto"] = True
                 run["explicitResearchUrls"] = intent_info["explicitUrls"]

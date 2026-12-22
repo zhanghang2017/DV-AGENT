@@ -1,12 +1,13 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { copyFile, mkdir, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
-import type { BrowserTools } from './browser-tools.js';
+import type { BrowserTools, BrowserRunContext } from './browser-tools.js';
 import type { ChatImages } from './chat-images.js';
 import type { Tabs } from './tabs.js';
 import type { BuiltinMcpRegistry } from './builtin-mcp.js';
 import { createPageKey } from './page-key.js';
 import { researchOrigin, researchUrl } from './research-scope.js';
+import { classifyHttpResponse } from './web-tools.js';
 import {
   browserExecutionError,
   DEFAULT_BLOCKED_OFFICIAL_TOOLS,
@@ -15,6 +16,7 @@ import {
   type BrowserTarget,
 } from './browser-mcp-host.js';
 import {
+  browserOperationScopeForTool,
   getBrowserToolCapabilities,
   OFFICIAL_EVAL_TOOLS,
   OFFICIAL_FILE_UPLOAD_TOOLS,
@@ -23,6 +25,7 @@ import {
   OFFICIAL_TAB_TOOLS,
   OFFICIAL_WRITE_TOOLS,
   RESEARCH_OFFICIAL_TOOLS,
+  type BrowserOperationScope,
 } from './tool-capabilities.js';
 
 // Product-level tools handled directly by DesktopHost / BrowserTools (not official Playwright MCP).
@@ -50,6 +53,7 @@ export interface BrowserHostContext {
   assertBrowserAvailable(active: any): void;
   withTabLock<T>(key: string, fn: () => Promise<T>): Promise<T>;
   authorize(runId: string, scope: string, detail: string, options?: { critical?: boolean }): Promise<boolean>;
+  authorizeBrowserOperation(runId: string, scope: BrowserOperationScope, detail: string, tabId?: string): Promise<boolean>;
   webPolicy(active: any): Record<string, any>;
   setResearchLock(runId: string, locked: boolean): void;
   claimTab(runId: string, tabId: string): void;
@@ -382,6 +386,7 @@ async function handleAuthorizedBrowserTabs(
   active: any,
   runId: string,
   tabArgs: Record<string, unknown>,
+  workContext?: BrowserRunContext,
 ): Promise<Record<string, unknown>> {
   if ('isolatedContext' in tabArgs && tabArgs.isolatedContext !== undefined && tabArgs.isolatedContext !== '' && tabArgs.isolatedContext !== 'default') {
     throw browserExecutionError('FORBIDDEN_ISOLATED_CONTEXT', '禁止创建宿主未登记的 isolatedContext 标签页', 'not_started');
@@ -431,14 +436,20 @@ async function handleAuthorizedBrowserTabs(
     let validatedUrl: string | undefined;
     if (typeof tabArgs.url === 'string' && tabArgs.url.trim()) {
       validatedUrl = validateNavigateUrl(tabArgs.url);
-      if (active.sourcePreference?.mode === 'only') {
-        ctx.webPolicy(active).assertWebTarget(validatedUrl);
-      }
+      ctx.webPolicy(active).assertWebTarget?.(validatedUrl);
+    }
+    await ctx.authorizeBrowserOperation(
+      runId,
+      'tabs',
+      validatedUrl ? `browser_tabs(new) · ${validatedUrl}` : 'browser_tabs(new) · 创建新标签页',
+      active.target.tabId,
+    );
+    if (validatedUrl) {
       const origin = new URL(validatedUrl).origin;
       await ctx.authorize(runId, 'web:' + origin, `browser_tabs(new) · ${validatedUrl}`);
       active.controller.signal.throwIfAborted();
     }
-    const newTabId = ctx.tabs.create('', { activate: false, agentWork: true });
+    const newTabId = workContext ? ctx.tools.ensureWorkTab(workContext) : ctx.tabs.create('', { activate: false, agentWork: true });
     ctx.claimTab(active.runId, newTabId);
     active.agentTabs.add(newTabId);
     active.target.tabId = newTabId;
@@ -476,9 +487,8 @@ async function handleAuthorizedBrowserTabs(
       throw browserExecutionError('NO_ACTIVE_TAB', '当前任务没有可操作的已授权标签页，请先使用 browser_tabs(action="new") 创建标签页', 'not_started');
     }
     const target = resolveTargetTab(true);
-    if (!ctx.isTabAllowed(active, target.tabId)) {
-      throw browserExecutionError('TAB_ACCESS_DENIED', '目标标签页未授权访问', 'not_started');
-    }
+    ctx.assertSharedTabAccess(active, target.tabId);
+    await ctx.authorizeBrowserOperation(runId, 'tabs', `browser_tabs(select) · ${target.url || target.tabId}`, target.tabId);
     ctx.claimTab(active.runId, target.tabId);
     active.target.tabId = target.tabId;
     ctx.changed();
@@ -513,6 +523,8 @@ async function handleAuthorizedBrowserTabs(
         `关闭用户标签页：${target.title || target.url || target.tabId}`,
         { critical: true },
       );
+    } else {
+      await ctx.authorizeBrowserOperation(runId, 'tabs', `browser_tabs(close) · ${target.url || target.tabId}`, target.tabId);
     }
     active.agentTabs.delete(target.tabId);
     ctx.releaseOwnerIfMatch(target.tabId, active.runId);
@@ -910,7 +922,7 @@ export async function handleBrowserHostMethod(
           }
         }
       }
-      return { result, tabId: workerTabId };
+      return { result, tabId: workerTabId, executionContext: { kind: 'worker', tabId: workerTabId } };
     });
   }
 
@@ -922,7 +934,9 @@ export async function handleBrowserHostMethod(
   }
 
   const runTargetBase = active.target;
-  return ctx.withTabLock('run:' + active.runId, async () => {
+  const runSignal = ctx.signalFor?.(active, args.runId) ?? active.controller.signal;
+  return ctx.withTabLock('run:' + args.runId, async () => {
+    runSignal.throwIfAborted();
     ctx.assertBrowserAvailable(active);
     active.controller.signal.throwIfAborted();
 
@@ -950,6 +964,20 @@ export async function handleBrowserHostMethod(
       return { result, tabId: runTargetBase.tabId };
     }
 
+    const isWorker = args.runId !== active.runId;
+    let renderTabId: string | undefined;
+    const workContext: BrowserRunContext = {
+      workTabId: isWorker ? active.workerWorkTabs?.get(args.runId) : active.workTabId,
+      setWorkTab(id) {
+        workContext.workTabId = id;
+        if (isWorker) (active.workerWorkTabs ??= new Map()).set(args.runId, id);
+        else active.workTabId = id;
+        active.agentTabs.add(id);
+      },
+      isAgentTab: id => active.agentTabs.has(id),
+      protectedTabs: active.handedOffTabs,
+      claimTab(id) { ctx.claimTab(active.runId, id); renderTabId = id; },
+    };
     if (args.name === 'web_search' || args.name === 'web_fetch') {
       let authorization = Promise.resolve();
       const denied = new Map<string, Error>();
@@ -958,6 +986,7 @@ export async function handleBrowserHostMethod(
         args.name === 'web_search' && !args.args.domain && preference?.mode === 'only' && preference.sources.length === 1
           ? { ...args.args, domain: new URL(preference.sources[0]).hostname }
           : args.args;
+      const signal = runSignal;
       const result = await ctx.tools.run(
         args.name,
         input,
@@ -975,17 +1004,11 @@ export async function handleBrowserHostMethod(
           authorization = decision.catch(() => {});
           return decision;
         },
-        active.controller.signal,
+        signal,
         {
           ...ctx.webPolicy(active),
-          workTabId: active.workTabId,
-          setWorkTab: (id) => {
-            active.workTabId = id;
-            active.agentTabs.add(id);
-          },
-          isAgentTab: (id) => active.agentTabs.has(id),
-          protectedTabs: active.handedOffTabs,
-          claimTab: (id) => ctx.claimTab(active.runId, id),
+          ...workContext,
+          get workTabId() { return workContext.workTabId; },
           evaluateInTab:
             ctx.builtinMcp?.get('playwright')
               ? async (workTabId, fnScript, sig) => {
@@ -997,16 +1020,18 @@ export async function handleBrowserHostMethod(
                     { function: fnScript },
                     sig,
                   );
+                  if (evalRes?.isError) throw new Error('后台页面读取失败');
                   if (evalRes && typeof evalRes === 'object') {
                     if ('value' in evalRes) return evalRes.value;
                     const txt = extractMcpText(evalRes).trim();
                     if (txt) {
                       const fenceMatch = txt.match(/```json\s*([\s\S]*?)```/i);
-                      const raw = fenceMatch ? fenceMatch[1].trim() : txt;
+                      const section = txt.match(/^### Result\s*\n([\s\S]*?)(?=\n### |$)/m);
+                      const raw = fenceMatch ? fenceMatch[1].trim() : section ? section[1].trim() : txt;
                       try {
                         return JSON.parse(raw);
                       } catch {
-                        return raw;
+                        return section || fenceMatch ? undefined : raw;
                       }
                     }
                   }
@@ -1017,12 +1042,14 @@ export async function handleBrowserHostMethod(
       );
       active.controller.signal.throwIfAborted();
       const tabContext = ctx.liveTabContext(runTargetBase.tabId, active);
-      return { result, tabId: runTargetBase.tabId, ...(tabContext ? { tabContext } : {}) };
+      return { result, tabId: runTargetBase.tabId, executionContext: renderTabId ? { kind: isWorker ? 'worker' : 'work', tabId: renderTabId } : { kind: 'http' }, ...(tabContext ? { tabContext } : {}) };
     }
 
     // ---- Authorized Host-managed `browser_tabs` lifecycle ----
     if (args.name === 'browser_tabs') {
-      const tabRes = await handleAuthorizedBrowserTabs(ctx, active, args.runId, args.args);
+      const background = args.environment === 'work' && args.args.action === 'new';
+      const tabRes = await handleAuthorizedBrowserTabs(ctx, active, args.runId, args.args, background ? workContext : undefined);
+      if (args.environment === 'open' && args.args.action === 'new') ctx.tabs.select(active.target.tabId);
       const tabContext = active.target.tabId ? ctx.liveTabContext(active.target.tabId, active) : undefined;
       return { result: tabRes, tabId: active.target.tabId, ...(tabContext ? { tabContext } : {}) };
     }
@@ -1045,14 +1072,19 @@ export async function handleBrowserHostMethod(
       return !active.revokedSharedTabs.has(id) && !active.handedOffTabs?.has(id) && (id === active.initialTabId || active.agentTabs.has(id));
     };
 
+    if (args.environment === 'work' && !explicitReadOnlyTab && !explicitEvalTab && isOfficialTool) {
+      active.target.tabId = ctx.tools.ensureWorkTab(workContext);
+    }
+    if (args.environment === 'open' && args.name === 'browser_navigate' && active.target.tabId === active.initialTabId) {
+      await handleAuthorizedBrowserTabs(ctx, active, args.runId, { action: 'new' });
+      ctx.tabs.select(active.target.tabId);
+    }
     const destination = explicitReadOnlyTab ?? explicitEvalTab ?? runTargetBase.tabId;
     const isInPlaceNav =
-      (args.name === 'browser_navigate' && args.args?.target !== 'new') ||
+      args.name === 'browser_navigate' ||
       args.name === 'browser_navigate_back' ||
       /^browser_(?:back|forward|reload)$/.test(args.name);
-    const isTabAgnostic =
-      (args.name === 'browser_navigate' && args.args?.target === 'new') ||
-      (isOfficialTabs && args.args?.action === 'list');
+    const isTabAgnostic = isOfficialTabs && args.args?.action === 'list';
 
     const assertDestinationAccess = () => {
       if (isTabAgnostic) return;
@@ -1139,6 +1171,7 @@ export async function handleBrowserHostMethod(
           }
           const expectedRevision = tab.revision;
           const expectedOrigin = /^https?:/.test(liveUrl) ? new URL(liveUrl).origin : '';
+          const expectedProfileId = active.profileId || '';
           const authorizeForTool = async (scope: string, detail: string, options?: { critical?: boolean }) => {
             await ctx.authorize(args.runId, scope, detail, options);
           };
@@ -1147,12 +1180,23 @@ export async function handleBrowserHostMethod(
           assertNotSensitiveCredentialInput(args.name, callArgs);
 
           const toolCaps = getBrowserToolCapabilities(args.name);
+          if (args.name === 'browser_navigate' && typeof callArgs.url === 'string') {
+            ctx.webPolicy(active).assertWebTarget(callArgs.url);
+          }
+          const opScope = browserOperationScopeForTool(args.name, callArgs);
+          if (opScope) {
+            const opDetail =
+              args.name === 'browser_navigate' && typeof callArgs.url === 'string'
+                ? `browser_navigate · ${callArgs.url}`
+                : `${args.name} · ${liveUrl || '当前页面'}`;
+            await ctx.authorizeBrowserOperation(args.runId, opScope, opDetail, destination);
+          }
+
           // Unknown official MCP tools fail closed with critical user confirmation
           const requiresCriticalConfirm = toolCaps.confirmation === 'critical' && toolCaps.fileAccess !== 'upload';
 
           // Authorize target origin before executing official MCP tool
           if (args.name === 'browser_navigate' && typeof callArgs.url === 'string') {
-            ctx.webPolicy(active).assertWebTarget(callArgs.url);
             const destOrigin = new URL(callArgs.url).origin;
             await authorizeForTool('web:' + destOrigin, `browser_navigate · ${callArgs.url}`);
           } else if (requiresCriticalConfirm) {
@@ -1176,10 +1220,13 @@ export async function handleBrowserHostMethod(
           }
 
           try {
-            // Re-verify target state, origin & revision after authorization wait
+            // Re-verify target state, identity, origin & revision after authorization wait
             const verifyTarget = () => {
               active.controller.signal.throwIfAborted();
               ctx.assertBrowserAvailable(active);
+              if ((active.profileId || '') !== expectedProfileId) {
+                throw browserExecutionError('STALE_PROFILE_CONTEXT', '授权后身份上下文已变化，已取消执行', 'not_started');
+              }
               assertDestinationAccess();
               const liveTab = ctx.tabs.get(destination);
               if (liveTab.revision !== expectedRevision) {
@@ -1223,6 +1270,19 @@ export async function handleBrowserHostMethod(
                   toolResult.title = postTab.view?.webContents?.getTitle?.() || postTab.title || '';
                   toolResult.pageRevision = postTab.revision;
                   toolResult.revision = postTab.revision;
+                  const mainResp = postTab.lastMainResponse;
+                  if (mainResp && mainResp.revision === postTab.revision && typeof mainResp.statusCode === 'number' && mainResp.statusCode > 0) {
+                    const reqUrl = typeof callArgs.url === 'string' ? callArgs.url : postUrl;
+                    ctx.webPolicy(active).recordWebResponse?.(reqUrl, postUrl || reqUrl, mainResp.statusCode);
+                    const classified = classifyHttpResponse(mainResp.statusCode);
+                    toolResult.status = mainResp.statusCode;
+                    toolResult.requestStatus = classified.requestStatus;
+                    toolResult.contentStatus = classified.contentStatus;
+                    toolResult.retryable = classified.retryable;
+                    toolResult.executed = classified.executed;
+                    toolResult.recovery = classified.recovery;
+                    if (classified.failureReason) toolResult.failureReason = classified.failureReason;
+                  }
                 }
               }
             }
@@ -1254,6 +1314,6 @@ export async function handleBrowserHostMethod(
 
     ctx.changed();
     const tabContext = ctx.liveTabContext(runTargetBase.tabId, active);
-    return { result, tabId: runTargetBase.tabId, ...(tabContext ? { tabContext } : {}) };
+    return { result, tabId: runTargetBase.tabId, executionContext: { kind: destination === active.workTabId ? 'work' : 'user', tabId: destination }, ...(tabContext ? { tabContext } : {}) };
   });
 }

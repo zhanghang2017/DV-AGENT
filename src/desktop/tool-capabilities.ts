@@ -27,7 +27,10 @@ export interface ToolCapabilities {
   fileAccess: ToolFileAccess;
   resultTrust: ToolResultTrust;
   deferred: boolean;
+  requiresRunBrowserAuth?: boolean;
 }
+
+export type BrowserOperationScope = 'navigate' | 'interact' | 'tabs';
 
 export const UNKNOWN_TOOL_CAPABILITIES: Readonly<ToolCapabilities> = Object.freeze({
   access: 'unknown',
@@ -39,6 +42,7 @@ export const UNKNOWN_TOOL_CAPABILITIES: Readonly<ToolCapabilities> = Object.free
   fileAccess: 'none',
   resultTrust: 'untrusted_page',
   deferred: true,
+  requiresRunBrowserAuth: true,
 });
 
 const READ_PAGE: ToolCapabilities = {
@@ -51,6 +55,7 @@ const READ_PAGE: ToolCapabilities = {
   fileAccess: 'output',
   resultTrust: 'untrusted_page',
   deferred: false,
+  requiresRunBrowserAuth: false,
 };
 
 const READ_DIAGNOSTIC: ToolCapabilities = {
@@ -63,6 +68,7 @@ const READ_DIAGNOSTIC: ToolCapabilities = {
   fileAccess: 'output',
   resultTrust: 'untrusted_page',
   deferred: true,
+  requiresRunBrowserAuth: false,
 };
 
 const WRITE_INTERACTION: ToolCapabilities = {
@@ -74,12 +80,14 @@ const WRITE_INTERACTION: ToolCapabilities = {
   evidenceEligible: false,
   fileAccess: 'none',
   resultTrust: 'trusted',
-  deferred: false,
+  deferred: true,
+  requiresRunBrowserAuth: true,
 };
 
 const WRITE_DEFERRED: ToolCapabilities = {
   ...WRITE_INTERACTION,
   deferred: true,
+  requiresRunBrowserAuth: true,
 };
 
 const WRITE_FILE_UPLOAD: ToolCapabilities = {
@@ -91,7 +99,8 @@ const WRITE_FILE_UPLOAD: ToolCapabilities = {
   evidenceEligible: false,
   fileAccess: 'upload',
   resultTrust: 'trusted',
-  deferred: false,
+  deferred: true,
+  requiresRunBrowserAuth: true,
 };
 
 const NAVIGATION: ToolCapabilities = {
@@ -103,7 +112,8 @@ const NAVIGATION: ToolCapabilities = {
   evidenceEligible: false,
   fileAccess: 'none',
   resultTrust: 'trusted',
-  deferred: false,
+  deferred: true,
+  requiresRunBrowserAuth: true,
 };
 
 /**
@@ -158,7 +168,8 @@ export const BROWSER_TOOL_CAPABILITIES: Readonly<Record<string, ToolCapabilities
     evidenceEligible: false,
     fileAccess: 'none',
     resultTrust: 'untrusted_script',
-    deferred: false,
+    deferred: true,
+    requiresRunBrowserAuth: true,
   },
 
   // Official @playwright/mcp navigation & tab lifecycle
@@ -174,6 +185,7 @@ export const BROWSER_TOOL_CAPABILITIES: Readonly<Record<string, ToolCapabilities
     fileAccess: 'none',
     resultTrust: 'trusted',
     deferred: true,
+    requiresRunBrowserAuth: true,
   },
 
   // Product-independent tools
@@ -218,6 +230,21 @@ export function getBrowserToolCapabilities(name: string): ToolCapabilities {
 
 export function isKnownBrowserTool(name: string): boolean {
   return Object.prototype.hasOwnProperty.call(BROWSER_TOOL_CAPABILITIES, name);
+}
+
+export function browserOperationScopeForTool(
+  name: string,
+  args?: Record<string, unknown>,
+): BrowserOperationScope | null {
+  if (name === 'browser_tabs') {
+    const action = typeof args?.action === 'string' ? args.action.trim().toLowerCase() : 'list';
+    return action === 'list' ? null : 'tabs';
+  }
+  const caps = getBrowserToolCapabilities(name);
+  if (!caps.requiresRunBrowserAuth) return null;
+  if (caps.access === 'navigation') return 'navigate';
+  if (caps.access === 'tab') return 'tabs';
+  return 'interact';
 }
 
 function officialToolsWhere(predicate: (caps: ToolCapabilities, name: string) => boolean): Set<string> {

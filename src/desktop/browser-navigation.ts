@@ -1,5 +1,5 @@
 import { bounded } from './control.js';
-import { fetchWeb, fetchResponseState, filterSearchResults, htmlToReadableMarkdown, searchWeb, unwrapSearchRedirect } from './web-tools.js';
+import { type WebFetchResponse, looksLikeSpaShell, classifyHttpResponse, fetchWeb, filterSearchResults, htmlToReadableMarkdown, searchWeb, unwrapSearchRedirect } from './web-tools.js';
 import type { BrowserRunContext, BrowserToolsHost } from './browser-tools.js';
 
 export function handoffPageUrl(raw: string): string {
@@ -66,78 +66,100 @@ export async function executeWebAndNavigationTool(
           if (filtered.length) return { handled: true, result: { searchStatus: 'found', query: res.query, engine: res.engine + ':browser', searchUrl: nav.url, results: filtered } };
         }
       } catch {
+        signal.throwIfAborted();
         /* Return original HTTP search result if background browser fallback fails. */
       }
     }
     return { handled: true, result: 'results' in res ? { ...res, searchStatus: res.httpStatus ? 'failed' : res.results.length ? 'found' : 'empty' } : res };
   }
   if (name === 'web_fetch') {
-    const res = await fetchWeb(args, authorize, signal, undefined, {
-      assertTarget: context.assertWebTarget,
-      recordResponse: context.recordWebResponse,
-    });
-    if (res && !('items' in res) && res.contentStatus === 'needs_render' && res.url && host.tabs && typeof host.tabs.create === 'function') {
+    let renderQueue = Promise.resolve();
+    async function renderPage(res: WebFetchResponse, maxChars: number, offset: number): Promise<WebFetchResponse> {
+      signal.throwIfAborted();
       try {
         const workId = host.ensureWorkTab(context);
         const workTab = host.tabs.get(workId);
         const nav = await host.navigateWithMetadata(workId, res.url, signal, new URL(res.url).origin, context.assertWebTarget);
+        const response = workTab.lastMainResponse;
+        const currentResponse = response?.revision === nav.revision ? response : undefined;
+        if (currentResponse) context.recordWebResponse?.(res.url, nav.url, currentResponse.statusCode);
+        if (currentResponse && (currentResponse.statusCode < 200 || currentResponse.statusCode >= 300)) {
+          return {
+            ...res,
+            url: nav.url,
+            status: currentResponse.statusCode,
+            ...classifyHttpResponse(currentResponse.statusCode),
+            text: '',
+            needsBrowserRender: false,
+          };
+        }
         const html = (await evalRenderedPage(
           host,
           workId,
-          '() => document.documentElement ? document.documentElement.outerHTML : ""',
+          `async () => {
+            const text = () => document.body?.innerText?.trim() || '';
+            if (text().length < 220) {
+              const initial = text();
+              await new Promise(resolve => {
+                const observer = new MutationObserver(() => { if (text() !== initial) finish(); });
+                const timer = setTimeout(finish, 1500);
+                function finish() { observer.disconnect(); clearTimeout(timer); resolve(); }
+                observer.observe(document.documentElement, { childList: true, subtree: true, characterData: true });
+              });
+            }
+            return document.documentElement.outerHTML;
+          }`,
           signal,
           context,
         )) as string;
         if (typeof html === 'string' && html.length > 0) {
           const rendered = htmlToReadableMarkdown(html, nav.url || res.url);
-          const response = workTab.lastMainResponse;
-          const currentResponse = response?.revision === nav.revision ? response : undefined;
-          if (currentResponse) context.recordWebResponse?.(res.url, nav.url, currentResponse.statusCode);
-          if (currentResponse && (currentResponse.statusCode < 200 || currentResponse.statusCode >= 300)) {
+          if (rendered.text.trim() && (rendered.text.length > (res.totalChars ?? res.text.length) || !looksLikeSpaShell(html, rendered.text.length))) {
+            const start = Math.min(offset, rendered.text.length);
+            const truncated = start + maxChars < rendered.text.length;
+            const status = currentResponse?.statusCode ?? res.status;
             return {
-              handled: true,
-              result: {
-                ...res,
-                url: nav.url,
-                status: currentResponse.statusCode,
-                ...fetchResponseState(currentResponse.statusCode),
-                text: '',
-                needsBrowserRender: false,
-              },
-            };
-          }
-          if (rendered.text.length > res.text.length) {
-            const maxChars =
-              typeof args?.maxChars === 'number' && Number.isFinite(args.maxChars)
-                ? Math.max(500, Math.min(50_000, Math.floor(args.maxChars)))
-                : 16_000;
-            const truncated = rendered.text.length > maxChars;
-            return {
-              handled: true,
-              result: {
-                url: nav.url || res.url,
-                status: currentResponse?.statusCode ?? res.status,
-                contentStatus: 'usable',
-                retryable: false,
-                contentType: res.contentType,
-                title: rendered.title || nav.title || res.title,
-                text: truncated ? rendered.text.slice(0, maxChars) : rendered.text,
-                truncated,
-                rendered: true,
-              },
+              url: nav.url || res.url,
+              status,
+              ...classifyHttpResponse(status),
+              contentStatus: 'usable',
+              retryable: false,
+              recovery: truncated
+                ? { retryable: false, nextAction: 'paginate', reason: '内容已截断，可通过 offset 分段读取剩余内容', executed: true }
+                : { retryable: false, nextAction: 'none', reason: '内容可用', executed: true },
+              contentType: res.contentType,
+              title: rendered.title || nav.title || res.title,
+              text: rendered.text.slice(start, start + maxChars),
+              totalChars: rendered.text.length,
+              offset: start,
+              truncated,
+              rendered: true,
             };
           }
         }
       } catch {
-        /* Return original HTTP fetch result if background browser render fails. */
+        signal.throwIfAborted();
       }
+      return {
+        ...res,
+        recovery: { retryable: false, nextAction: 'adjust_query', reason: '后台渲染未取得可用正文', executed: true },
+      };
     }
-    if (res && 'items' in res && Array.isArray(res.items)) {
-      for (const item of res.items) {
+    const res = await fetchWeb(args, authorize, signal, undefined, {
+      assertTarget: context.assertWebTarget,
+      recordResponse: context.recordWebResponse,
+      renderPage(page, limit, offset) {
+        const result = renderQueue.then(() => renderPage(page, limit, offset));
+        renderQueue = result.then(() => {}, () => {});
+        return result;
+      },
+    });
+    if (res && typeof res === 'object' && 'items' in res && Array.isArray((res as any).items)) {
+      for (const item of (res as any).items) {
         if (item?.result && 'needsBrowserRender' in item.result) delete item.result.needsBrowserRender;
       }
-    } else if (res && 'needsBrowserRender' in res) {
-      delete res.needsBrowserRender;
+    } else if (res && typeof res === 'object' && 'needsBrowserRender' in res) {
+      delete (res as any).needsBrowserRender;
     }
     return { handled: true, result: res };
   }

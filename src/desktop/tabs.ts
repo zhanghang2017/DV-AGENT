@@ -291,7 +291,9 @@ export class Tabs {
     wc.on('page-title-updated',(_e,title)=>{t.title=title;recordVisit();this.emit();});
     wc.on('did-start-navigation',(_e,navUrl,_inPlace,main)=>{
       if(!main)return;
-      t.revision++;t.error='';t.certError=null;t.insecure=false;t.lastMainResponse=undefined;
+      const isInitialBlankBootstrap = !t.url && navUrl === 'about:blank';
+      if(!isInitialBlankBootstrap)t.revision++;
+      t.error='';t.certError=null;t.insecure=false;t.lastMainResponse=undefined;
       try{if(!t.url||new URL(navUrl).origin!==new URL(t.url).origin)t.favicon='';}catch{t.favicon='';}
       this.emit();
     });

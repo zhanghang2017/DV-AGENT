@@ -183,6 +183,8 @@ class ReactLoopRunner:
                         allow_stop = False
                         if not nudge_reason and callable(stop_gate):
                             allow_stop, nudge_reason = stop_gate(run, response)
+                        if allow_stop and run.pop("_autoClosedFinalTodo", False):
+                            await rt.checkpoint()
                         if not allow_stop:
                             if gate_retries < max_stop_gate_retries:
                                 gate_retries += 1

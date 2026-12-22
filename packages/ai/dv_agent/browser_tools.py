@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import logging
+import time
 from urllib.parse import urlsplit
 from uuid import uuid4
 
@@ -475,11 +477,15 @@ def register_browser_tools(registry, session, run: dict, host, browser_tools: li
                             "IMAGE_REF_NOT_FOUND",
                             {"availableImageIds": avail},
                         )
-            response = await host("browser.run", {"runId": run["runId"], "name": name, "args": args}, timeout=0)
+            started = time.monotonic()
+            response = await host("browser.run", {"runId": run["runId"], "name": name, "args": args, "environment": run.get("browserEnvironment")}, timeout=0)
             run["tabId"] = response["tabId"]
             if session.context and isinstance(response.get("tabContext"), list):
                 session.context.tab_context = response["tabContext"]
             result = response["result"]
+            logging.getLogger(__name__).info("browser.run run=%s tool=%s context=%s status=%s elapsed_ms=%d",
+                run["runId"], name, response.get("executionContext"), result.get("requestStatus") if isinstance(result, dict) else None,
+                (time.monotonic() - started) * 1000)
             if name in ("readImage", "readimage") and isinstance(args, dict) and isinstance(result, dict):
                 media = getattr(session, "media", None)
                 source = args.get("source")
