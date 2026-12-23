@@ -1,5 +1,7 @@
 # DV-AGENT 演进规划：个人 AI 浏览器 × WorkBuddy 级桌面智能体
 
+> 2026-12-23 更新：**统一 `ResourceService` 与上下文投影重构已落地**（`interaction_units.py` / `context_projection.py` / `resource-service.ts` / `compact_checkpoints`），实现完整请求预算、幂等外存、LRU 淘汰与 CAS 原子检查点，手动/自动/收尾压缩统一链路。
+>
 > 2026-12-17 更新：**Phase 1–3、Phase 4A（人机协同 `waiting_user` / `browser_handoff` / `ask_user`）、Phase 4B（`@标签页` 与 `browser_read` 结构化提取）、Phase 4C（`ToolSearch` 与 Markdown 产物分屏工作区）及可核查公开网页调研已全部落地**，并已完成内置工具整合（31→28）、上下文压缩持久化 `SKILL.md` 与中间产物防误收敛加固（`8834a83` / `17d6d81`）。当前重点转向 **可靠性基线与 30 项端到端验收（[agent-acceptance.md](agent-acceptance.md)）、面向用户的任务审计记录、统一 `SubagentRunner` 演进**；**偏好记忆（Track D）已调整至路线图最后**。详见 [架构审查与执行内核](execution-kernel.md) 与 [架构与工程原则](architecture-principles.md)。
 
 ## 1. 目标定位
@@ -30,7 +32,7 @@ flowchart TB
 | **日常浏览器壳** | 多标签页、多搜索引擎、下载管理、历史/书签/密码管理、Omnibox 双路召回与去重、`Ctrl+F`、右键菜单、缩放、多 Profile 本地身份隔离与无痕窗口 | 云端账号体系与 Sync Adapter 同步抽象 |
 | **本地执行与交付** | 内置 Filesystem MCP、`workspace_exec` 受控执行、`doc_read`/`doc_write`（PDF/Word/Excel/PPT）、`artifact://` 与 CSV/TSV/MD 有界富预览、Markdown 产物分屏预览/选区编辑与版本恢复 | 非 Markdown 产物（如表格/HTML 看板）交互式编辑扩展 |
 | **任务规划与模式** | Ask/Plan/Craft、Plan 拒绝带反馈修订、实时 Todo/子任务面板、`waiting_user` 统一交互（`browser_handoff` + `ask_user`）、显式 `@标签页` 多页引用、可核查公开网页调研 | **面向用户的任务审计记录**（Profile、访问站点、批准动作、未知结果核查） |
-| **扩展与上下文效率** | `ToolSearch`（含 `browser_tabs`/`artifact_list` 延迟加载）、`parallel_tasks` 并发隔离调研、`/compact` 摘要压缩与跨压缩 `SKILL.md` 持久化 | **统一 `SubagentRunner`（`invoke_subagent` + `#worker-panel`）**；**三层/全自动偏好记忆（置于路线图最后）** |
+| **扩展与上下文效率** | `ToolSearch`（含 `browser_tabs`/`artifact_list` 延迟加载）、`parallel_tasks` 并发隔离调研、统一 `ResourceService` 资源管理、基于交互单元与 LRU/CAS 检查点的上下文投影压缩与跨压缩 `SKILL.md` 持久化 | **统一 `SubagentRunner`（`invoke_subagent` + `#worker-panel`）**；**三层/全自动偏好记忆（置于路线图最后）** |
 
 ---
 

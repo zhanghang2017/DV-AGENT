@@ -515,9 +515,23 @@ class ToolExecutionService:
                     )
                     saved = await host_fn(
                         "toolResult.save",
-                        {"runId": run.get("parentRunId") or run["runId"], "tool": tool_name, "content": offload_text},
+                        {
+                            "runId": run.get("parentRunId") or run["runId"],
+                            "tool": tool_name,
+                            "content": offload_text,
+                            "callId": str(trace.get("id") or ""),
+                            "outputIndex": 0,
+                            "holderKind": "message",
+                            "holderId": str(trace.get("id") or ""),
+                        },
                     )
                     if isinstance(saved, dict) and isinstance(saved.get("ref"), str):
+                        res_meta = saved.get("resource") if isinstance(saved.get("resource"), dict) else None
+                        if res_meta:
+                            trace["resourceRef"] = {
+                                "resourceId": res_meta.get("resourceId"),
+                                "version": res_meta.get("version"),
+                            }
                         if skill_batch:
                             offload_payload: dict[str, Any] = {
                                 "resultRef": saved["ref"],
@@ -540,6 +554,7 @@ class ToolExecutionService:
                         else:
                             offload_payload = {
                                 "resultRef": saved["ref"],
+                                **({"resource": res_meta} if res_meta else {}),
                                 "tool": tool_name,
                                 "totalChars": saved.get("totalChars", len(offload_text)),
                                 "previewChars": 4000,
@@ -563,6 +578,17 @@ class ToolExecutionService:
                         message_content = json.dumps(offload_payload, ensure_ascii=False)
                 except Exception as save_err:
                     logger.warning("toolResult.save failed for %s: %s", tool_name, save_err)
+                    trace["resultPersistFailed"] = True
+                    trace["resultPersistError"] = str(save_err)
+                    if len(serialized) > max_chars:
+                        message_content = json.dumps({
+                            "ok": not failed,
+                            "persistFailed": True,
+                            "persistError": str(save_err),
+                            "totalChars": len(serialized),
+                            "preview": serialized[:max_chars],
+                            "note": "工具操作已完成，但完整结果外存失败；不可将原操作视为失败，且不得假定完整正文已持久化。",
+                        }, ensure_ascii=False)
 
         if desc and desc.untrusted_output and (not failed or tool_name == "browser_evaluate"):
             message_content = wrap_untrusted_content(message_content)
@@ -1004,14 +1030,29 @@ class ToolExecutionService:
             if outcome_flags["tool_disabled"]:
                 circuit_broken = True
                 run["toolDisabledWarning"] = f"工具 {tool_name} 已连续失败 6 次，本轮已熔断停用。请改用其他方式或向用户汇总当前进度。"
-            if not failed and ledger.record_tool_streak(identity, args):
-                if tool_name == "browser_evaluate":
-                    run["streakWarning"] = (
-                        f"已连续使用 {tool_name} 达 {ledger.tool_streak} 轮。"
-                        "若正在逆向页面接口或解析表格，请立即改用 browser_snapshot（无障碍树语义结构）、web_search(domain=...) 检索官方资料，或 browser_take_screenshot 视觉核对，避免耗尽轮次。"
+            if not failed:
+                ledger.record_tool_streak(identity, args)
+                if hasattr(ledger, "record_progress_outcome"):
+                    has_new_res = isinstance(result, dict) and bool(result.get("resources") or result.get("resultRef"))
+                    polling_active = isinstance(result, dict) and isinstance(result.get("polling"), dict) and bool(result["polling"].get("waiting"))
+                    progress_signal = ledger.record_progress_outcome(
+                        identity,
+                        args,
+                        result,
+                        failed=failed,
+                        state_changed=wrote_state or call_mutated_page,
+                        new_resources=has_new_res,
+                        polling_active=polling_active,
                     )
-                else:
-                    run["streakWarning"] = f"同一工具（{tool_name}）已连续调用 {ledger.tool_streak} 轮。请检查是否陷入局部反复试探；若核心目标已达成，请汇总当前已验证状态并结束，或改用更直接的批量操作。"
+                    if progress_signal == "replan":
+                        run["streakWarning"] = (
+                            f"最近 3 次工具调用（当前为 {tool_name}）均未产生新的有效结果或任务状态变化。"
+                            "请立即调整请求策略或改用其他数据源/工具，避免继续重复无效探测。"
+                        )
+                    elif progress_signal == "stagnation_blocked":
+                        run["streakWarning"] = (
+                            "重新规划后连续 3 次调用仍无新增结果或状态进展，已登记停滞阻塞，请基于已验证证据收尾或向用户说明阻塞项。"
+                        )
 
             message_content = await self._serialize_and_offload_result(
                 tool_name=tool_name,

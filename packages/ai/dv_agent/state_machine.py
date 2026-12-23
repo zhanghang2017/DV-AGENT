@@ -269,7 +269,7 @@ class PlanExecuteStateMachine:
     def _is_budget_soft_land(run: dict) -> bool:
         if run.get("stopReason") == "budget_soft_land":
             return True
-        if run.get("settleReasonCode") in {"budget_requests", "budget_time", "budget_rounds", "tool_streak"}:
+        if run.get("settleReasonCode") in {"budget_requests", "budget_time", "budget_rounds", "tool_streak", "stagnation_blocked"}:
             return True
         reason = str(run.get("settleReason") or "")
         return ("配额" in reason) or ("时间" in reason) or ("执行轮数" in reason)

@@ -9,6 +9,22 @@ import httpx
 from .errors import AppError
 
 
+def is_max_tokens_unsupported(model_config: dict | None, model_client: object | None = None) -> bool:
+    if not isinstance(model_config, dict) or model_client is None:
+        return False
+    unsupported = getattr(model_client, "_no_max_tokens", None)
+    if not unsupported:
+        return False
+    base = model_config.get("baseURL")
+    model = model_config.get("model")
+    if not isinstance(base, str) or not isinstance(model, str):
+        return False
+    try:
+        return (endpoint(base), model) in unsupported
+    except AppError:
+        return False
+
+
 def parse_usage(usage):
     if not isinstance(usage, dict):
         return None
@@ -67,6 +83,7 @@ class ModelClient:
         on_usage=None,
         on_reasoning=None,
         response_format=None,
+        strict_output_budget=False,
     ):
         content, reasoning_text, calls, finish_reason, current_phase = "", "", {}, None, None
         no_stream_opts = getattr(self, "_no_stream_options", None)
@@ -143,8 +160,13 @@ class ModelClient:
         if isinstance(reasoning_effort, str) and reasoning_effort.strip() and model_key not in no_reasoning_effort:
             payload["reasoning_effort"] = reasoning_effort.strip()
         max_tokens = config.get("maxTokens")
-        if isinstance(max_tokens, int) and not isinstance(max_tokens, bool) and max_tokens > 0 and model_key not in no_max_tokens:
-            payload["max_tokens"] = max_tokens
+        if model_key not in no_max_tokens:
+            if isinstance(max_tokens, int) and not isinstance(max_tokens, bool) and max_tokens > 0:
+                payload["max_tokens"] = max_tokens
+            else:
+                window = config.get("contextWindow")
+                eff_window = window if isinstance(window, int) and not isinstance(window, bool) and window >= 4096 else 131072
+                payload["max_tokens"] = min(4096, max(1, int(eff_window * 0.25)))
         if on_usage is not None and url not in no_stream_opts:
             payload["stream_options"] = {"include_usage": True}
         if tools:
@@ -171,6 +193,11 @@ class ModelClient:
                                 if "max_tokens" in payload and b"max_tokens" in raw:
                                     no_max_tokens.add(model_key)
                                     payload.pop("max_tokens", None)
+                                    if strict_output_budget:
+                                        raise AppError(
+                                            "模型接口不支持 max_tokens，需要重新评估输出预算后再请求",
+                                            "MODEL_CONTRACT_CHANGED",
+                                        )
                                     retried = True
                                 if "response_format" in payload and (b"response_format" in raw or b"json_object" in raw or not retried):
                                     no_response_format.add(model_key)

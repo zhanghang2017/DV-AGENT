@@ -79,9 +79,7 @@ def browser_environment(text: str) -> str:
         return "user"
     if re.search(r"^(?:请|帮我|请帮我)?(?:打开|访问)|^(?:please )?open\b", text.strip(), re.I):
         return "open"
-    if _WORK_ENVIRONMENT_RE.search(text):
-        return "work"
-    return "user"
+    return "work"
 
 
 might_need_research_routing = should_classify_intent

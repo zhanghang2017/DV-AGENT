@@ -128,6 +128,39 @@ def _authorize_doc_write(run: dict, session, name: str, fmt: str) -> None:
     )
 
 
+_RESOURCE_REF_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "resourceId": {"type": "string", "description": "宿主登记的统一资源 ID"},
+        "version": {"type": "integer", "minimum": 1, "description": "可选的不可变版本号；省略时解析最新版本"},
+    },
+    "required": ["resourceId"],
+    "additionalProperties": False,
+}
+
+_RESOURCE_READ_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "resourceId": {"type": "string", "description": "统一资源 ID"},
+        "version": {"type": "integer", "minimum": 1, "description": "可选版本号"},
+        "offset": {"type": "integer", "minimum": 0, "description": "文本起始字符偏移"},
+        "limit": {"type": "integer", "minimum": 200, "maximum": 16000, "description": "单次读取字符数"},
+        "query": {"type": "string", "description": "可选关键词检索词"},
+        "refresh": {"type": "boolean", "description": "是否强制从来源刷新"},
+    },
+    "required": ["resourceId"],
+    "additionalProperties": False,
+}
+
+_RESOURCE_LIST_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "provider": {"type": "string", "enum": ["workspace", "tool_result", "chat_image", "playwright_output", "external_mcp"]},
+        "limit": {"type": "integer", "minimum": 1, "maximum": 100},
+    },
+    "additionalProperties": False,
+}
+
 _WORKSPACE_EXEC_SCHEMA = {
     "type": "object",
     "properties": {
@@ -145,8 +178,9 @@ _WORKSPACE_EXEC_SCHEMA = {
                 "required": ["name"],
                 "additionalProperties": False,
                 "properties": {
-                    "artifact": {"type": "string", "description": "当前会话产物名（与 attachmentId、skillId+skillFile 三选一）"},
-                    "attachmentId": {"type": "string", "description": "当前会话附件 ID（与 artifact、skillId+skillFile 三选一）"},
+                    "resourceRef": _RESOURCE_REF_SCHEMA,
+                    "artifact": {"type": "string", "description": "当前会话产物名（与 resourceRef、attachmentId、skillId+skillFile 四选一）"},
+                    "attachmentId": {"type": "string", "description": "当前会话附件 ID（与 resourceRef、artifact、skillId+skillFile 四选一）"},
                     "skillId": {"type": "string", "description": "已启用技能的 ID 或唯一名称（需与 skillFile 同时提供，用于将技能包内的 scripts/*.py 等文件只读挂载到 /inputs）"},
                     "skillFile": {"type": "string", "description": "技能目录内的相对文件路径（如 scripts/visual_diff.py），需与 skillId 同时提供"},
                     "name": {"type": "string", "description": "复制到只读 /inputs 下的相对文件名"},
@@ -163,8 +197,9 @@ _WORKSPACE_EXEC_SCHEMA = {
 _DOC_READ_SCHEMA = {
     "type": "object",
     "properties": {
-        "artifactName": {"type": "string", "description": "当前会话产物目录中的文档名（与 path 二选一）"},
-        "path": {"type": "string", "description": "本地文档绝对路径（需授权，与 artifactName 二选一）"},
+        "resourceRef": _RESOURCE_REF_SCHEMA,
+        "artifactName": {"type": "string", "description": "当前会话产物目录中的文档名（与 resourceRef、path 三选一）"},
+        "path": {"type": "string", "description": "本地文档绝对路径（需授权，与 resourceRef、artifactName 三选一）"},
         "pageStart": {"type": "integer", "minimum": 1, "description": "PDF/PPT 起始页码，默认 1"},
         "maxPages": {"type": "integer", "minimum": 1, "maximum": 50, "description": "最多读取页数，默认 20"},
         "sheet": {"type": "string", "description": "Excel 工作表名称（不传则读取首个）"},
@@ -318,15 +353,26 @@ def register_workspace_tools(registry, session, run: dict, host, config) -> None
             raise AppError("请提供已登记的交付项 ID 和文件相对路径", "INVALID_ARGUMENT")
         receipts = run.setdefault("deliveryReceipts", {})
         prior = receipts.get(item["id"])
-        if any(
-            other["sourceName"].casefold() == name.strip().replace("\\", "/").casefold()
-            for key, other in receipts.items()
-            if key != item["id"]
-        ):
-            raise AppError("该文件已绑定其他交付项", "INVALID_ARGUMENT")
+        name = args.get("name")
+        res_ref = args.get("resourceRef") if isinstance(args.get("resourceRef"), dict) else None
+        if not name and not res_ref:
+            raise AppError("artifact_submit 需要 name 或 resourceRef", "INVALID_ARGUMENT")
+        if name:
+            if any(
+                other["sourceName"].casefold() == name.strip().replace("\\", "/").casefold()
+                for key, other in receipts.items()
+                if key != item["id"]
+            ):
+                raise AppError("该文件已绑定其他交付项", "INVALID_ARGUMENT")
         receipt = await host(
             "artifact.submit",
-            artifact_payload(name=name, filename=item.get("filename"), extension=item.get("extension"), prior=prior),
+            artifact_payload(
+                name=name,
+                resourceRef=res_ref,
+                filename=item.get("filename"),
+                extension=item.get("extension"),
+                prior=prior,
+            ),
         )
         if not isinstance(receipt, dict) or not receipt.get("digest") or not receipt.get("previewUrl"):
             raise AppError("宿主未返回有效交付回执", "INVALID_STATE")
@@ -390,7 +436,12 @@ def register_workspace_tools(registry, session, run: dict, host, config) -> None
             raise AppError("doc_read 参数必须为对象", "INVALID_ARGUMENT")
         resolved = await host(
             "doc.resolve",
-            {**artifact_payload(), "artifactName": args.get("artifactName"), "path": args.get("path")},
+            {
+                **artifact_payload(),
+                "resourceRef": args.get("resourceRef"),
+                "artifactName": args.get("artifactName"),
+                "path": args.get("path"),
+            },
         )
         file_path = resolved["path"] if isinstance(resolved, dict) else None
         if not isinstance(file_path, str) or not file_path:
@@ -603,15 +654,42 @@ def register_workspace_tools(registry, session, run: dict, host, config) -> None
         if isinstance(args, dict) and "command" in args:
             deliverables.check_workspace_retry(chat["traces"], run["runId"], args)
 
+    async def read_resource(args):
+        if not isinstance(args, dict) or not isinstance(args.get("resourceId"), str) or not args["resourceId"].strip():
+            raise AppError("resource_read 需要非空 resourceId", "INVALID_ARGUMENT")
+        return await host(
+            "resource.read",
+            {
+                **artifact_payload(),
+                "resourceId": args["resourceId"].strip(),
+                **({"version": args["version"]} if "version" in args else {}),
+                **({"offset": args["offset"]} if "offset" in args else {}),
+                **({"limit": args["limit"]} if "limit" in args else {}),
+                **({"query": args["query"]} if "query" in args else {}),
+                **({"refresh": bool(args["refresh"])} if "refresh" in args else {}),
+            },
+        )
+
+    async def list_resources(args):
+        payload = artifact_payload()
+        if isinstance(args, dict):
+            if "provider" in args:
+                payload["provider"] = args["provider"]
+            if "limit" in args:
+                payload["limit"] = args["limit"]
+        return await host("resource.list", payload)
+
     for name, handler, description, parameters in (
+        ("resource_read", read_resource, "按统一资源引用（resourceId + 可选 version）分页或按关键词检索读取资源内容", _RESOURCE_READ_SCHEMA),
+        ("resource_list", list_resources, "列出当前会话与身份作用域内可访问的统一资源清单", _RESOURCE_LIST_SCHEMA),
         ("artifact_write", write_artifact, "向当前会话受控工作区写入文本文件（支持 utf8/base64）并返回已核实的写入回执（含 sizeBytes、lineCount、headPreview），写入后无需再调用 artifact_read 自证；临时脚本请放 .scratch/ 子目录", _ARTIFACT_WRITE_SCHEMA),
         ("artifact_edit", edit_artifact, "对已有文本文件执行精确局部字符串替换，无需全量重写", _ARTIFACT_EDIT_SCHEMA),
-        ("artifact_submit", submit_artifact, "将本轮产物目录中的文件提交给已登记的交付项，返回宿主核验回执。name 为工具输出文件的相对路径。", {"type": "object", "required": ["id", "name"], "additionalProperties": False, "properties": {"id": {"type": "string"}, "name": {"type": "string"}}}),
+        ("artifact_submit", submit_artifact, "将本轮产物目录中的文件或统一资源引用提交给已登记的交付项，返回宿主核验回执。", {"type": "object", "required": ["id"], "additionalProperties": False, "properties": {"id": {"type": "string"}, "name": {"type": "string"}, "resourceRef": _RESOURCE_REF_SCHEMA}}),
         ("artifact_read", read_artifact, "分段读取当前会话工作区中的文本文件", _ARTIFACT_READ_SCHEMA),
         ("artifact_list", list_artifacts, "列出当前会话工作区中已写入的文件", {"type": "object", "properties": {}, "additionalProperties": False}),
         ("doc_read", read_doc, "结构化读取 PDF、Word(.docx)、Excel(.xlsx) 或 PPT(.pptx) 文档内容", _DOC_READ_SCHEMA),
         ("doc_write", write_doc, "生成结构化 Word(.docx)、Excel(.xlsx)、PPT(.pptx) 或 PDF(.pdf) 文档并写入受控产物目录", _DOC_WRITE_SCHEMA),
-        ("workspace_exec", exec_workspace, "在按需启用的隔离 Modal 沙箱运行 Python（无法直接访问宿主机本地路径，所需文件请通过 inputs 挂载到 /inputs 或内联数据传入）。适用于清洗已取得的数据、计算指标及生成图表或文件。返回 stdout、stderr 和声明的输出产物。", _WORKSPACE_EXEC_SCHEMA),
+        ("workspace_exec", exec_workspace, "在按需启用的隔离离线 Python 沙箱运行代码（无外网访问能力，无法直接访问宿主机本地路径，所需文件请通过 inputs 的 resourceRef/artifact/attachmentId 挂载到 /inputs 或内联数据传入）。适用于清洗已取得的数据、计算指标及生成图表或文件。返回 stdout、stderr 和声明的输出产物。", _WORKSPACE_EXEC_SCHEMA),
         ("skill_read", skill, "按需读取已启用技能的 SKILL.md 或目录内文本资源", _SKILL_READ_SCHEMA),
         ("skill_image_read", read_skill_image, "读取已启用技能目录内的图片样例资源并注册为可引用图片 ID", _SKILL_IMAGE_READ_SCHEMA),
         ("image_crop", crop_image_tool, "按像素或归一化坐标裁剪已加载的参考图/截图局部区域，返回带原图版本与坐标溯源的新 imageId", _IMAGE_CROP_SCHEMA),

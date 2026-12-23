@@ -100,7 +100,7 @@ class ReactLoopRunner:
                 )
                 run["settleReasonCode"] = reason_code
                 run["settleReason"] = soft_land_reason or ("工具执行轮数已达到上限" if reason_code == "budget_rounds" else "本轮已达到收敛条件")
-                if reason_code in {"budget_requests", "budget_time", "budget_rounds", "tool_streak"}:
+                if reason_code in {"budget_requests", "budget_time", "budget_rounds", "tool_streak", "stagnation_blocked"}:
                     run["stopReason"] = "budget_soft_land"
                 await rt.checkpoint()
 
@@ -126,21 +126,27 @@ class ReactLoopRunner:
             if step_ctx.reset_streak:
                 self.last_action_sig, self.same_action_streak = None, 0
 
-            model_res = await self.model_service.request(
-                context=self.context,
-                rt=rt,
-                run=run,
-                chat=chat,
-                ledger=ledger,
-                model_messages=step_ctx.model_messages,
-                tools=step_ctx.tools,
-                workflow=self.workflow,
-                final_reply=final_reply,
-                node_rounds=node_rounds,
-                last_failed=last_failed,
-                has_repeat_warning=step_ctx.has_repeat_warning,
-                history_message_count=step_ctx.history_message_count,
-            )
+            try:
+                model_res = await self.model_service.request(
+                    context=self.context,
+                    rt=rt,
+                    run=run,
+                    chat=chat,
+                    ledger=ledger,
+                    model_messages=step_ctx.model_messages,
+                    tools=step_ctx.tools,
+                    workflow=self.workflow,
+                    final_reply=final_reply,
+                    node_rounds=node_rounds,
+                    last_failed=last_failed,
+                    has_repeat_warning=step_ctx.has_repeat_warning,
+                    history_message_count=step_ctx.history_message_count,
+                )
+            except Exception as exc:
+                if getattr(exc, "code", None) == "MODEL_CONTRACT_CHANGED":
+                    ledger.reset_token_anchor()
+                    continue
+                raise
             response = model_res.response
             stripped_dsml = model_res.stripped_dsml
 

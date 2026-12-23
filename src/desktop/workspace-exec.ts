@@ -51,7 +51,7 @@ function filename(raw:unknown){
   return name;
 }
 
-interface Input {artifact?:string; attachmentId?:string; contentBase64?:string; name:string}
+interface Input {resourceRef?:{resourceId:string; version?:number}; artifact?:string; attachmentId?:string; contentBase64?:string; name:string}
 interface WorkspaceOptions {
   args:Record<string,unknown>;
   readInput:(input:Input)=>Promise<Buffer>;
@@ -66,9 +66,10 @@ function parseArgs(args:WorkspaceOptions['args']){
   const rawInputs=args.inputs??[],rawOutputs=args.outputs??[];
   if(!Array.isArray(rawInputs)||!Array.isArray(rawOutputs)||rawInputs.length>MAX_FILES||rawOutputs.length>MAX_FILES)throw new Error('输入与输出各最多 8 个文件');
   const inputs=rawInputs.map((item:Input):Input=>{
-    const sources=[typeof item?.artifact==='string',typeof item?.attachmentId==='string',typeof item?.contentBase64==='string'].filter(Boolean).length;
-    if(!item||typeof item!=='object'||sources!==1)throw new Error('每个输入须指定 artifact、attachmentId 或技能文件之一');
-    return {artifact:item.artifact,attachmentId:item.attachmentId,contentBase64:item.contentBase64,name:filename(item.name)};
+    const hasResourceRef=Boolean(item?.resourceRef&&typeof item.resourceRef==='object'&&typeof item.resourceRef.resourceId==='string'&&item.resourceRef.resourceId.trim());
+    const sources=[hasResourceRef,typeof item?.artifact==='string',typeof item?.attachmentId==='string',typeof item?.contentBase64==='string'].filter(Boolean).length;
+    if(!item||typeof item!=='object'||sources!==1)throw new Error('每个输入须指定 resourceRef、artifact、attachmentId 或技能文件之一');
+    return {resourceRef:hasResourceRef?item.resourceRef:undefined,artifact:item.artifact,attachmentId:item.attachmentId,contentBase64:item.contentBase64,name:filename(item.name)};
   });
   const outputs=rawOutputs.map(filename);
   for(const names of [inputs.map(item=>item.name),outputs]){

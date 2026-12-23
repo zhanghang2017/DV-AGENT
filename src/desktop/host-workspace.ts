@@ -2,6 +2,7 @@ import {open} from 'node:fs/promises';
 import path from 'node:path';
 import {MAX_ARTIFACT_BYTES,type ArtifactsStore} from './artifacts.js';
 import type {ChatImages} from './chat-images.js';
+import type {ResourceContext,ResourceService} from './resource-service.js';
 import type {ToolResults} from './tool-results.js';
 import type {WorkspaceSandbox} from './workspace-exec.js';
 
@@ -9,6 +10,7 @@ export interface WorkspaceHostContext {
   images?: ChatImages;
   toolResults?: ToolResults;
   artifacts?: ArtifactsStore;
+  resources?: ResourceService;
   sandbox: WorkspaceSandbox;
   authorize(runId:string,scope:string,detail:string,options?:{critical?:boolean}):Promise<boolean>;
 }
@@ -16,6 +18,7 @@ export interface WorkspaceHostContext {
 export interface WorkspaceActiveRun {
   runId:string;
   chatId:string;
+  profileId?:string;
   controller:AbortController;
 }
 
@@ -23,6 +26,12 @@ export const WORKSPACE_HOST_METHODS = new Set([
   'image.resolve',
   'toolResult.save',
   'toolResult.read',
+  'resource.register',
+  'resource.resolve',
+  'resource.read',
+  'resource.list',
+  'resource.pin',
+  'resource.touch',
   'artifact.submit',
   'artifact.write',
   'artifact.edit',
@@ -33,31 +42,137 @@ export const WORKSPACE_HOST_METHODS = new Set([
   'workspace.exec',
 ]);
 
+function resourceContextOf(active:WorkspaceActiveRun,args?:any):ResourceContext{
+  return {
+    profileId:typeof active.profileId==='string'?active.profileId:'',
+    chatId:active.chatId,
+    runId:active.runId,
+    parentRunId:typeof args?.parentRunId==='string'?args.parentRunId:undefined,
+  };
+}
+
 export async function handleWorkspaceHostMethod(
   ctx:WorkspaceHostContext,
   active:WorkspaceActiveRun,
   method:string,
   args:any,
 ):Promise<any>{
+  const resCtx=resourceContextOf(active,args);
   if(method==='image.resolve'){
     if(!ctx.images||!Array.isArray(args.attachmentIds)||args.attachmentIds.length>5)throw new Error('无效图片请求');
     return Promise.all(args.attachmentIds.map((id:string)=>ctx.images!.image(active.chatId,id)));
   }
   if(method==='toolResult.save'){
     if(!ctx.toolResults)throw new Error('结果外存功能未配置');
+    if(ctx.resources){
+      return ctx.resources.saveToolResultIdempotent(resCtx,{
+        tool:args.tool,
+        content:args.content,
+        callId:typeof args?.callId==='string'?args.callId:undefined,
+        outputIndex:Number.isInteger(args?.outputIndex)?args.outputIndex:0,
+        holderKind:args?.holderKind==='message'?'message':'run_temp',
+        holderId:typeof args?.holderId==='string'&&args.holderId?args.holderId:active.runId,
+      });
+    }
     return ctx.toolResults.save(active.chatId,args.tool,args.content);
   }
   if(method==='toolResult.read'){
+    const purpose=args?.purpose==='maintenance'||args?.purpose==='summary'?args.purpose:'agent_read';
+    if(ctx.resources&&args?.resourceId){
+      const read=await ctx.resources.read(resCtx,{resourceId:args.resourceId,version:args.version},{offset:args.offset,limit:args.limit,query:args.query,purpose});
+      return {
+        ref:args.ref??read.ref.resourceId,
+        tool:read.descriptor.name,
+        totalChars:read.totalChars??0,
+        offset:read.offset??0,
+        limit:read.limit??0,
+        hasMore:!!read.hasMore,
+        nextOffset:read.nextOffset??null,
+        ...(read.matches?{matchCount:read.matches.length}:{}),
+        content:read.text??'',
+      };
+    }
     if(!ctx.toolResults)throw new Error('结果外存功能未配置');
-    return ctx.toolResults.read(active.chatId,args.ref,{offset:args.offset,limit:args.limit,query:args.query});
+    const out=await ctx.toolResults.read(active.chatId,args.ref,{offset:args.offset,limit:args.limit,query:args.query});
+    if(ctx.resources&&purpose==='agent_read'&&typeof args?.ref==='string'){
+      const resolved=await ctx.resources.resolve(resCtx,{resultRef:args.ref}).catch(()=>null);
+      if(resolved)await ctx.resources.touch(resCtx,resolved.resourceId,resolved.version).catch(()=>{});
+    }
+    return out;
+  }
+  if(method==='resource.register'){
+    if(!ctx.resources)throw new Error('统一资源服务未配置');
+    return ctx.resources.register(resCtx,args);
+  }
+  if(method==='resource.resolve'){
+    if(!ctx.resources)throw new Error('统一资源服务未配置');
+    return ctx.resources.resolve(resCtx,args);
+  }
+  if(method==='resource.read'){
+    if(!ctx.resources)throw new Error('统一资源服务未配置');
+    const purpose=args?.purpose==='maintenance'||args?.purpose==='summary'?args.purpose:'agent_read';
+    return ctx.resources.read(resCtx,args.ref??args,{offset:args.offset,limit:args.limit,query:args.query,encoding:args.encoding,refresh:args.refresh,purpose});
+  }
+  if(method==='resource.list'){
+    if(!ctx.resources)throw new Error('统一资源服务未配置');
+    return {items:await ctx.resources.list(resCtx,{provider:args?.provider,limit:args?.limit})};
+  }
+  if(method==='resource.pin'){
+    if(!ctx.resources)throw new Error('统一资源服务未配置');
+    return ctx.resources.pin(args.resourceId,args.version,args.holderKind,args.holderId,active.chatId,active.runId);
+  }
+  if(method==='resource.touch'){
+    if(!ctx.resources)throw new Error('统一资源服务未配置');
+    return ctx.resources.touch(resCtx,args.resourceId,args.version);
   }
   if(method==='artifact.submit'){
     if(!ctx.artifacts||args.scoped!==true)throw new Error('本轮产物工作区未配置');
-    return ctx.artifacts.submit(active.chatId,active.runId,args.name,args,args.prior,active.controller.signal);
+    let targetName=args.name;
+    if((!targetName||typeof targetName!=='string')&&args?.resourceRef?.resourceId&&ctx.resources){
+      const desc=await ctx.resources.resolve(resCtx,args.resourceRef);
+      if(desc.provider==='workspace')targetName=desc.storageRef||desc.name;
+      else{
+        const mat=await ctx.resources.materialize(resCtx,args.resourceRef);
+        const rawB64=(mat.bytes??Buffer.alloc(0)).toString('base64');
+        const written=await ctx.artifacts.write(active.chatId,desc.name,rawB64,'base64',active.runId);
+        targetName=written.name;
+      }
+    }
+    const submitted=await ctx.artifacts.submit(active.chatId,active.runId,targetName,args,args.prior,active.controller.signal);
+    if(ctx.resources&&submitted?.name){
+      await ctx.resources.register(resCtx,{
+        provider:'workspace',
+        sourceKey:`workspace:${submitted.name}`,
+        name:submitted.displayName||submitted.name,
+        mimeType:submitted.mimeType,
+        capabilities:['read','search','preview','parse','mount','submit'],
+        trustLevel:'host_generated',
+        storageKind:'artifact',
+        storageRef:submitted.name,
+        holderKind:'delivery_receipt',
+        holderId:`${active.runId}:${submitted.name}`,
+      }).catch(()=>{});
+    }
+    return submitted;
   }
   if(method==='artifact.write'){
     if(!ctx.artifacts)throw new Error('产物工作区未配置');
-    return ctx.artifacts.write(active.chatId,args.name,args.content,args.encoding==='base64'?'base64':'utf8',args.scoped===true?active.runId:undefined);
+    const written=await ctx.artifacts.write(active.chatId,args.name,args.content,args.encoding==='base64'?'base64':'utf8',args.scoped===true?active.runId:undefined);
+    if(ctx.resources&&written?.name){
+      await ctx.resources.register(resCtx,{
+        provider:'workspace',
+        sourceKey:`workspace:${written.name}`,
+        name:written.displayName||written.name,
+        mimeType:written.mimeType,
+        capabilities:['read','search','preview','parse','mount','submit'],
+        trustLevel:'host_generated',
+        storageKind:'artifact',
+        storageRef:written.name,
+        holderKind:'run_temp',
+        holderId:active.runId,
+      }).catch(()=>{});
+    }
+    return written;
   }
   if(method==='artifact.edit'){
     if(!ctx.artifacts)throw new Error('产物工作区未配置');
@@ -76,6 +191,15 @@ export async function handleWorkspaceHostMethod(
     return ctx.artifacts.list(active.chatId,{includeInternal:args?.includeInternal===true,deliverablesOnly:args?.deliverablesOnly===true,runId:args.scoped===true?active.runId:undefined});
   }
   if(method==='doc.resolve'){
+    if(args?.resourceRef?.resourceId&&ctx.resources){
+      const mat=await ctx.resources.materialize(resCtx,args.resourceRef);
+      if(mat.path)return {path:mat.path,resource:mat.ref};
+      if(mat.bytes&&ctx.artifacts){
+        const tempName=`.run-files/res-${mat.ref.resourceId.slice(0,8)}-v${mat.ref.version}-${path.basename(mat.descriptor.name)}`;
+        await ctx.artifacts.write(active.chatId,tempName,mat.bytes.toString('base64'),'base64',active.runId);
+        return {path:await ctx.artifacts.resolveExisting(active.chatId,ctx.artifacts.draftName(active.runId,tempName)),resource:mat.ref};
+      }
+    }
     if(typeof args.artifactName==='string'&&args.artifactName.trim()){
       if(!ctx.artifacts)throw new Error('产物工作区未配置');
       return {path:await ctx.artifacts.resolveExisting(active.chatId,args.scoped===true?ctx.artifacts.draftName(active.runId,args.artifactName):args.artifactName)};
@@ -96,6 +220,12 @@ export async function handleWorkspaceHostMethod(
     return ctx.sandbox.execute({
       args,
       readInput:async input=>{
+        if(input.resourceRef?.resourceId&&ctx.resources){
+          const mat=await ctx.resources.materialize(resCtx,input.resourceRef);
+          const bytes=mat.bytes??(mat.path?await (await import('node:fs/promises')).readFile(mat.path):Buffer.alloc(0));
+          if(bytes.length>MAX_ARTIFACT_BYTES)throw new Error('分析输入必须是 10 MiB 以内的普通文件');
+          return bytes;
+        }
         if(input.contentBase64){
           const bytes=Buffer.from(input.contentBase64,'base64');
           if(bytes.length>MAX_ARTIFACT_BYTES)throw new Error('分析输入必须是 10 MiB 以内的普通文件');

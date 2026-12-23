@@ -126,6 +126,8 @@ class ModelRequestService:
                 kwargs["on_usage"] = _handle_usage
             if "on_reasoning" in params or has_varkw:
                 kwargs["on_reasoning"] = on_reasoning
+            if "strict_output_budget" in params or has_varkw:
+                kwargs["strict_output_budget"] = True
             step_model = resolve_step_model_config(
                 context.model,
                 graph_node=str(run.get("graphNode") or ""),
@@ -145,6 +147,8 @@ class ModelRequestService:
             if assistant.get("reasoningStatus") == "thinking":
                 assistant["reasoningStatus"] = "failed"
             ledger.finish(request, exception_status(error), error)
+            if getattr(error, "code", None) == "MODEL_CONTRACT_CHANGED":
+                _pop_empty_assistant(chat)
             raise
         else:
             request["outputToolNames"] = [call["function"]["name"] for call in response.get("tool_calls") or []]

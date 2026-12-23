@@ -73,6 +73,26 @@ def _normalize_ask_questions(args: dict) -> list[dict]:
                         item["documentTarget"]["filename"] = filename.strip()
                     detail = filename.strip() if filename else "自动命名"
                     item["description"] = f"{item.get('description', '')} 确认写入 {fmt.upper()} 文档（{detail}）".strip()
+                targets = opt.get("documentTargets")
+                if targets is not None:
+                    if not isinstance(targets, list) or not (1 <= len(targets) <= 6):
+                        raise AppError("documentTargets 必须是 1 到 6 项的数组", "INVALID_ARGUMENT")
+                    norm_targets = []
+                    for t_item in targets:
+                        if not isinstance(t_item, dict) or t_item.get("format") not in ("docx", "xlsx", "pptx", "pdf"):
+                            raise AppError("documentTargets 每项必须指定有效文档格式", "INVALID_ARGUMENT")
+                        fmt = t_item["format"]
+                        filename = t_item.get("filename")
+                        if filename is not None and (not isinstance(filename, str) or not filename.strip()
+                                or len(filename) > 150 or any(ord(c) < 32 for c in filename)
+                                or any(c in filename for c in '/\\:*?"<>|')
+                                or not filename.strip().casefold().endswith(f".{fmt}")):
+                            raise AppError("documentTargets 文件名必须与格式匹配", "INVALID_ARGUMENT")
+                        entry = {"format": fmt}
+                        if filename is not None:
+                            entry["filename"] = filename.strip()
+                        norm_targets.append(entry)
+                    item["documentTargets"] = norm_targets
                 options.append(item)
             else:
                 raise AppError("每个选项必须包含非空 id 与 label", "INVALID_ARGUMENT")
@@ -135,7 +155,19 @@ async def handle_ask_user(session, args):
         if sel_ids or c_text.strip():
             any_input = True
         selected_sources.extend(o["webSources"] for o in q["options"] if o["id"] in sel_ids and "webSources" in o)
-        selected_documents.extend(o["documentTarget"] for o in q["options"] if o["id"] in sel_ids and "documentTarget" in o)
+        for o in q["options"]:
+            if o["id"] not in sel_ids:
+                continue
+            if "documentTarget" in o and isinstance(o["documentTarget"], dict):
+                selected_documents.append(o["documentTarget"])
+            if "documentTargets" in o and isinstance(o["documentTargets"], list):
+                selected_documents.extend(t for t in o["documentTargets"] if isinstance(t, dict))
+        if not any("documentTarget" in o or "documentTargets" in o for o in q["options"] if o["id"] in sel_ids):
+            from .workspace_tools import _requested_document_targets
+            selected_text = " ".join([*(label_map[sid] for sid in sel_ids), c_text]).strip()
+            if selected_text:
+                parsed_targets = _requested_document_targets(f"生成 {selected_text}")
+                selected_documents.extend(parsed_targets)
         answers.append({
             "id": qid,
             "question": q["question"],
@@ -166,6 +198,35 @@ async def handle_ask_user(session, args):
         for target in selected_documents:
             if target not in confirmed:
                 confirmed.append(copy.deepcopy(target))
+        from . import deliverables
+        existing = list(session.running.get("deliverables") or [])
+        merged = list(existing)
+        existing_ids = {item["id"] for item in merged if isinstance(item, dict) and "id" in item}
+        for idx, target in enumerate(confirmed):
+            fmt = str(target.get("format") or "").strip().lower().lstrip(".")
+            if not fmt:
+                continue
+            fname = str(target.get("filename") or "").strip()
+            item_id = f"doc_{fmt}_{idx + 1}"
+            if fname:
+                already = any(isinstance(d, dict) and d.get("filename") == fname for d in merged)
+            else:
+                already = any(isinstance(d, dict) and d.get("extension") == f".{fmt}" for d in merged)
+            if already:
+                continue
+            while item_id in existing_ids:
+                item_id = f"{item_id}_x"
+            existing_ids.add(item_id)
+            entry = {
+                "id": item_id,
+                "requirement": f"生成并提交 {fname or fmt.upper()} 交付文件",
+                "required": True,
+                "extension": f".{fmt}",
+                **({"filename": fname} if fname else {}),
+            }
+            merged.append(entry)
+        if merged and len(merged) != len(existing):
+            deliverables.apply(session.running, merged, require_clarification=False)
         result["documentTargets"] = selected_documents
     if len(answers) == 1:
         result["selectedIds"] = answers[0]["selectedIds"]
@@ -199,6 +260,21 @@ _ASK_QUESTION_ITEM_SCHEMA = {
                         "required": ["format"],
                         "additionalProperties": False,
                         "description": "选择此项即确认写入指定格式的文档，可选文件名",
+                    },
+                    "documentTargets": {
+                        "type": "array",
+                        "minItems": 1,
+                        "maxItems": 6,
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "format": {"enum": ["docx", "xlsx", "pptx", "pdf"]},
+                                "filename": {"type": "string"},
+                            },
+                            "required": ["format"],
+                            "additionalProperties": False,
+                        },
+                        "description": "选择此项即确认写入多个指定格式的文档（如组合交付）",
                     },
                     "webSources": {
                         "type": "object",

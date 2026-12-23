@@ -1,10 +1,17 @@
 """Context assembly and explicit manual history compaction."""
 import copy
+import hashlib
 import json
 import math
 import re
 from typing import Any
 from .errors import AppError, BudgetExceeded
+from .interaction_units import (
+    chunk_units_by_tokens,
+    default_compact_split,
+    earlier_legal_split,
+    parse_interaction_units,
+)
 from .model import compaction_model_config
 
 DEFAULT_CONTEXT_WINDOW = 131072
@@ -41,6 +48,45 @@ def estimate_message_tokens(message: dict) -> int:
 
 def estimate_messages_tokens(messages: list[dict]) -> int:
     return sum(estimate_message_tokens(m) for m in messages)
+
+
+def estimate_tools_tokens(tools: list[dict] | None) -> int:
+    if not tools:
+        return 0
+    return estimate_text_tokens(json.dumps(tools, ensure_ascii=False))
+
+
+def estimate_request_tokens(messages: list[dict], tools: list[dict] | None = None) -> int:
+    return estimate_messages_tokens(messages) + estimate_tools_tokens(tools)
+
+
+def compute_projection_fingerprint(
+    model_id: str,
+    tools: list[dict] | None,
+    messages: list[dict],
+) -> str:
+    """Compute a deterministic fingerprint bound to model, tool schemas, and projected messages."""
+    payload = {
+        "modelId": model_id or "",
+        "tools": [
+            (t.get("function") or {}).get("name") or ""
+            for t in (tools or [])
+            if isinstance(t, dict)
+        ],
+        "toolsLen": len(json.dumps(tools or [], ensure_ascii=False)),
+        "messages": [
+            {
+                "role": m.get("role"),
+                "content": m.get("content"),
+                "tool_calls": m.get("tool_calls"),
+                "tool_call_id": m.get("tool_call_id"),
+                "attachments": m.get("attachments"),
+            }
+            for m in messages
+        ],
+    }
+    raw = json.dumps(payload, sort_keys=True, ensure_ascii=False, default=str)
+    return hashlib.sha256(raw.encode("utf-8", errors="replace")).hexdigest()[:24]
 
 
 def _prune_tool_content(raw: str) -> str:
@@ -163,12 +209,14 @@ def _summarize_cleared_payload(data: Any) -> str:
 
 
 def _mask_tool_observation(raw: str, tool_name: str, tool_args: dict | None = None) -> str:
-    if len(raw) <= MIN_CLEARABLE_TOOL_CHARS:
+    if not isinstance(raw, str) or len(raw) <= MIN_CLEARABLE_TOOL_CHARS:
+        return raw
+    data = _unwrap_json_payload(raw)
+    if isinstance(data, dict) and data.get("persistFailed") is True:
         return raw
     status = "调用成功"
     extra = ""
     result_ref = ""
-    data = _unwrap_json_payload(raw)
     if isinstance(data, dict):
         if data.get("error") or data.get("isError") is True:
             status = "调用失败"
@@ -580,30 +628,69 @@ def context_limit(model_config):
     return limit if isinstance(limit, int) and not isinstance(limit, bool) and limit >= 4096 else DEFAULT_CONTEXT_WINDOW
 
 
-def resolve_context_budget(model_config: dict, tool_clear_overrides: dict | None = None) -> dict:
-    """Compute adaptive token thresholds from the active model context window."""
+def resolve_effective_output_limit(
+    model_config: dict | None,
+    *,
+    allow_max_tokens: bool = True,
+) -> tuple[int | None, bool, str]:
+    """Resolve the output token limit shared between budget planning and model requests."""
+    cfg = model_config if isinstance(model_config, dict) else {}
+    window = context_limit(cfg)
+    if allow_max_tokens:
+        raw_max = cfg.get("maxTokens")
+        if isinstance(raw_max, int) and not isinstance(raw_max, bool) and raw_max > 0:
+            return raw_max, True, ""
+        return min(4096, max(1, int(window * 0.25))), True, ""
+    known_cap = cfg.get("maxOutputTokens")
+    if isinstance(known_cap, int) and not isinstance(known_cap, bool) and known_cap > 0:
+        return known_cap, True, ""
+    return None, False, "不具备可保证的输出预算"
+
+
+def resolve_context_budget(
+    model_config: dict,
+    tool_clear_overrides: dict | None = None,
+    *,
+    allow_max_tokens: bool = True,
+) -> dict:
+    """Compute unified input budget and waterlines from context window, output reserve, and 5% safety margin."""
     window = context_limit(model_config)
-    output_reserve = min(16384, max(4096, int(window * 0.12)))
-    usable_limit = max(4096, window - output_reserve)
-    trigger = int(usable_limit * 0.75)
-    auto_compact_trigger = int(usable_limit * 0.90)
-    clear_at_least = max(4000, int(usable_limit * 0.12))
+    output_reserve, guaranteed_output, budget_reason = resolve_effective_output_limit(
+        model_config, allow_max_tokens=allow_max_tokens
+    )
+    safety_margin = int(window * 0.05)
+    effective_reserve = output_reserve if output_reserve is not None else 0
+    input_budget = window - effective_reserve - safety_margin
+    if input_budget <= 0:
+        raise AppError(
+            f"模型上下文窗口 ({window}) 无法容纳输出预留 ({effective_reserve}) 与安全余量 ({safety_margin})",
+            "CONTEXT_LIMIT",
+        )
+    trigger = int(input_budget * 0.75)
+    auto_compact_trigger = int(input_budget * 0.90)
+    target_tokens = int(input_budget * 0.60)
+    clear_at_least = max(4000, int(input_budget * 0.12))
     keep = 6
     if isinstance(tool_clear_overrides, dict):
         if "trigger" in tool_clear_overrides and tool_clear_overrides.get("explicit_trigger"):
-            trigger = min(tool_clear_overrides["trigger"], usable_limit) if tool_clear_overrides["trigger"] else 0
+            trigger = min(tool_clear_overrides["trigger"], input_budget) if tool_clear_overrides["trigger"] else 0
         if "keep" in tool_clear_overrides and tool_clear_overrides.get("explicit_keep"):
             keep = tool_clear_overrides["keep"]
         if "clear_at_least" in tool_clear_overrides and tool_clear_overrides.get("explicit_min"):
-            clear_at_least = min(tool_clear_overrides["clear_at_least"], usable_limit)
+            clear_at_least = min(tool_clear_overrides["clear_at_least"], input_budget)
     return {
         "window": window,
         "output_reserve": output_reserve,
-        "usable_limit": usable_limit,
+        "safety_margin": safety_margin,
+        "usable_limit": input_budget,
+        "input_budget": input_budget,
         "trigger": trigger,
         "auto_compact_trigger": auto_compact_trigger,
+        "target_tokens": target_tokens,
         "keep": keep,
         "clear_at_least": clear_at_least,
+        "guaranteed_output_budget": guaranteed_output,
+        "output_budget_reason": budget_reason,
     }
 
 
@@ -635,90 +722,169 @@ def image_catalog(messages):
 
 
 async def _summarize_slice_once(model_client, model_config: dict, api_key: str, summary: str, messages: list[dict]) -> str:
-    text = _format_for_summary("", _prepare_messages_for_summary(messages))
+    prepared = _prepare_messages_for_summary(messages)
+    units = parse_interaction_units(prepared)
     budget = max(256, int(context_limit(model_config) * 0.78) - estimate_text_tokens(summary))
-    chunks, chunk = [], ""
-    for line in text.splitlines(keepends=True):
-        while line:
-            piece, line = line[:budget // 2], line[budget // 2:]
-            if chunk and estimate_text_tokens(chunk + piece) > budget:
-                chunks.append(chunk)
-                chunk = ""
-            chunk += piece
-    if chunk:
-        chunks.append(chunk)
+    unit_chunks = chunk_units_by_tokens(
+        prepared,
+        units,
+        budget,
+        lambda msgs: estimate_text_tokens(_format_for_summary("", msgs)),
+    )
     next_summary = summary
-    for chunk in chunks:
-        part_summary = await _summarize_slice(model_client, model_config, api_key, next_summary,
-                                              [{"role": "user", "content": chunk}])
+    for chunk_msgs in unit_chunks:
+        part_summary = await _summarize_slice(model_client, model_config, api_key, next_summary, chunk_msgs)
         if not isinstance(part_summary, str) or not part_summary.strip():
             raise AppError("压缩未生成有效摘要，请重试", "COMPACT_FAILED")
         next_summary = part_summary.strip()
     return next_summary
 
 
-async def compact_history(chat, system, model_client, model_config, api_key, *, manual=False, auto_trigger=0, current_tokens=0):
-    """Assemble history and summarize on explicit manual request or adaptive auto threshold."""
+async def compact_history(
+    chat,
+    system,
+    model_client,
+    model_config,
+    api_key,
+    *,
+    manual=False,
+    auto_trigger=0,
+    current_tokens=0,
+    tools=None,
+    usage_records=None,
+    protected_refs=None,
+    allow_max_tokens=True,
+):
+    """Assemble history and project/summarize on manual request or adaptive auto threshold."""
+    from .context_projection import (
+        compute_history_digest,
+        evict_tool_bodies_lru,
+        lowest_trust_level,
+        validate_candidate_projection,
+    )
+
     upto, summary, tail = history_parts(chat)
     compact_state = chat.get("compact") if isinstance(chat.get("compact"), dict) else {}
-    failed_boundary = compact_state.get("failedBoundary") if isinstance(compact_state.get("failedBoundary"), dict) else None
+    failed_attempt = compact_state.get("failedAttempt") if isinstance(compact_state.get("failedAttempt"), dict) else None
     should_auto = not manual and auto_trigger > 0 and current_tokens >= auto_trigger
     compacted_now = False
+    evicted_records: list[dict[str, Any]] = []
+    budget = resolve_context_budget(model_config, allow_max_tokens=allow_max_tokens)
+
     if manual or should_auto:
-        users = [i for i, m in enumerate(tail) if m.get("role") == "user"]
-        split = users[-1] if len(users) >= 2 else 0
-        if not split:
-            rounds = [i for i, m in enumerate(tail) if m.get("role") == "assistant" and m.get("tool_calls")]
-            if len(rounds) > 2:
-                split = rounds[-2]
-        if not split:
-            if manual:
-                raise AppError("没有可压缩的历史，最近交互将保留", "NOTHING_TO_COMPACT")
-        elif not manual and failed_boundary and failed_boundary.get("upto") == upto and failed_boundary.get("split") == split:
-            # Skip repeating the exact same failing boundary; allow evaluation again only when new history moves the boundary.
-            pass
-        else:
-            applied_split = 0
-            next_summary = ""
-            last_error: Exception | None = None
-            candidate_splits = [split]
-            if split > 1:
-                candidate_splits.append(max(1, split // 2))
-            for cand_split in candidate_splits:
-                try:
-                    next_summary = await _summarize_slice_once(
-                        model_client, model_config, api_key, summary, tail[:cand_split]
-                    )
-                    applied_split = cand_split
-                    last_error = None
-                    break
-                except BudgetExceeded:
-                    raise
-                except Exception as exc:
-                    last_error = exc
-                    # Retry once with a narrowed slice only when truncation, context limit, or empty summary occurs.
-                    if isinstance(exc, AppError) and exc.code not in ("MODEL_OUTPUT_TRUNCATED", "CONTEXT_LIMIT", "COMPACT_FAILED"):
-                        if cand_split == candidate_splits[-1]:
-                            break
-                    continue
-            if last_error is None and applied_split > 0:
-                summary = next_summary
-                upto += applied_split
-                chat["compact"] = {"upto": upto, "summary": summary}
-                tail = tail[applied_split:]
+        units = parse_interaction_units(tail)
+        split = default_compact_split(units)
+        proj_fp = compute_projection_fingerprint(str(model_config.get("id") or ""), tools, [system, *tail])
+
+        # Stage A: try LRU eviction of reliably rereadable bodies first.
+        tokens_before = current_tokens or estimate_request_tokens([system, *tail], tools)
+        evicted_tail, evicted_records, _freed, did_evict = evict_tool_bodies_lru(
+            tail,
+            budget=budget,
+            current_tokens=tokens_before,
+            usage_records=usage_records,
+            protected_refs=protected_refs,
+        )
+        if did_evict:
+            tail = evicted_tail
+            tokens_after_evict = estimate_request_tokens([system, *tail], tools)
+            if not manual and tokens_after_evict <= budget["target_tokens"]:
                 compacted_now = True
+
+        need_summary = manual or (should_auto and not compacted_now)
+        if need_summary:
+            if not split:
+                if manual and not did_evict:
+                    raise AppError("没有可压缩的历史，最近交互将保留", "NOTHING_TO_COMPACT")
+            elif not manual and failed_attempt and failed_attempt.get("fingerprint") == proj_fp:
+                pass
             else:
-                if manual:
-                    if isinstance(last_error, AppError):
-                        raise last_error
-                    raise AppError("压缩未生成有效摘要，请重试", "COMPACT_FAILED")
-                reason = str(last_error) if last_error is not None else "压缩未生成有效摘要"
-                chat["compact"] = {
-                    **compact_state,
-                    "upto": upto,
-                    "summary": summary,
-                    "failedBoundary": {"upto": upto, "split": split, "reason": reason},
-                }
+                applied_split = 0
+                next_summary = ""
+                last_error: Exception | None = None
+                candidate_splits = [split]
+                earlier = earlier_legal_split(units, split)
+                if earlier > 0:
+                    candidate_splits.append(earlier)
+                for cand_split in candidate_splits:
+                    try:
+                        next_summary = await _summarize_slice_once(
+                            model_client, model_config, api_key, summary, tail[:cand_split]
+                        )
+                        cand_assembled = _assemble(next_summary, tail[cand_split:])
+                        cand_val = validate_candidate_projection(
+                            [system, *cand_assembled],
+                            tools=tools,
+                            budget=budget if not manual else None,
+                            original_tokens=tokens_before,
+                            require_reduction=True,
+                            evicted_items=evicted_records,
+                        )
+                        if not cand_val.valid:
+                            raise AppError(cand_val.reason or "候选投影校验失败", "COMPACT_FAILED")
+                        applied_split = cand_split
+                        last_error = None
+                        break
+                    except BudgetExceeded:
+                        raise
+                    except Exception as exc:
+                        last_error = exc
+                        if isinstance(exc, AppError) and exc.code not in ("MODEL_OUTPUT_TRUNCATED", "CONTEXT_LIMIT", "COMPACT_FAILED"):
+                            if cand_split == candidate_splits[-1]:
+                                break
+                        continue
+                if last_error is None and applied_split > 0:
+                    summary = next_summary
+                    new_upto = upto + applied_split
+                    segment_trust = lowest_trust_level([
+                        "unverified_external" if m.get("role") == "tool" else "user_provided"
+                        for m in tail[:applied_split]
+                    ])
+                    prev_segments = list((chat.get("_checkpointPayload") or {}).get("summarySegments") or [])
+                    prev_segments.append({
+                        "startMsg": upto,
+                        "endMsg": new_upto,
+                        "trustLevel": segment_trust,
+                        "text": summary,
+                    })
+                    upto = new_upto
+                    tail = tail[applied_split:]
+                    cumulative_refs = [
+                        {"resourceId": e["resourceId"], "version": e["version"]}
+                        for e in evicted_records
+                        if e.get("resourceId") and e.get("version")
+                    ]
+                    chat["compact"] = {
+                        "upto": upto,
+                        "summary": summary,
+                    }
+                    chat["_expectedHistoryDigest"] = compute_history_digest(chat["messages"], upto)
+                    chat["_checkpointPayload"] = {
+                        "summarySegments": prev_segments,
+                        "evicted": evicted_records,
+                        "budget": budget,
+                        "projectionFingerprint": proj_fp,
+                        "cumulativeRefs": cumulative_refs,
+                    }
+                    compacted_now = True
+                else:
+                    if manual:
+                        if isinstance(last_error, AppError):
+                            raise last_error
+                        raise AppError("压缩未生成有效摘要，请重试", "COMPACT_FAILED")
+                    err_code = getattr(last_error, "code", None) or "COMPACT_FAILED"
+                    reason = str(last_error) if last_error is not None else "压缩未生成有效摘要"
+                    chat["compact"] = {
+                        **compact_state,
+                        "upto": upto,
+                        "summary": summary,
+                        "failedAttempt": {
+                            "fingerprint": proj_fp,
+                            "errorCategory": err_code,
+                            "retryCondition": "projection_changed",
+                            "reason": reason,
+                        },
+                    }
     assembled = _assemble(summary, tail)
     # Compaction does not rely on a model preserving identifiers in its summary.
     older_images = image_catalog(chat['messages'][:upto])

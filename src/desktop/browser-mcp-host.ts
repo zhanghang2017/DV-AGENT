@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { mkdir, rm } from 'node:fs/promises';
 import path from 'node:path';
 import { chromium, type Browser, type BrowserContext, type Page } from 'playwright';
@@ -107,7 +108,52 @@ export interface BrowserMcpCallResult {
   pageRevision: number;
   executionState: 'completed';
   content: Array<Record<string, unknown>>;
+  contentHash?: string;
+  playwrightOutputs?: string[];
+  outputDir?: string;
   structuredContent?: unknown;
+}
+
+export function normalizePlaywrightMcpOutput(
+  toolName: string,
+  rawContent: Array<Record<string, unknown>>,
+  structuredContent: unknown,
+): {
+  content: Array<Record<string, unknown>>;
+  playwrightOutputs: string[];
+  contentHash: string;
+} {
+  const playwrightOutputs: string[] = [];
+  const seenOutputs = new Set<string>();
+  const linkRe = /\[[^\]]*\]\(([^)]*playwright-mcp-output[^)]+)\)/gi;
+  const codeBlockRe = /\n?### Ran Playwright code[\s\S]*$/i;
+
+  const projected = rawContent.map((block) => {
+    if (!block || typeof block !== 'object') return block;
+    if (block.type === 'text' && typeof block.text === 'string') {
+      let text = block.text;
+      let m: RegExpExecArray | null;
+      while ((m = linkRe.exec(text)) !== null) {
+        const ref = m[1]?.trim();
+        if (ref && !seenOutputs.has(ref)) {
+          seenOutputs.add(ref);
+          playwrightOutputs.push(ref);
+        }
+      }
+      if (toolName === 'browser_evaluate' && /^### Result\b/m.test(text)) {
+        text = text.replace(codeBlockRe, '').trimEnd();
+      }
+      return { ...block, text };
+    }
+    return block;
+  });
+
+  const hashPayload = structuredContent !== undefined
+    ? JSON.stringify(structuredContent)
+    : JSON.stringify(projected.map((b) => (b?.type === 'text' ? b.text : b)));
+  const contentHash = createHash('sha256').update(hashPayload).digest('hex');
+
+  return { content: projected, playwrightOutputs, contentHash };
 }
 
 export interface BrowserExecutionProvider {
@@ -921,6 +967,12 @@ export class BrowserMcpHost implements BrowserExecutionProvider, BuiltinMcpServi
         // Tab may have navigated or closed right at completion.
       }
 
+      const rawContent = Array.isArray((rawResult as { content?: unknown }).content)
+        ? ((rawResult as { content: Array<Record<string, unknown>> }).content)
+        : [];
+      const structuredContent = (rawResult as { structuredContent?: unknown }).structuredContent;
+      const normalized = normalizePlaywrightMcpOutput(name, rawContent, structuredContent);
+
       return {
         source: 'official_playwright_mcp',
         tool: name,
@@ -929,12 +981,11 @@ export class BrowserMcpHost implements BrowserExecutionProvider, BuiltinMcpServi
         tabId: target.tabId,
         pageRevision: liveRevision,
         executionState: 'completed',
-        content: Array.isArray((rawResult as { content?: unknown }).content)
-          ? ((rawResult as { content: Array<Record<string, unknown>> }).content)
-          : [],
-        ...((rawResult as { structuredContent?: unknown }).structuredContent !== undefined
-          ? { structuredContent: (rawResult as { structuredContent?: unknown }).structuredContent }
-          : {}),
+        content: normalized.content,
+        contentHash: normalized.contentHash,
+        ...(normalized.playwrightOutputs.length ? { playwrightOutputs: normalized.playwrightOutputs } : {}),
+        ...(this.options.outputDir ? { outputDir: this.options.outputDir } : {}),
+        ...(structuredContent !== undefined ? { structuredContent } : {}),
       };
     } catch (error) {
       settled = true;

@@ -3,6 +3,7 @@ import { app, BrowserWindow, session, dialog, safeStorage, shell, protocol, net 
 import { ChatImages } from './chat-images.js';
 import { ToolResults } from './tool-results.js';
 import { ArtifactsStore } from './artifacts.js';
+import { ResourceService } from './resource-service.js';
 import { PREVIEW_MAX_BYTES, readBoundedUtf8, renderCsvPreviewHTML, renderMarkdownPreviewHTML } from './artifact-preview.js';
 import { pathToFileURL } from 'node:url';
 import { decodeChatImage } from './image-codec.js';
@@ -134,6 +135,8 @@ app
     const images = new ChatImages(path.join(profile, 'chat-images'), (bytes) => decodeChatImage(win.webContents, bytes));
     const toolResults = new ToolResults(path.join(profile, 'tool-results'));
     const artifacts = new ArtifactsStore(path.join(profile, 'artifacts'));
+    const resources = new ResourceService(path.join(profile, 'resources'), repository, { toolResults, artifacts, images });
+    await resources.recoverOrphans();
     const passwords = new PasswordManager(repository);
 
     const configuredPartitions = new Set<string>();
@@ -371,6 +374,7 @@ app
       toolResults,
       artifacts,
       createWorkspaceSandbox(process.env.DV_AGENT_SMOKE === '1' && process.env.DV_AGENT_TEST_MODAL !== '1' ? {} : modalCredentials, () => emit()),
+      resources,
     );
     browserMcpHost = new BrowserMcpHost({
       tabs,
@@ -479,6 +483,7 @@ app
         return true;
       },
       true,
+      resources,
     );
     service.setProfileContext(currentProfile?.id ?? '');
 

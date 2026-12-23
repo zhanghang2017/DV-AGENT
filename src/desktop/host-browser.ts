@@ -3,6 +3,7 @@ import { copyFile, mkdir, readFile, realpath, rm, writeFile } from 'node:fs/prom
 import path from 'node:path';
 import type { BrowserTools, BrowserRunContext } from './browser-tools.js';
 import type { ChatImages } from './chat-images.js';
+import type { ResourceService } from './resource-service.js';
 import type { Tabs } from './tabs.js';
 import type { BuiltinMcpRegistry } from './builtin-mcp.js';
 import { createPageKey } from './page-key.js';
@@ -49,6 +50,7 @@ export interface BrowserHostContext {
   tools: BrowserTools;
   builtinMcp?: BuiltinMcpRegistry;
   images?: ChatImages;
+  resources?: ResourceService;
   get(runId: string): any;
   assertBrowserAvailable(active: any): void;
   withTabLock<T>(key: string, fn: () => Promise<T>): Promise<T>;
@@ -1287,6 +1289,31 @@ export async function handleBrowserHostMethod(
               }
             }
             await finalizeOfficialToolResult(ctx, active, args.runId, destination, args.name, callArgs, toolResult, active.controller.signal);
+            if (ctx.resources && toolResult && typeof toolResult === 'object' && Array.isArray(toolResult.playwrightOutputs) && typeof toolResult.outputDir === 'string') {
+              const resCtx = { profileId: active.profileId || '', chatId: active.chatId, runId: args.runId };
+              const imported: Array<Record<string, unknown>> = [];
+              for (let idx = 0; idx < toolResult.playwrightOutputs.length; idx++) {
+                const desc = await ctx.resources.importPlaywrightOutput(
+                  resCtx,
+                  toolResult.outputDir,
+                  args.runId,
+                  toolResult.playwrightOutputs[idx],
+                  typeof args.callId === 'string' ? args.callId : undefined,
+                  idx,
+                );
+                imported.push({
+                  resourceId: desc.resourceId,
+                  version: desc.version,
+                  name: desc.name,
+                  mimeType: desc.mimeType,
+                  capabilities: desc.capabilities,
+                  status: desc.status,
+                  preview: desc.preview,
+                });
+              }
+              if (imported.length) toolResult.resources = imported;
+              delete toolResult.outputDir;
+            }
             if (isOfficialReadOnly) {
               assertDestinationAccess();
             }

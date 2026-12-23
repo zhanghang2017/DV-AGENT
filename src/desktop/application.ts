@@ -9,6 +9,7 @@ import {computeSkillDigest,copyImportedSkill,installBuiltinSkills,migrateImporte
 import {ChatImages,MAX_CHAT_IMAGES} from './chat-images.js';
 import type {ToolResults} from './tool-results.js';
 import type {ArtifactsStore} from './artifacts.js';
+import type {ResourceService} from './resource-service.js';
 import {ArtifactRevisions} from './artifact-revisions.js';
 
 export class DesktopApplication {
@@ -41,7 +42,7 @@ export class DesktopApplication {
     this.changed();
   }
   constructor(readonly repository:Repository,readonly backend:BackendBridge,private changed:()=>void,private reset:()=>void,
-    private mcpChanged:(id:string)=>void=()=>{},private builtinSkillRoot=path.join(__dirname,'../defaults/skills'),private images?:ChatImages,private toolResults?:ToolResults,private finishHostRun:(runId:string)=>void=()=>{},private artifacts?:ArtifactsStore,private openArtifact?:(file:string)=>Promise<string>,private revealArtifact?:(file:string)=>void,private saveArtifact?:(file:string,bytes?:Buffer)=>Promise<boolean>,private requireModelKey=false){
+    private mcpChanged:(id:string)=>void=()=>{},private builtinSkillRoot=path.join(__dirname,'../defaults/skills'),private images?:ChatImages,private toolResults?:ToolResults,private finishHostRun:(runId:string)=>void=()=>{},private artifacts?:ArtifactsStore,private openArtifact?:(file:string)=>Promise<string>,private revealArtifact?:(file:string)=>void,private saveArtifact?:(file:string,bytes?:Buffer)=>Promise<boolean>,private requireModelKey=false,private resources?:ResourceService){
     if(artifacts)this.revisions=new ArtifactRevisions(repository,artifacts);
   }
   async snapshot(){
@@ -200,6 +201,7 @@ export class DesktopApplication {
       await this.images?.removeChat(id);
       await this.toolResults?.removeChat(id);
       await this.artifacts?.removeChat(id);
+      await this.resources?.removeChat(id);
     }
     this.changed();
     return deleted;
@@ -252,16 +254,68 @@ export class DesktopApplication {
     if(method==='run.get')return this.repository.run(args.runId);
     if(method==='chat.compact'){
       this.ready();this.idle();this.compacting=true;this.startPending++;
+      const operationId=randomUUID();
       try{
         const chat=await this.repository.chat(args.chatId);
         if(!chat)throw new Error('对话不存在');
         const model=this.repository.publicSettings().models.find(m=>m.id===(args.modelId??chat.modelId));
         if(!model)throw new Error('请先配置模型');
         if(this.requireModelKey&&!(await this.repository.secret('model',model.id)))throw new Error('请先在“设置 → 模型”中配置该模型的 API Key');
-        const result=await this.backend.request('chat.compact',{chat,model},100000);
-        await this.repository.call('compactChat',{id:chat.id,...result});
+        const resCtx={profileId:this.profileId??'',chatId:chat.id,runId:''};
+        const usageRecords:Record<string,{lastUsedAt:number;useCount:number;sizeBytes:number}>={};
+        const cumulativeRefs:Array<{resourceId:string;version:number}>=[];
+        if(this.resources){
+          const existingList=await this.resources.list(resCtx,{limit:100}).catch(()=>[]);
+          for(const d of existingList){
+            usageRecords[`${d.resourceId}:${d.version}`]={lastUsedAt:d.lastUsedAt??0,useCount:d.useCount??0,sizeBytes:d.sizeBytes??0};
+            if(d.storageRef)usageRecords[d.storageRef]={lastUsedAt:d.lastUsedAt??0,useCount:d.useCount??0,sizeBytes:d.sizeBytes??0};
+          }
+          // Pre-externalize any large inline tool results before Python projection, holding compact_temp.
+          for(let i=0;i<(chat.messages?.length??0);i++){
+            const msg=chat.messages[i];
+            if(msg?.role==='tool'&&typeof msg.content==='string'&&msg.content.length>2000&&!msg.content.startsWith('[工具结果已清除]')){
+              let already=false;
+              try{
+                const parsed=JSON.parse(msg.content);
+                if(parsed?.resultRef||parsed?.resource?.resourceId||parsed?.persistFailed)already=true;
+              }catch{}
+              if(!already){
+                const saved=await this.resources.saveToolResultIdempotent(resCtx,{
+                  tool:msg.name||'tool',
+                  content:msg.content,
+                  callId:typeof msg.tool_call_id==='string'?msg.tool_call_id:undefined,
+                  outputIndex:0,
+                  holderKind:'compact_temp',
+                  holderId:operationId,
+                });
+                if(saved?.resource?.resourceId&&saved?.resource?.version){
+                  cumulativeRefs.push({resourceId:saved.resource.resourceId,version:saved.resource.version});
+                }
+                msg.content=JSON.stringify({
+                  resultRef:saved.ref,
+                  ...(saved.resource?{resource:saved.resource}:{}),
+                  tool:saved.tool,
+                  totalChars:saved.totalChars,
+                  previewChars:Math.min(4000,msg.content.length),
+                  preview:msg.content.slice(0,4000),
+                });
+              }
+            }
+          }
+        }
+        const expectedMessageCount=chat.messages?.length??0;
+        const result=await this.backend.request('chat.compact',{chat,model,usageRecords},100000);
+        await this.repository.call('compactChat',{
+          id:chat.id,
+          expectedMessageCount,
+          ...result,
+          ...(result?.checkpointPayload?{checkpointPayload:{...result.checkpointPayload,cumulativeRefs:[...(result.checkpointPayload.cumulativeRefs??[]),...cumulativeRefs]}}:{}),
+        });
         this.changed();return result;
-      }finally{this.compacting=false;this.startPending--;}
+      }finally{
+        if(this.resources)await this.resources.releaseCompactOperation(operationId).catch(()=>{});
+        this.compacting=false;this.startPending--;
+      }
     }
     if(method==='skill.directory'){
       if(args.source==='builtin'){

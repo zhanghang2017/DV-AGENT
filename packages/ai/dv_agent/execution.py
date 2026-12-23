@@ -160,6 +160,10 @@ class ExecutionLedger:
         self.origin = time.monotonic()
         self.last_tool_identity = None
         self.tool_streak = 0
+        self.no_progress_streak = 0
+        self.stagnation_replan_notified = False
+        self.stagnation_blocked = False
+        self.seen_result_hashes: set[str] = set()
         self.watermark_notified = False
         self.parallel_calls = 0
         self.first_artifact_request_base = None
@@ -170,6 +174,7 @@ class ExecutionLedger:
         self.scratch_churn = 0
         self.last_prompt_tokens = 0
         self.last_message_count = 0
+        self.last_projection_fingerprint = ""
         self.has_mutated = False
         self.read_only_rounds = 0
         self.read_only_pacing_notified = False
@@ -359,6 +364,66 @@ class ExecutionLedger:
             self.tool_streak = 1
         return self.tool_streak in (6, 12)
 
+    @staticmethod
+    def _result_fingerprint(result) -> str:
+        if result is None:
+            return "empty"
+        if isinstance(result, dict):
+            if isinstance(result.get("contentHash"), str) and result["contentHash"]:
+                return result["contentHash"]
+            cleaned = {
+                k: v for k, v in result.items()
+                if k not in {"runId", "tabId", "pageRevision", "revision", "timing", "durationMs", "executionContext", "tabContext"}
+            }
+            text_val = json.dumps(cleaned, sort_keys=True, ensure_ascii=False, default=str)
+        else:
+            text_val = str(result)
+        stripped = text_val.strip()
+        if not stripped or stripped in {"{}", "[]", "null", '""'}:
+            return "empty"
+        return hashlib.sha256(stripped.encode("utf-8", errors="replace")).hexdigest()[:24]
+
+    def record_progress_outcome(
+        self,
+        identity: str,
+        args: Any,
+        result: Any,
+        *,
+        failed: bool = False,
+        state_changed: bool = False,
+        new_resources: bool = False,
+        polling_active: bool = False,
+    ) -> str | None:
+        """Evaluate real execution progress using normalized result fingerprints and state deltas.
+
+        Returns:
+            "replan" when 3 consecutive calls produce no new result and no state change;
+            "stagnation_blocked" when 3 more calls still produce no progress after replanning;
+            None otherwise.
+        """
+        if failed or polling_active:
+            return None
+        res_fp = self._result_fingerprint(result)
+        is_empty = res_fp == "empty"
+        is_new_result = (not is_empty) and (res_fp not in self.seen_result_hashes)
+        if is_new_result:
+            self.seen_result_hashes.add(res_fp)
+            if len(self.seen_result_hashes) > 400:
+                self.seen_result_hashes = set(list(self.seen_result_hashes)[-200:])
+        if is_new_result or state_changed or new_resources:
+            self.no_progress_streak = 0
+            self.stagnation_replan_notified = False
+            self.stagnation_blocked = False
+            return None
+        self.no_progress_streak += 1
+        if self.no_progress_streak == 3 and not self.stagnation_replan_notified:
+            self.stagnation_replan_notified = True
+            return "replan"
+        if self.no_progress_streak >= 6:
+            self.stagnation_blocked = True
+            return "stagnation_blocked"
+        return None
+
     def _has_missing_deliverables(self) -> bool:
         summary = deliverables.summary(self.run)
         return bool(summary and summary.get("missing"))
@@ -413,8 +478,8 @@ class ExecutionLedger:
             reserve = min(45_000, max(15_000, int(effective_max_ms * 0.35)))
             if self.active_ms() >= max(10_000, effective_max_ms - reserve):
                 return "有效执行时间即将到达上限，请基于已有结果向用户完整总结当前进度与后续建议。", "budget_time"
-        if self.tool_streak >= 14:
-            return "同一工具连续调用轮次过多且可能处于停滞状态，请立即汇总已验证信息并结束本轮。", "tool_streak"
+        if self.stagnation_blocked:
+            return "连续多轮调用均未产生新的有效结果或任务状态变化，已触发停滞阻塞保护，请汇总当前已验证进展与未完成原因。", "stagnation_blocked"
         if (
             self.post_artifact_request_base is not None
             and not self.run.get("parentRunId")
@@ -431,17 +496,23 @@ class ExecutionLedger:
             return "正式交付产物已生成且写后复核/微调轮次已达收敛窗口上限，请立即完成最终总结并结束本轮。", "deliverable_ready"
         return None, None
 
-    def update_token_anchor(self, prompt_tokens: int, message_count: int):
+    def update_token_anchor(self, prompt_tokens: int, message_count: int, *, fingerprint: str = ""):
         if type(prompt_tokens) is int and prompt_tokens > 0 and message_count > 0:
             self.last_prompt_tokens = prompt_tokens
             self.last_message_count = message_count
+            self.last_projection_fingerprint = fingerprint
 
     def reset_token_anchor(self):
         self.last_prompt_tokens = 0
         self.last_message_count = 0
+        self.last_projection_fingerprint = ""
 
-    def estimate_with_anchor(self, messages: list[dict]) -> int:
-        if self.last_prompt_tokens > 0 and 0 < self.last_message_count <= len(messages):
+    def estimate_with_anchor(self, messages: list[dict], *, prefix_fingerprint: str = "") -> int:
+        if (
+            self.last_prompt_tokens > 0
+            and 0 < self.last_message_count <= len(messages)
+            and (not self.last_projection_fingerprint or not prefix_fingerprint or self.last_projection_fingerprint == prefix_fingerprint)
+        ):
             return self.last_prompt_tokens + estimate_messages_tokens(messages[self.last_message_count:])
         return estimate_messages_tokens(messages)
 
@@ -655,6 +726,45 @@ def record_execution_fact(
                 facts["appliedMutations"].append(mut_entry)
                 if len(facts["appliedMutations"]) > 80:
                     facts["appliedMutations"] = facts["appliedMutations"][-80:]
+
+    if not failed and isinstance(result, dict):
+        res_items = result.get("resources") if isinstance(result.get("resources"), list) else []
+        for idx, item in enumerate(res_items):
+            if not isinstance(item, dict) or not item.get("resourceId"):
+                continue
+            rid = str(item["resourceId"])
+            ver = item.get("version")
+            entry = {
+                "resourceId": rid,
+                "kind": "data_output",
+                **({"version": ver} if isinstance(ver, int) else {}),
+                **({"name": str(item["name"])} if item.get("name") else {}),
+                "callId": call_id,
+                "outputIndex": idx,
+                "trustLevel": trust_level,
+                "status": str(item.get("status") or "ready"),
+            }
+            existing_out = next(
+                (r for r in facts["resources"] if isinstance(r, dict) and r.get("resourceId") == rid and r.get("version") == ver),
+                None,
+            )
+            if existing_out is None:
+                facts["resources"].append(entry)
+        if not res_items and tool_name in {"browser_evaluate", "browser_eval"}:
+            fp = ExecutionLedger._result_fingerprint(result)
+            if fp != "empty":
+                data_id = f"eval:{call_id}"
+                if not any(isinstance(r, dict) and r.get("resourceId") == data_id for r in facts["resources"]):
+                    facts["resources"].append({
+                        "resourceId": data_id,
+                        "kind": "data_output",
+                        "callId": call_id,
+                        "contentHash": fp,
+                        "trustLevel": "unverified_external",
+                        "status": "ready",
+                    })
+        if len(facts["resources"]) > 80:
+            facts["resources"] = facts["resources"][-80:]
     return facts
 
 

@@ -2,6 +2,8 @@
 
 本文档记录 DV-AGENT（v0.4.x+）的 **Agent Harness（执行护栏、上下文工程与熔断降级系统）** 设计，用于指导后续在熔断策略、上下文管理、预算控制与多页签隔离方面的迭代修改。
 
+2026-12-23：上下文压缩已重构为统一投影机制（[interaction_units.py](file:///d:/DV-AGENT/packages/ai/dv_agent/interaction_units.py) + [context_projection.py](file:///d:/DV-AGENT/packages/ai/dv_agent/context_projection.py) + [compact.py](file:///d:/DV-AGENT/packages/ai/dv_agent/compact.py) + [resource-service.ts](file:///d:/DV-AGENT/src/desktop/resource-service.ts)）：引入与 `role` 正交的 `origin` 元数据与完整交互单元边界（移除 `split // 2`），统一请求预算（75% 清理 / 90% 摘要 / 60% 目标，扣除实际输出上限与 5% 安全余量，支持 `no_max_tokens` 契约重算与指纹化 Token 锚点），接通 `ResourceService` 幂等外存、区分 `purpose` 的版本级 LRU、`compact_temp` 生命周期与 SQLite `compact_checkpoints` CAS 累计引用交接，并在 `final_reply` 收尾阶段同步启用压缩。
+
 2026-12-10：已补齐工具调用时的模式检查、MCP 显式分类与逐工具授权、Todo 显式完成、结构化验收、标签页独占归属及只读 worker。自动摘要计入任务配额，有效执行时限覆盖等待中的调用。完整行为与兼容说明见 [执行内核](execution-kernel.md)。软着陆仅表示停止继续调用工具，不表示任务目标成功；未满足完成条件的任务保留失败终态。
 
 ---
@@ -57,7 +59,7 @@ flowchart TD
 | 层级 | 代码位置 | 触发条件 | 降级/熔断动作 | 用户可见表现 |
 | :--- | :--- | :--- | :--- | :--- |
 | **第 1 层：工具局部熔断** | `packages/ai/dv_agent/execution.py` (`check_call_circuit`, `record_call_outcome`)<br/>`packages/ai/dv_agent/runtime.py` (`AgentExecutor.execute` 工具循环) | - 同 `(identity, args)` 连续失败 **3 次**<br/>- 同 `(identity, args)` 连续失败 **>= 4 次**<br/>- 同一工具连续失败 **>= 6 次** | - 3 次：注入 `[执行反馈]` 警告<br/>- 4 次：不执行工具，返回 `circuitBroken: true` 错误 JSON<br/>- 6 次：加入 `disabled_tools` 本轮停用 | Trace 显示 `已熔断（重复失败已拦截）`，模型自动换路或说明阻塞 |
-| **第 2 层：上下文自愈** | `packages/ai/dv_agent/compact.py` (`resolve_context_budget`, `compact_history`)<br/>`packages/ai/dv_agent/runtime.py` | - 水位达 `usable_limit` **68%**<br/>- 清理后仍达 **85%**<br/>- 单次工具返回超动态内联上限 | - 68%：清理旧工具结果，保留最近 4 轮<br/>- 85%：后台自动分块增量摘要<br/>- 超内联上限：外存 `toolResult.save` 仅保留预览 | 全程静默自愈，不再因切换小窗口模型直接报 `CONTEXT_LIMIT` |
+| **第 2 层：上下文自愈** | `packages/ai/dv_agent/compact.py` (`resolve_context_budget`, `compact_history`)<br/>`packages/ai/dv_agent/interaction_units.py`<br/>`packages/ai/dv_agent/context_projection.py`<br/>`src/desktop/resource-service.ts` | - 输入预算使用率达 **75%**（清理）<br/>- 达 **90%** 或清理后仍超目标（**60%**）<br/>- 单次工具返回超动态内联上限 | - 75%：按 `lastUsedAt` + 大小 LRU 淘汰可可靠回读正文<br/>- 90%：按完整交互单元分段摘要（保留来源信任等级）+ CAS 原子检查点<br/>- 超内联上限：幂等 `toolResult.save` + `ResourceService` 登记 | 全程静默自愈，手动/自动/收尾共用同一投影与资源回读链路 |
 | **第 3 层：软着陆收尾** | `packages/ai/dv_agent/execution.py` (`should_soft_land`, `check_budget_watermark`)<br/>`packages/ai/dv_agent/runtime.py` | - 预算达 **80%** 或同工具连续 **8/12** 轮<br/>- 剩最后 **1** 次请求 / **95%** 时限 / 连续 **14** 轮停滞 | - 80% / 8 轮：注入 `[预算提醒]` / `[收敛提醒]`<br/>- 临近耗尽：置 `final_reply = True` 清空工具列表，允许模型做最后总结 | 模型输出阶段性进度、已完成项与下一步建议后优雅结束 |
 | **第 4 层：运行时兜底** | `packages/ai/dv_agent/runtime.py` (`TaskRuntime._execute`)<br/>`src/ui/execution-view.js` | 工具执行期间硬超时或收尾请求仍抛 `BudgetExceeded` | 捕获异常，设置 `stopReason = 'budget_exhausted'`，汇总 `taskState` | 对话流输出任务笔记进度与“可发送新消息继续” |
 
@@ -65,13 +67,13 @@ flowchart TD
 
 ## 3. 自适应上下文水位公式
 
-位于 `packages/ai/dv_agent/compact.py` 的 `resolve_context_budget(model_config, tool_clear_overrides=None)`：
+位于 `packages/ai/dv_agent/compact.py` 的 `resolve_context_budget(model_config, tool_clear_overrides=None, *, allow_max_tokens=True)`：
 
 - **总窗口**：`window = context_limit(model_config)`（默认 `131072`，最低 `4096`）
-- **输出预留**：`output_reserve = min(16384, max(4096, int(window * 0.12)))`
-- **可用输入上限**：`usable_limit = max(4096, window - output_reserve)`
-- **L1 清理水位**：`trigger = int(usable_limit * 0.68)`，`clear_at_least = max(2000, int(usable_limit * 0.15))`，`keep = 4`
-- **L2 自动摘要水位**：`auto_compact_trigger = int(usable_limit * 0.85)`
+- **输出预留**：由 `resolve_effective_output_limit` 与实际模型请求共享，优先取配置 `maxTokens`，未配置时默认 `min(4096, int(window * 0.25))`；若进入 `no_max_tokens` 兼容降级则采用已知 `maxOutputTokens` 或明确标记 `guaranteed_output_budget = False`
+- **安全余量**：`safety_margin = int(window * 0.05)`
+- **输入预算**：`input_budget = window - output_reserve - safety_margin`（计入系统提示、消息、图片、工具定义与运行时状态）
+- **水位阈值**：`trigger = int(input_budget * 0.75)`，`auto_compact_trigger = int(input_budget * 0.90)`，`target_tokens = int(input_budget * 0.60)`
 - **动态工具输出内联上限**（`runtime.py`）：
   `remaining_tokens = max(2000, usable_limit - current_tokens)`
   `inline_limit = min(24000, max(4000, remaining_tokens * 2))`

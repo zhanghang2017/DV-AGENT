@@ -77,7 +77,7 @@ class RuntimeOptimizationsTest(unittest.IsolatedAsyncioTestCase):
 
     def test_clear_tool_results_excludes_skill_read_and_budget_thresholds(self):
         budget = resolve_context_budget({"contextWindow": 131072})
-        usable = 131072 - min(16384, max(4096, int(131072 * 0.12)))
+        usable = 131072 - min(4096, int(131072 * 0.25)) - int(131072 * 0.05)
         self.assertEqual(budget["trigger"], int(usable * 0.75))
         self.assertEqual(budget["auto_compact_trigger"], int(usable * 0.90))
         self.assertEqual(budget["clear_at_least"], max(4000, int(usable * 0.12)))
@@ -540,10 +540,11 @@ class RuntimeOptimizationsTest(unittest.IsolatedAsyncioTestCase):
         ledger = ExecutionLedger({"runId": "r-streak", "metrics": {}}, {})
         for i in range(16):
             ledger.record_tool_streak("workspace_exec", {"command": f"echo step-{i}"})
+            ledger.record_progress_outcome("workspace_exec", {"command": f"echo step-{i}"}, {"stdout": f"out-{i}"})
         self.assertIsNone(ledger.should_soft_land())
 
-        for _ in range(14):
-            ledger.record_tool_streak("workspace_exec", {"command": "echo same"})
+        for _ in range(6):
+            ledger.record_progress_outcome("workspace_exec", {"command": "echo same"}, {"stdout": "out-0"})
         self.assertIsNotNone(ledger.should_soft_land())
 
     async def test_final_reply_skips_node_prompt_and_retries_stripped_dsml_stub(self):
@@ -565,9 +566,9 @@ class RuntimeOptimizationsTest(unittest.IsolatedAsyncioTestCase):
             nonlocal rounds
             rounds += 1
             seen_prompts.append((tools, [m.get("content", "") for m in messages if m.get("role") in ("system", "user")]))
-            if rounds <= 14:
+            if rounds <= 7:
                 return {"role": "assistant", "content": "", "tool_calls": [{"id": f"c{rounds}", "function": {"name": "ro_tool", "arguments": "{}"}}]}
-            if rounds == 15:
+            if rounds == 8:
                 return {"role": "assistant", "content": "先写报告主体。<｜DSML｜function_calls><｜DSML｜invoke name=\"workspace_exec\"></｜DSML｜invoke></｜DSML｜function_calls>", "tool_calls": []}
             return {"role": "assistant", "content": "## 完整分析报告\n\n这里是直接输出的正文内容，包含所有已验证的数据与结论。", "tool_calls": []}
 
@@ -584,9 +585,9 @@ class RuntimeOptimizationsTest(unittest.IsolatedAsyncioTestCase):
         chat = {"id": "c-soft-land", "messages": [{"role": "user", "content": "请调研并写报告"}], "traces": []}
         await AgentExecutor().execute(RunContext(run, chat, {}, "", registry, rt))
 
-        self.assertEqual(rounds, 16)
-        self.assertEqual(seen_prompts[14][0], [])
-        self.assertFalse(any("[当前节点：Craft 模式]" in str(c) for c in seen_prompts[14][1]))
+        self.assertEqual(rounds, 9)
+        self.assertEqual(seen_prompts[7][0], [])
+        self.assertFalse(any("[当前节点：Craft 模式]" in str(c) for c in seen_prompts[7][1]))
         self.assertIn("## 完整分析报告", chat["messages"][-1]["content"])
 
     async def test_system_prompt_identifies_host_without_promoting_shell(self):
@@ -2145,7 +2146,9 @@ class RuntimeOptimizationsTest(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(chat2["compact"]["upto"], 0)
         self.assertEqual(m2.calls, 2)
-        self.assertIn("failedBoundary", chat2["compact"])
+        self.assertIn("failedAttempt", chat2["compact"])
+        self.assertEqual(chat2["compact"]["failedAttempt"]["errorCategory"], "MODEL_OUTPUT_TRUNCATED")
+        self.assertTrue(chat2["compact"]["failedAttempt"]["fingerprint"])
 
         # Same boundary must not retry on the next turn
         _, changed3 = asyncio.run(

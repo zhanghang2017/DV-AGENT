@@ -55,16 +55,86 @@ class McpInvocationService:
         if name not in config.get("effectTools", ()):
             if authorize:
                 await self.authorize(host=host, mcp=mcp, run=run, server_id=server, name=name, args=args, session=session)
-            return await mcp.call(server, name, args)
+            result = await mcp.call(server, name, args)
+        else:
+            await session.permission(True)
+            try:
+                identity = {"runId": run["runId"], "server": server, "tool": name}
+                ticket = await host("mcp.effect.prepare", {**identity, "input": args}, timeout=0)
+            finally:
+                await session.permission(False)
+            result = await mcp.call(server, name, args)
+            result = await host("mcp.effect.complete", {**identity, "ticket": ticket, "result": result}, timeout=0)
+        return await self._register_mcp_resources(host=host, run=run, server=server, config=config, result=result)
 
-        await session.permission(True)
+    async def _register_mcp_resources(self, *, host: Any, run: dict, server: str, config: dict, result: Any) -> Any:
+        if not callable(host) or not isinstance(result, dict):
+            return result
+        content_blocks = result.get("content") if isinstance(result.get("content"), list) else []
+        structured = result.get("structuredContent")
+        registered: list[dict] = []
+        account = str(config.get("account") or config.get("profileId") or "")
+        run_id = str(run.get("runId") or "")
         try:
-            identity = {"runId": run["runId"], "server": server, "tool": name}
-            ticket = await host("mcp.effect.prepare", {**identity, "input": args}, timeout=0)
-        finally:
-            await session.permission(False)
-        result = await mcp.call(server, name, args)
-        return await host("mcp.effect.complete", {**identity, "ticket": ticket, "result": result}, timeout=0)
+            for idx, block in enumerate(content_blocks):
+                if not isinstance(block, dict):
+                    continue
+                btype = block.get("type")
+                if btype == "resource_link" and isinstance(block.get("uri"), str):
+                    uri = block["uri"].strip()
+                    res = await host("resource.register", {
+                        "runId": run_id,
+                        "provider": "external_mcp",
+                        "sourceKey": f"mcp:{server}:{account}:{uri}",
+                        "name": str(block.get("name") or uri.rsplit("/", 1)[-1] or "resource"),
+                        "mimeType": str(block.get("mimeType") or "application/octet-stream"),
+                        "capabilities": ["read", "mount"],
+                        "status": "pending",
+                        "trustLevel": "unverified_external",
+                        "hostSaved": False,
+                        "origin": {"provider": "external_mcp", "server": server, "account": account, "uri": uri},
+                        "outputIndex": idx,
+                    })
+                    if isinstance(res, dict) and res.get("resourceId"):
+                        registered.append({"resourceId": res["resourceId"], "version": res.get("version", 0), "status": res.get("status", "pending"), "name": res.get("name"), "uri": uri, "server": server})
+                elif btype == "resource" and isinstance(block.get("resource"), dict):
+                    emb = block["resource"]
+                    uri = str(emb.get("uri") or f"mcp://{server}/embedded/{idx}")
+                    text_or_blob = emb.get("text") if isinstance(emb.get("text"), str) else emb.get("blob")
+                    if isinstance(text_or_blob, str) and text_or_blob:
+                        res = await host("resource.register", {
+                            "runId": run_id,
+                            "provider": "external_mcp",
+                            "sourceKey": f"mcp:{server}:{account}:{uri}",
+                            "name": str(emb.get("name") or uri.rsplit("/", 1)[-1] or "embedded"),
+                            "mimeType": str(emb.get("mimeType") or ("text/plain; charset=utf-8" if "text" in emb else "application/octet-stream")),
+                            "capabilities": ["read", "search", "mount"],
+                            "trustLevel": "unverified_external",
+                            "origin": {"provider": "external_mcp", "server": server, "account": account, "uri": uri},
+                            "content": text_or_blob,
+                            "outputIndex": idx,
+                        })
+                        if isinstance(res, dict) and res.get("resourceId"):
+                            registered.append({"resourceId": res["resourceId"], "version": res.get("version", 1), "status": res.get("status", "ready"), "name": res.get("name"), "mimeType": res.get("mimeType")})
+            if structured is not None:
+                res = await host("resource.register", {
+                    "runId": run_id,
+                    "provider": "external_mcp",
+                    "name": f"{server}-structured.json",
+                    "mimeType": "application/json; charset=utf-8",
+                    "capabilities": ["read", "search", "mount"],
+                    "trustLevel": "unverified_external",
+                    "origin": {"provider": "external_mcp", "server": server, "account": account},
+                    "content": json.dumps(structured, ensure_ascii=False),
+                    "outputIndex": len(content_blocks),
+                })
+                if isinstance(res, dict) and res.get("resourceId"):
+                    registered.append({"resourceId": res["resourceId"], "version": res.get("version", 1), "status": res.get("status", "ready"), "name": res.get("name"), "mimeType": res.get("mimeType")})
+        except Exception as err:
+            return {**result, "resourceRegistrationError": str(err)}
+        if registered:
+            return {**result, "resources": registered}
+        return result
 
     def register_tools(self, registry: Any, *, host: Any, mcp: Any, run: dict, session: Any) -> None:
         for entry in mcp.tools():

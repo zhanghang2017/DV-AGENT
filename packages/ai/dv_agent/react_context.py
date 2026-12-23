@@ -9,7 +9,8 @@ from datetime import datetime
 from typing import Any
 
 from . import deliverables
-from .compact import archived_skill_reads, compact_history, clear_tool_results, estimate_messages_tokens, pinned_skill_contents, resolve_context_budget
+from .compact import archived_skill_reads, compact_history, clear_tool_results, estimate_messages_tokens, estimate_request_tokens, pinned_skill_contents, resolve_context_budget
+from .model import is_max_tokens_unsupported
 from .errors import AppError
 from .execution import build_task_snapshot
 from .tool_policy import CONTROL_TOOLS
@@ -61,7 +62,12 @@ class ContextService:
         tool_filter: Any,
         pending_feedback: str | None,
     ) -> StepContext:
-        budget = resolve_context_budget(context.model, getattr(ledger, "tool_clear_overrides", None))
+        allow_max = not is_max_tokens_unsupported(context.model, getattr(rt, "model", None))
+        budget = resolve_context_budget(
+            context.model,
+            getattr(ledger, "tool_clear_overrides", None),
+            allow_max_tokens=allow_max,
+        )
         prompt = {**system}
         prev_compact_upto = (chat.get("compact") or {}).get("upto", 0) if isinstance(chat.get("compact"), dict) else 0
         history, compacted = await compact_history(chat, prompt, summary_model, context.model, context.key)
@@ -117,7 +123,7 @@ class ContextService:
         auto_compacted = False
         escalate_tier2 = current_tokens >= budget["trigger"] and (not cleared or clear_rounds >= 2)
         auto_compact_due = current_tokens >= budget["auto_compact_trigger"] or escalate_tier2
-        if not final_reply and auto_compact_due:
+        if auto_compact_due:
             history, auto_compacted = await compact_history(
                 chat,
                 prompt,
@@ -126,6 +132,7 @@ class ContextService:
                 context.key,
                 auto_trigger=budget["trigger"] if escalate_tier2 else budget["auto_compact_trigger"],
                 current_tokens=current_tokens,
+                allow_max_tokens=allow_max,
             )
             if auto_compacted:
                 ledger.reset_token_anchor()
@@ -176,7 +183,7 @@ class ContextService:
             if desc and desc.visibility_check and not desc.visibility_check(run):
                 return False
             if final_reply and (
-                not run.get("deliverables")
+                (not run.get("deliverables") and not run.get("confirmedDocumentTargets"))
                 or not (desc and desc.allow_in_final_reply_with_deliverables)
             ):
                 return False
@@ -469,10 +476,16 @@ class ContextService:
                 })
         if visual_msg := media.build_visual_context_message():
             model_messages.append(visual_msg)
-        chat["context"]["tokens"] = estimate_messages_tokens(model_messages)
-        if chat["context"]["tokens"] > chat["context"]["limit"]:
+        req_tokens = estimate_request_tokens(model_messages, tools)
+        chat["context"]["tokens"] = req_tokens
+        if req_tokens > budget["input_budget"]:
             await rt.checkpoint()
             raise AppError("上下文已超过配置上限，请先手动压缩上下文或新建对话", "CONTEXT_LIMIT")
+        sanitized_model_messages = [
+            {k: v for k, v in m.items() if k not in ("origin", "meta", "isRuntime")}
+            for m in model_messages
+        ]
+        model_messages = sanitized_model_messages
 
         return StepContext(
             prompt=prompt,

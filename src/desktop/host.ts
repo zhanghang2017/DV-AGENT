@@ -1,4 +1,5 @@
 import {randomUUID} from 'node:crypto';
+import path from 'node:path';
 import {BrowserTools,handoffPageUrl} from './browser-tools.js';
 import {buildTabContext,MAX_SHARED_TABS,sanitizeOrigin,type SharedTabGrant} from './tabs.js';
 import type {Tabs} from './tabs.js';
@@ -6,6 +7,7 @@ import {builtinPackages,type BuiltinSkillPackage,type PngToolEffect} from './bui
 import type {ChatImages} from './chat-images.js';
 import type {ToolResults} from './tool-results.js';
 import {type ArtifactsStore} from './artifacts.js';
+import {ResourceService} from './resource-service.js';
 import {WorkspaceSandbox} from './workspace-exec.js';
 import {researchOrigin,researchUrl,matchesResearchSource} from './research-scope.js';
 import {handleWorkspaceHostMethod,WORKSPACE_HOST_METHODS} from './host-workspace.js';
@@ -83,7 +85,7 @@ export class DesktopHost {
     return this.builtinMcp.get('playwright') as BrowserExecutionProvider|undefined;
   }
   constructor(private tabs:Tabs,private changed:()=>void,private waiting:(runId:string,waiting:boolean)=>void,private mcpEnabled:(id:string)=>boolean,
-    private downloads?:PngDownloads,private packages:readonly BuiltinSkillPackage[]=builtinPackages,private isFullAccess:()=>boolean=()=>false,private images?:ChatImages,private toolResults?:ToolResults,private artifacts?:ArtifactsStore,readonly sandbox=new WorkspaceSandbox()){this.tools=new BrowserTools(tabs);}
+    private downloads?:PngDownloads,private packages:readonly BuiltinSkillPackage[]=builtinPackages,private isFullAccess:()=>boolean=()=>false,private images?:ChatImages,private toolResults?:ToolResults,private artifacts?:ArtifactsStore,readonly sandbox=new WorkspaceSandbox(),readonly resources:ResourceService=new ResourceService(path.join(process.cwd(),'.dv-resources'),undefined,{toolResults,artifacts,images})){this.tools=new BrowserTools(tabs);}
   setBrowserProvider(provider?:BrowserExecutionProvider){
     if(!provider){
       this.builtinMcp.unregister('playwright');
@@ -364,7 +366,10 @@ export class DesktopHost {
     this.changed();
   }
   private releaseRunResources(runId:string):Promise<void>{
-    return this.builtinMcp.releaseRun(runId);
+    return Promise.all([
+      this.builtinMcp.releaseRun(runId),
+      this.resources.releaseRunTemp(runId).catch(()=>{}),
+    ]).then(()=>{});
   }
   finish(runId:string){
     const active=this.actives.get(runId);
@@ -637,6 +642,7 @@ export class DesktopHost {
           images:this.images,
           toolResults:this.toolResults,
           artifacts:this.artifacts,
+          resources:this.resources,
           sandbox:this.sandbox,
           authorize:(runId,scope,detail,options)=>this.authorize(runId,scope,detail,options),
         },
@@ -662,6 +668,7 @@ export class DesktopHost {
           tools:this.tools,
           builtinMcp:this.builtinMcp,
           images:this.images,
+          resources:this.resources,
           get:runId=>this.get(runId),
           assertBrowserAvailable:runActive=>this.assertBrowserAvailable(runActive),
           withTabLock:(key,fn)=>this.withTabLock(key,fn),

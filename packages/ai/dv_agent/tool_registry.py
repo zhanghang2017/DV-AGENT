@@ -278,12 +278,12 @@ class ToolRegistry:
             ),
             untrusted_output=resolved_untrusted,
             allow_offload=(
-                name not in {"skill_read", "tool_result_read", "task_state_read", "task_state_update"}
+                name not in {"skill_read", "tool_result_read", "resource_read", "task_state_read", "task_state_update"}
                 if allow_offload is None
                 else bool(allow_offload)
             ),
             allow_in_final_reply_with_deliverables=(
-                name in {"artifact_write", "artifact_edit", "artifact_submit", "artifact_read", "artifact_list", "doc_write", "tool_result_read", "todo_update"}
+                name in {"artifact_write", "artifact_edit", "artifact_submit", "artifact_read", "artifact_list", "doc_write", "doc_read", "tool_result_read", "resource_read", "resource_list", "todo_update"}
                 if allow_in_final_reply_with_deliverables is None
                 else bool(allow_in_final_reply_with_deliverables)
             ),

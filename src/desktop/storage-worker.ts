@@ -5,6 +5,7 @@ import {hasUncertainEffect,repair} from './repository.js';
 import {DEFAULT_EXECUTION_LIMITS,emptyData,type Data} from './data-validation.js';
 import {createStorageDb} from './storage-db.js';
 import {createBrowserMethods,createSettingsMethods} from './storage-repos.js';
+import {commitCompactCheckpoint,createResourceMethods,ensureResourceTables} from './resource-storage.js';
 
 const db=new DatabaseSync(workerData.file);
 const storageDb=createStorageDb(db);
@@ -313,6 +314,7 @@ const methods:Record<string,(args:any)=>any>={
         PRIMARY KEY(chat_id,name,position)
       );
     `);
+    ensureResourceTables(db);
     const credentialStorageVersion=meta('credentialStorageVersion',0);
     if(![0,1,2].includes(credentialStorageVersion))throw new Error('凭据存储版本高于当前程序支持版本');
     check();return {initialized:meta('initialized',false),credentialStorageVersion};
@@ -417,17 +419,38 @@ const methods:Record<string,(args:any)=>any>={
   compactChat:args=>transaction(()=>{
     const row=get('SELECT body FROM conversations WHERE id=?',args.id),value=parse(row);
     if(!value)throw new Error('对话不存在');
-    const count=get('SELECT count(*) AS n FROM messages WHERE chat_id=?',args.id).n;
-    if(!Number.isInteger(args.compact?.upto)||args.compact.upto<1||args.compact.upto>count||typeof args.compact.summary!=='string'||!args.compact.summary.trim()||!Number.isFinite(args.context?.tokens)||args.context.tokens<0||!Number.isFinite(args.context?.limit))throw new Error('压缩结果无效');
-    Object.assign(value,{compact:args.compact,context:args.context});
-    run('UPDATE conversations SET body=? WHERE id=?',JSON.stringify(value),args.id);return true;
+    const msgs=all('SELECT body FROM messages WHERE chat_id=? ORDER BY position ASC',args.id).map(parse);
+    const count=msgs.length;
+    if(args.expectedMessageCount!==undefined&&args.expectedMessageCount!==count){
+      throw new Error('对话消息数量已变化，拒绝提交过期压缩检查点');
+    }
+    if(args.expectedHistoryDigest){
+      const upto=Number.isInteger(args.compact?.upto)?args.compact.upto:count;
+      const digest=createHash('sha256').update(JSON.stringify(msgs.slice(0,upto))).digest('hex');
+      if(args.expectedHistoryDigest!==digest)throw new Error('历史内容已变化，拒绝提交过期压缩检查点');
+    }
+    if(!Number.isInteger(args.compact?.upto)||args.compact.upto<0||args.compact.upto>count||typeof args.compact.summary!=='string'||!Number.isFinite(args.context?.tokens)||args.context.tokens<0||!Number.isFinite(args.context?.limit))throw new Error('压缩结果无效');
+    if(args.compact.upto>0&&!args.compact.summary.trim())throw new Error('压缩结果无效');
+    Object.assign(value,{compact:args.compact,context:args.context,...(args.toolClear?{toolClear:args.toolClear}:{})});
+    run('UPDATE conversations SET body=? WHERE id=?',JSON.stringify(value),args.id);
+    if(args.checkpointPayload){
+      commitCompactCheckpoint(storageDb,{
+        chatId:args.id,
+        historyRevision:count,
+        rangeDigest:args.expectedHistoryDigest||'',
+        upto:args.compact.upto,
+        ...args.checkpointPayload,
+      });
+    }
+    return true;
   }),
   removeChats:args=>transaction(()=>removeConversations(args)),
   start:args=>transaction(()=>{const value=chat(args.chatId);if(!value)throw new Error('对话不存在');value.modelId=args.modelId;value.updated=Date.now();if(args.sourceUrl&&!value.sourceUrl){value.sourceUrl=args.sourceUrl;value.sourceTitle=args.sourceTitle??'';value.sourceOrigin=args.sourceOrigin??'';}if(!value.messages.length)value.title=args.text.trim().slice(0,30)||'图片对话';value.messages.push({role:'user',runId:args.run.runId,content:args.text,...(args.attachments?.length?{attachments:args.attachments}:{})});saveChat(value);saveRun(args.run);setMeta('selectedModel',args.modelId);return value;}),
-  checkpoint:args=>transaction(()=>{const previous=parse(get('SELECT body FROM runs WHERE id=?',args.runId));if(!previous||previous.chatId!==args.chat.id)throw new Error('任务已失效');if(previous.checkpoint===args.sequence)return;if(previous.checkpoint+1!==args.sequence)throw new Error('检查点乱序');saveChat(args.chat);saveRun({...args.run,checkpoint:args.sequence});}),
+  checkpoint:args=>transaction(()=>{const previous=parse(get('SELECT body FROM runs WHERE id=?',args.runId));if(!previous||previous.chatId!==args.chat.id)throw new Error('任务已失效');if(previous.checkpoint===args.sequence)return;if(previous.checkpoint+1!==args.sequence)throw new Error('检查点乱序');saveChat(args.chat);saveRun({...args.run,checkpoint:args.sequence});if(args.checkpointPayload){commitCompactCheckpoint(storageDb,{chatId:args.chat.id,runId:args.runId,historyRevision:(args.chat.messages||[]).length,upto:args.chat?.compact?.upto??0,...args.checkpointPayload});}}),
   stream:args=>transaction(()=>{const row=get('SELECT body FROM messages WHERE chat_id=? AND position=?',args.chatId,args.messageIndex),value=parse(row);if(value&&value.role!=='assistant')throw new Error('无效流式消息位置');if(!row){const count=get('SELECT count(*) AS n FROM messages WHERE chat_id=?',args.chatId).n;if(args.messageIndex!==count)throw new Error('无效流式消息位置');}run('INSERT INTO messages VALUES (?,?,?,?) ON CONFLICT(chat_id,position) DO UPDATE SET body=excluded.body',randomUUID(),args.chatId,args.messageIndex,JSON.stringify({...value,role:'assistant',runId:args.runId,content:args.content,...(Number.isFinite(args.reasoningElapsedMs)?{reasoningElapsedMs:args.reasoningElapsedMs}:{}),...(typeof args.reasoning==='string'?{reasoning:args.reasoning}:{}),...(args.reasoningStatus?{reasoningStatus:args.reasoningStatus}:{})}));}),
   close(){db.exec('PRAGMA wal_checkpoint(TRUNCATE)');db.close();return true;},
   ...createBrowserMethods(storageDb),
+  ...createResourceMethods(storageDb),
 };
 parentPort!.on('message',({id,method,args})=>{try{const fn=methods[method];if(!fn)throw new Error('未知存储操作');const result=fn(args??{});parentPort!.postMessage({id,result});if(method==='close')parentPort!.close();}catch(error:any){parentPort!.postMessage({id,error:error.message});}});
 db.exec('PRAGMA foreign_keys=ON; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA busy_timeout=5000;');

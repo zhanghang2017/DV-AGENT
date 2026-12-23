@@ -116,11 +116,23 @@ class Application:
                     raise AppError("模型不存在")
                 try:
                     async with asyncio.timeout(90):
-                        await compact_history(chat, {"role": "system", "content": "你是 DV-AGENT 的浏览器助手。"},
-                                              self.model, model, await self.config.secret("model:" + model["id"]), manual=True)
+                        await compact_history(
+                            chat,
+                            {"role": "system", "content": "你是 DV-AGENT 的浏览器助手。"},
+                            self.model,
+                            model,
+                            await self.config.secret("model:" + model["id"]),
+                            manual=True,
+                            usage_records=args.get("usageRecords"),
+                        )
                 except TimeoutError:
                     raise AppError("压缩超时，原上下文已保留，请重试", "COMPACT_TIMEOUT") from None
-                return {"compact": chat["compact"], "context": chat["context"]}
+                out = {"compact": chat["compact"], "context": chat["context"]}
+                if isinstance(chat.get("_checkpointPayload"), dict):
+                    out["checkpointPayload"] = chat.pop("_checkpointPayload")
+                if isinstance(chat.get("_expectedHistoryDigest"), str):
+                    out["expectedHistoryDigest"] = chat.pop("_expectedHistoryDigest")
+                return out
         if method == "chat.stop":
             await self.runtime.stop(run_id=args.get("runId"), tab_id=args.get("tabId"))
             return True

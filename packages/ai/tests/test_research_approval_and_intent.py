@@ -72,8 +72,9 @@ class ResearchApprovalAndIntentTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(normalize_public_origin("http://localhost.local/test"))
         self.assertEqual(
             browser_environment("https://www.figma.com/design/J91jXmBXEsNDzrwNe2lPxP/%E9%A6%96%E9%A1%B5?node-id=25-29&m=dev 实现这个效果"),
-            "user",
+            "work",
         )
+        self.assertEqual(browser_environment("分析当前页面上的内容"), "user")
         self.assertEqual(browser_environment("打开 https://example.com"), "open")
         self.assertEqual(browser_environment("查一下 https://developer.mozilla.org 文档里的缓存头"), "work")
         self.assertEqual(browser_environment("调研一下 React 19 新特性"), "work")

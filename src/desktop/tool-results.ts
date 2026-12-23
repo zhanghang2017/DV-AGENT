@@ -152,6 +152,10 @@ export class ToolResults {
     const nextOffset=offset+slice.length<text.length?offset+slice.length:null;
     return {ref,tool:record.tool,totalChars:record.totalChars,offset,limit,hasMore:nextOffset!==null,nextOffset,content:slice};
   }
+  async remove(chatId:string,ref:unknown){
+    if(!validId(ref))return;
+    await rm(this.file(chatId,ref),{force:true}).catch(()=>{});
+  }
   async removeChat(chatId:string){
     await rm(this.folder(chatId),{recursive:true,force:true});
   }

@@ -395,7 +395,7 @@ class ExecutionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(last_req[0]['role'], 'system')
         self.assertEqual(last_req[1], {'role': 'user', 'content': 'go'})
         self.assertTrue(any('[模型记录的任务笔记' in str(m.get('content', '')) for m in last_req[2:]))
-        self.assertTrue(any('[执行反馈]' in str(m.get('content', '')) for m in last_req[2:]))
+        self.assertTrue(any('[执行反馈]' in str(m.get('content', '')) for req in requests for m in req[2:]))
 
     async def test_parallel_tasks_runs_concurrently_isolates_mutating_tools_and_handles_partial_failure(self):
         from dv_agent.runtime import _run_parallel_tasks
@@ -538,3 +538,56 @@ class ExecutionTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn('browser_evaluate', ledger.disabled_tools)
         self.assertIn('相同工具与参数已连续失败 4 次', ledger.check_call_circuit('browser_evaluate', {'function': '() => same_err'}))
         self.assertIsNone(ledger.check_call_circuit('browser_evaluate', {'function': '() => valid_call'}))
+
+    def test_progress_and_stagnation_detection(self):
+        ledger = ExecutionLedger({'runId': 'r-prog', 'metrics': {}}, {})
+        for i in range(10):
+            self.assertIsNone(ledger.record_progress_outcome('browser_evaluate', {'function': 'same()'}, {'val': i}))
+        self.assertIsNone(ledger.should_soft_land())
+
+        self.assertIsNone(ledger.record_progress_outcome('browser_evaluate', {'function': 'f1()'}, {'val': 0}))
+        self.assertIsNone(ledger.record_progress_outcome('browser_evaluate', {'function': 'f2()'}, {'val': 0}))
+        self.assertEqual(ledger.record_progress_outcome('browser_evaluate', {'function': 'f3()'}, {'val': 0}), 'replan')
+        self.assertIsNone(ledger.record_progress_outcome('browser_evaluate', {'function': 'f4()'}, {}))
+        self.assertIsNone(ledger.record_progress_outcome('browser_evaluate', {'function': 'f5()'}, {}))
+        self.assertEqual(ledger.record_progress_outcome('browser_evaluate', {'function': 'f6()'}, {}), 'stagnation_blocked')
+        self.assertIsNotNone(ledger.should_soft_land())
+
+        ledger2 = ExecutionLedger({'runId': 'r-poll', 'metrics': {}}, {})
+        for _ in range(8):
+            self.assertIsNone(ledger2.record_progress_outcome('poll_tool', {}, {'status': 'waiting'}, polling_active=True))
+        self.assertIsNone(ledger2.should_soft_land())
+
+    def test_ask_user_multi_deliverables_and_work_routing(self):
+        from dv_agent.control_tools import handle_ask_user
+        from dv_agent.research_intent import browser_environment
+
+        self.assertEqual(browser_environment('帮我抓取未知站点数据并整理'), 'work')
+        self.assertEqual(browser_environment('分析当前页面上的表格'), 'user')
+        self.assertEqual(browser_environment('打开 https://example.com'), 'open')
+
+        run = {'runId': 'r-ask', 'metrics': {}, 'askUserCount': 0}
+
+        class _Sess:
+            running = run
+
+            async def wait_interaction(self, _kind, _payload):
+                return {'answers': [{'id': 'fmt', 'selectedIds': ['combo']}]}
+
+        res = asyncio.run(handle_ask_user(_Sess(), {
+            'questions': [{
+                'id': 'fmt',
+                'question': '选择输出格式',
+                'options': [
+                    {
+                        'id': 'combo',
+                        'label': 'Excel + Word',
+                        'documentTargets': [{'format': 'xlsx'}, {'format': 'docx'}],
+                    },
+                    {'id': 'md', 'label': 'Markdown'},
+                ],
+            }]
+        }))
+        self.assertTrue(res['answered'])
+        self.assertEqual(len(run.get('deliverables') or []), 2)
+        self.assertEqual({d.get('extension') for d in run['deliverables']}, {'.xlsx', '.docx'})
