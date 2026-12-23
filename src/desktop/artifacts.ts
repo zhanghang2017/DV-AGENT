@@ -1,5 +1,5 @@
 import {createHash,randomUUID} from 'node:crypto';
-import {link,lstat,mkdir,open,readdir,readFile,realpath,rm,stat,writeFile} from 'node:fs/promises';
+import {link,lstat,mkdir,open,readdir,readFile,realpath,rename,rm,stat} from 'node:fs/promises';
 import path from 'node:path';
 
 export const MAX_ARTIFACT_BYTES=10*1024*1024;
@@ -78,6 +78,8 @@ export interface ArtifactMeta{
   path:string;
   previewUrl:string;
   mimeType:string;
+  version?:string;
+  digest?:string;
   sizeBytes:number;
   updatedAt:number;
 }
@@ -186,10 +188,20 @@ export class ArtifactsStore{
       }
     }
     await mkdir(path.dirname(target),{recursive:true});
-    await writeFile(target,buf);
+    // Publish a complete revision so concurrent readers cannot see a partial overwrite.
+    const temporary=path.join(path.dirname(target),`.write-${randomUUID()}`);
+    const file=await open(temporary,'wx');
+    try{
+      try{await file.writeFile(buf);}finally{await file.close();}
+      await rename(temporary,target);
+    }finally{
+      await rm(temporary,{force:true});
+    }
     const realTarget=await this.assertExistingWithin(dir,target);
     const st=await stat(realTarget);
     const meta=this.meta(chatId,name,target,st.size,Math.round(st.mtimeMs));
+    meta.version=randomUUID();
+    meta.digest=createHash('sha256').update(buf).digest('hex');
     return runId?{...meta,name:relative}:meta;
   }
 

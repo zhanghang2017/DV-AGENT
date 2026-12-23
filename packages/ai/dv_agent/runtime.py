@@ -26,6 +26,7 @@ from .parallel import RunParallelTracker, register_parallel_tool, run_parallel_t
 from .research_intent import browser_environment, classify_conversation_intent, draft_research_plan, might_need_research_routing
 from .tool_registry import ToolRegistry, activate_skill_tools, activate_tools, register_tool_result_read, register_tool_search
 from .control_tools import register_control_tools
+from .artifact_receipts import artifact_host
 from .workspace_tools import _requested_document_targets, register_workspace_tools
 from .browser_tools import register_browser_tools, wait_browser_handoff
 from .browser_state import (
@@ -45,6 +46,10 @@ def _pop_empty_assistant(chat: dict) -> None:
     if messages and messages[-1].get("role") == "assistant" and not messages[-1].get("content") and not messages[-1].get("tool_calls"):
         if not messages[-1].get("reasoning"):
             messages.pop()
+
+
+def _stop_notice(run):
+    return "已停止；仍有操作结果待核实。" if run.get("unresolvedUncertainActions") else "已停止。"
 
 
 def _append_terminal_assistant_notice(chat: dict, run_id: str, notice: str) -> None:
@@ -591,13 +596,14 @@ class TaskRuntime:
     def make_tools(self, run, session=None):
         session = session or self
         registry = ToolRegistry()
-        register_workspace_tools(registry, session, run, self.host, self.config)
-        register_tool_result_read(registry, run, self.host)
+        host = artifact_host(self.host, session)
+        register_workspace_tools(registry, session, run, host, self.config)
+        register_tool_result_read(registry, run, host)
         register_control_tools(registry, session, run)
         register_parallel_tool(registry, session, _run_parallel_tasks)
-        register_browser_tools(registry, session, run, self.host, self.browser_tools)
-        register_tool_search(registry, session, run, self.host)
-        self.mcp_service.register_tools(registry, host=self.host, mcp=self.mcp, run=run, session=session)
+        register_browser_tools(registry, session, run, host, self.browser_tools)
+        register_tool_search(registry, session, run, host)
+        self.mcp_service.register_tools(registry, host=host, mcp=self.mcp, run=run, session=session)
         return registry
 
     async def permission(self, waiting, run_id=None):
@@ -709,7 +715,7 @@ class TaskRuntime:
         except asyncio.CancelledError:
             run["status"] = "cancelled"
             run["executionOutcome"] = "incomplete"
-            _append_terminal_assistant_notice(chat, run.get("runId", ""), "已停止；已发出的操作可能已经生效。")
+            _append_terminal_assistant_notice(chat, run.get("runId", ""), _stop_notice(run))
         except StateIntegrityError as error:
             run.update(status="failed", executionOutcome="incomplete", stopReason="state_integrity_error",
                        outcomeReason=str(error), error=str(error))
@@ -745,6 +751,6 @@ class TaskRuntime:
                 if run.get("status") not in {"succeeded", "failed", "cancelled"}:
                     run.update(status="cancelled", executionOutcome="incomplete", updated=now())
                     if session.context:
-                        _append_terminal_assistant_notice(session.context.chat, run.get("runId", ""), '已停止；已发出的操作可能已经生效。')
+                        _append_terminal_assistant_notice(session.context.chat, run.get("runId", ""), _stop_notice(run))
                 await self._finalize_session(session)
 

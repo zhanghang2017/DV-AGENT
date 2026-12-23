@@ -14,6 +14,7 @@ from .errors import AppError
 from .tool_registry import seed_activated_tools
 from .reliability import source_index
 from .uncertain_actions import context_summary_for_model, merge_resume_uncertain_actions
+from .artifact_receipts import artifact_host
 from .workspace_tools import refresh_artifacts_index
 
 
@@ -221,7 +222,7 @@ class ContextService:
         if not run.get("_artifactsIndexLoaded") and (
             run.get("artifacts") or run.get("deliverables") or run.get("deliveryReceipts")
         ) and callable(getattr(rt, "host", None)):
-            await refresh_artifacts_index(run, rt.host)
+            await refresh_artifacts_index(run, artifact_host(rt.host, rt))
         artifacts_index = run.get("_artifactsIndex")
         if isinstance(artifacts_index, dict) and artifacts_index.get("total", 0) > 0 and not final_reply:
             model_messages.append({

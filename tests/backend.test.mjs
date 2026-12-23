@@ -10,6 +10,7 @@ import {Readable} from 'node:stream';
 import {Repository} from '../dist/desktop/repository.js';
 import {DesktopApplication} from '../dist/desktop/application.js';
 import {BackendBridge} from '../dist/desktop/backend.js';
+import {ArtifactsStore} from '../dist/desktop/artifacts.js';
 import {DesktopHost} from '../dist/desktop/host.js';
 import {DownloadManager} from '../dist/desktop/downloads.js';
 import {buildUnifiedBrowserCatalog} from '../dist/desktop/browser-tools.js';
@@ -49,7 +50,7 @@ async function fixture(t,options={},prepareRuntime,downloads){
   let mutations=0;
   const tabs={active:'first',get(id='first'){assert.equal(id,'first');return {id:'first',revision:1,view:{webContents:{getURL:()=> 'https://example.test/',executeJavaScriptInIsolatedWorld:async()=>{mutations++;return true;}}}};}};
   let bridge;
-  const host=new DesktopHost(tabs,()=>{},(runId,waiting)=>{if(bridge.status==='ready')void bridge.request('run.permission',{runId,waiting}).catch(()=>{});},id=>repository.publicSettings().mcp.some(c=>c.id===id&&c.enabled),downloads);
+  const host=new DesktopHost(tabs,()=>{},(runId,waiting)=>{if(bridge.status==='ready')void bridge.request('run.permission',{runId,waiting}).catch(()=>{});},id=>repository.publicSettings().mcp.some(c=>c.id===id&&c.enabled),downloads,undefined,undefined,undefined,undefined,new ArtifactsStore(path.join(directory, 'artifacts')));
   host.setBrowserProvider({
     listTools:async()=>[],
     call:async(target,name,args)=>{
@@ -93,6 +94,34 @@ async function configure(bridge,base,key='fixture-key'){
   const modelId=await bridge.request('model.save',{value:{name:'Test',baseURL:base,model:'fixture',key}});
   const chatId=await bridge.request('chat.new');return {modelId,chatId};
 }
+
+test('a cold RPC backend generates and reads a scoped workbook',async t=>{
+  const f=await fixture(t);
+  const base=await kernelHttp(t,async(req,res)=>{
+    let raw='';
+    for await(const chunk of req)raw+=chunk;
+    const data=JSON.parse(raw);
+    const replies=data.messages.filter(message=>message.role==='tool');
+    if(!data.tools?.length||replies.some(message=>message.tool_call_id==='read-sheet')){
+      return sse(res,{content:'已完成核验。'});
+    }
+    if(replies.some(message=>message.tool_call_id==='write-sheet')){
+      return sse(res,toolCall('read-sheet','doc_read',{artifactName:'report.xlsx',sheet:'KPI',maxRows:20}));
+    }
+    if(!data.tools.some(tool=>tool.function.name==='doc_write')){
+      return sse(res,toolCall('locate','tool_search',{names:['doc_write']}));
+    }
+    return sse(res,toolCall('write-sheet','doc_write',{name:'report.xlsx',content:{sheets:[{name:'KPI',rows:[['indicator','value'],['total',42]]}]}}));
+  });
+  const ids=await configure(f.bridge,base);
+  await f.bridge.request('chat.send',{...ids,text:'生成 report.xlsx 并核验 KPI 工作表。',tabId:'first'});
+  await wait(()=>!f.bridge.busy,'Cold workbook round trip');
+  const chat=await f.repository.chat(ids.chatId);
+  const trace=chat.traces.find(entry=>entry.id==='read-sheet');
+  assert.ok(trace,JSON.stringify(chat.traces.map(({name,detail})=>[name,detail.slice(0,160)])));
+  assert.equal(trace.invocationStatus,'succeeded',trace.detail);
+  assert.deepEqual(JSON.parse(trace.detail).rows,[['indicator','value'],['total','42']]);
+});
 
 test('Python invokes bundled Filesystem only after permission and saves a browser report',async t=>{
   const f=await fixture(t,{},config=>filesystemRuntime(config,electron,path.resolve('dist/mcp/filesystem')));

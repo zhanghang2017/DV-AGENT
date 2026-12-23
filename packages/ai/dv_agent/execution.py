@@ -180,7 +180,12 @@ class ExecutionLedger:
         if error is not None:
             record["errorCode"] = getattr(error, "code", type(error).__name__)
         if status in ("timeout", "cancelled"):
-            record["resultState"] = "unknown"
+            if record.get("effectCertainty") == "not_applied":
+                record["resultState"] = "none"
+            elif record.get("executionPhase") == "committed":
+                record["resultState"] = "applied"
+            else:
+                record.setdefault("resultState", "unknown")
         self.run["metrics"][kind + "Ms"] += int(elapsed)
 
     def model_record(self, messages=(), tools=()):

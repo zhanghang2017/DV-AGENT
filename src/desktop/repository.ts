@@ -8,11 +8,17 @@ export const clone=<T>(value:T):T=>structuredClone(value);
 export const now=()=>Date.now();
 export const activeStatuses=['pending','running','waiting_permission','waiting_user'];
 export interface Credentials {encrypt(value:string):Promise<string>;decrypt(value:string):Promise<string>}
+export function hasUncertainEffect(trace:any){
+  if(trace.tracksUncertainEffects===false||trace.classification==='readonly'||trace.effectCertainty==='not_applied'||trace.resultState==='none')return false;
+  if(trace.executionPhase==='committed'||trace.resultState==='applied')return false;
+  return trace.resultState==='unknown'||trace.effectCertainty==='unknown'||
+    ['running','timeout','interrupted'].includes(trace.invocationStatus)||['超时、结果未知','已中断'].includes(trace.status);
+}
 export function repair(data:Data){
   for(const run of data.runs)if(activeStatuses.includes(run.status)){
     delete run.pendingInteraction;
     delete run.handoffQueued;
-    Object.assign(run,{status:'interrupted',error:'上次运行中断，已发出的操作结果未知',updated:now()});
+    Object.assign(run,{status:'interrupted',error:'上次运行中断',updated:now()});
     for(const request of run.modelRequests??[])if(request.invocationStatus==='running')Object.assign(request,{invocationStatus:'interrupted',resultState:'unknown'});
     const messages=data.chats.find(chat=>chat.id===run.chatId)?.messages??[];
     const message=Number.isInteger(run.messageStartIndex)?messages.slice(run.messageStartIndex).reverse().find((value:any)=>value.role==='assistant'&&value.content):messages[run.answerMessageIndex];
@@ -25,10 +31,22 @@ export function repair(data:Data){
       const calls=chat.messages[i].tool_calls??[];if(!calls.length)continue;
       let end=i+1;const found=new Set();
       while(chat.messages[end]?.role==='tool'){found.add(chat.messages[end].tool_call_id);end++;}
-      for(const call of calls)if(!found.has(call.id))chat.messages.splice(end++,0,{role:'tool',tool_call_id:call.id,content:JSON.stringify({error:'上次运行已中断，结果未知，请读取页面核实，勿直接重试写入操作'})});
+      const run=data.runs.find(item=>item.runId===chat.messages[i].runId&&item.chatId===chat.id);
+      for(const call of calls)if(!found.has(call.id)){
+        const trace=chat.traces.find((item:any)=>item.id===call.id&&item.runId===run?.runId);
+        let error='上次运行已中断，结果未知，请读取页面核实，勿直接重试写入操作';
+        if(!trace&&run?.undispatchedCallIds?.includes(call.id))error='已停止，未执行';
+        else if(trace?.executionPhase==='committed')error='已中断，产物已写入';
+        else if(trace?.classification==='readonly'||trace?.effectCertainty==='not_applied')error='读取或执行已中断';
+        chat.messages.splice(end++,0,{role:'tool',tool_call_id:call.id,content:JSON.stringify({error})});
+      }
       i=end-1;
     }
-    for(const trace of chat.traces)if(trace.status==='执行中')Object.assign(trace,{status:'已中断',invocationStatus:'interrupted',resultState:'unknown',detail:'连接中断，结果未知'});
+    for(const trace of chat.traces)if(trace.status==='执行中'){
+      const resultState=trace.executionPhase==='committed'?'applied':trace.classification==='readonly'?'none':'unknown';
+      const detail=resultState==='applied'?'连接中断，产物已写入':resultState==='none'?'读取已中断':'连接中断，结果未知';
+      Object.assign(trace,{status:'已中断',invocationStatus:'interrupted',resultState,detail});
+    }
   }
 }
 export class Repository {

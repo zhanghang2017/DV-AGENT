@@ -2,12 +2,13 @@ import asyncio
 import logging
 import sys
 
-from .app import Application
 from .protocol import Peer
 from .windows import contain_process_tree
 
 
 async def main():
+    from .app import Application
+
     peer = Peer()
     app = Application(peer)
     peer.handler = app.handle
@@ -18,6 +19,10 @@ async def main():
 
 
 def entry():
+    if sys.argv[1:] == ["--local-worker"]:
+        from .local_worker import main as run_worker
+        run_worker()
+        return
     logging.basicConfig(stream=sys.stderr, level=logging.CRITICAL)
     contain_process_tree()
     try:

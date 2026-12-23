@@ -280,6 +280,30 @@ class RunMediaBuffer:
         # Context slot -> backing ImageResource ID pointer (e.g. "browser_screenshot:tab:t1" -> "shot_abc").
         self.slot_to_resource: dict[str, str] = {}
 
+    def register_artifact(self, receipt, *, from_index=False):
+        """Register host-issued image receipts without loading image data."""
+        key, path = receipt.get("id"), receipt.get("path")
+        mime = receipt.get("mimeType")
+        if not (isinstance(key, str) and key and isinstance(path, str) and path
+                and isinstance(mime, str) and mime.startswith("image/")):
+            return
+        fallback_version = receipt.get("updatedAt", 0) if from_index else uuid4().hex
+        version = str(receipt.get("version") or f"{key}:{fallback_version}")
+        previous = self.image_store.get(key, {})
+        if from_index and previous.get("path") == path and previous.get("updatedAt") == receipt.get("updatedAt"):
+            return
+        if previous.get("version") == version and previous.get("path") == path:
+            return
+        self.direct_images.pop(key, None)
+        for slot, item in list(self.transient_images.items()):
+            if slot in (key, f"active_reference:{key}") or item.get("resource_id") == key:
+                self.transient_images.pop(slot)
+        self.image_store[key] = {
+            "version": version, "path": path, "mimeType": mime, "name": receipt.get("name"),
+            "updatedAt": receipt.get("updatedAt"), "artifactDigest": receipt.get("digest"),
+            "imageKind": "artifact", "purpose": "asset", "tool": "artifact",
+        }
+
     def pin_resource(self, image_id: str) -> None:
         key = str(image_id or "").strip()
         if not key:
@@ -447,7 +471,7 @@ class RunMediaBuffer:
         )
         meta: dict[str, Any] = {
             "id": resolved_id,
-            "name": f"{resolved_id}.png",
+            "name": entry.get("name") or f"{resolved_id}.png",
             "mimeType": mime_type,
             "width": width,
             "height": height,
@@ -699,6 +723,11 @@ class RunMediaBuffer:
                     "imageKind": image_kind,
                     "purpose": self.effective_purpose(store_id) if store_id in self.task_purposes else purpose,
                 }
+                if prev_part and prev_part.get("imageKind") == "artifact":
+                    entry_meta.update(name=prev_part.get("name"), updatedAt=prev_part.get("updatedAt"),
+                                      artifactDigest=prev_part.get("artifactDigest"),
+                                      version=prev_part["version"], imageKind="artifact")
+                    version_str = prev_part["version"]
                 if shot_tab_id:
                     entry_meta["tabId"] = shot_tab_id
                 if shot_page_rev is not None:
@@ -964,7 +993,20 @@ class RunMediaBuffer:
                 return resolved_key, entry
             disk_path = entry.get("path")
             if isinstance(disk_path, str) and disk_path and Path(disk_path).is_file():
-                restored_b64 = base64.b64encode(Path(disk_path).read_bytes()).decode("ascii")
+                source = Path(disk_path)
+                if entry.get("imageKind") == "artifact":
+                    if source.resolve(strict=True) != source:
+                        raise AppError("图片产物路径已变化", "IMAGE_REF_NOT_FOUND")
+                    with source.open("rb") as file:
+                        raw = file.read(10 * 1024 * 1024 + 1)
+                    if len(raw) > 10 * 1024 * 1024:
+                        raise AppError("图片产物超出读取上限", "INVALID_ARGUMENT")
+                    digest = entry.get("artifactDigest")
+                    if digest and hashlib.sha256(raw).hexdigest() != digest:
+                        raise AppError("图片产物已更新，请重新获取回执", "IMAGE_REF_NOT_FOUND")
+                else:
+                    raw = source.read_bytes()
+                restored_b64 = base64.b64encode(raw).decode("ascii")
                 entry["b64"] = restored_b64
                 return resolved_key, entry
         if key in self.direct_images:

@@ -97,6 +97,13 @@ def fill_missing_tool_responses(chat: dict, run: dict) -> int:
     )
     error_payload = json.dumps({"error": reason}, ensure_ascii=False)
 
+    undispatched = set()
+    if run.get("status") == "cancelled":
+        undispatched.update(run.get("undispatchedCallIds") or [])
+        # Persisted queues may predate dispatch if a process stopped between checkpoints.
+        for trace in chat.get("traces", []):
+            if trace.get("runId") == run.get("runId"):
+                undispatched.discard(trace.get("id"))
     rebuilt = list(messages[:start_idx])
     added = 0
     i = start_idx
@@ -118,7 +125,8 @@ def fill_missing_tool_responses(chat: dict, run: dict) -> int:
         for call in tool_calls:
             cid = call.get("id") if isinstance(call, dict) else None
             if cid and cid not in found:
-                rebuilt.append({"role": "tool", "tool_call_id": cid, "content": error_payload})
+                payload = json.dumps({"error": "已停止，未执行"}, ensure_ascii=False) if cid in undispatched else error_payload
+                rebuilt.append({"role": "tool", "tool_call_id": cid, "content": payload})
                 added += 1
     if added:
         chat["messages"] = rebuilt

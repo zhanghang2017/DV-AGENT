@@ -15,8 +15,9 @@ from .compact import has_active_skill_read
 from .errors import AppError
 from .reliability import recovery
 from .execution import exception_status
+from .local_compute import invocation
 from .tool_policy import FILESYSTEM_WRITES, builtin_classification
-from .tool_registry import default_normalize_outcome
+from .tool_registry import ExecutionPolicy, default_normalize_outcome
 from .uncertain_actions import action_fingerprint, build_uncertain_record, record_uncertain_outcome
 
 logger = logging.getLogger(__name__)
@@ -59,8 +60,6 @@ _DETERMINISTIC_NO_EFFECT_CODES = _PRE_EXECUTION_ERROR_CODES | frozenset({
     "SANDBOX_UNAVAILABLE",
 })
 
-# Isolated, network-blocked compute sandboxes cannot cause irreversible external side effects.
-_ISOLATED_SANDBOX_TOOLS = frozenset({"workspace_exec"})
 _MD_HEADING_RE = re.compile(r"^\s{0,3}#{1,3}\s+(.+?)\s*#*$", re.MULTILINE)
 
 
@@ -394,7 +393,8 @@ class ToolExecutionService:
         error_data = raw_data if isinstance(raw_data, dict) else {}
         error_code = str(getattr(error, "code", "") or "").upper()
         not_started = _is_pre_execution_rejection(error)
-        deterministic_no_effect = not_started or error_code in _DETERMINISTIC_NO_EFFECT_CODES
+        stage = trace.get("executionPhase")
+        deterministic_no_effect = not_started or error_code in _DETERMINISTIC_NO_EFFECT_CODES or stage in {"preparing", "computing", "committed"}
         effect_unknown = dispatched and not deterministic_no_effect and tracks_uncertain
         policy_blocked = error_code == "TOOL_NOT_ALLOWED"
         outcome = exception_status(error)
@@ -414,7 +414,9 @@ class ToolExecutionService:
                     capabilities=getattr(desc, "capabilities", None),
                 )
         finally:
-            if effect_unknown:
+            if stage == "committed":
+                record_uncertain_outcome(run, trace, status="failed", effect_certainty="certain")
+            elif effect_unknown:
                 record_uncertain_outcome(run, trace, status="unknown", effect_certainty="unknown", detail=str(error))
             else:
                 record_uncertain_outcome(run, trace, status="failed", effect_certainty="not_applied", detail=str(error))
@@ -585,7 +587,8 @@ class ToolExecutionService:
         stop_tool_hit = False
         allowed_names = {definition["function"]["name"] for definition in tools}
 
-        for call in tool_calls:
+        run["undispatchedCallIds"] = [item["id"] for item in tool_calls]
+        for index, call in enumerate(tool_calls):
             ledger.check()
             trace = {
                 "id": call["id"],
@@ -626,6 +629,9 @@ class ToolExecutionService:
             else:
                 tool_cls = context.tools.classifications.get(tool_name)
             tool_protocol = getattr(context.tools, "protocols", {}).get(tool_name if tool_name in context.tools.entries else canonical_name)
+            policy = getattr(desc, "execution", ExecutionPolicy())
+            trace["classification"] = tool_cls
+            trace["tracksUncertainEffects"] = tool_cls in ("side_effect", "unknown") and policy.track_uncertain_effects
             tool_source = tool_protocol or "builtin"
             try:
                 await rt.checkpoint()
@@ -683,7 +689,7 @@ class ToolExecutionService:
                         )
                     raise AppError("当前模式或执行阶段不允许调用此工具", "TOOL_NOT_ALLOWED")
 
-                tracks_uncertain = tool_cls in ("side_effect", "unknown") and canonical_name not in _ISOLATED_SANDBOX_TOOLS
+                tracks_uncertain = trace["tracksUncertainEffects"]
 
                 if run.get("unresolvedUncertainActions") and tool_cls in ("side_effect", "unknown"):
                     raise AppError(
@@ -722,6 +728,7 @@ class ToolExecutionService:
                             last_known_url=last_known_url,
                         )
                         trace["effectCertainty"] = "unknown"
+                    run["undispatchedCallIds"] = [item["id"] for item in tool_calls[index + 1:]]
                     dispatched = True
                     if tool_name == "task_state_read" and tool_name not in context.tools.entries:
                         result = {
@@ -729,7 +736,10 @@ class ToolExecutionService:
                             "previous": copy.deepcopy(run.get("previousTaskState")),
                         }
                     else:
-                        result = await context.tools.call(tool_name if tool_name in context.tools.entries else canonical_name, args)
+                        trace["executionLocation"] = policy.location
+                        trace["executionPhase"] = "preparing" if policy.location == "isolated" else "dispatched"
+                        with invocation(trace, ledger):
+                            result = await context.tools.call(tool_name if tool_name in context.tools.entries else canonical_name, args)
                     if hasattr(ledger, "record_scratch_activity"):
                         ledger.record_scratch_activity(canonical_name, args)
 
@@ -868,11 +878,19 @@ class ToolExecutionService:
                         )
                     except StateIntegrityError:
                         pass
-                trace.update(status="已停止", detail="已停止；已发出的操作可能已经生效")
-                if dispatched and tracks_uncertain:
-                    record_uncertain_outcome(run, trace, status="cancelled", effect_certainty="unknown", detail=trace["detail"])
+                stage = trace.get("executionPhase")
+                if stage == "committed":
+                    detail, certainty = "已停止；产物已写入", "certain"
+                elif not dispatched:
+                    detail, certainty = "已停止，未执行", "not_applied"
+                elif tool_cls == "readonly" or stage in {"preparing", "computing"}:
+                    detail, certainty = "已停止", "not_applied"
+                elif tracks_uncertain or stage == "submitting":
+                    detail, certainty = "已停止；已发出的操作可能已经生效", "unknown"
                 else:
-                    record_uncertain_outcome(run, trace, status="cancelled", effect_certainty="not_applied", detail=trace["detail"])
+                    detail, certainty = "已停止", "unknown"
+                trace.update(status="已停止", detail=detail)
+                record_uncertain_outcome(run, trace, status="cancelled", effect_certainty=certainty, detail=detail)
                 ledger.finish(trace, "cancelled")
                 chat["messages"].append({"role": "tool", "tool_call_id": call["id"], "content": json.dumps({"error": trace["detail"]}, ensure_ascii=False)})
                 raise
@@ -957,6 +975,7 @@ class ToolExecutionService:
             chat["messages"].append({"role": "tool", "tool_call_id": call["id"], "content": message_content})
             await rt.checkpoint()
 
+        run.pop("undispatchedCallIds", None)
         return ToolBatchResult(
             mutated_page=mutated_page,
             last_failed=last_failed,

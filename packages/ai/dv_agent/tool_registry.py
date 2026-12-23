@@ -7,8 +7,17 @@ from typing import Any, Callable
 
 from .browser_state import wrap_untrusted_content
 from .errors import AppError
+from .local_compute import execute_isolated
 from .skills import parse_skill_document
 from .tool_policy import builtin_classification, classification_from_capabilities, is_deferred_tool
+
+
+@dataclass(frozen=True)
+class ExecutionPolicy:
+    location: str = "inline"
+    timeout: float | None = None
+    operation: str | None = None
+    track_uncertain_effects: bool = True
 
 
 @dataclass
@@ -22,6 +31,7 @@ class ToolDescriptor:
     limit_key: str
     original_name: str
     deferred: bool
+    execution: ExecutionPolicy = field(default_factory=ExecutionPolicy)
     capabilities: dict[str, Any] = field(default_factory=dict)
     effect_type: str | None = None
     untrusted_output: bool = False
@@ -170,6 +180,8 @@ class ToolRegistry:
         pre_dispatch=None,
         normalize_result=None,
         domain_update=None,
+        execution=None,
+        commit=None,
     ):
         name = definition["function"]["name"]
         if name in self.entries:
@@ -199,6 +211,14 @@ class ToolRegistry:
             if any(k in definition for k in ("capabilities", "mcpSource", "annotations"))
             else definition
         )
+        if execution and execution.location == "isolated":
+            if not execution.operation or not execution.timeout or execution.timeout <= 0:
+                raise ValueError("isolated tools require a registered operation and a positive deadline")
+            prepare = handler
+
+            async def handler(args):
+                return await execute_isolated(execution, prepare, commit, args)
+
         self.entries[name] = (clean_definition, handler, resolved_limit_key, resolved_orig)
         self.protocols[name] = protocol
         self.classifications[name] = resolved_cls
@@ -209,6 +229,8 @@ class ToolRegistry:
             domain_update = default_browser_domain_update
         if normalize_result is None and name == "workspace_exec":
             normalize_result = default_workspace_normalize_result
+        if execution is None and normalize_result is default_workspace_normalize_result:
+            execution = ExecutionPolicy("host", track_uncertain_effects=False)
 
         if untrusted_output is not None:
             resolved_untrusted = bool(untrusted_output)
@@ -241,6 +263,7 @@ class ToolRegistry:
             category=resolved_cls,
             source=resolved_source,
             protocol=protocol,
+            execution=execution or ExecutionPolicy("host" if protocol else "inline"),
             limit_key=resolved_limit_key,
             original_name=resolved_orig or name,
             deferred=resolved_deferred,

@@ -9,9 +9,10 @@ import time
 from urllib.parse import urlsplit
 from uuid import uuid4
 
+from .artifact_receipts import restore_image_reference
 from .browser_state import browser_url_key, safe_browser_url, set_browser_block
 from .errors import AppError
-from .tool_registry import default_browser_domain_update
+from .tool_registry import ExecutionPolicy, default_browser_domain_update
 from .visual_compare import compare_pngs, get_visual_state, record_visual_evidence, register_or_validate_visual_target, sync_visual_target
 
 
@@ -466,6 +467,9 @@ def register_browser_tools(registry, session, run: dict, host, browser_tools: li
                 media = getattr(session, "media", None)
                 source = args.get("source")
                 if isinstance(source, dict) and source.get("type") in ("attachment", "imageRef") and isinstance(source.get("id"), str):
+                    if source.get("type") == "imageRef":
+                        await restore_image_reference(session, run, host, source["id"])
+                        media = session.media
                     if media is not None and hasattr(media, "resolve_image_for_read"):
                         resolved = media.resolve_image_for_read(source["id"])
                         if resolved is not None:
@@ -514,6 +518,7 @@ def register_browser_tools(registry, session, run: dict, host, browser_tools: li
             definition,
             browser,
             protocol="mcp" if is_hosted_mcp else None,
+            execution=ExecutionPolicy("host"),
             source=mcp_source if is_hosted_mcp else None,
             pre_dispatch=_browser_pre_dispatch,
             domain_update=default_browser_domain_update,

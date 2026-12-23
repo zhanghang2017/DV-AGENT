@@ -71,3 +71,20 @@ test('deliverablesOnly excludes .scratch and intermediate helper scripts without
     await rm(dir,{recursive:true,force:true});
   }
 });
+
+test('scoped writes preserve identity across revisions and isolate identical names across runs',async t=>{
+  const dir=await mkdtemp(path.join(os.tmpdir(),'dv-art-revisions-'));
+  t.after(()=>rm(dir,{recursive:true,force:true}));
+  const store=new ArtifactsStore(dir);
+  const first=await store.write('chat','chart.png','first','utf8','run1');
+  const [updated,other]=await Promise.all([
+    store.write('chat','chart.png','updated','utf8','run1'),
+    store.write('chat','chart.png','other','utf8','run2'),
+  ]);
+  assert.equal(first.id,updated.id);
+  assert.notEqual(first.version,updated.version);
+  assert.notEqual(first.digest,updated.digest);
+  assert.notEqual(updated.id,other.id);
+  assert.equal(await readFile(updated.path,'utf8'),'updated');
+  assert.equal(await readFile(other.path,'utf8'),'other');
+});

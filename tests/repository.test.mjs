@@ -893,3 +893,22 @@ test('requireModelKey blocks chat.send and chat.compact until local key or envFa
     await r.close().catch(()=>{});
   }
 });
+
+test('restart distinguishes a queued call, an interrupted read, and an unacknowledged write',async t=>{
+  const input=seed();
+  const chat=input['browser-v2.json'].conversations[0];
+  const calls=['read','write','queued'].map(id=>({id,type:'function',function:{name:id,arguments:'{}'}}));
+  chat.messages=[{role:'assistant',runId:'r',content:null,tool_calls:calls}];
+  chat.traces=[
+    {id:'read',runId:'r',name:'doc_read',status:'执行中',classification:'readonly'},
+    {id:'write',runId:'r',name:'artifact_write',status:'执行中',executionPhase:'submitting'},
+  ];
+  input['runs.json']={version:1,runs:[{runId:'r',chatId:chat.id,status:'running',undispatchedCallIds:['queued']}]};
+  const {open}=await fixture(t,input);
+  const repo=await open();
+  const repaired=await repo.chat(chat.id);
+  assert.equal(repaired.traces[0].resultState,'none');
+  assert.match(repaired.messages.find(m=>m.tool_call_id==='queued').content,/未执行/);
+  const previous=await repo.call('previousTaskState',{chatId:chat.id});
+  assert.deepEqual(previous.uncertainActions.map(action=>action.id),['write']);
+});

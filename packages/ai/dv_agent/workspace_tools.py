@@ -9,11 +9,12 @@ from pathlib import Path
 import re
 
 from . import deliverables
-from .doc_tools import _iter_section_images, read_document, write_document_bytes
+from .artifact_receipts import restore_image_reference
+from .doc_tools import _iter_section_images
 from .errors import AppError
 from .compact import has_active_skill_read
 from .skills import read_skill
-from .tool_registry import activate_skill_tools, default_workspace_normalize_result
+from .tool_registry import ExecutionPolicy, activate_skill_tools, default_workspace_normalize_result
 
 logger = logging.getLogger(__name__)
 
@@ -284,6 +285,9 @@ _IMAGE_CROP_SCHEMA = {
 def register_workspace_tools(registry, session, run: dict, host, config) -> None:
     """Register artifact, document, workspace execution, and skill reading tools."""
 
+    read_policy = ExecutionPolicy("isolated", 30, "document.read")
+    write_policy = ExecutionPolicy("isolated", 60, "document.render")
+
     def artifact_payload(**fields):
         return {"runId": run["runId"], "scoped": "deliverables" in run, **fields}
 
@@ -391,14 +395,11 @@ def register_workspace_tools(registry, session, run: dict, host, config) -> None
         file_path = resolved["path"] if isinstance(resolved, dict) else None
         if not isinstance(file_path, str) or not file_path:
             raise AppError("未能解析文档路径", "FILE_NOT_FOUND")
-        return await asyncio.to_thread(
-            read_document,
-            file_path,
-            page_start=args.get("pageStart", 1),
-            max_pages=args.get("maxPages", 20),
-            sheet=args.get("sheet"),
-            max_rows=args.get("maxRows", 200),
-        )
+        return {
+            "file_path": file_path, "page_start": args.get("pageStart", 1),
+            "max_pages": args.get("maxPages", 20), "sheet": args.get("sheet"),
+            "max_rows": args.get("maxRows", 200),
+        }
 
     async def write_doc(args):
         if not isinstance(args, dict) or not isinstance(args.get("name"), str) or not isinstance(args.get("content"), dict):
@@ -406,7 +407,7 @@ def register_workspace_tools(registry, session, run: dict, host, config) -> None
         name = args["name"].strip()
         fmt = name.rsplit(".", 1)[-1].lower() if "." in name else ""
         _authorize_doc_write(run, session, name, fmt)
-        image_cache: dict[str, bytes] = {}
+        image_cache: dict[str, str] = {}
         content = args["content"]
         containers = [content, *(s for s in (content.get("sections") or []) if isinstance(s, dict))]
         for container in containers:
@@ -418,10 +419,11 @@ def register_workspace_tools(registry, session, run: dict, host, config) -> None
                 file_path = resolved["path"] if isinstance(resolved, dict) else None
                 if not isinstance(file_path, str) or not file_path:
                     raise AppError(f"无法读取工作区图片 {art}", "FILE_NOT_FOUND")
-                from pathlib import Path
-                image_cache[art] = Path(file_path).read_bytes()
-        raw_bytes = await asyncio.to_thread(write_document_bytes, fmt, content, image_resolver=image_cache.get)
-        encoded = base64.b64encode(raw_bytes).decode("ascii")
+                image_cache[art] = file_path
+        return {"fmt": fmt, "content": content, "images": image_cache}
+
+    async def commit_document(args, encoded):
+        name = args["name"].strip()
         meta = await host(
             "artifact.write",
             {**artifact_payload(), "name": name, "content": encoded, "encoding": "base64"},
@@ -560,6 +562,7 @@ def register_workspace_tools(registry, session, run: dict, host, config) -> None
         }
 
     async def crop_image_tool(args):
+        await restore_image_reference(session, run, host, str(args["imageId"]))
         media = getattr(session, "media", None)
         if media is None or not hasattr(media, "crop_image"):
             raise AppError("当前会话不支持图片裁剪", "INVALID_STATE")
@@ -595,8 +598,15 @@ def register_workspace_tools(registry, session, run: dict, host, config) -> None
         ("skill_image_read", read_skill_image, "读取已启用技能目录内的图片样例资源并注册为可引用图片 ID", _SKILL_IMAGE_READ_SCHEMA),
         ("image_crop", crop_image_tool, "按像素或归一化坐标裁剪已加载的参考图/截图局部区域，返回带原图版本与坐标溯源的新 imageId", _IMAGE_CROP_SCHEMA),
     ):
-        extra = {}
+        extra = {"execution": ExecutionPolicy("host")}
+        if name in ("doc_read", "doc_write"):
+            extra["execution"] = read_policy if name == "doc_read" else write_policy
+        if name == "doc_write":
+            extra["commit"] = commit_document
+        if name in {"skill_read", "skill_image_read", "image_crop"}:
+            extra["execution"] = ExecutionPolicy()
         if name == "workspace_exec":
+            extra["execution"] = ExecutionPolicy("host", track_uncertain_effects=False)
             extra["pre_dispatch"] = _workspace_pre_dispatch
             extra["normalize_result"] = default_workspace_normalize_result
         elif name == "artifact_submit":
