@@ -490,6 +490,14 @@ class TaskRuntime:
         run['taskState'] = empty_notes()
         run['previousTaskState'] = copy.deepcopy(args.get('previousTaskState'))
         prev_ts = run['previousTaskState']
+        user_goal_text = str(text or "").strip()
+        prev_goal = str(prev_ts.get("goal") or "").strip() if isinstance(prev_ts, dict) else ""
+        if prev_goal and user_goal_text and prev_goal != user_goal_text:
+            run["userGoal"] = prev_goal
+            run["goalRevisions"] = [{"text": user_goal_text, "runId": run["runId"]}]
+        elif user_goal_text:
+            run["userGoal"] = user_goal_text
+            run.setdefault("goalRevisions", [])
         prev_visual = prev_ts.get('visualState') if isinstance(prev_ts, dict) else None
         prev_visual_states = prev_ts.get('visualStates') if isinstance(prev_ts, dict) else None
         init_page_key = browser_url_key(tab_url) if isinstance(tab_url, str) and tab_url else ''
@@ -721,11 +729,32 @@ class TaskRuntime:
                        outcomeReason=str(error), error=str(error))
             _append_terminal_assistant_notice(chat, run.get("runId", ""), str(error))
         except Exception as error:
-            run["status"] = "failed"
-            run["executionOutcome"] = "incomplete"
-            detail = str(error) if isinstance(error, AppError) else "任务执行失败，请检查后端配置"
-            run["error"] = detail
-            _append_terminal_assistant_notice(chat, run.get("runId", ""), "执行失败：" + detail)
+            if isinstance(error, AppError) and error.code == "CONTEXT_LIMIT":
+                run.update(
+                    status="failed",
+                    executionOutcome="incomplete",
+                    stopReason="context_limit",
+                    outcomeReason=str(error),
+                    error=str(error),
+                )
+                notes = run.get("taskState") or empty_notes()
+                lines = [f"已保存当前状态并停止：{error}。可压缩上下文或新建对话后继续。"]
+                for label, key in (
+                    ("模型记录的当前步骤", "currentStep"),
+                    ("模型记录的已完成事项", "completed"),
+                    ("模型记录的待处理事项", "pending"),
+                    ("模型记录的阻塞项", "blockers"),
+                ):
+                    value = notes.get(key)
+                    if value:
+                        lines.append(label + "：" + ("；".join(value) if isinstance(value, list) else value))
+                _append_terminal_assistant_notice(chat, run.get("runId", ""), "\n\n".join(lines))
+            else:
+                run["status"] = "failed"
+                run["executionOutcome"] = "incomplete"
+                detail = str(error) if isinstance(error, AppError) else "任务执行失败，请检查后端配置"
+                run["error"] = detail
+                _append_terminal_assistant_notice(chat, run.get("runId", ""), "执行失败：" + detail)
         finally:
             await self._finalize_session(session)
 

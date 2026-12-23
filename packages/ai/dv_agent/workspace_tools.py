@@ -483,6 +483,24 @@ def register_workspace_tools(registry, session, run: dict, host, config) -> None
                         "name": item.get("name"),
                         "contentBase64": base64.b64encode(raw_bytes).decode("ascii"),
                     })
+                elif isinstance(item, dict) and isinstance(item.get("attachmentId"), str) and item.get("attachmentId").strip():
+                    att_id = item["attachmentId"].strip()
+                    media = getattr(session, "media", None)
+                    resolved_b64 = None
+                    if media is not None and hasattr(media, "_resolve_source_entry"):
+                        try:
+                            _rid, entry = media._resolve_source_entry(att_id)
+                            if isinstance(entry, dict) and isinstance(entry.get("b64"), str) and entry["b64"]:
+                                resolved_b64 = entry["b64"]
+                        except AppError:
+                            resolved_b64 = None
+                    if resolved_b64:
+                        resolved_inputs.append({
+                            "name": item.get("name"),
+                            "contentBase64": resolved_b64,
+                        })
+                    else:
+                        resolved_inputs.append(item)
                 else:
                     resolved_inputs.append(item)
             payload["inputs"] = resolved_inputs
@@ -605,6 +623,8 @@ def register_workspace_tools(registry, session, run: dict, host, config) -> None
             extra["commit"] = commit_document
         if name in {"skill_read", "skill_image_read", "image_crop"}:
             extra["execution"] = ExecutionPolicy()
+        if name == "skill_read":
+            extra["clear_policy"] = "protected"
         if name == "workspace_exec":
             extra["execution"] = ExecutionPolicy("host", track_uncertain_effects=False)
             extra["pre_dispatch"] = _workspace_pre_dispatch

@@ -180,9 +180,24 @@ function isTransportOrCloseError(error: unknown): boolean {
     msg.includes('browser has been closed') ||
     msg.includes('session closed') ||
     msg.includes('connection closed') ||
-    msg.includes('transport closed') ||
-    msg.includes('timeout')
+    msg.includes('transport closed')
   );
+}
+
+const READONLY_BROWSER_OBSERVATION_TOOLS = new Set([
+  'browser_take_screenshot',
+  'browser_snapshot',
+  'browser_console_messages',
+  'browser_network_requests',
+]);
+
+function isReadonlyBrowserObservationCall(name: string, args: unknown): boolean {
+  if (READONLY_BROWSER_OBSERVATION_TOOLS.has(name)) return true;
+  if (name === 'browser_tabs') {
+    const action = (args && typeof args === 'object' ? (args as { action?: unknown }).action : undefined);
+    return action === 'list' || action === 'select';
+  }
+  return false;
 }
 
 function extractMcpErrorText(content: unknown): string {
@@ -818,8 +833,17 @@ export class BrowserMcpHost implements BrowserExecutionProvider, BuiltinMcpServi
     let onBrowserDisconnect: (() => void) | undefined;
     const browserRef = this.browser;
 
+    const rawArgs = args ?? {};
+    const forwardedArgs =
+      typeof rawArgs.filename === 'string' && rawArgs.filename.trim()
+        ? {
+            ...rawArgs,
+            filename: path.join(this.getRunOutputDir(target.runId), path.basename(rawArgs.filename.trim())),
+          }
+        : rawArgs;
+
     const callPromise = session.client.callTool(
-      { name, arguments: args ?? {} },
+      { name, arguments: forwardedArgs },
       undefined,
       { signal },
     );
@@ -860,6 +884,8 @@ export class BrowserMcpHost implements BrowserExecutionProvider, BuiltinMcpServi
       browserRef?.once('disconnected', onBrowserDisconnect);
     });
 
+    const isReadonlyObs = isReadonlyBrowserObservationCall(name, args);
+
     try {
       const rawResult = await Promise.race([callPromise, raceFailure]);
       settled = true;
@@ -867,13 +893,20 @@ export class BrowserMcpHost implements BrowserExecutionProvider, BuiltinMcpServi
       if ((rawResult as { isError?: boolean })?.isError) {
         const message = this.sanitizeError(extractMcpErrorText((rawResult as { content?: unknown }).content));
         if (isTransportOrCloseError(message)) {
-          if (!page.isClosed()) {
+          if (!page.isClosed() && !isReadonlyObs) {
             this.markTabOutcomeUnknown(target.tabId, target.runId, name, message, lease.startedAt);
           } else {
-            this.invalidateTab(target.tabId, { clearQuarantine: true });
+            if (page.isClosed()) {
+              this.invalidateTab(target.tabId, { clearQuarantine: true });
+            } else {
+              this.setTabState(target.tabId, 'idle');
+            }
           }
           this.sessions.delete(session.key);
           void this.closeSession(session);
+          if (isReadonlyObs) {
+            throw browserExecutionError('PLAYWRIGHT_MCP_TOOL_ERROR', message, 'failed');
+          }
           throw browserExecutionError('EXECUTION_OUTCOME_UNKNOWN', message, 'unknown');
         }
         this.setTabState(target.tabId, 'idle');
@@ -917,8 +950,10 @@ export class BrowserMcpHost implements BrowserExecutionProvider, BuiltinMcpServi
         const safeMsg = `官方 Playwright MCP 操作已开始但状态不确定，禁止自动重试: ${this.sanitizeError(error)}`;
         if (page.isClosed()) {
           this.invalidateTab(target.tabId, { clearQuarantine: true });
-        } else {
+        } else if (!isReadonlyObs || signal.aborted || (browserRef && !browserRef.isConnected())) {
           this.markTabOutcomeUnknown(target.tabId, target.runId, name, safeMsg, lease.startedAt);
+        } else {
+          this.setTabState(target.tabId, 'idle');
         }
         this.sessions.delete(session.key);
         void this.closeSession(session);

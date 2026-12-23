@@ -57,7 +57,7 @@ export class ToolResults {
       if(typeof options.query!=='string')throw new Error('检索词必须为字符串');
       const query=options.query.trim().slice(0,200);
       const lower=text.toLowerCase(),needle=query.toLowerCase();
-      const ranges:[number,number][]=[];
+      const ranges:{start:number;end:number;anchor:number}[]=[];
       let pos=0,matchCount=0;
       while(pos<lower.length){
         const idx=lower.indexOf(needle,pos);
@@ -66,18 +66,83 @@ export class ToolResults {
         if(ranges.length<20){
           const start=Math.max(0,idx-200),end=Math.min(text.length,idx+needle.length+200);
           const prev=ranges.at(-1);
-          if(prev&&start<=prev[1])prev[1]=Math.max(prev[1],end);
-          else ranges.push([start,end]);
+          if(prev&&start<=prev.end)prev.end=Math.max(prev.end,end);
+          else ranges.push({start,end,anchor:idx});
         }
         pos=idx+Math.max(1,needle.length);
       }
+      let orderedRanges=ranges;
+      if(matchCount===0){
+        const terms=Array.from(new Set(needle.split(/\s+/).filter(Boolean))).slice(0,8);
+        if(terms.length>1){
+          const hits:{start:number;end:number;anchor:number}[]=[];
+          for(const term of terms){
+            let tPos=0,perTerm=0;
+            while(tPos<lower.length&&perTerm<40){
+              const idx=lower.indexOf(term,tPos);
+              if(idx<0)break;
+              perTerm++;
+              matchCount++;
+              hits.push({start:Math.max(0,idx-200),end:Math.min(text.length,idx+term.length+200),anchor:idx});
+              tPos=idx+Math.max(1,term.length);
+            }
+          }
+          hits.sort((a,b)=>a.start-b.start);
+          const merged:{start:number;end:number;anchor:number}[]=[];
+          for(const hit of hits){
+            const prev=merged.at(-1);
+            if(prev&&hit.start<=prev.end)prev.end=Math.max(prev.end,hit.end);
+            else merged.push({...hit});
+          }
+          orderedRanges=merged
+            .map((r)=>{
+              const sliceLower=lower.slice(r.start,r.end);
+              const distinct=terms.reduce((acc,t)=>acc+(sliceLower.includes(t)?1:0),0);
+              return {r,distinct};
+            })
+            .sort((a,b)=>b.distinct-a.distinct||a.r.start-b.r.start)
+            .slice(0,20)
+            .map((x)=>x.r);
+        }
+      }
       let out='';
-      for(const [start,end] of ranges){
-        const piece=`[${start}..${end}] ${text.slice(start,end)}`;
-        if(out.length+piece.length+2>limit)break;
+      let truncated=false;
+      let nextOffset:number|undefined;
+      for(const {start,end,anchor} of orderedRanges){
+        let s=start,e=end;
+        let piece=`[${s}..${e}] ${text.slice(s,e)}`;
+        if(out.length+piece.length+2>limit){
+          if(!out){
+            const estHeader=`[${s}..${e}] `.length;
+            const bodyBudget=Math.max(1,limit-estHeader-8);
+            const half=Math.floor(bodyBudget/2);
+            s=Math.max(0,Math.min(anchor-half,text.length-bodyBudget));
+            e=Math.min(text.length,s+bodyBudget);
+            piece=`[${s}..${e}] ${text.slice(s,e)}`;
+            if(piece.length>limit){
+              e=Math.max(s+1,e-(piece.length-limit));
+              piece=`[${s}..${e}] ${text.slice(s,e)}`;
+            }
+            out=piece.slice(0,limit);
+            truncated=true;
+            nextOffset=e<text.length?e:undefined;
+          }else{
+            truncated=true;
+            nextOffset=s;
+          }
+          break;
+        }
         out+=(out?'\n...\n':'')+piece;
       }
-      return {ref,tool:record.tool,totalChars:record.totalChars,query,matchCount,content:out};
+      return {
+        ref,
+        tool:record.tool,
+        totalChars:record.totalChars,
+        query,
+        matchCount,
+        ...(truncated?{truncated:true,...(nextOffset!==undefined?{nextOffset}:{})}:{}),
+        content:out,
+      };
     }
 
     const rawOffset=options.offset===undefined?0:Number(options.offset);

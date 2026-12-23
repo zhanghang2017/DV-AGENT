@@ -8,6 +8,7 @@ from .errors import AppError, BudgetExceeded
 from .model import compaction_model_config
 
 DEFAULT_CONTEXT_WINDOW = 131072
+MIN_CLEARABLE_TOOL_CHARS = 2000
 
 
 def estimate_text_tokens(text: str) -> int:
@@ -127,7 +128,15 @@ def _summarize_cleared_payload(data: Any) -> str:
     """Build a compact structural anchor (<= 320 chars) so the model recalls what was read."""
     if not isinstance(data, dict):
         return ""
-    target = data.get("value") if isinstance(data.get("value"), (dict, list)) else data
+    target: Any = data.get("value") if isinstance(data.get("value"), (dict, list)) else data
+    # Unwrap standard MCP content envelope: {"content": [{"type": "text", "text": "..."}]}
+    if isinstance(target, dict) and isinstance(target.get("content"), list):
+        for block in target["content"]:
+            if isinstance(block, dict) and block.get("type") == "text" and isinstance(block.get("text"), str):
+                parsed_mcp = _unwrap_json_payload(block["text"])
+                if isinstance(parsed_mcp, (dict, list)):
+                    target = parsed_mcp
+                    break
     if isinstance(target, str):
         parsed_inner = _unwrap_json_payload(target)
         if isinstance(parsed_inner, (dict, list)):
@@ -154,7 +163,7 @@ def _summarize_cleared_payload(data: Any) -> str:
 
 
 def _mask_tool_observation(raw: str, tool_name: str, tool_args: dict | None = None) -> str:
-    if len(raw) <= 300:
+    if len(raw) <= MIN_CLEARABLE_TOOL_CHARS:
         return raw
     status = "调用成功"
     extra = ""
@@ -207,7 +216,11 @@ def _mask_tool_observation(raw: str, tool_name: str, tool_args: dict | None = No
             extra += f" · files={', '.join(str(f) for f in target_files[:8])}"
         elif isinstance(tool_args.get("file"), str) and tool_args["file"]:
             extra += f" · file={tool_args['file']}"
-    action_hint = f"；可用 tool_result_read(ref={result_ref}) 读取原文" if result_ref else "；如需原文请重新调用"
+    action_hint = (
+        f"；可用 tool_result_read(ref={result_ref}) 读取原文"
+        if result_ref
+        else "；旧大型输出已释放，请基于已有上下文继续"
+    )
     return f"[工具结果已清除] {tool_name} · {len(raw)} 字符 · {status}{extra}{action_hint}"
 
 
@@ -325,7 +338,11 @@ def clear_tool_results(
         cutoff_idx = len(result)
         for idx in reversed(tool_indices):
             content = result[idx].get("content")
-            is_tiny = not isinstance(content, str) or len(content) <= 500 or content.startswith("[工具结果已清除]")
+            is_tiny = (
+                not isinstance(content, str)
+                or len(content) <= MIN_CLEARABLE_TOOL_CHARS
+                or content.startswith("[工具结果已清除]")
+            )
             cutoff_idx = min(cutoff_idx, round_start_for.get(idx, idx))
             if not is_tiny:
                 substantial_kept += 1
@@ -338,7 +355,7 @@ def clear_tool_results(
             call_names.get(result[idx].get("tool_call_id", ""), "tool") not in excluded
             and call_names.get(result[idx].get("tool_call_id", ""), "tool") != "skill_read"
             and isinstance(result[idx].get("content"), str)
-            and len(result[idx]["content"]) > 300
+            and len(result[idx]["content"]) > MIN_CLEARABLE_TOOL_CHARS
             and not result[idx]["content"].startswith("[工具结果已清除]")
             for idx in candidates
         )
@@ -381,7 +398,7 @@ def clear_tool_results(
                 if not only_skill_refs:
                     pass_upto = max(pass_upto, raw_idx + 1)
                 continue
-            if not isinstance(content, str) or len(content) <= 300 or content.startswith("[工具结果已清除]"):
+            if not isinstance(content, str) or len(content) <= MIN_CLEARABLE_TOOL_CHARS or content.startswith("[工具结果已清除]"):
                 pass_upto = max(pass_upto, raw_idx + 1)
                 continue
             masked = _mask_tool_observation(content, tname, targs)
@@ -570,7 +587,7 @@ def resolve_context_budget(model_config: dict, tool_clear_overrides: dict | None
     usable_limit = max(4096, window - output_reserve)
     trigger = int(usable_limit * 0.75)
     auto_compact_trigger = int(usable_limit * 0.90)
-    clear_at_least = max(4000, int(usable_limit * 0.30))
+    clear_at_least = max(4000, int(usable_limit * 0.12))
     keep = 6
     if isinstance(tool_clear_overrides, dict):
         if "trigger" in tool_clear_overrides and tool_clear_overrides.get("explicit_trigger"):
@@ -617,9 +634,34 @@ def image_catalog(messages):
     return list(images.values())
 
 
+async def _summarize_slice_once(model_client, model_config: dict, api_key: str, summary: str, messages: list[dict]) -> str:
+    text = _format_for_summary("", _prepare_messages_for_summary(messages))
+    budget = max(256, int(context_limit(model_config) * 0.78) - estimate_text_tokens(summary))
+    chunks, chunk = [], ""
+    for line in text.splitlines(keepends=True):
+        while line:
+            piece, line = line[:budget // 2], line[budget // 2:]
+            if chunk and estimate_text_tokens(chunk + piece) > budget:
+                chunks.append(chunk)
+                chunk = ""
+            chunk += piece
+    if chunk:
+        chunks.append(chunk)
+    next_summary = summary
+    for chunk in chunks:
+        part_summary = await _summarize_slice(model_client, model_config, api_key, next_summary,
+                                              [{"role": "user", "content": chunk}])
+        if not isinstance(part_summary, str) or not part_summary.strip():
+            raise AppError("压缩未生成有效摘要，请重试", "COMPACT_FAILED")
+        next_summary = part_summary.strip()
+    return next_summary
+
+
 async def compact_history(chat, system, model_client, model_config, api_key, *, manual=False, auto_trigger=0, current_tokens=0):
     """Assemble history and summarize on explicit manual request or adaptive auto threshold."""
     upto, summary, tail = history_parts(chat)
+    compact_state = chat.get("compact") if isinstance(chat.get("compact"), dict) else {}
+    failed_boundary = compact_state.get("failedBoundary") if isinstance(compact_state.get("failedBoundary"), dict) else None
     should_auto = not manual and auto_trigger > 0 and current_tokens >= auto_trigger
     compacted_now = False
     if manual or should_auto:
@@ -632,45 +674,51 @@ async def compact_history(chat, system, model_client, model_config, api_key, *, 
         if not split:
             if manual:
                 raise AppError("没有可压缩的历史，最近交互将保留", "NOTHING_TO_COMPACT")
+        elif not manual and failed_boundary and failed_boundary.get("upto") == upto and failed_boundary.get("split") == split:
+            # Skip repeating the exact same failing boundary; allow evaluation again only when new history moves the boundary.
+            pass
         else:
-            # Summarize bounded chunks after pruning verbose tool payloads so most compactions finish in one pass.
-            text = _format_for_summary("", _prepare_messages_for_summary(tail[:split]))
-            budget = max(256, int(context_limit(model_config) * 0.78) - estimate_text_tokens(summary))
-            chunks, chunk = [], ""
-            for line in text.splitlines(keepends=True):
-                while line:
-                    piece, line = line[:budget // 2], line[budget // 2:]
-                    if chunk and estimate_text_tokens(chunk + piece) > budget:
-                        chunks.append(chunk)
-                        chunk = ""
-                    chunk += piece
-            if chunk:
-                chunks.append(chunk)
-            next_summary = summary
-            auto_failed = False
-            for chunk in chunks:
+            applied_split = 0
+            next_summary = ""
+            last_error: Exception | None = None
+            candidate_splits = [split]
+            if split > 1:
+                candidate_splits.append(max(1, split // 2))
+            for cand_split in candidate_splits:
                 try:
-                    part_summary = await _summarize_slice(model_client, model_config, api_key, next_summary,
-                                                          [{"role": "user", "content": chunk}])
+                    next_summary = await _summarize_slice_once(
+                        model_client, model_config, api_key, summary, tail[:cand_split]
+                    )
+                    applied_split = cand_split
+                    last_error = None
+                    break
                 except BudgetExceeded:
                     raise
-                except Exception:
-                    if manual:
-                        raise
-                    auto_failed = True
-                    break
-                if not isinstance(part_summary, str) or not part_summary.strip():
-                    if manual:
-                        raise AppError("压缩未生成有效摘要，请重试", "COMPACT_FAILED")
-                    auto_failed = True
-                    break
-                next_summary = part_summary.strip()
-            if not auto_failed:
+                except Exception as exc:
+                    last_error = exc
+                    # Retry once with a narrowed slice only when truncation, context limit, or empty summary occurs.
+                    if isinstance(exc, AppError) and exc.code not in ("MODEL_OUTPUT_TRUNCATED", "CONTEXT_LIMIT", "COMPACT_FAILED"):
+                        if cand_split == candidate_splits[-1]:
+                            break
+                    continue
+            if last_error is None and applied_split > 0:
                 summary = next_summary
-                upto += split
+                upto += applied_split
                 chat["compact"] = {"upto": upto, "summary": summary}
-                tail = tail[split:]
+                tail = tail[applied_split:]
                 compacted_now = True
+            else:
+                if manual:
+                    if isinstance(last_error, AppError):
+                        raise last_error
+                    raise AppError("压缩未生成有效摘要，请重试", "COMPACT_FAILED")
+                reason = str(last_error) if last_error is not None else "压缩未生成有效摘要"
+                chat["compact"] = {
+                    **compact_state,
+                    "upto": upto,
+                    "summary": summary,
+                    "failedBoundary": {"upto": upto, "split": split, "reason": reason},
+                }
     assembled = _assemble(summary, tail)
     # Compaction does not rely on a model preserving identifiers in its summary.
     older_images = image_catalog(chat['messages'][:upto])

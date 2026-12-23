@@ -1072,7 +1072,7 @@ export async function handleBrowserHostMethod(
       return !active.revokedSharedTabs.has(id) && !active.handedOffTabs?.has(id) && (id === active.initialTabId || active.agentTabs.has(id));
     };
 
-    if (args.environment === 'work' && !explicitReadOnlyTab && !explicitEvalTab && isOfficialTool) {
+    if (args.environment === 'work' && args.name === 'browser_navigate' && active.target.tabId === active.initialTabId) {
       active.target.tabId = ctx.tools.ensureWorkTab(workContext);
     }
     if (args.environment === 'open' && args.name === 'browser_navigate' && active.target.tabId === active.initialTabId) {

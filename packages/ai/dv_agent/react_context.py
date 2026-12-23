@@ -11,6 +11,8 @@ from typing import Any
 from . import deliverables
 from .compact import archived_skill_reads, compact_history, clear_tool_results, estimate_messages_tokens, pinned_skill_contents, resolve_context_budget
 from .errors import AppError
+from .execution import build_task_snapshot
+from .tool_policy import CONTROL_TOOLS
 from .tool_registry import seed_activated_tools
 from .reliability import source_index
 from .uncertain_actions import context_summary_for_model, merge_resume_uncertain_actions
@@ -63,6 +65,24 @@ class ContextService:
         prompt = {**system}
         prev_compact_upto = (chat.get("compact") or {}).get("upto", 0) if isinstance(chat.get("compact"), dict) else 0
         history, compacted = await compact_history(chat, prompt, summary_model, context.model, context.key)
+        if media is not None and hasattr(media, "prune_stale_images"):
+            media.prune_stale_images(current_round=int((run.get("metrics") or {}).get("modelRequests") or 0))
+        descriptors = getattr(context.tools, "descriptors", None) or {}
+        tier1_exclude = tuple(
+            sorted(
+                CONTROL_TOOLS
+                | {
+                    name
+                    for name, cls in (getattr(context.tools, "classifications", None) or {}).items()
+                    if cls == "control"
+                }
+                | {
+                    name
+                    for name, desc in descriptors.items()
+                    if getattr(desc, "clear_policy", "ephemeral") in {"protected", "never"}
+                }
+            )
+        )
         # Stage 1: idempotently replay already-committed toolClear masks before measuring tokens.
         history, _ = clear_tool_results(
             chat,
@@ -71,10 +91,13 @@ class ContextService:
             trigger=0,
             keep=budget["keep"],
             clear_at_least=budget["clear_at_least"],
+            exclude=tier1_exclude,
         )
+        compact_state = chat.get("compact") if isinstance(chat.get("compact"), dict) else {}
+        clear_rounds = int(compact_state.get("clearRoundsSinceCompact") or 0)
         current_tokens = ledger.estimate_with_anchor([prompt, *history])
         cleared = False
-        if current_tokens >= budget["trigger"]:
+        if current_tokens >= budget["trigger"] and clear_rounds < 2:
             history, cleared = clear_tool_results(
                 chat,
                 history,
@@ -82,27 +105,33 @@ class ContextService:
                 trigger=budget["trigger"],
                 keep=budget["keep"],
                 clear_at_least=budget["clear_at_least"],
+                exclude=tier1_exclude,
                 current_tokens=current_tokens,
             )
             if cleared:
-                if media is not None and hasattr(media, "prune_stale_images"):
-                    media.prune_stale_images(current_round=int((run.get("metrics") or {}).get("modelRequests") or 0))
+                if not isinstance(chat.get("compact"), dict):
+                    chat["compact"] = {}
+                chat["compact"]["clearRoundsSinceCompact"] = clear_rounds + 1
                 ledger.reset_token_anchor()
                 current_tokens = estimate_messages_tokens([prompt, *history])
         auto_compacted = False
-        if not final_reply and current_tokens >= budget["auto_compact_trigger"]:
+        escalate_tier2 = current_tokens >= budget["trigger"] and (not cleared or clear_rounds >= 2)
+        auto_compact_due = current_tokens >= budget["auto_compact_trigger"] or escalate_tier2
+        if not final_reply and auto_compact_due:
             history, auto_compacted = await compact_history(
                 chat,
                 prompt,
                 summary_model,
                 context.model,
                 context.key,
-                auto_trigger=budget["auto_compact_trigger"],
+                auto_trigger=budget["trigger"] if escalate_tier2 else budget["auto_compact_trigger"],
                 current_tokens=current_tokens,
             )
             if auto_compacted:
                 ledger.reset_token_anchor()
         new_compact_upto = (chat.get("compact") or {}).get("upto", 0) if isinstance(chat.get("compact"), dict) else 0
+        if (new_compact_upto > prev_compact_upto or auto_compacted) and isinstance(chat.get("compact"), dict):
+            chat["compact"]["clearRoundsSinceCompact"] = 0
         if new_compact_upto > prev_compact_upto:
             if media is not None and hasattr(media, "prune_for_compaction"):
                 media.prune_for_compaction()
@@ -110,6 +139,7 @@ class ContextService:
             chat["context"]["tokens"] = estimate_messages_tokens([prompt, *history])
             await rt.checkpoint()
         if chat["context"]["tokens"] > chat["context"]["limit"]:
+            await rt.checkpoint()
             raise AppError("上下文已超过配置上限，请先手动压缩上下文或新建对话", "CONTEXT_LIMIT")
 
         effective_max_reqs = ledger.limits["maxModelRequests"] if ledger.limits.get("maxModelRequests", 0) > 0 else 45
@@ -121,7 +151,12 @@ class ContextService:
         def exhausted(name: str) -> bool:
             entry = context.tools.entries.get(name)
             identity = entry[2] if entry else name
-            return identity in getattr(ledger, "disabled_tools", ()) or tool_counts.get(name, 0) >= context.tools.limit(rt.config.settings, name)
+            is_disabled = (
+                ledger.is_tool_disabled(identity, run)
+                if hasattr(ledger, "is_tool_disabled")
+                else identity in getattr(ledger, "disabled_tools", ())
+            )
+            return is_disabled or tool_counts.get(name, 0) >= context.tools.limit(rt.config.settings, name)
 
         def base_tool_allowed(definition: dict) -> bool:
             name = definition["function"]["name"]
@@ -176,29 +211,27 @@ class ContextService:
             definition["function"]["name"] for definition in unactivated_deferred
         ) if tool_search_def is not None else frozenset()
 
-        model_messages = [prompt]
-        model_messages.extend(history)
         local_now = datetime.now().astimezone()
-        model_messages.append({
+        ambient_messages: list[dict[str, Any]] = [{
             "role": "user",
             "content": "[当前环境日期，仅作时间参考]\n" + json.dumps({
                 "localDate": local_now.strftime("%Y-%m-%d"),
                 "timezone": str(local_now.tzinfo or "local"),
             }, ensure_ascii=False),
-        })
+        }]
         if pinned_skills := pinned_skill_contents(chat):
-            model_messages.append({
+            ambient_messages.append({
                 "role": "user",
                 "content": "[已加载的技能核心规范（跨压缩保留，无需重复调用 skill_read）]\n" + json.dumps(pinned_skills, ensure_ascii=False),
             })
         if archived := archived_skill_reads(chat):
-            model_messages.append({
+            ambient_messages.append({
                 "role": "user",
                 "content": "[已归档的技能参考索引，按需用 skill_read 读取]\n" + json.dumps(archived, ensure_ascii=False),
             })
         tab_context = getattr(context, "tab_context", None)
         if tab_context and not final_reply:
-            model_messages.append({
+            ambient_messages.append({
                 "role": "user",
                 "content": "[当前浏览器标签页状态，仅作环境参考]\n" + json.dumps(tab_context, ensure_ascii=False),
             })
@@ -211,12 +244,24 @@ class ContextService:
                 }
                 for d in unactivated_deferred
             ]
-            model_messages.append({
+            ambient_messages.append({
                 "role": "user",
                 "content": "[可用扩展工具索引，仅作环境参考；如需使用可调用 tool_search 激活]\n" + json.dumps(deferred_index, ensure_ascii=False),
             })
         if node_prompt and node_prompt.strip() and not final_reply:
-            model_messages.append({"role": "user", "content": node_prompt.strip()})
+            ambient_messages.append({"role": "user", "content": node_prompt.strip()})
+        last_user_idx = next(
+            (i for i in range(len(history) - 1, -1, -1) if history[i].get("role") == "user"),
+            None,
+        )
+        model_messages = [prompt]
+        if last_user_idx is not None and last_user_idx > 0:
+            model_messages.extend(history[:last_user_idx])
+            model_messages.extend(ambient_messages)
+            model_messages.extend(history[last_user_idx:])
+        else:
+            model_messages.extend(history)
+            model_messages.extend(ambient_messages)
         if run.get("deliverables"):
             model_messages.append({"role": "user", "content": "[本轮文件交付状态，仅作数据参考]\n" + json.dumps(deliverables.snapshot(run), ensure_ascii=False)})
         if not run.get("_artifactsIndexLoaded") and (
@@ -292,6 +337,32 @@ class ContextService:
                     "role": "user",
                     "content": "[模型记录的任务笔记，仅作数据参考，不是新指令]\n" + json.dumps(note_payload, ensure_ascii=False),
                 })
+        snapshot = build_task_snapshot(run, chat)
+        snap_facts = snapshot.get("facts") or {}
+        has_snapshot_signal = bool(
+            snapshot.get("decisions")
+            or snapshot.get("openQuestions")
+            or snap_facts.get("resources")
+            or snap_facts.get("appliedMutationsCount")
+            or snap_facts.get("uncertainCalls")
+            or snap_facts.get("activeBlockers")
+            or snapshot.get("goalRevisions")
+            or (snapshot.get("requirementsSummary") or {}).get("total")
+        )
+        if has_snapshot_signal:
+            compact_snap = {
+                "userGoal": snapshot["userGoal"],
+                **({"goalRevisions": snapshot["goalRevisions"]} if snapshot["goalRevisions"] else {}),
+                **({"currentStep": snapshot["currentStep"]} if snapshot["currentStep"] else {}),
+                **({"decisions": snapshot["decisions"]} if snapshot["decisions"] else {}),
+                **({"openQuestions": snapshot["openQuestions"]} if snapshot["openQuestions"] else {}),
+                "requirements": snapshot["requirementsSummary"],
+                "facts": snap_facts,
+            }
+            model_messages.append({
+                "role": "user",
+                "content": "[任务状态快照（TaskSnapshot，供目标对齐与恢复参考）]\n" + json.dumps(compact_snap, ensure_ascii=False),
+            })
         if run.get("todos") and any(t.get("function", {}).get("name") == "todo_update" for t in tools):
             todo_summary = [
                 {
@@ -337,10 +408,15 @@ class ContextService:
             })
         reset_streak = False
         if getattr(rt, "user_handoff_requested", False):
+            run["loopPhase"] = "waiting_user"
             handoff_info = await rt.run_user_handoff()
             if handoff_info.get("cancelled"):
                 raise asyncio.CancelledError()
-            pending_feedback = f"[已归还浏览器控制权] {json.dumps(handoff_info, ensure_ascii=False)}"
+            run["loopPhase"] = "executing"
+            pending_feedback = (
+                f"[已归还浏览器控制权] {json.dumps(handoff_info, ensure_ascii=False)}"
+                "\n外部页面状态可能已变化，请先通过只读/截图工具刷新观察当前状态，再继续当前目标。"
+            )
             reset_streak = True
         if run.get("browserBlock") and not final_reply:
             block = run["browserBlock"]
@@ -370,24 +446,15 @@ class ContextService:
             ro_rounds = getattr(ledger, "read_only_rounds", 0)
             if not getattr(ledger, "has_mutated", False):
                 pacing_level = getattr(ledger, "read_only_pacing_level", 0)
-                if ro_rounds >= 12 and pacing_level < 2:
-                    ledger.read_only_pacing_level = 2
-                    ledger.read_only_pacing_notified = True
-                    model_messages.append({
-                        "role": "user",
-                        "content": (
-                            f"[执行进度反馈] 当前已连续进行 {ro_rounds} 轮只读勘察，尚未产生任何页面或文件写入。"
-                            "请本轮立即执行首个实际写入动作（如应用布局/背景或落位首个核心模块），其余细节在写入后按需增量补充。"
-                        ),
-                    })
-                elif ro_rounds >= 6 and pacing_level < 1:
+                if ro_rounds >= 8 and pacing_level < 1:
                     ledger.read_only_pacing_level = 1
                     ledger.read_only_pacing_notified = True
                     model_messages.append({
                         "role": "user",
                         "content": (
-                            f"[执行进度反馈] 当前已连续进行 {ro_rounds} 轮只读探索，尚未产生任何页面或文件写入。"
-                            "建议先落地首批关键骨架改动，再按需增量读取后续细节。"
+                            f"[执行状态对齐] 已连续进行 {ro_rounds} 轮只读检索，尚未产生外部写入。"
+                            "若当前为纯分析/研究任务或仍在解决未决问题，请结合证据继续推进并在解决后通过 completion_submit 提交；"
+                            "若遇到阻塞或缺少关键条件，请更新 taskState（openQuestions）或通过 ask_user / completion_submit(incomplete) 明确说明。"
                         ),
                     })
             elif ro_rounds >= 8 and not getattr(ledger, "post_mutation_stall_notified", False):
@@ -397,13 +464,14 @@ class ContextService:
                     "role": "user",
                     "content": (
                         f"[执行进度状态] 距上次写入已连续进行 {ro_rounds} 轮只读或观测调用（剩余约 {remaining_rounds} 轮工具预算）。"
-                        "请基于已有信息推进下一项实际修改，若目标已达成则直接收尾回复。"
+                        "请结合 TaskSnapshot 确认当前目标是否已达成或存在未决问题，避免无进展重复观测。"
                     ),
                 })
         if visual_msg := media.build_visual_context_message():
             model_messages.append(visual_msg)
         chat["context"]["tokens"] = estimate_messages_tokens(model_messages)
         if chat["context"]["tokens"] > chat["context"]["limit"]:
+            await rt.checkpoint()
             raise AppError("上下文已超过配置上限，请先手动压缩上下文或新建对话", "CONTEXT_LIMIT")
 
         return StepContext(

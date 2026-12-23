@@ -9,7 +9,7 @@ from urllib.parse import urlsplit
 from . import deliverables
 from .browser_state import browser_block_reason
 from .errors import AppError
-from .execution import empty_notes, validate_notes
+from .execution import NOTE_FIELDS, OPTIONAL_NOTE_FIELDS, build_task_snapshot, empty_notes, ensure_execution_facts, validate_notes
 from .research_intent import normalize_public_origin
 from .state_machine import resolve_mode_policy
 from .visual_compare import validate_visual_evidence
@@ -283,8 +283,40 @@ def _parse_plan_steps(raw_steps) -> list[dict[str, str]]:
 _NOTE_SCHEMA = {
     "type": "object",
     "properties": {
-        key: {"type": "string"} if key in ("goal", "currentStep") else {"type": "array", "items": {"type": "string"}}
-        for key in empty_notes()
+        **{
+            key: {"type": "string"} if key in ("goal", "currentStep") else {"type": "array", "items": {"type": "string"}}
+            for key in empty_notes()
+        },
+        "decisions": {
+            "type": "array",
+            "maxItems": 30,
+            "items": {
+                "type": "object",
+                "properties": {
+                    "id": {"type": "string"},
+                    "choice": {"type": "string"},
+                    "rationale": {"type": "string"},
+                    "supersedes": {"type": "string"},
+                },
+                "required": ["choice"],
+                "additionalProperties": False,
+            },
+        },
+        "openQuestions": {
+            "type": "array",
+            "maxItems": 30,
+            "items": {
+                "type": "object",
+                "properties": {
+                    "id": {"type": "string"},
+                    "question": {"type": "string"},
+                    "status": {"type": "string", "enum": ["open", "resolved"]},
+                    "resolution": {"type": "string"},
+                },
+                "required": ["question"],
+                "additionalProperties": False,
+            },
+        },
     },
     "required": list(empty_notes()),
     "additionalProperties": False,
@@ -375,16 +407,16 @@ def register_plan_control_tools(registry, session, run: dict) -> None:
     async def update_notes(args):
         if not isinstance(args, dict) or not args:
             raise AppError("请提供任务笔记或交付要求", "INVALID_ARGUMENT")
-        note_keys = set(empty_notes())
+        note_keys = NOTE_FIELDS | OPTIONAL_NOTE_FIELDS
         allowed_keys = {"state", "deliverables", "requirements"} | note_keys
         if set(args) - allowed_keys:
             raise AppError(
-                "存在不支持的字段；请传入 state（含 goal/currentStep/completed/pending/blockers/references）、deliverables 或 requirements",
+                "存在不支持的字段；请传入 state（含 goal/currentStep/completed/pending/blockers/references，可选 decisions/openQuestions）、deliverables 或 requirements",
                 "INVALID_ARGUMENT",
             )
         raw_state = args.get("state")
         if raw_state is None and any(k in args for k in note_keys):
-            raw_state = {k: args[k] for k in empty_notes() if k in args}
+            raw_state = {k: args[k] for k in note_keys if k in args}
         if raw_state is None and "deliverables" not in args and "requirements" not in args:
             raise AppError("请提供任务笔记或交付要求", "INVALID_ARGUMENT")
         if isinstance(raw_state, dict) and raw_state and set(raw_state) <= note_keys:
@@ -406,6 +438,7 @@ def register_plan_control_tools(registry, session, run: dict) -> None:
         await session.checkpoint()
         return {
             "state": copy.deepcopy(run["taskState"]),
+            "snapshot": build_task_snapshot(run, session.context.chat),
             "source": "model",
             **({"deliverables": deliverables.snapshot(run)} if "deliverables" in run else {}),
             **({"requirements": copy.deepcopy(run["taskRequirements"])} if "taskRequirements" in run else {}),
@@ -542,9 +575,80 @@ def register_plan_control_tools(registry, session, run: dict) -> None:
             return {"approved": True, "feedback": feedback, "message": "用户已确认执行计划。请按步骤执行，并调用 todo_update 实时更新进度。"}
         return {"approved": False, "feedback": feedback, "message": "用户未批准当前计划，请根据反馈调整计划或停止。"}
 
+    async def submit_completion(args):
+        if not isinstance(args, dict):
+            raise AppError("completion_submit 参数必须为对象", "INVALID_ARGUMENT")
+        status = args.get("status")
+        summary = args.get("summary")
+        if status not in ("completed", "incomplete") or not isinstance(summary, str) or not summary.strip():
+            raise AppError("completion_submit 需要有效的 status（completed / incomplete）和非空 summary", "INVALID_ARGUMENT")
+        refs = args.get("references", [])
+        if not isinstance(refs, list) or not all(isinstance(r, str) and r.strip() for r in refs):
+            raise AppError("references 必须为非空字符串数组", "INVALID_ARGUMENT")
+        remaining = args.get("remaining", [])
+        if not isinstance(remaining, list) or not all(isinstance(r, str) and r.strip() for r in remaining):
+            raise AppError("remaining 必须为非空字符串数组", "INVALID_ARGUMENT")
+
+        traces = session.context.chat.get("traces", [])
+        valid_ids = {
+            t["id"]
+            for t in traces
+            if isinstance(t, dict) and t.get("runId") == run.get("runId") and t.get("invocationStatus") == "succeeded"
+        }
+        invalid_refs = [r for r in refs if r not in valid_ids]
+        if invalid_refs:
+            raise AppError(f"completion_submit 引用了无效或未成功的工具调用 ID：{', '.join(invalid_refs)}", "INVALID_ARGUMENT")
+
+        if status == "completed":
+            facts = ensure_execution_facts(run)
+            active_blockers = [b for b in facts["blockers"] if isinstance(b, dict) and b.get("active", True)]
+            if run.get("unresolvedUncertainActions") or facts["uncertainCalls"]:
+                raise AppError("存在尚未核实的未知副作用操作，不能提交 completed；请先核实或以 incomplete 提交", "INVALID_STATE")
+            if run.get("browserBlock") or active_blockers:
+                msg = browser_block_reason(run) or str(active_blockers[0].get("message") or "存在未解决阻塞项")
+                raise AppError(f"存在未解决阻塞项（{msg}），不能提交 completed；请先恢复或以 incomplete 提交", "INVALID_STATE")
+            delivery = deliverables.summary(run)
+            if delivery and delivery.get("missing"):
+                raise AppError("存在尚未提交的交付物：" + "、".join(delivery["missing"]), "INVALID_STATE")
+            todos = [t for t in (run.get("todos") or []) if isinstance(t, dict)]
+            unfinished = [t for t in todos if t.get("status") != "done"]
+            if unfinished:
+                titles = "、".join(str(t.get("title") or t.get("id")) for t in unfinished[:3])
+                raise AppError(f"仍有未完成的 todo 步骤（{titles}），不能提交 completed", "INVALID_STATE")
+            reqs = [r for r in (run.get("taskRequirements") or []) if isinstance(r, dict) and r.get("required", True)]
+            unfulfilled = [r for r in reqs if r.get("status") != "fulfilled"]
+            if unfulfilled:
+                descs = "、".join(str(r.get("description") or r.get("id")) for r in unfulfilled[:3])
+                raise AppError(f"仍有未满足的 taskRequirements（{descs}），不能提交 completed", "INVALID_STATE")
+            if facts["appliedMutations"] and not (refs or facts["verifiedRefs"]):
+                raise AppError("本轮执行了外部写操作，提交 completed 必须提供或已完成适用的核验证据引用", "INVALID_STATE")
+
+        submission = {
+            "status": status,
+            "summary": summary.strip(),
+            "references": list(dict.fromkeys(r.strip() for r in refs)),
+            "remaining": [r.strip() for r in remaining],
+        }
+        run["completionSubmission"] = submission
+        await session.checkpoint()
+        return {"ok": True, **submission, "snapshot": build_task_snapshot(run, session.context.chat)}
+
+    _COMPLETION_SCHEMA = {
+        "type": "object",
+        "properties": {
+            "status": {"type": "string", "enum": ["completed", "incomplete"]},
+            "summary": {"type": "string", "description": "本次任务的最终结果或阶段进展摘要"},
+            "references": {"type": "array", "items": {"type": "string"}, "description": "关键工具调用或核验证据 ID（纯分析可为空）"},
+            "remaining": {"type": "array", "items": {"type": "string"}, "description": "status 为 incomplete 时说明遗留或阻塞项"},
+        },
+        "required": ["status", "summary"],
+        "additionalProperties": False,
+    }
+
     for name, handler, description, parameters in (
-        ("task_state_update", update_notes, "更新本轮任务笔记、交付要求 requirements 或登记用户明确要求的必须文件 deliverables", {"type": "object", "properties": {"state": _NOTE_SCHEMA, "deliverables": deliverables.SCHEMA, "requirements": _REQUIREMENTS_SCHEMA}, "additionalProperties": False}),
+        ("task_state_update", update_notes, "更新本轮任务笔记（含可选方案决策 decisions 与未决问题 openQuestions）、交付要求 requirements 或登记用户明确要求的必须文件 deliverables", {"type": "object", "properties": {"state": _NOTE_SCHEMA, "deliverables": deliverables.SCHEMA, "requirements": _REQUIREMENTS_SCHEMA}, "additionalProperties": False}),
         ("todo_update", update_todos, "创建或实时更新当前任务的 Todo 步骤清单与进度；按已有 id 更新状态时可省略 title", _TODO_SCHEMA),
         ("plan_submit", submit_plan, "在 Plan 或 Craft 模式下使用：提交结构化执行计划（Plan 模式等待用户确认，Craft 模式自动批准并进入分步执行与重规划验收）", _PLAN_SCHEMA),
+        ("completion_submit", submit_completion, "在 Craft 模式结束前显式提交任务最终结构化结果（completed 或 incomplete）及证据引用", _COMPLETION_SCHEMA),
     ):
         registry.register({"type": "function", "function": {"name": name, "description": description, "parameters": parameters}}, handler)

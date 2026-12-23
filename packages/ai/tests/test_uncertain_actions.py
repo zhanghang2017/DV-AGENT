@@ -441,6 +441,39 @@ class TestUncertainActionsBatchA(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(first_tool["recovery"]["category"], "page_changed")
         self.assertEqual(first_tool["recovery"]["nextAction"], "read_page")
 
+    async def test_explicit_failed_execution_state_does_not_mark_uncertain(self):
+        runtime, session, run, chat = _make_runtime()
+        chat["messages"].append({"role": "user", "content": "run"})
+
+        async def bad_eval(_args):
+            raise AppError(
+                "page.evaluate: Error: invalid ids",
+                "PLAYWRIGHT_MCP_TOOL_ERROR",
+                data={"executionStarted": True, "executionState": "failed"},
+            )
+
+        session.context.tools.register(
+            {"type": "function", "function": {"name": "browser_evaluate", "parameters": {"type": "object", "properties": {"function": {"type": "string"}}}}},
+            bad_eval,
+            classification="side_effect",
+        )
+
+        round_no = 0
+
+        async def complete(_config, _key, _messages, _tools, _delta):
+            nonlocal round_no
+            round_no += 1
+            if round_no == 1:
+                return {"content": "", "tool_calls": [{"id": "c_eval_1", "type": "function", "function": {"name": "browser_evaluate", "arguments": "{\"function\": \"() => 1\"}"}}], "reasoning": ""}
+            return {"content": "已处理。", "tool_calls": [], "reasoning": ""}
+
+        runtime.model = SimpleNamespace(complete=complete)
+        await AgentExecutor().execute(session.context)
+
+        self.assertEqual(run.get("unresolvedUncertainActions") or [], [])
+        tool_msgs = [m["content"] for m in chat["messages"] if m.get("role") == "tool"]
+        self.assertIn('"code": "PLAYWRIGHT_MCP_TOOL_ERROR"', tool_msgs[0])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -105,6 +105,8 @@ class Phase3ToolsTests(unittest.IsolatedAsyncioTestCase):
         async def craft_handler(turn, _messages, _tools):
             if turn == 0:
                 return fixtures.tool_call("w1", "artifact_write", {"name": "dashboard.html", "content": "<h1>Hi</h1>"})
+            if turn == 1:
+                return fixtures.tool_call("c_done", "completion_submit", {"status": "completed", "summary": "已生成大屏页面", "references": ["w1"]})
             return {"content": "已生成大屏页面", "tool_calls": []}
 
         craft_model = fixtures.FakeModel(craft_handler)

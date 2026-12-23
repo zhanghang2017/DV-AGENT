@@ -233,7 +233,7 @@ test('browser_evaluate uses official Playwright MCP provider with origin authori
   const pending=execute({function:'() => document.title'});
   await new Promise(r=>setTimeout(r,10));
   assert.equal(host.permission.scope,'browser-op:interact');
-  assert.equal(Boolean(host.permission.critical),true);
+  assert.equal(Boolean(host.permission.critical),false);
   host.answer(host.permission.id,'once');
   await new Promise(r=>setTimeout(r,10));
   assert.equal(host.permission.scope,'web-eval:https://designer.test');
@@ -276,17 +276,11 @@ test('full_access skips routine eval authorization but confirms critical file up
   const routine=host.execute('authorization.request',{runId:'fa-run',scope:'mcp:fixture',detail:'fixture'});
   assert.ok(host.permission);fullAccess=true;host.grantPending();await routine;
   assert.equal(host.permission,undefined);
-  // Even in full_access mode, run-level browser operation confirmation is still required once per run
-  const evalPromise=host.execute('browser.run',{runId:'fa-run',name:'browser_evaluate',args:{function:'() => 2'}});
-  await new Promise(r=>setTimeout(r,20));
-  assert.equal(host.permission?.scope,'browser-op:interact');
-  assert.equal(host.permission.critical,true);
-  host.grantPending();
-  assert.ok(host.permission,'grantPending must not bypass run-level browser-op confirmation');
-  host.answer(host.permission.id,'once');
-  assert.equal((await evalPromise).result.executionState,'completed');
+  // In full_access mode, routine browser-op:interact and web-eval:* confirmations are skipped
+  const evalResult=await host.execute('browser.run',{runId:'fa-run',name:'browser_evaluate',args:{function:'() => 2'}});
+  assert.equal(evalResult.result.executionState,'completed');
   assert.equal(host.permission,undefined);
-  // Subsequent interact in the same run reuses the run-level grant, while critical file upload still prompts
+  // Truly critical operations (such as file upload) still prompt and cannot be bypassed by grantPending
   const pendingUpload=host.execute('browser.run',{runId:'fa-run',name:'browser_file_upload',args:{paths:[uploadFile]}});
   await new Promise(r=>setTimeout(r,20));
   assert.ok(host.permission?.scope.startsWith('file-upload:https://designer.test'));
@@ -317,6 +311,10 @@ test('host offloads large tool results, supports slicing/querying and isolates a
   const searched=await host.execute('toolResult.read',{runId:'r1',ref:saved.ref,query:'target_color'});
   assert.equal(searched.matchCount,1);
   assert.match(searched.content,/TARGET_COLOR:#ea8c26/);
+
+  const multiTermSearched=await host.execute('toolResult.read',{runId:'r1',ref:saved.ref,query:'prefix TARGET_COLOR missing_word'});
+  assert.ok(multiTermSearched.matchCount>=1);
+  assert.match(multiTermSearched.content,/TARGET_COLOR:#ea8c26/);
   host.finish('r1');
 
   host.register({runId:'r2',chatId:'chat-b',tabId:'t'});

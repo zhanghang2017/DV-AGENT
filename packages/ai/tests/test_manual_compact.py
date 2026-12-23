@@ -188,7 +188,7 @@ class ManualCompactTests(unittest.IsolatedAsyncioTestCase):
         ])
 
     def test_mask_tool_observation_preserves_result_ref(self):
-        raw = '{"resultRef": "abc-999", "url": "http://localhost:8080", "preview": "' + ('x' * 500) + '"}'
+        raw = '{"resultRef": "abc-999", "url": "http://localhost:8080", "preview": "' + ('x' * 2200) + '"}'
         masked = _mask_tool_observation(raw, 'mcp_figma')
         self.assertIn('ref=abc-999', masked)
         self.assertIn('tool_result_read(ref=abc-999)', masked)
@@ -232,6 +232,205 @@ class ManualCompactTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(replayed, cleared)
 
     def test_mask_tool_observation_preserves_skill_read_files(self):
-        raw = '{"id":"s","files":{"references/bar.md":"' + ('x' * 500) + '","references/pie.md":"ok"}}'
+        raw = '{"id":"s","files":{"references/bar.md":"' + ('x' * 2200) + '","references/pie.md":"ok"}}'
         masked = _mask_tool_observation(raw, 'skill_read')
         self.assertIn('files=references/bar.md, references/pie.md', masked)
+
+    def test_clear_tool_results_preserves_small_receipts_and_control_tools(self):
+        messages = [
+            {'role': 'user', 'content': 'goal'},
+            {'role': 'assistant', 'content': '', 'tool_calls': [{'id': 'ask1', 'function': {'name': 'ask_user', 'arguments': '{}'}}]},
+            {'role': 'tool', 'tool_call_id': 'ask1', 'content': '{"answered":true,"selectedIds":["module"],"selectedLabels":["仅实现模块"],"detail":"' + ('u' * 2400) + '"}'},
+            {'role': 'assistant', 'content': '', 'tool_calls': [{'id': 'rec1', 'function': {'name': 'mcp_export', 'arguments': '{}'}}]},
+            {'role': 'tool', 'tool_call_id': 'rec1', 'content': '{"filename":"out.png","path":"C:/tmp/out.png","note":"' + ('r' * 600) + '"}'},
+            {'role': 'assistant', 'content': '', 'tool_calls': [{'id': 'big1', 'function': {'name': 'mcp_read', 'arguments': '{}'}}]},
+            {'role': 'tool', 'tool_call_id': 'big1', 'content': '{"content":[{"type":"text","text":"{\\"id\\":\\"item-1\\",\\"payload\\":\\"' + ('z' * 4000) + '\\"}"}]}'},
+            {'role': 'assistant', 'content': '', 'tool_calls': [{'id': 'big2', 'function': {'name': 'mcp_read', 'arguments': '{}'}}]},
+            {'role': 'tool', 'tool_call_id': 'big2', 'content': 'w' * 4000},
+        ]
+        chat = {'messages': messages, 'traces': []}
+        cleared, changed = clear_tool_results(
+            chat,
+            copy.deepcopy(messages),
+            trigger=1500,
+            keep=1,
+            clear_at_least=500,
+            exclude=('ask_user',),
+        )
+        self.assertTrue(changed)
+        by_id = {m['tool_call_id']: m['content'] for m in cleared if m.get('role') == 'tool'}
+        # Control tool excluded even when > 2000 chars
+        self.assertIn('"selectedIds":["module"]', by_id['ask1'])
+        # Compact receipt (<= 2000 chars) preserved verbatim
+        self.assertIn('"path":"C:/tmp/out.png"', by_id['rec1'])
+        # Large MCP envelope cleared with unwrapped inner structure and neutral hint (no re-invoke instruction)
+        self.assertTrue(by_id['big1'].startswith('[工具结果已清除]'))
+        self.assertIn('id=item-1', by_id['big1'])
+        self.assertNotIn('请重新调用', by_id['big1'])
+
+    async def test_tier1_to_tier2_handoff_when_clear_cannot_free_tokens(self):
+        from unittest.mock import AsyncMock
+        from dv_agent.react_context import ContextService
+        from dv_agent.execution import ExecutionLedger
+
+        messages = [{'role': 'user', 'content': 'goal'}]
+        for i in range(8):
+            messages.extend([
+                {'role': 'assistant', 'content': 'reasoning ' + ('a' * 2000), 'tool_calls': [{'id': f'r{i}', 'function': {'name': 'mcp_small', 'arguments': '{}'}}]},
+                {'role': 'tool', 'tool_call_id': f'r{i}', 'content': '{"ok":true,"note":"' + ('s' * 800) + '"}'},
+            ])
+        chat = {'id': 'c1', 'messages': messages, 'traces': [], 'context': {'tokens': 0, 'limit': 131072, 'compacted': False}}
+        run = {'runId': 'run1', 'status': 'running', 'metrics': {'modelRequests': 1}}
+        ledger = ExecutionLedger(run, {'executionLimits': {'toolClearTriggerTokens': 4000, 'toolClearKeepRecent': 2, 'toolClearMinTokens': 1000}})
+        summary_calls = []
+
+        async def complete(cfg, key, msgs, tools, delta):
+            summary_calls.append(msgs)
+            return {'content': '## 当前目标\n已完成汇总'}
+
+        summary_model = SimpleNamespace(complete=complete)
+        rt = SimpleNamespace(
+            config=SimpleNamespace(settings={'skills': []}),
+            checkpoint=AsyncMock(),
+        )
+        tools = SimpleNamespace(
+            entries={},
+            definitions=[],
+            classifications={},
+            limit=lambda settings, name: 20,
+            descriptor=lambda name: None,
+        )
+        context = SimpleNamespace(
+            model={'model': 'test', 'contextWindow': 131072},
+            key='',
+            tools=tools,
+            tab_url='',
+            tab_title='',
+            tab_context=[],
+        )
+        media = SimpleNamespace(build_visual_context_message=lambda: None, prune_stale_images=lambda **kw: 0, prune_for_compaction=lambda: None)
+        svc = ContextService()
+        await svc.prepare_step(
+            context=context,
+            rt=rt,
+            run=run,
+            chat=chat,
+            ledger=ledger,
+            summary_model=summary_model,
+            media=media,
+            system={'role': 'system', 'content': 'sys'},
+            workflow=None,
+            final_reply=False,
+            soft_land_reason=None,
+            total_tool_rounds=1,
+            tool_counts={},
+            node_prompt='',
+            tool_filter=None,
+            pending_feedback=None,
+        )
+        self.assertEqual(len(summary_calls), 1)
+        self.assertIsInstance(chat.get('compact'), dict)
+        self.assertGreater(chat['compact']['upto'], 0)
+
+    async def test_protected_clear_policy_and_two_tier1_clears_escalate_to_tier2(self):
+        from unittest.mock import AsyncMock
+        from dv_agent.react_context import ContextService
+        from dv_agent.execution import ExecutionLedger
+        from dv_agent.tool_registry import ToolDescriptor
+
+        def _make_messages():
+            msgs = [{'role': 'user', 'content': 'goal'}]
+            msgs.extend([
+                {'role': 'assistant', 'content': '', 'tool_calls': [{'id': 'kb1', 'function': {'name': 'knowledge_read', 'arguments': '{}'}}]},
+                {'role': 'tool', 'tool_call_id': 'kb1', 'content': 'k' * 5000},
+            ])
+            for i in range(6):
+                msgs.extend([
+                    {'role': 'assistant', 'content': '', 'tool_calls': [{'id': f'e{i}', 'function': {'name': 'mcp_dump', 'arguments': '{}'}}]},
+                    {'role': 'tool', 'tool_call_id': f'e{i}', 'content': 'd' * 5000},
+                ])
+            return msgs
+
+        chat = {'id': 'c2', 'messages': _make_messages(), 'traces': [], 'context': {'tokens': 0, 'limit': 131072, 'compacted': False}}
+        run = {'runId': 'run2', 'status': 'running', 'metrics': {'modelRequests': 3}}
+        ledger = ExecutionLedger(run, {'executionLimits': {'toolClearTriggerTokens': 4000, 'toolClearKeepRecent': 1, 'toolClearMinTokens': 500}})
+        summary_calls = []
+        prune_calls = []
+
+        async def complete(cfg, key, msgs, tools, delta):
+            summary_calls.append(msgs)
+            return {'content': '## 摘要\n已固化'}
+
+        summary_model = SimpleNamespace(complete=complete)
+        rt = SimpleNamespace(config=SimpleNamespace(settings={'skills': []}), checkpoint=AsyncMock())
+        kb_desc = ToolDescriptor(
+            name='knowledge_read', category='readonly', source='builtin', protocol=None,
+            limit_key='knowledge_read', original_name='knowledge_read', deferred=False, clear_policy='protected',
+        )
+        tools = SimpleNamespace(
+            entries={}, definitions=[], classifications={}, descriptors={'knowledge_read': kb_desc},
+            limit=lambda settings, name: 20, descriptor=lambda name: kb_desc if name == 'knowledge_read' else None,
+        )
+        context = SimpleNamespace(
+            model={'model': 'test', 'contextWindow': 131072}, key='', tools=tools, tab_url='', tab_title='', tab_context=[],
+        )
+        media = SimpleNamespace(
+            build_visual_context_message=lambda: None,
+            prune_stale_images=lambda **kw: prune_calls.append(kw.get('current_round')) or 0,
+            prune_for_compaction=lambda: None,
+        )
+        svc = ContextService()
+
+        # Round 1: Tier 1 clears ephemeral outputs while protecting `knowledge_read`; image pruning runs independently
+        await svc.prepare_step(
+            context=context, rt=rt, run=run, chat=chat, ledger=ledger, summary_model=summary_model, media=media,
+            system={'role': 'system', 'content': 'sys'}, workflow=None, final_reply=False, soft_land_reason=None,
+            total_tool_rounds=1, tool_counts={}, node_prompt='', tool_filter=None, pending_feedback=None,
+        )
+        self.assertEqual(len(prune_calls), 1)
+        self.assertEqual(len(summary_calls), 0)
+        self.assertEqual(chat['compact']['clearRoundsSinceCompact'], 1)
+        kb_msg = next(m for m in chat['messages'] if m.get('tool_call_id') == 'kb1')
+        self.assertEqual(kb_msg['content'], 'k' * 5000)
+
+        # Round 2: Append more ephemeral output and trigger 2nd Tier 1 clear
+        for i in range(6, 10):
+            chat['messages'].extend([
+                {'role': 'assistant', 'content': '', 'tool_calls': [{'id': f'e{i}', 'function': {'name': 'mcp_dump', 'arguments': '{}'}}]},
+                {'role': 'tool', 'tool_call_id': f'e{i}', 'content': 'd' * 5000},
+            ])
+        await svc.prepare_step(
+            context=context, rt=rt, run=run, chat=chat, ledger=ledger, summary_model=summary_model, media=media,
+            system={'role': 'system', 'content': 'sys'}, workflow=None, final_reply=False, soft_land_reason=None,
+            total_tool_rounds=2, tool_counts={}, node_prompt='', tool_filter=None, pending_feedback=None,
+        )
+        self.assertEqual(len(summary_calls), 0)
+        self.assertEqual(chat['compact']['clearRoundsSinceCompact'], 2)
+
+        # Round 3: Append more ephemeral output -> must escalate directly to Tier 2 autocompact and reset counter
+        for i in range(10, 14):
+            chat['messages'].extend([
+                {'role': 'assistant', 'content': '', 'tool_calls': [{'id': f'e{i}', 'function': {'name': 'mcp_dump', 'arguments': '{}'}}]},
+                {'role': 'tool', 'tool_call_id': f'e{i}', 'content': 'd' * 5000},
+            ])
+        await svc.prepare_step(
+            context=context, rt=rt, run=run, chat=chat, ledger=ledger, summary_model=summary_model, media=media,
+            system={'role': 'system', 'content': 'sys'}, workflow=None, final_reply=False, soft_land_reason=None,
+            total_tool_rounds=3, tool_counts={}, node_prompt='', tool_filter=None, pending_feedback=None,
+        )
+        self.assertEqual(len(summary_calls), 1)
+        self.assertEqual(chat['compact']['clearRoundsSinceCompact'], 0)
+        self.assertGreater(chat['compact']['upto'], 0)
+
+    def test_compaction_model_config_caps_max_tokens_and_steps_down_reasoning(self):
+        from dv_agent.model import compaction_model_config
+
+        cfg1 = compaction_model_config({'model': 'm', 'reasoningEffort': 'high', 'maxTokens': 16000})
+        self.assertEqual(cfg1['reasoningEffort'], 'low')
+        self.assertEqual(cfg1['maxTokens'], 4096)
+
+        cfg2 = compaction_model_config({'model': 'm', 'adaptiveReasoning': False})
+        self.assertEqual(cfg2['maxTokens'], 4096)
+
+        cfg3 = compaction_model_config({'model': 'm', 'maxTokens': 1200})
+        self.assertEqual(cfg3['maxTokens'], 1200)

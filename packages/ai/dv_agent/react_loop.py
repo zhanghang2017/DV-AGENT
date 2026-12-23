@@ -80,14 +80,19 @@ class ReactLoopRunner:
         dsml_retries = 0
         gate_retries = 0
         only_exhausted = False
+        consecutive_circuit_broken_rounds = 0
+        blocker_recovery_attempts: dict[tuple, int] = {}
+        run["loopPhase"] = "executing"
 
         while True:
             if run.get("settled"):
+                run["loopPhase"] = "finishing"
                 return {"mutated_page": mutated_page, "failed": True, "error": "本轮已用完收尾机会"}
             if not self.workflow and not final_reply:
                 soft_land_reason, soft_land_code = ledger.soft_land_info()
                 final_reply = bool(soft_land_reason)
             if final_reply:
+                run["loopPhase"] = "finishing"
                 reason_code = soft_land_code or (
                     "budget_rounds" if self.total_tool_rounds >= self.max_tool_rounds
                     else "tools_exhausted" if only_exhausted
@@ -239,7 +244,7 @@ class ReactLoopRunner:
                 same_action_streak=self.same_action_streak,
             )
             mutated_page = mutated_page or batch_res.mutated_page
-            ledger.record_round_progress(mutated=batch_res.wrote_state)
+            ledger.record_round_progress(mutated=batch_res.wrote_state or batch_res.mutated_page)
             last_failed = batch_res.last_failed
             last_error = batch_res.last_error
             policy_blocked = batch_res.policy_blocked
@@ -259,6 +264,13 @@ class ReactLoopRunner:
             if final_reply:
                 return {"mutated_page": mutated_page, "failed": last_failed, "error": last_error}
 
+            if batch_res.circuit_broken and not batch_res.mutated_page and (all_called_exhausted or not has_other_available):
+                consecutive_circuit_broken_rounds += 1
+            elif batch_res.circuit_broken and batch_res.last_failed:
+                consecutive_circuit_broken_rounds += 1
+            else:
+                consecutive_circuit_broken_rounds = 0
+
             # Recompute whether any usable tool remains after this batch's outcomes (e.g. a single tool just got disabled).
             if all_called_exhausted and has_other_available:
                 has_remaining_after_batch = any(
@@ -273,4 +285,48 @@ class ReactLoopRunner:
                         "请改用其他可用工具或合法参数继续执行，切勿重复调用已停用工具。"
                     )
             soft_land_reason, soft_land_code = ledger.soft_land_info()
-            final_reply = only_exhausted or self.total_tool_rounds >= self.max_tool_rounds or (max_rounds is not None and node_rounds >= max_rounds) or bool(soft_land_reason)
+            facts = run.get("executionFacts") if isinstance(run.get("executionFacts"), dict) else {}
+            active_blockers = [b for b in (facts.get("blockers") or []) if isinstance(b, dict) and b.get("active", True)]
+            blocker_exhausted = False
+            if active_blockers and not self.workflow:
+                blocker_sig = tuple(sorted((str(b.get("code") or ""), str(b.get("scopeKey") or "")) for b in active_blockers))
+                attempts = blocker_recovery_attempts.get(blocker_sig, 0)
+                if attempts == 0:
+                    blocker_recovery_attempts[blocker_sig] = 1
+                    run["loopPhase"] = "recovering"
+                    if not pending_feedback:
+                        top_b = active_blockers[0]
+                        pending_feedback = (
+                            f"[阻塞恢复引导] 检测到作用域阻塞（{top_b.get('code')}: {top_b.get('message')}）。"
+                            "请先结合 TaskSnapshot 定位未决问题，仅执行一次适用的最小只读验证或可信恢复入口（如 uncertain_action_resolve / browser_handoff / 切换可用标签页）；"
+                            "若仍无法恢复，请调用 completion_submit(status='incomplete') 或 ask_user 明确说明阻塞。"
+                        )
+                elif batch_res.circuit_broken or (
+                    batch_res.last_failed
+                    and any(
+                        str(b.get("code") or "") in str(batch_res.last_error or "")
+                        or str(b.get("message") or "") in str(batch_res.last_error or "")
+                        for b in active_blockers
+                    )
+                    and any(
+                        b.get("code") in {"TAB_QUARANTINED", "TAB_RECOVERING", "TOOL_DISABLED", "TOOL_CIRCUIT_OPEN"}
+                        for b in active_blockers
+                    )
+                ):
+                    blocker_exhausted = True
+                    run["loopPhase"] = "finishing"
+                    soft_land_reason = soft_land_reason or f"作用域阻塞未解除（{active_blockers[0].get('code')}），停止重复尝试并保留状态收尾"
+                    soft_land_code = soft_land_code or "blocker_unrecoverable"
+            elif getattr(rt, "user_handoff_requested", False):
+                run["loopPhase"] = "waiting_user"
+            elif not final_reply:
+                run["loopPhase"] = "executing"
+
+            final_reply = (
+                only_exhausted
+                or blocker_exhausted
+                or consecutive_circuit_broken_rounds >= 3
+                or self.total_tool_rounds >= self.max_tool_rounds
+                or (max_rounds is not None and node_rounds >= max_rounds)
+                or bool(soft_land_reason)
+            )

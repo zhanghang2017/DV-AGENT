@@ -262,6 +262,8 @@ class ModeTests(unittest.IsolatedAsyncioTestCase):
                 return tool_call("c1", "browser_navigate", {"url": "https://example.com"})
             if turn == 1:
                 return tool_call("c2", "browser_eval", {"script": "document.title"})
+            if turn == 2:
+                return tool_call("c3", "completion_submit", {"status": "completed", "summary": "已完成网页总结", "references": ["c2"]})
             return {"content": "已完成网页总结", "tool_calls": []}
 
         model = FakeModel(handler)
@@ -295,6 +297,8 @@ class ModeTests(unittest.IsolatedAsyncioTestCase):
                     todo("2", "补充GDP数据", "done"),
                     todo("3", "生成报告", "done"),
                 ]})
+            if turn == 3:
+                return tool_call("c_done", "completion_submit", {"status": "completed", "summary": "分析报告已完成"})
             return {"content": "分析报告已完成", "tool_calls": []}
 
         model = FakeModel(handler)
@@ -376,7 +380,7 @@ class ModeTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_craft_mode_exposes_search_navigate_and_mutating_tools_on_first_turn(self):
         async def handler(_turn, _messages, _tools):
-            return {"content": "直接回答", "tool_calls": []}
+            return tool_call("c_done", "completion_submit", {"status": "completed", "summary": "直接回答"})
 
         model = FakeModel(handler)
         rt = self._make_runtime(model)
@@ -396,7 +400,46 @@ class ModeTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("browser_click", first_tools)
         self.assertIn("plan_submit", first_tools)
         self.assertNotIn("verification_submit", first_tools)
-        self.assertIn("Craft 自主执行", model.seen_prompts[0])
+        self.assertIn("Craft 模式", model.seen_prompts[0])
+        self.assertEqual(session.running["status"], "succeeded")
+        self.assertEqual(session.running["graphNode"], "end")
+
+    async def test_craft_places_node_prompt_in_system_and_keeps_user_turn_last(self):
+        seen_messages = []
+
+        async def handler(turn, messages, _tools):
+            seen_messages.append(messages)
+            return tool_call("c_done", "completion_submit", {"status": "completed", "summary": "因为上一轮还在读取参考信息，尚未发起写入。"})
+
+        model = FakeModel(handler)
+        rt = self._make_runtime(model)
+        res = await rt.start({
+            "run": {"runId": "r-craft-order", "kind": "agent", "mode": "craft", "tabId": "t1", "chatId": "c-order"},
+            "chat": {
+                "id": "c-order",
+                "messages": [
+                    {"role": "user", "content": "先帮我看看页面"},
+                    {"role": "assistant", "content": "已查看"},
+                    {"role": "user", "content": "为什么还没有开始写，告诉我原因"},
+                ],
+                "traces": [],
+                "context": {"tokens": 0, "limit": 128000},
+            },
+            "model": {"id": "m1", "model": "gpt-4o", "baseURL": "https://example.com/v1"},
+            "config": {"skills": [], "mcp": []},
+            "tabContext": [{"id": "t1", "url": "http://localhost:8080", "title": "Designer", "active": True}],
+        })
+        session = rt.runs[res["runId"]]
+        await session.task
+
+        self.assertEqual(len(seen_messages), 1)
+        msgs = seen_messages[0]
+        self.assertEqual(msgs[0]["role"], "system")
+        self.assertNotIn("[当前节点：Craft 模式]", msgs[0]["content"])
+        node_idx = next(i for i, m in enumerate(msgs) if "[当前节点：Craft 模式]" in str(m.get("content", "")))
+        self.assertLess(node_idx, len(msgs) - 1)
+        self.assertEqual(msgs[-1]["role"], "user")
+        self.assertEqual(msgs[-1]["content"], "为什么还没有开始写，告诉我原因")
         self.assertEqual(session.running["status"], "succeeded")
         self.assertEqual(session.running["graphNode"], "end")
 
@@ -425,6 +468,8 @@ class ModeTests(unittest.IsolatedAsyncioTestCase):
                     todo("1", "解析页面", "done"),
                     todo("2", "生成样式", "done"),
                 ]})
+            if turn == 3:
+                return tool_call("c_done", "completion_submit", {"status": "completed", "summary": "全部步骤已完成。"})
             return {"content": "全部步骤已完成。", "tool_calls": []}
 
         model = FakeModel(handler)

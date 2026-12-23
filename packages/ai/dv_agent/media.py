@@ -885,7 +885,7 @@ class RunMediaBuffer:
     def drop_slot(self, slot_key: str, *, drop_store: bool = False) -> None:
         """Evict a transient context slot; never evict pinned ImageResources."""
         self.transient_images.pop(slot_key, None)
-        if drop_store or _is_any_screenshot_slot(slot_key):
+        if drop_store:
             self._drop_image_store_for_slot(slot_key)
 
     def clear_all_screenshots(self) -> None:
@@ -923,22 +923,32 @@ class RunMediaBuffer:
             else:
                 self.drop_slot(slot, drop_store=True)
 
-    def prune_stale_images(self, *, keep_recent_rounds: int = 4, current_round: int | None = None) -> int:
-        """Drop stale non-reference transient images on toolClear while keeping active reference and live screenshots."""
+    def prune_stale_images(
+        self,
+        *,
+        keep_recent_rounds: int = 4,
+        current_round: int | None = None,
+        max_non_ref_slots: int = 6,
+    ) -> int:
+        """Evict stale screenshots and enforce an LRU capacity cap on non-reference transient images."""
         removed = 0
+        survivors: list[tuple[int, str]] = []
         for key in list(self.transient_images.keys()):
             entry = self.transient_images[key]
             if entry.get("is_active_reference") or _is_live_screenshot_slot(key):
                 continue
-            entry_round = entry.get("round")
-            if (
-                current_round is not None
-                and isinstance(entry_round, int)
-                and (current_round - entry_round) < keep_recent_rounds
-            ):
+            if entry.get("stale_after_capture"):
+                self.drop_slot(key)
+                removed += 1
                 continue
-            self.drop_slot(key)
-            removed += 1
+            entry_round = entry.get("round") if isinstance(entry.get("round"), int) else -1
+            survivors.append((entry_round, key))
+        if len(survivors) > max(0, max_non_ref_slots):
+            survivors.sort(key=lambda item: item[0])
+            excess = len(survivors) - max(0, max_non_ref_slots)
+            for _round, key in survivors[:excess]:
+                self.drop_slot(key)
+                removed += 1
         return removed
 
     def prune_for_compaction(self) -> None:

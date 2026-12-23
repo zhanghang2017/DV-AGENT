@@ -62,8 +62,10 @@ class ToolSearchTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn("workspace_exec", [tool["function"]["name"] for tool in tools])
             if turn == 0:
                 return fixtures.tool_call("activate", "tool_search", {"names": ["workspace_exec"]})
-            reply = next(msg for msg in messages if msg.get("tool_call_id") == "activate")
-            self.assertEqual(json.loads(reply["content"])["unavailable"], {"workspace_exec": "Modal unavailable"})
+            if turn == 1:
+                reply = next(msg for msg in messages if msg.get("tool_call_id") == "activate")
+                self.assertEqual(json.loads(reply["content"])["unavailable"], {"workspace_exec": "Modal unavailable"})
+                return fixtures.tool_call("c_done", "completion_submit", {"status": "completed", "summary": "Use public data without a script."})
             return {"content": "Use public data without a script."}
 
         runtime.host = host
@@ -83,8 +85,10 @@ class ToolSearchTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(is_deferred_tool("browser_read"))
 
     async def test_explicit_document_request_activates_write_schema_without_search(self):
-        async def handler(_turn, _messages, tools):
+        async def handler(turn, _messages, tools):
             self.assertIn("doc_write", [t["function"]["name"] for t in tools])
+            if turn == 0:
+                return fixtures.tool_call("c_done", "completion_submit", {"status": "completed", "summary": "ok"})
             return {"content": "ok", "tool_calls": []}
 
         runtime = fixtures.ModeTests()._make_runtime(fixtures.FakeModel(handler))
@@ -330,6 +334,8 @@ class ToolSearchTests(unittest.IsolatedAsyncioTestCase):
                     self.assertIn("SKILL.md", batch_msg["files"])
                     self.assertIn("补充指南", batch_msg["files"]["guide.md"])
                     return fixtures.tool_call("ns1", "notion_search", {"input": "hello"})
+                if turn == 2:
+                    return fixtures.tool_call("c_done", "completion_submit", {"status": "completed", "summary": "完成", "references": ["ns1"]})
                 return {"content": "完成", "tool_calls": []}
 
             async def host(method, params=None, timeout=None):

@@ -80,7 +80,7 @@ class RuntimeOptimizationsTest(unittest.IsolatedAsyncioTestCase):
         usable = 131072 - min(16384, max(4096, int(131072 * 0.12)))
         self.assertEqual(budget["trigger"], int(usable * 0.75))
         self.assertEqual(budget["auto_compact_trigger"], int(usable * 0.90))
-        self.assertEqual(budget["clear_at_least"], max(4000, int(usable * 0.30)))
+        self.assertEqual(budget["clear_at_least"], max(4000, int(usable * 0.12)))
 
         skill_text = "S" * 4000
         big_eval = "E" * 16000
@@ -564,7 +564,7 @@ class RuntimeOptimizationsTest(unittest.IsolatedAsyncioTestCase):
         async def complete(model, key, messages, tools, delta, **kwargs):
             nonlocal rounds
             rounds += 1
-            seen_prompts.append((tools, [m.get("content", "") for m in messages if m.get("role") == "user"]))
+            seen_prompts.append((tools, [m.get("content", "") for m in messages if m.get("role") in ("system", "user")]))
             if rounds <= 14:
                 return {"role": "assistant", "content": "", "tool_calls": [{"id": f"c{rounds}", "function": {"name": "ro_tool", "arguments": "{}"}}]}
             if rounds == 15:
@@ -586,7 +586,7 @@ class RuntimeOptimizationsTest(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(rounds, 16)
         self.assertEqual(seen_prompts[14][0], [])
-        self.assertFalse(any("[当前节点：Craft 自主执行]" in str(c) for c in seen_prompts[14][1]))
+        self.assertFalse(any("[当前节点：Craft 模式]" in str(c) for c in seen_prompts[14][1]))
         self.assertIn("## 完整分析报告", chat["messages"][-1]["content"])
 
     async def test_system_prompt_identifies_host_without_promoting_shell(self):
@@ -720,6 +720,21 @@ class RuntimeOptimizationsTest(unittest.IsolatedAsyncioTestCase):
                                     }, ensure_ascii=False),
                                 },
                             },
+                        ],
+                    }
+                if idx == 3:
+                    return {
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [
+                            {
+                                "id": "call_comp",
+                                "type": "function",
+                                "function": {
+                                    "name": "completion_submit",
+                                    "arguments": json.dumps({"status": "completed", "summary": "已完成确认与记录"}, ensure_ascii=False),
+                                },
+                            }
                         ],
                     }
                 return {"role": "assistant", "content": "已完成确认与记录", "tool_calls": []}
@@ -1493,7 +1508,7 @@ class RuntimeOptimizationsTest(unittest.IsolatedAsyncioTestCase):
             final_reply=False, soft_land_reason=None, total_tool_rounds=8,
             tool_counts={}, node_prompt="", tool_filter=None, pending_feedback=None,
         )
-        self.assertTrue(any("[执行进度反馈]" in str(m.get("content", "")) for m in step1.model_messages))
+        self.assertTrue(any("[执行状态对齐]" in str(m.get("content", "")) for m in step1.model_messages))
         self.assertTrue(ledger.read_only_pacing_notified)
 
         # One-shot per level: subsequent turn at round 9 does not repeat level 1
@@ -1504,9 +1519,9 @@ class RuntimeOptimizationsTest(unittest.IsolatedAsyncioTestCase):
             final_reply=False, soft_land_reason=None, total_tool_rounds=9,
             tool_counts={}, node_prompt="", tool_filter=None, pending_feedback=None,
         )
-        self.assertFalse(any("[执行进度反馈]" in str(m.get("content", "")) for m in step2.model_messages))
+        self.assertFalse(any("[执行状态对齐]" in str(m.get("content", "")) for m in step2.model_messages))
 
-        # Level 2 triggers at 12 read-only rounds even after reset_token_anchor()
+        # No repeated escalation prompt is emitted at 12 read-only rounds
         ledger.reset_token_anchor()
         for _ in range(4):
             ledger.record_round_progress(mutated=False)
@@ -1518,8 +1533,8 @@ class RuntimeOptimizationsTest(unittest.IsolatedAsyncioTestCase):
             final_reply=False, soft_land_reason=None, total_tool_rounds=12,
             tool_counts={}, node_prompt="", tool_filter=None, pending_feedback=None,
         )
-        self.assertTrue(any("12 轮" in str(m.get("content", "")) for m in step3.model_messages))
-        self.assertEqual(ledger.read_only_pacing_level, 2)
+        self.assertFalse(any("[执行状态对齐]" in str(m.get("content", "")) for m in step3.model_messages))
+        self.assertEqual(ledger.read_only_pacing_level, 1)
 
     def test_clear_tool_results_tiny_receipts_do_not_evict_working_set(self):
         from dv_agent.compact import clear_tool_results
@@ -1732,8 +1747,8 @@ class RuntimeOptimizationsTest(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(res.cleaned_result.get("visualContextLoaded"))
         self.assertIn("browser_screenshot:latest", buf.transient_images)
 
-        # prune_stale_images at round 10 keeps active reference and latest screenshot, drops old readImage
-        removed = buf.prune_stale_images(keep_recent_rounds=4, current_round=10)
+        # prune_stale_images with max_non_ref_slots=1 keeps active reference and latest screenshot, drops oldest non-ref slot
+        removed = buf.prune_stale_images(keep_recent_rounds=4, current_round=10, max_non_ref_slots=1)
         self.assertGreaterEqual(removed, 1)
         self.assertIn("browser_screenshot:latest", buf.transient_images)
         self.assertTrue(any(v.get("is_active_reference") for v in buf.transient_images.values()))
@@ -1926,6 +1941,508 @@ class RuntimeOptimizationsTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("browser_navigate", res.get("unavailable", {}))
         self.assertEqual(auth_calls[0][0], "browser.authorizeOperation")
         self.assertEqual(auth_calls[0][1]["scope"], "navigate")
+
+    def test_model_client_forwards_max_tokens_and_falls_back_on_400(self):
+        from dv_agent.model import ModelClient
+
+        seen_payloads = []
+
+        class _FakeResp:
+            def __init__(self, status_code, body, headers=None):
+                self.status_code = status_code
+                self.is_error = status_code >= 400
+                self._body = body
+                self.headers = headers or {"content-type": "application/json"}
+
+            async def aread(self):
+                return self._body
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                return False
+
+        class _FakeClient:
+            def __init__(self):
+                self.calls = 0
+
+            def stream(self, method, url, json=None, headers=None):
+                seen_payloads.append(dict(json or {}))
+                self.calls += 1
+                if self.calls == 1:
+                    return _FakeResp(400, b'{"error":{"message":"unsupported max_tokens"}}')
+                return _FakeResp(200, b'{"choices":[{"finish_reason":"stop","message":{"content":"ok"}}]}')
+
+        async def _noop_delta(_):
+            return None
+
+        mc = ModelClient()
+        mc.client = _FakeClient()
+        cfg = {"baseURL": "https://example.com/v1", "model": "m1", "maxTokens": 2500}
+        res = asyncio.run(mc.complete(cfg, "k", [{"role": "user", "content": "hi"}], [], _noop_delta))
+        self.assertEqual(res["content"], "ok")
+        self.assertEqual(seen_payloads[0].get("max_tokens"), 2500)
+        self.assertNotIn("max_tokens", seen_payloads[1])
+
+    def test_drop_slot_preserves_image_store_for_crop_and_workspace_exec_resolves_runtime_image_id(self):
+        import base64
+        from io import BytesIO
+        from PIL import Image
+        from dv_agent.media import RunMediaBuffer
+
+        buf = RunMediaBuffer()
+        raw_img = BytesIO()
+        Image.new("RGBA", (20, 20), (10, 20, 30, 255)).save(raw_img, format="PNG")
+        b64 = base64.b64encode(raw_img.getvalue()).decode("ascii")
+        buf.image_store["shot-uuid-1"] = {
+            "b64": b64,
+            "mimeType": "image/png",
+            "width": 20,
+            "height": 20,
+            "version": "shot-uuid-1:r1",
+            "imageKind": "browser_screenshot",
+            "purpose": "observation",
+        }
+        buf.transient_images["browser_screenshot:inspected:tab1"] = {
+            "parts": [],
+            "round": 1,
+            "tool": "readImage",
+            "is_new": False,
+        }
+        buf.slot_to_resource["browser_screenshot:inspected:tab1"] = "shot-uuid-1"
+
+        buf.drop_slot("browser_screenshot:inspected:tab1")
+        self.assertNotIn("browser_screenshot:inspected:tab1", buf.transient_images)
+        self.assertIn("shot-uuid-1", buf.image_store)
+        cropped = buf.crop_image("shot-uuid-1", x=0, y=0, width=10, height=10, label="c1", round_idx=2)
+        self.assertTrue(cropped["imageId"].startswith("crop_"))
+
+    def test_workspace_exec_resolves_media_id_and_does_not_mark_wrote_state(self):
+        from dv_agent.media import RunMediaBuffer
+        from dv_agent.tool_registry import ToolRegistry
+        from dv_agent.workspace_tools import register_workspace_tools
+
+        buf = RunMediaBuffer()
+        buf.image_store["crop_abc123"] = {"b64": "AQID", "mimeType": "image/png", "width": 10, "height": 10}
+        session = SimpleNamespace(media=buf, execution=None, context=None, checkpoint=lambda: asyncio.sleep(0))
+        captured = {}
+
+        async def fake_host(method, payload, timeout=0):
+            captured[method] = payload
+            if method == "workspace.exec":
+                return {"ok": True, "exitCode": 0, "artifacts": [{"name": "tmp.png", "path": "x/tmp.png"}]}
+            return {}
+
+        reg = ToolRegistry()
+        cfg = SimpleNamespace(skills=lambda: [], settings={})
+        register_workspace_tools(reg, session, {"runId": "r-ws", "artifacts": []}, fake_host, cfg)
+        asyncio.run(reg.call("workspace_exec", {
+            "code": "print(1)",
+            "inputs": [{"name": "c.png", "attachmentId": "crop_abc123"}],
+        }))
+        self.assertEqual(captured["workspace.exec"]["inputs"], [{"name": "c.png", "contentBase64": "AQID"}])
+
+    def test_tab_quarantine_and_recovering_do_not_trip_circuit_breaker(self):
+        from dv_agent.execution import ExecutionLedger
+
+        run = {"runId": "r-q", "profileId": "p1", "tabId": "t1", "metrics": {}, "executionLimits": {}}
+        ledger = ExecutionLedger(run, {"maxActiveMs": 0, "maxModelRequests": 0})
+        for code in ("TAB_QUARANTINED", "TAB_RECOVERING") * 4:
+            res = ledger.record_call_outcome(
+                "browser_evaluate", {"function": "() => 1"}, True,
+                error_code=code, run=run, scoped_browser=True,
+            )
+            self.assertFalse(res["tool_disabled"])
+        self.assertFalse(ledger.is_tool_disabled("browser_evaluate", run))
+        self.assertIsNone(ledger.check_call_circuit("browser_evaluate", {"function": "() => 1"}, run=run, scope=ledger.browser_scope(run)))
+
+    def test_browser_circuit_breaker_isolated_per_tab_scope_and_cleared_by_scope(self):
+        from dv_agent.execution import ExecutionLedger
+
+        run = {"runId": "r-sc", "profileId": "p1", "tabId": "tab-1", "metrics": {}, "executionLimits": {}}
+        ledger = ExecutionLedger(run, {"maxActiveMs": 0, "maxModelRequests": 0})
+        for idx in range(6):
+            res = ledger.record_call_outcome(
+                "browser_evaluate", {"function": f"() => {idx}"}, True,
+                error_code="PLAYWRIGHT_MCP_EXECUTION_FAILED", run=run, scoped_browser=True,
+            )
+        self.assertTrue(res["tool_disabled"])
+        self.assertTrue(ledger.is_tool_disabled("browser_evaluate", run))
+
+        # Switching to a new tab does not inherit old tab's local circuit break
+        run["tabId"] = "tab-2"
+        self.assertFalse(ledger.is_tool_disabled("browser_evaluate", run))
+        self.assertIsNone(ledger.check_call_circuit("browser_evaluate", {"function": "() => 0"}, run=run, scope=ledger.browser_scope(run)))
+
+        # Old tab remains disabled until explicitly cleared for that scope
+        run["tabId"] = "tab-1"
+        self.assertTrue(ledger.is_tool_disabled("browser_evaluate", run))
+        ledger.clear_browser_scope()
+        self.assertFalse(ledger.is_tool_disabled("browser_evaluate", run))
+
+    def test_compact_history_narrows_on_truncation_and_skips_same_failed_boundary(self):
+        from dv_agent.compact import compact_history
+
+        class TruncateOnceModel:
+            def __init__(self):
+                self.calls = 0
+
+            async def complete(self, config, key, messages, tools, delta):
+                self.calls += 1
+                if self.calls == 1:
+                    raise AppError("输出截断", "MODEL_OUTPUT_TRUNCATED")
+                return {"content": "缩小范围后摘要成功"}
+
+        chat1 = {
+            "messages": [
+                {"role": "user", "content": "问题1"},
+                {"role": "assistant", "content": "回答1"},
+                {"role": "user", "content": "问题2"},
+                {"role": "assistant", "content": "回答2"},
+                {"role": "user", "content": "问题3"},
+            ]
+        }
+        m1 = TruncateOnceModel()
+        _, compacted = asyncio.run(
+            compact_history(
+                chat1,
+                {"role": "system", "content": "sys"},
+                m1,
+                {"contextWindow": 8192},
+                "k",
+                auto_trigger=10,
+                current_tokens=100,
+            )
+        )
+        self.assertTrue(compacted)
+        self.assertEqual(m1.calls, 2)
+        self.assertEqual(chat1["compact"]["upto"], 2)
+
+        class AlwaysFailModel:
+            def __init__(self):
+                self.calls = 0
+
+            async def complete(self, config, key, messages, tools, delta):
+                self.calls += 1
+                raise AppError("输出截断", "MODEL_OUTPUT_TRUNCATED")
+
+        chat2 = {
+            "messages": [
+                {"role": "user", "content": "问题1"},
+                {"role": "assistant", "content": "回答1"},
+                {"role": "user", "content": "问题2"},
+                {"role": "assistant", "content": "回答2"},
+                {"role": "user", "content": "问题3"},
+            ]
+        }
+        m2 = AlwaysFailModel()
+        asyncio.run(
+            compact_history(
+                chat2, {"role": "system", "content": "sys"}, m2, {"contextWindow": 8192}, "k",
+                auto_trigger=10, current_tokens=100,
+            )
+        )
+        self.assertEqual(chat2["compact"]["upto"], 0)
+        self.assertEqual(m2.calls, 2)
+        self.assertIn("failedBoundary", chat2["compact"])
+
+        # Same boundary must not retry on the next turn
+        _, changed3 = asyncio.run(
+            compact_history(
+                chat2, {"role": "system", "content": "sys"}, m2, {"contextWindow": 8192}, "k",
+                auto_trigger=10, current_tokens=100,
+            )
+        )
+        self.assertFalse(changed3)
+        self.assertEqual(m2.calls, 2)
+
+        # Advancing history produces a new split boundary, allowing re-evaluation
+        chat2["messages"].extend([
+            {"role": "assistant", "content": "回答3"},
+            {"role": "user", "content": "问题4"},
+        ])
+        asyncio.run(
+            compact_history(
+                chat2, {"role": "system", "content": "sys"}, m2, {"contextWindow": 8192}, "k",
+                auto_trigger=10, current_tokens=100,
+            )
+        )
+        self.assertEqual(chat2["compact"]["upto"], 0)
+        self.assertEqual(m2.calls, 4)
+
+    def test_execution_facts_idempotent_and_untrusted_external_receipt_not_verified(self):
+        from dv_agent.execution import (
+            build_task_snapshot,
+            clear_execution_fact_blockers,
+            empty_notes,
+            record_execution_fact,
+        )
+
+        run = {"runId": "r-facts", "userGoal": "分析并更新页面", "taskState": empty_notes(), "todos": []}
+        eff = [{"type": "mutation", "status": "applied", "resourceId": "tab-1", "version": 2}]
+        ext_result = {"ok": True, "receipt": {"verified": True}, "resultRef": "ref-1"}
+
+        record_execution_fact(
+            run,
+            call_id="call-1",
+            tool_name="browser_evaluate",
+            result=ext_result,
+            trace={"id": "call-1"},
+            tool_effects=eff,
+            failed=False,
+            tool_cls="side_effect",
+            tool_source="official_playwright_mcp",
+            scope_key="browser_evaluate|p1|tab-1|0",
+        )
+        # Replay same call_id (idempotency)
+        record_execution_fact(
+            run,
+            call_id="call-1",
+            tool_name="browser_evaluate",
+            result=ext_result,
+            trace={"id": "call-1"},
+            tool_effects=eff,
+            failed=False,
+            tool_cls="side_effect",
+            tool_source="official_playwright_mcp",
+            scope_key="browser_evaluate|p1|tab-1|0",
+        )
+        facts = run["executionFacts"]
+        self.assertEqual(len(facts["appliedMutations"]), 1)
+        self.assertEqual(facts["appliedMutations"][0]["trustLevel"], "unverified_external")
+        self.assertFalse(facts["appliedMutations"][0]["verified"])
+        self.assertEqual(run["taskState"]["completed"], [])
+
+        # Record scoped blocker then clear only matching scope
+        record_execution_fact(
+            run,
+            call_id="call-2",
+            tool_name="browser_take_screenshot",
+            failed=True,
+            error_code="TAB_QUARANTINED",
+            error_message="tab quarantined",
+            tool_cls="readonly",
+            tool_source="official_playwright_mcp",
+            scope_key="browser_take_screenshot|p1|tab-1|0",
+        )
+        snap1 = build_task_snapshot(run)
+        self.assertEqual(len(snap1["facts"]["activeBlockers"]), 1)
+        clear_execution_fact_blockers(run, scope_key="browser_take_screenshot|p1|tab-1|0")
+        snap2 = build_task_snapshot(run)
+        self.assertEqual(len(snap2["facts"]["activeBlockers"]), 0)
+
+    def test_task_snapshot_unifies_goal_todos_decisions_and_notes(self):
+        from dv_agent.execution import build_task_snapshot, empty_notes, validate_notes
+
+        notes = {
+            **empty_notes(),
+            "goal": "目标A",
+            "currentStep": "笔记步骤",
+            "decisions": [{"id": "d1", "choice": "方案X", "rationale": "更稳定"}],
+            "openQuestions": [{"id": "q1", "question": "是否需要导出", "status": "open"}],
+        }
+        validated = validate_notes(notes, {"traces": []})
+        self.assertEqual(len(validated["decisions"]), 1)
+        run = {
+            "runId": "r-snap",
+            "userGoal": "原始需求",
+            "taskState": validated,
+            "todos": [
+                {"id": "1", "title": "Todo步骤1", "status": "done"},
+                {"id": "2", "title": "Todo步骤2", "status": "in_progress"},
+            ],
+        }
+        snap = build_task_snapshot(run)
+        self.assertEqual(snap["userGoal"], "原始需求")
+        self.assertEqual(snap["currentStep"], "Todo步骤2")
+        self.assertEqual(snap["todosSummary"]["done"], 1)
+        self.assertEqual(snap["todosSummary"]["inProgress"], 1)
+
+    def test_completion_submit_gate_and_single_nudge_incomplete_fallback(self):
+        from dv_agent.execution import empty_notes, record_execution_fact
+        from dv_agent.plan_control_tools import register_plan_control_tools
+        from dv_agent.state_machine import PlanExecuteStateMachine
+        from dv_agent.tool_registry import ToolRegistry
+
+        class DummySession:
+            def __init__(self, ctx):
+                self.context = ctx
+                self.execution = None
+
+            async def checkpoint(self):
+                pass
+
+        run = {
+            "runId": "r-comp",
+            "mode": "craft",
+            "taskState": empty_notes(),
+            "todos": [],
+            "taskRequirements": [{"id": "req1", "kind": "mutation", "description": "修改", "required": True, "status": "pending", "evidenceRefs": []}],
+            "_requireCompletionSubmit": True,
+        }
+        chat = {"messages": [], "traces": [{"id": "c1", "runId": "r-comp", "invocationStatus": "succeeded"}]}
+        reg = ToolRegistry()
+        ctx = type("Ctx", (), {"run": run, "chat": chat, "tools": reg, "runtime": DummySession(None)})()
+        session = DummySession(ctx)
+        register_plan_control_tools(reg, session, run)
+        submit_fn = reg.entries["completion_submit"][1]
+
+        # Cannot submit completed when requirement is unfulfilled
+        with self.assertRaises(AppError):
+            asyncio.run(submit_fn({"status": "completed", "summary": "done", "references": ["c1"]}))
+
+        # Submitting incomplete is always allowed and preserves state
+        res = asyncio.run(submit_fn({"status": "incomplete", "summary": "等待确认", "remaining": ["req1"]}))
+        self.assertEqual(res["status"], "incomplete")
+        self.assertEqual(run["completionSubmission"]["status"], "incomplete")
+
+        # Missing completion_submit nudges at most once, then allows exit as incomplete
+        run2 = {"runId": "r-comp2", "mode": "craft", "taskState": empty_notes(), "todos": [], "_requireCompletionSubmit": True}
+        allow1, reason1 = PlanExecuteStateMachine._craft_completion_gate(run2, {"content": "直接回答"})
+        self.assertFalse(allow1)
+        self.assertIn("completion_submit", reason1)
+        allow2, _ = PlanExecuteStateMachine._craft_completion_gate(run2, {"content": "仍未提交"})
+        self.assertTrue(allow2)
+
+        # Recovered historical blocker does not permanently block completion
+        run3 = {"runId": "r-comp3", "mode": "craft", "taskState": empty_notes(), "todos": []}
+        reg3 = ToolRegistry()
+        ctx3 = type("Ctx", (), {"run": run3, "chat": chat, "tools": reg3, "runtime": DummySession(None)})()
+        register_plan_control_tools(reg3, DummySession(ctx3), run3)
+        submit_fn3 = reg3.entries["completion_submit"][1]
+        record_execution_fact(
+            run3, call_id="c-err", tool_name="browser_take_screenshot",
+            failed=True, error_code="TAB_QUARANTINED", error_message="err",
+            scope_key="browser_take_screenshot|p1|tab-1|0",
+        )
+        run3["executionFacts"]["blockers"][0]["active"] = False
+        res3 = asyncio.run(submit_fn3({"status": "completed", "summary": "纯分析完成"}))
+        self.assertEqual(res3["status"], "completed")
+
+    def test_blocker_recovery_attempts_once_then_lands_incomplete_without_infinite_spin(self):
+        from dv_agent.runtime import TaskRuntime
+
+        async def run_case():
+            calls = []
+
+            async def host(method, args, timeout=0):
+                if method == "run.checkpoint":
+                    return {"sequence": args["sequence"]}
+                if method == "browser.run":
+                    calls.append(args)
+                    raise AppError("页签已隔离", "TAB_QUARANTINED")
+                return None
+
+            seen_recovery_prompt = []
+
+            async def complete(config, key, messages, tools, delta, **kwargs):
+                seen_recovery_prompt.append(any(
+                    "[阻塞恢复引导]" in str(m.get("content", "")) for m in messages
+                ))
+                if not tools:
+                    return {"role": "assistant", "content": "页签隔离无法继续，已保留状态。", "tool_calls": []}
+                return {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [{"id": f"shot_{len(calls) + 1}", "type": "function", "function": {"name": "browser_take_screenshot", "arguments": "{}"}}],
+                }
+
+            async def noop(*_, **__):
+                pass
+
+            cfg = SimpleNamespace(
+                settings={"models": [{"id": "m1", "model": "m1", "maxContextTokens": 32000}], "skills": [], "mcp": [], "executionLimits": {}},
+                secret=lambda _k: asyncio.sleep(0, result=""),
+            )
+            rt = TaskRuntime(
+                cfg,
+                SimpleNamespace(complete=complete),
+                SimpleNamespace(tools=lambda: []),
+                host,
+                noop,
+                noop,
+                [{"type": "function", "function": {"name": "browser_take_screenshot"}}],
+                {},
+            )
+            await rt.start({
+                "run": {"runId": "r-blk-rec", "kind": "agent", "mode": "craft", "tabId": "t1", "chatId": "c-blk", "modelId": "m1"},
+                "chat": {"id": "c-blk", "messages": [{"role": "user", "content": "截图核实"}], "traces": [], "context": {"tokens": 0, "limit": 32000}},
+                "model": {"id": "m1", "model": "m1", "maxContextTokens": 32000},
+                "config": {"skills": [], "mcp": []},
+            })
+            session = rt.runs["r-blk-rec"]
+            await session.task
+            self.assertEqual(session.running["executionOutcome"], "incomplete")
+            self.assertEqual(session.running["loopPhase"], "finishing")
+            self.assertTrue(any(seen_recovery_prompt))
+            self.assertLessEqual(len(calls), 2)
+
+        asyncio.run(run_case())
+
+    def test_pure_research_readonly_task_completes_without_forced_mutation(self):
+        from dv_agent.runtime import TaskRuntime
+
+        async def run_case():
+            async def host(method, args, timeout=0):
+                if method == "run.checkpoint":
+                    return {"sequence": args["sequence"]}
+                if method == "browser.run":
+                    return {"tabId": "t1", "url": "https://example.com", "text": "研究资料正文"}
+                return None
+
+            turn_idx = 0
+
+            async def complete(config, key, messages, tools, delta, **kwargs):
+                nonlocal turn_idx
+                turn_idx += 1
+                if turn_idx <= 3:
+                    return {
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [{"id": f"rd_{turn_idx}", "type": "function", "function": {"name": "browser_snapshot", "arguments": json.dumps({"q": turn_idx})}}],
+                    }
+                if turn_idx == 4:
+                    return {
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [{"id": "comp_ro", "type": "function", "function": {"name": "completion_submit", "arguments": json.dumps({"status": "completed", "summary": "纯研究分析完成"})}}],
+                    }
+                return {"role": "assistant", "content": "纯研究分析完成", "tool_calls": []}
+
+            async def noop(*_, **__):
+                pass
+
+            cfg = SimpleNamespace(
+                settings={"models": [{"id": "m1", "model": "m1", "maxContextTokens": 32000}], "skills": [], "mcp": [], "executionLimits": {}},
+                secret=lambda _k: asyncio.sleep(0, result=""),
+            )
+            rt = TaskRuntime(
+                cfg,
+                SimpleNamespace(complete=complete),
+                SimpleNamespace(tools=lambda: []),
+                host,
+                noop,
+                noop,
+                [{"type": "function", "function": {"name": "browser_snapshot"}}],
+                {},
+            )
+            await rt.start({
+                "run": {"runId": "r-ro-ok", "kind": "agent", "mode": "craft", "tabId": "t1", "chatId": "c-ro", "modelId": "m1"},
+                "chat": {"id": "c-ro", "messages": [{"role": "user", "content": "分析当前页面结构"}], "traces": [], "context": {"tokens": 0, "limit": 32000}},
+                "model": {"id": "m1", "model": "m1", "maxContextTokens": 32000},
+                "config": {"skills": [], "mcp": []},
+            })
+            session = rt.runs["r-ro-ok"]
+            await session.task
+            self.assertEqual(
+                session.running["executionOutcome"],
+                "completed",
+                json.dumps({k: session.running.get(k) for k in ("status", "outcomeReason", "error", "completionSubmission", "executionFacts")}, ensure_ascii=False),
+            )
+            self.assertEqual(session.running["status"], "succeeded")
+
+        asyncio.run(run_case())
 
 
 if __name__ == "__main__":

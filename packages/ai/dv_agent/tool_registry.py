@@ -34,6 +34,7 @@ class ToolDescriptor:
     execution: ExecutionPolicy = field(default_factory=ExecutionPolicy)
     capabilities: dict[str, Any] = field(default_factory=dict)
     effect_type: str | None = None
+    clear_policy: str = "ephemeral"
     untrusted_output: bool = False
     allow_offload: bool = True
     allow_in_final_reply_with_deliverables: bool = False
@@ -171,6 +172,7 @@ class ToolRegistry:
         *,
         capabilities=None,
         effect_type=None,
+        clear_policy=None,
         untrusted_output=None,
         allow_offload=None,
         allow_in_final_reply_with_deliverables=None,
@@ -269,6 +271,11 @@ class ToolRegistry:
             deferred=resolved_deferred,
             capabilities=resolved_caps,
             effect_type=effect_type if effect_type in {"read", "mutation", "artifact", "navigation"} else None,
+            clear_policy=(
+                clear_policy
+                if clear_policy in {"ephemeral", "protected", "never"}
+                else ("never" if resolved_cls == "control" else "ephemeral")
+            ),
             untrusted_output=resolved_untrusted,
             allow_offload=(
                 name not in {"skill_read", "tool_result_read", "task_state_read", "task_state_update"}

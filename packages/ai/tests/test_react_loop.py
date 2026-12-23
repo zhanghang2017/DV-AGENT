@@ -134,6 +134,41 @@ class TestReactLoopBatchD(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(StateIntegrityError):
             await runner.run(context)
 
+    async def test_consecutive_circuit_broken_rounds_force_soft_land(self):
+        step = 0
+
+        async def complete(_cfg, _key, _msgs, _tools, _delta, **kw):
+            nonlocal step
+            step += 1
+            if step <= 3:
+                return {
+                    "content": "",
+                    "tool_calls": [{"id": f"c_{step}", "type": "function", "function": {"name": "browser_evaluate", "arguments": "{}"}}],
+                    "reasoning": "",
+                }
+            return {"content": "已因工具熔断停止。", "tool_calls": [], "reasoning": ""}
+
+        runner, context, _run, chat, _events = _make_runner_env(complete)
+
+        async def dummy_eval(_args):
+            return {"ok": True}
+
+        context.tools.register(
+            {"type": "function", "function": {"name": "browser_evaluate", "parameters": {"type": "object", "properties": {}}}},
+            dummy_eval,
+            classification="side_effect",
+        )
+        context.tools.register(
+            {"type": "function", "function": {"name": "browser_click", "parameters": {"type": "object", "properties": {}}}},
+            dummy_eval,
+            classification="side_effect",
+        )
+        runner.ledger.disabled_tools.add("browser_evaluate")
+        res = await runner.run(context)
+        self.assertTrue(res["circuit_broken"])
+        self.assertEqual(step, 4)
+        self.assertEqual(chat["messages"][-1]["content"], "已因工具熔断停止。")
+
 
 if __name__ == "__main__":
     unittest.main()

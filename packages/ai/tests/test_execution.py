@@ -139,15 +139,16 @@ class ExecutionTests(unittest.IsolatedAsyncioTestCase):
         batch = [{'id': str(i), 'function': {'name': 'browser_snapshot', 'arguments': json.dumps({'query': i})}} for i in range(2)]
         final, calls = await self.runtime([
             {'role': 'assistant', 'content': '', 'tool_calls': batch},
+            {'role': 'assistant', 'content': '', 'tool_calls': [{'id': 'comp_1', 'function': {'name': 'completion_submit', 'arguments': json.dumps({'status': 'completed', 'summary': 'done', 'references': ['0', '1']})}}]},
             {'role': 'assistant', 'content': 'done'},
         ], requests=requests)
         self.assertEqual(final['run']['status'], 'succeeded')
         self.assertEqual([call['args']['query'] for call in calls], [0, 1])
-        self.assertEqual(final['run']['metrics']['toolCalls'], 2)
+        self.assertEqual(final['run']['metrics']['toolCalls'], 3)
         records = final['run']['modelRequests']
         self.assertEqual(records[0]['outputToolNames'], ['browser_snapshot', 'browser_snapshot'])
         self.assertEqual(records[0]['outputToolCount'], 2)
-        self.assertEqual(records[1]['outputToolCount'], 0)
+        self.assertEqual(records[1]['outputToolNames'], ['completion_submit'])
         self.assertNotIn('没有可接续的历史任务笔记', requests[0][0]['content'])
         self.assertEqual(final['run']['taskState'], empty_notes())
 
@@ -267,12 +268,12 @@ class ExecutionTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(any('本轮工具新产出图像' in t for t in req2_texts))
         self.assertTrue(any('历史视觉上下文缓存' in t for t in req3_texts))
 
-    async def test_tool_result_spill_threshold_is_24000_with_4000_preview(self):
+    async def test_tool_result_spill_threshold_is_12000_with_4000_preview(self):
         registry = ToolRegistry()
         async def mid_tool(_):
-            return {'data': 'm' * 15000}
+            return {'data': 'm' * 9000}
         async def big_tool(_):
-            return {'data': 'b' * 25000}
+            return {'data': 'b' * 15000}
         registry.register({'type': 'function', 'function': {'name': 'mid'}}, mid_tool, classification="readonly")
         registry.register({'type': 'function', 'function': {'name': 'big'}}, big_tool, classification="readonly")
         saved_calls, rounds = [], 0
@@ -297,10 +298,21 @@ class ExecutionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(saved_calls), 1)
         self.assertEqual(saved_calls[0]['tool'], 'big')
         tool_msgs = [m for m in chat['messages'] if m.get('role') == 'tool']
-        self.assertEqual(json.loads(tool_msgs[0]['content'])['data'], 'm' * 15000)
+        self.assertEqual(json.loads(tool_msgs[0]['content'])['data'], 'm' * 9000)
         spilled = json.loads(tool_msgs[1]['content'])
         self.assertEqual(spilled['previewChars'], 4000)
         self.assertEqual(len(spilled['preview']), 4000)
+
+    def test_budget_watermark_uses_default_safety_max_requests(self):
+        run = {'runId': 'r-wm'}
+        ledger = ExecutionLedger(run, {'maxModelRequests': 0, 'maxActiveMs': 0})
+        run['metrics']['modelRequests'] = 63
+        self.assertIsNone(ledger.check_budget_watermark())
+        run['metrics']['modelRequests'] = 64
+        notice = ledger.check_budget_watermark()
+        self.assertIsInstance(notice, str)
+        self.assertIn('80%', notice)
+        self.assertIsNone(ledger.check_budget_watermark())
 
     async def test_model_client_passes_reasoning_effort_when_configured(self):
         from dv_agent.model import ModelClient
@@ -503,3 +515,26 @@ class ExecutionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(seen_tools), 3)
         self.assertEqual(seen_tools[-1], [])
         self.assertEqual(chat['messages'][-1]['content'], '阶段性总结完成')
+
+    async def test_pre_execution_block_and_caller_errors_do_not_disable_tool(self):
+        from dv_agent.execution import ExecutionLedger
+
+        ledger = ExecutionLedger({'runId': 'r', 'executionLimits': {'maxModelRequests': 0, 'maxActiveMs': 0}, 'metrics': {}}, {})
+        # 1. Pre-execution locks (e.g. UNCERTAIN_ACTION_BLOCKED) never poison per-arg or tool health
+        for _ in range(8):
+            flags = ledger.record_call_outcome('browser_evaluate', {'function': '() => 1'}, True, error_code='UNCERTAIN_ACTION_BLOCKED')
+            self.assertFalse(flags['repeat_warning'])
+            self.assertFalse(flags['tool_disabled'])
+        self.assertIsNone(ledger.check_call_circuit('browser_evaluate', {'function': '() => 1'}))
+
+        # 2. Caller script/MCP tool errors block only identical (tool, args) after 4 failures, never disabling the tool
+        for i in range(8):
+            flags = ledger.record_call_outcome('browser_evaluate', {'function': f'() => err{i}'}, True, error_code='PLAYWRIGHT_MCP_TOOL_ERROR')
+            self.assertFalse(flags['tool_disabled'])
+        self.assertNotIn('browser_evaluate', ledger.disabled_tools)
+
+        for _ in range(4):
+            ledger.record_call_outcome('browser_evaluate', {'function': '() => same_err'}, True, error_code='PLAYWRIGHT_MCP_TOOL_ERROR')
+        self.assertNotIn('browser_evaluate', ledger.disabled_tools)
+        self.assertIn('相同工具与参数已连续失败 4 次', ledger.check_call_circuit('browser_evaluate', {'function': '() => same_err'}))
+        self.assertIsNone(ledger.check_call_circuit('browser_evaluate', {'function': '() => valid_call'}))

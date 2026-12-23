@@ -57,6 +57,8 @@ function createMockTabs(initialTabs) {
   }
   return {
     createdIds: [],
+    get items() { return [...map.values()]; },
+    close(id) { map.delete(id); },
     publishBackground(id) { this.get(id).hidden = false; },
     selectedIds: [],
     get(id) {
@@ -442,9 +444,67 @@ test('WorkspaceSandbox manifest includes CJK fonts and rejects unsafe package sp
   );
 });
 
-test('run-level browser operation auth is required even on blank tab and full_access, expires on finish, and honors Retry-After', async () => {
-  const tabs = createMockTabs([{ id: 'blank', url: '', title: '新标签页' }]);
+test('work environment isolates browser_navigate without hijacking non-navigation tools or explicit tab selection', async () => {
+  const tabs = createMockTabs([{ id: 'designer', url: 'http://localhost:8080/platform/designer.html', title: '大屏设计器' }]);
+  const seenTargets = [];
   const host = new DesktopHost(tabs, () => {}, () => {}, () => false, undefined, [], () => true);
+  host.builtinMcp.register({
+    id: 'playwright', name: 'Playwright MCP', version: 'test', status: 'ready',
+    connect: async () => {}, listTools: async () => [], release: async () => {}, dispose: async () => {},
+    call: async (target, name, callArgs) => {
+      seenTargets.push({ name, tabId: target.tabId });
+      if (name === 'browser_navigate') await tabs.navigate(target.tabId, callArgs.url);
+      return { source: 'official_playwright_mcp', tool: name, tabId: target.tabId, content: [{ type: 'text', text: 'ok' }] };
+    },
+  });
+  host.register({ runId: 'work-eval', chatId: 'chat', tabId: 'designer' });
+
+  // 1. Direct browser_evaluate under environment='work' must execute on initial tab, not spawn an about:blank workTab
+  const eval1 = await host.execute('browser.run', {
+    runId: 'work-eval',
+    environment: 'work',
+    name: 'browser_evaluate',
+    args: { function: '() => location.href' },
+  });
+  assert.equal(eval1.tabId, 'designer');
+  assert.equal(tabs.createdIds.length, 0);
+  assert.deepEqual(seenTargets.at(-1), { name: 'browser_evaluate', tabId: 'designer' });
+
+  // 2. browser_navigate under environment='work' isolates into a hidden workTab
+  const nav = await host.execute('browser.run', {
+    runId: 'work-eval',
+    environment: 'work',
+    name: 'browser_navigate',
+    args: { url: 'https://docs.example/spec' },
+  });
+  assert.notEqual(nav.tabId, 'designer');
+  assert.equal(tabs.createdIds.length, 1);
+
+  // 3. After explicitly selecting designer tab back, browser_evaluate runs on designer without being hijacked to workTab
+  const sel = await host.execute('browser.run', {
+    runId: 'work-eval',
+    environment: 'work',
+    name: 'browser_tabs',
+    args: { action: 'select', index: 0 },
+  });
+  assert.equal(sel.tabId, 'designer');
+
+  const eval2 = await host.execute('browser.run', {
+    runId: 'work-eval',
+    environment: 'work',
+    name: 'browser_evaluate',
+    args: { function: '() => document.title' },
+  });
+  assert.equal(eval2.tabId, 'designer');
+  assert.equal(tabs.createdIds.length, 1);
+  assert.deepEqual(seenTargets.at(-1), { name: 'browser_evaluate', tabId: 'designer' });
+  host.finish('work-eval');
+});
+
+test('run-level browser operation auth is required on blank tab in normal mode, skipped in full_access, expires on finish, and honors Retry-After', async () => {
+  const tabs = createMockTabs([{ id: 'blank', url: '', title: '新标签页' }]);
+  let fullAccess = false;
+  const host = new DesktopHost(tabs, () => {}, () => {}, () => false, undefined, [], () => fullAccess);
   let providerCalls = 0;
   host.builtinMcp.register({
     id: 'playwright', name: 'Playwright MCP', version: '0.0.88', status: 'ready',
@@ -457,21 +517,24 @@ test('run-level browser operation auth is required even on blank tab and full_ac
     release: async () => {}, dispose: async () => {},
   });
 
-  // 1. Blank tab + full_access still requires run-level browser-op confirmation; deny returns not_started
+  // 1. Blank tab in normal mode requires run-level browser-op confirmation; deny returns not_started
   host.register({ runId: 'r-op-1', chatId: 'c-op-1', tabId: 'blank', profileId: 'p1' });
   const deniedNav = host.execute('browser.run', { runId: 'r-op-1', name: 'browser_navigate', args: { url: 'https://docs.example/a' } });
   await new Promise(r => setImmediate(r));
   assert.equal(host.permission?.scope, 'browser-op:navigate');
-  assert.equal(host.permission?.critical, true);
+  assert.equal(host.permission?.critical, false);
   host.answer(host.permission.id, 'deny');
   await assert.rejects(deniedNav, e => e.code === 'BROWSER_OP_AUTH_DENIED' && e.executionStarted === false);
   assert.equal(providerCalls, 0);
 
-  // 2. Approving once grants for current run only; expires after finish
+  // 2. Approving once grants browser-op for current run only; expires after finish
   const okNav = host.execute('browser.run', { runId: 'r-op-1', name: 'browser_navigate', args: { url: 'https://docs.example/a' } });
   await new Promise(r => setImmediate(r));
   assert.equal(host.permission?.scope, 'browser-op:navigate');
   host.answer(host.permission.id, 'once');
+  await new Promise(r => setImmediate(r));
+  assert.equal(host.permission?.scope, 'web:https://docs.example');
+  host.answer(host.permission.id, 'session');
   await okNav;
   assert.equal(providerCalls, 1);
   // Second navigation in same run reuses run-level grant without re-prompting
@@ -479,7 +542,7 @@ test('run-level browser operation auth is required even on blank tab and full_ac
   assert.equal(providerCalls, 2);
   host.finish('r-op-1');
 
-  // New run requires fresh confirmation again
+  // New run in normal mode requires fresh browser-op confirmation again
   host.register({ runId: 'r-op-2', chatId: 'c-op-1', tabId: 'blank', profileId: 'p1' });
   const secondRunNav = host.execute('browser.run', { runId: 'r-op-2', name: 'browser_navigate', args: { url: 'https://docs.example/c' } });
   await new Promise(r => setImmediate(r));
@@ -487,7 +550,13 @@ test('run-level browser operation auth is required even on blank tab and full_ac
   host.answer(host.permission.id, 'deny');
   await assert.rejects(secondRunNav, { code: 'BROWSER_OP_AUTH_DENIED' });
 
-  // 3. Retry-After on 503 blocks immediate retry and is cleared on cancel
+  // 3. In full_access mode, routine browser-op:navigate skips prompting
+  fullAccess = true;
+  await host.execute('browser.run', { runId: 'r-op-2', name: 'browser_navigate', args: { url: 'https://docs.example/d' } });
+  assert.equal(providerCalls, 3);
+  assert.equal(host.permission, undefined);
+
+  // 4. Retry-After on 503 blocks immediate retry and is cleared on cancel
   const origFetch = globalThis.fetch;
   globalThis.fetch = async () => new Response('Busy', { status: 503, headers: { 'Retry-After': '30' } });
   try {

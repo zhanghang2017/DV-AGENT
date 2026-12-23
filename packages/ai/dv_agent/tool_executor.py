@@ -14,7 +14,12 @@ from .browser_state import StateIntegrityError, wrap_untrusted_content
 from .compact import has_active_skill_read
 from .errors import AppError
 from .reliability import recovery
-from .execution import exception_status
+from .execution import (
+    build_task_snapshot,
+    clear_execution_fact_blockers,
+    exception_status,
+    record_execution_fact,
+)
 from .local_compute import invocation
 from .tool_policy import FILESYSTEM_WRITES, builtin_classification
 from .tool_registry import ExecutionPolicy, default_normalize_outcome
@@ -394,7 +399,13 @@ class ToolExecutionService:
         error_code = str(getattr(error, "code", "") or "").upper()
         not_started = _is_pre_execution_rejection(error)
         stage = trace.get("executionPhase")
-        deterministic_no_effect = not_started or error_code in _DETERMINISTIC_NO_EFFECT_CODES or stage in {"preparing", "computing", "committed"}
+        explicit_failed_state = str(error_data.get("executionState") or "").strip().lower() == "failed"
+        deterministic_no_effect = (
+            not_started
+            or error_code in _DETERMINISTIC_NO_EFFECT_CODES
+            or explicit_failed_state
+            or stage in {"preparing", "computing", "committed"}
+        )
         effect_unknown = dispatched and not deterministic_no_effect and tracks_uncertain
         policy_blocked = error_code == "TOOL_NOT_ALLOWED"
         outcome = exception_status(error)
@@ -452,8 +463,8 @@ class ToolExecutionService:
         """Serialize a tool result, track skill reads, offload oversized payloads, and wrap untrusted output."""
         serialized = json.dumps(result, ensure_ascii=False)
         remaining_tokens = max(2000, budget["usable_limit"] - ledger.estimate_with_anchor(model_messages))
-        inline_limit = min(24000, max(4000, remaining_tokens * 2))
-        max_chars = min(30000, inline_limit + 6000)
+        inline_limit = min(12000, max(4000, remaining_tokens * 2))
+        max_chars = min(18000, inline_limit + 6000)
         skill_batch = (
             tool_name == "skill_read"
             and isinstance(result, dict)
@@ -657,7 +668,13 @@ class ToolExecutionService:
                 if desc and desc.pre_dispatch:
                     desc.pre_dispatch(run=run, chat=chat, args=args, tool_name=canonical_name, classification=tool_cls)
                 identity = context.tools.entries.get(canonical_name, (None, None, canonical_name))[2]
-                circuit_reason = ledger.check_call_circuit(identity, args)
+                is_browser_scoped = canonical_name.startswith("browser_") or tool_source == "official_playwright_mcp"
+                circuit_reason = ledger.check_call_circuit(
+                    identity,
+                    args,
+                    run=run,
+                    scope=ledger.browser_scope(run) if is_browser_scoped else None,
+                )
                 if not circuit_reason and desc and desc.streak_scoped:
                     action_sig = (last_known_url, canonical_name, json.dumps(args, sort_keys=True, ensure_ascii=False))
                     if action_sig == last_action_sig:
@@ -734,6 +751,7 @@ class ToolExecutionService:
                         result = {
                             "current": copy.deepcopy(run.get("taskState") or {}),
                             "previous": copy.deepcopy(run.get("previousTaskState")),
+                            "snapshot": build_task_snapshot(run, chat),
                         }
                     else:
                         trace["executionLocation"] = policy.location
@@ -850,7 +868,10 @@ class ToolExecutionService:
                 if not failed:
                     from .state_machine import fulfill_task_requirement
                     for eff in tool_effects:
-                        if eff["status"] == "applied" and eff["type"] in ("mutation", "artifact"):
+                        if eff["status"] == "applied" and (
+                            eff["type"] == "mutation"
+                            or (eff["type"] == "artifact" and canonical_name != "workspace_exec")
+                        ):
                             wrote_state = True
                             fulfill_task_requirement(
                                 run,
@@ -942,8 +963,41 @@ class ToolExecutionService:
                 if tool_name != "plan_submit" or (isinstance(result, dict) and result.get("approved") is True):
                     stop_tool_hit = True
             identity = context.tools.entries.get(tool_name, (None, None, tool_name))[2]
+            is_browser_scoped = canonical_name.startswith("browser_") or tool_source == "official_playwright_mcp"
             err_code_for_ledger = str(result.get("code") or "").upper() if (failed and isinstance(result, dict)) else None
-            outcome_flags = ledger.record_call_outcome(identity, args, failed, error_code=err_code_for_ledger)
+            scope_key = ledger.browser_scope(run) if (is_browser_scoped and hasattr(ledger, "browser_scope")) else None
+            record_execution_fact(
+                run,
+                call_id=call["id"],
+                tool_name=canonical_name,
+                result=result,
+                trace=trace,
+                tool_effects=trace.get("toolEffects") or ([trace["toolEffect"]] if isinstance(trace.get("toolEffect"), dict) else None),
+                failed=failed,
+                effect_unknown=effect_unknown,
+                error_code=err_code_for_ledger,
+                error_message=last_error if failed else None,
+                tool_cls=tool_cls or "unknown",
+                tool_source=tool_source,
+                scope_key=scope_key,
+                is_internal=(tool_cls == "control" or canonical_name in {"verification_submit", "completion_submit"}),
+            )
+            outcome_flags = ledger.record_call_outcome(
+                identity,
+                args,
+                failed,
+                error_code=err_code_for_ledger,
+                run=run,
+                scoped_browser=is_browser_scoped,
+            )
+            if (
+                not failed
+                and canonical_name == "uncertain_action_resolve"
+                and not run.get("unresolvedUncertainActions")
+                and hasattr(ledger, "clear_browser_scope")
+            ):
+                ledger.clear_browser_scope()
+                clear_execution_fact_blockers(run, scope_key=ledger.browser_scope(run))
             if outcome_flags["repeat_warning"]:
                 run["repeatWarning"] = True
                 trace["repeatWarning"] = True

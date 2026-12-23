@@ -450,6 +450,10 @@ export class DesktopHost {
     if(existingGrant&&existingGrant.profileId===profileId&&existingGrant.tabId===boundTabId){
       return true;
     }
+    if(this.isFullAccess()){
+      active.browserOpGrants.set(grantKey,{scope,profileId,tabId:boundTabId,grantedAt:Date.now()});
+      return true;
+    }
     if(this.permissions.some(p=>p.runId===runId))throw new Error('已有待确认操作');
     this.waiting(runId,true);
     const id=randomUUID();
@@ -466,7 +470,7 @@ export class DesktopHost {
           chatId:active.chatId,
           scope:`browser-op:${scope}`,
           detail:promptDetail,
-          critical:true,
+          critical:false,
           resolve:value=>{signal.removeEventListener('abort',abort);resolve(value);},
         });
         this.changed();

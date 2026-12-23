@@ -68,12 +68,18 @@ def should_classify_intent(user_text: str) -> bool:
     return bool(_RESEARCH_LOOKUP_RE.search(text) and _RESEARCH_SYNTHESIS_RE.search(text))
 
 
+_WORK_ENVIRONMENT_RE = re.compile(
+    r"(?:查一下|查阅|调研|深挖|官方|公报|采集|搜索|检索|查找|收集|\b(?:research|look\s+up|search|gather|collect)\b)",
+    re.I,
+)
+
+
 def browser_environment(text: str) -> str:
     if re.search(r"当前页|本页|这个页面|当前标签|this (?:page|tab)|current (?:page|tab)", text, re.I):
         return "user"
     if re.search(r"^(?:请|帮我|请帮我)?(?:打开|访问)|^(?:please )?open\b", text.strip(), re.I):
         return "open"
-    if _RESEARCH_LOOKUP_RE.search(text) or re.search(r"采集|搜索|检索|查找|收集|\b(?:search|gather|collect)\b", text, re.I):
+    if _WORK_ENVIRONMENT_RE.search(text):
         return "work"
     return "user"
 

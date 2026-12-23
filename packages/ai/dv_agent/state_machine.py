@@ -370,13 +370,25 @@ class PlanExecuteStateMachine:
         )
         budget_incomplete = self._is_budget_soft_land(run) and not all_deliverables_fulfilled
 
+        facts = run.get("executionFacts") if isinstance(run.get("executionFacts"), dict) else {}
+        active_fact_blockers = [
+            b for b in (facts.get("blockers") or [])
+            if isinstance(b, dict) and b.get("active", True)
+        ]
+        fact_uncertain = [u for u in (facts.get("uncertainCalls") or []) if isinstance(u, dict)]
+        submission = run.get("completionSubmission") if isinstance(run.get("completionSubmission"), dict) else None
+
         reason: str | None = None
-        if run.get("unresolvedUncertainActions"):
+        if run.get("unresolvedUncertainActions") or fact_uncertain:
             reason = "存在尚未核实的未知副作用操作，请先核实后再继续"
         elif run.get("browserBlock"):
             reason = "网页任务尚未核实完成，请先处理接管页签"
+        elif active_fact_blockers:
+            reason = str(active_fact_blockers[0].get("message") or "存在未解决的运行阻塞项")
         elif run.get("pendingNavigationTarget"):
             reason = "目标页面尚未完成导航与核实"
+        elif submission and submission.get("status") == "incomplete":
+            reason = str(submission.get("summary") or "任务尚未完成，可继续")
         elif budget_incomplete:
             reason = run.get("settleReason") or "阶段结束，尚未完成，可继续"
         elif verify_passed is False:
@@ -398,8 +410,19 @@ class PlanExecuteStateMachine:
         elif unfulfilled_reqs:
             desc = "、".join(str(r.get("description") or r.get("kind") or r.get("id")) for r in unfulfilled_reqs[:3])
             reason = f"尚未满足必需的任务结果要求：{desc}"
-        elif require_answer and not (self._has_answer() or run.get("deliveryReceipts")):
+        elif run.get("_requireCompletionSubmit") and not submission and not (
+            run.get("deliverables") and not deliverable_missing and run.get("deliveryReceipts")
+        ):
+            reason = "未通过 completion_submit 显式提交任务结果"
+        elif require_answer and not (self._has_answer() or run.get("deliveryReceipts") or (submission and submission.get("summary"))):
             reason = "任务尚未完成"
+
+        if submission and submission.get("summary") and not self._has_answer():
+            self.context.chat.setdefault("messages", []).append({
+                "role": "assistant",
+                "content": submission["summary"],
+                "runId": run.get("runId"),
+            })
 
         if reason is not None:
             run["executionOutcome"] = "incomplete"
@@ -560,6 +583,9 @@ class PlanExecuteStateMachine:
 
     @staticmethod
     def _craft_completion_gate(run: dict, response: dict) -> tuple[bool, str | None]:
+        submission = run.get("completionSubmission") if isinstance(run.get("completionSubmission"), dict) else None
+        if submission and submission.get("status") == "incomplete":
+            return True, None
         unfulfilled = PlanExecuteStateMachine._unfulfilled_requirements(run)
         if unfulfilled:
             desc = "、".join(str(r.get("description") or r.get("kind") or r.get("id")) for r in unfulfilled[:3])
@@ -577,6 +603,14 @@ class PlanExecuteStateMachine:
         ok, reason = PlanExecuteStateMachine._todo_completion_gate(run, response)
         if not ok:
             return False, reason
+        if run.get("_requireCompletionSubmit") and not submission:
+            if not run.get("_completionNudgeSent"):
+                run["_completionNudgeSent"] = True
+                return (
+                    False,
+                    "请先调用 completion_submit 显式提交任务结果（status 为 completed 或 incomplete，并附 summary 与证据引用）。",
+                )
+            return True, None
         return True, None
 
     @staticmethod
@@ -631,17 +665,24 @@ class PlanExecuteStateMachine:
 
     async def _craft_node(self) -> dict:
         await self._set_node("craft_node")
+        run = self.context.run
+        if "completion_submit" in (getattr(self.context.tools, "entries", None) or {}):
+            run["_requireCompletionSubmit"] = True
         prompt = (
-            "\n[当前节点：Craft 自主执行] 你可以直接使用当前开放的工具自主完成任务。"
-            "若对网页或工作区进行了实际修改，请在当前回合自行调用只读/截图工具核实结果后再回答。"
+            "\n[当前节点：Craft 模式] 读写与核实工具均已开放；"
+            "若对网页或工作区进行了实际修改，回复前通过只读或截图工具核实结果。"
+            "结束前请调用 completion_submit 显式提交结果（completed 或 incomplete）与证据引用。"
         )
-        return await self.run_react_loop(
+        result = await self.run_react_loop(
             self.context,
             node_prompt=prompt,
             tool_filter=lambda name, orig: True,
-            stop_on_tools={"plan_submit"},
+            stop_on_tools={"plan_submit", "completion_submit"},
             stop_gate=self._craft_completion_gate,
         )
+        if (run.get("plan") or {}).get("status") == "approved":
+            run.pop("_requireCompletionSubmit", None)
+        return result
 
     def _planning_tool_allowed(self, name: str, original_name: str) -> bool:
         return (

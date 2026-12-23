@@ -171,6 +171,14 @@ class DeliverablesTest(unittest.IsolatedAsyncioTestCase):
                     "function": {"name": "artifact_write", "arguments": '{"name": ".scratch/fetch_list.py", "content": "print(1)"}'},
                 }],
             },
+            {
+                "content": "",
+                "tool_calls": [{
+                    "id": "tc_comp",
+                    "type": "function",
+                    "function": {"name": "completion_submit", "arguments": '{"status": "completed", "summary": "Done without deliverables.", "references": ["tc_write"]}'},
+                }],
+            },
             {"content": "Done without deliverables.", "tool_calls": []},
         ])
 

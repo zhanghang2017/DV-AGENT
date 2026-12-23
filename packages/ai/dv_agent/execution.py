@@ -17,6 +17,15 @@ DEFAULT_SAFETY_MAX_REQUESTS = 80
 DEFAULT_SAFETY_MAX_ACTIVE_MS = 0
 DEFAULT_TOOL_CLEAR = {"toolClearTriggerTokens": 72000, "toolClearKeepRecent": 6, "toolClearMinTokens": 16000}
 NOTE_FIELDS = {"goal", "currentStep", "completed", "pending", "blockers", "references"}
+OPTIONAL_NOTE_FIELDS = {"decisions", "openQuestions"}
+EXECUTION_FACTS_VERSION = 1
+_BLOCKING_FACT_CODES = {
+    "TAB_QUARANTINED",
+    "TAB_RECOVERING",
+    "TOOL_DISABLED",
+    "BROWSER_RECHECK_REQUIRED",
+    "TOOL_CIRCUIT_OPEN",
+}
 
 
 async def within_budget(operation, ledger):
@@ -68,13 +77,35 @@ def empty_notes():
 
 
 def validate_notes(value, chat):
-    if not isinstance(value, dict) or set(value) != NOTE_FIELDS:
+    if not isinstance(value, dict):
+        raise AppError("任务笔记字段无效")
+    keys = set(value)
+    if not NOTE_FIELDS <= keys or not keys <= (NOTE_FIELDS | OPTIONAL_NOTE_FIELDS):
         raise AppError("任务笔记字段无效")
     if not all(isinstance(value[k], str) for k in ("goal", "currentStep")):
         raise AppError("目标和当前步骤必须是文本")
     for key in ("completed", "pending", "blockers", "references"):
         if not isinstance(value[key], list) or not all(isinstance(v, str) for v in value[key]):
             raise AppError("任务笔记列表必须包含文本")
+    if "decisions" in value:
+        decs = value["decisions"]
+        if not isinstance(decs, list) or len(decs) > 30:
+            raise AppError("decisions 必须为最多 30 项的数组")
+        for item in decs:
+            if not isinstance(item, dict) or not isinstance(item.get("choice"), str) or not item["choice"].strip():
+                raise AppError("每条 decision 必须包含非空 choice")
+            if "rationale" in item and not isinstance(item["rationale"], str):
+                raise AppError("decision.rationale 必须为文本")
+    if "openQuestions" in value:
+        oqs = value["openQuestions"]
+        if not isinstance(oqs, list) or len(oqs) > 30:
+            raise AppError("openQuestions 必须为最多 30 项的数组")
+        for item in oqs:
+            if not isinstance(item, dict) or not isinstance(item.get("question"), str) or not item["question"].strip():
+                raise AppError("每条 openQuestion 必须包含非空 question")
+            status = item.get("status", "open")
+            if status not in ("open", "resolved"):
+                raise AppError("openQuestion.status 仅支持 open 或 resolved")
     if len(json.dumps(value, ensure_ascii=False).encode("utf-8")) > 16384:
         raise AppError("任务笔记不得超过 16 KiB")
     ids = {trace["id"] for trace in chat["traces"]}
@@ -121,6 +152,9 @@ class ExecutionLedger:
         self.starts, self.failures = {}, {}
         self.tool_consecutive_failures = {}
         self.disabled_tools = set()
+        self.scoped_consecutive_failures = {}
+        self.scoped_disabled_tools = {}
+        self.tab_generation = 0
         self.waiting_since = None
         self.authorization_ms = 0
         self.origin = time.monotonic()
@@ -215,17 +249,49 @@ class ExecutionLedger:
                     delta_val = val - (prev if type(prev) is int else 0)
                     self.run["metrics"][key] = self.run["metrics"].get(key, 0) + delta_val
 
-    def _call_key(self, identity, args):
-        raw = json.dumps([identity, args], sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    def browser_scope(self, run=None):
+        r = run or self.run
+        profile = str(r.get("profileId") or "default")
+        tab = str(r.get("tabId") or "none")
+        return f"{profile}:{tab}:{self.tab_generation}"
+
+    def is_tool_disabled(self, identity, run=None):
+        if identity in self.disabled_tools:
+            return True
+        scope = self.browser_scope(run)
+        return identity in self.scoped_disabled_tools.get(scope, ())
+
+    def clear_browser_scope(self, scope=None):
+        target_scope = scope or self.browser_scope(self.run)
+        self.scoped_disabled_tools.pop(target_scope, None)
+        for k in [k for k in self.scoped_consecutive_failures if k[0] == target_scope]:
+            self.scoped_consecutive_failures.pop(k, None)
+
+    def _call_key(self, identity, args, scope=None):
+        raw = json.dumps([scope, identity, args] if scope else [identity, args], sort_keys=True, ensure_ascii=False, separators=(",", ":"))
         return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
-    def check_call_circuit(self, identity, args):
-        if identity in self.disabled_tools:
-            return "熔断拦截：该工具连续失败次数过多，本轮已停用。请改用其他方式或向用户汇报当前进度。"
-        key = self._call_key(identity, args)
+    def check_call_circuit(self, identity, args, *, run=None, scope=None):
+        if self.is_tool_disabled(identity, run):
+            return "熔断拦截：该工具连续失败次数过多，当前作用域已停用。请改用其他方式、切换正常标签页或向用户汇报当前进度。"
+        key = self._call_key(identity, args, scope=scope)
         if self.failures.get(key, 0) >= 4:
             return "熔断拦截：相同工具与参数已连续失败 4 次，已阻止重复执行。请更换方案/参数，或向用户说明阻塞原因。"
         return None
+
+    _PRE_EXECUTION_BLOCK_CODES = frozenset({
+        "UNCERTAIN_ACTION_BLOCKED",
+        "DUPLICATE_APPLIED_ACTION_BLOCKED",
+        "TAB_QUARANTINED",
+        "TAB_RECOVERING",
+        "TOOL_NOT_ALLOWED",
+        "PERMISSION_DENIED",
+        "TOOL_BUDGET",
+        "BROWSER_TAB_PROTECTED",
+        "DOC_WRITE_NOT_AUTHORIZED",
+        "WORKSPACE_CONTRACT_CHANGED",
+        "MODAL_IMAGE_PREP_FAILED",
+    })
 
     _PARAM_ERROR_CODES = frozenset({
         "INVALID_ARGUMENT",
@@ -233,24 +299,44 @@ class ExecutionLedger:
         "IMAGE_REF_NOT_FOUND",
         "ATTACHMENT_NOT_FOUND",
         "TOOL_DEFERRED_NOT_ACTIVATED",
+        "EVAL_SCRIPT_ERROR",
+        "EVAL_SYNTAX",
+        "EVAL_INVALID_ARGUMENT",
+        "EVAL_STALE_REFERENCE",
+        "PLAYWRIGHT_MCP_TOOL_ERROR",
     })
 
-    def record_call_outcome(self, identity, args, failed, *, error_code=None):
-        key = self._call_key(identity, args)
-        self.failures[key] = self.failures.get(key, 0) + 1 if failed else 0
+    def record_call_outcome(self, identity, args, failed, *, error_code=None, run=None, scoped_browser=False):
+        scope = self.browser_scope(run) if scoped_browser else None
+        key = self._call_key(identity, args, scope=scope)
         norm_code = str(error_code or "").strip().upper()
+        if failed and norm_code in self._PRE_EXECUTION_BLOCK_CODES:
+            # Pre-execution policy/state locks mean the tool itself did not run;
+            # never poison per-arg retry budget or tool-level circuit health.
+            return {"repeat_warning": False, "tool_disabled": False}
+        self.failures[key] = self.failures.get(key, 0) + 1 if failed else 0
         if failed:
             if norm_code in self._PARAM_ERROR_CODES:
-                # Parameter/reference mistakes should block the repeated (tool, args) pair
+                # Caller input / script / selector mistakes should block the repeated (tool, args) pair
                 # without prematurely disabling the entire tool for valid arguments.
                 newly_disabled = False
+            elif scoped_browser:
+                skey = (scope, identity)
+                cnt = self.scoped_consecutive_failures.get(skey, 0) + 1
+                self.scoped_consecutive_failures[skey] = cnt
+                newly_disabled = cnt == 6
+                if cnt >= 6:
+                    self.scoped_disabled_tools.setdefault(scope, set()).add(identity)
             else:
                 self.tool_consecutive_failures[identity] = self.tool_consecutive_failures.get(identity, 0) + 1
                 newly_disabled = self.tool_consecutive_failures[identity] == 6
                 if self.tool_consecutive_failures[identity] >= 6:
                     self.disabled_tools.add(identity)
         else:
-            self.tool_consecutive_failures[identity] = 0
+            if scoped_browser:
+                self.scoped_consecutive_failures[(scope, identity)] = 0
+            else:
+                self.tool_consecutive_failures[identity] = 0
             newly_disabled = False
         return {"repeat_warning": self.failures[key] == 3, "tool_disabled": newly_disabled}
 
@@ -372,8 +458,10 @@ class ExecutionLedger:
             return None
         max_ms = self.limits["maxActiveMs"]
         max_reqs = self.limits["maxModelRequests"]
+        is_worker = bool(self.run.get("parentRunId"))
+        effective_max_reqs = max_reqs if (max_reqs > 0 or is_worker) else DEFAULT_SAFETY_MAX_REQUESTS
         if (max_ms and self.active_ms() >= int(max_ms * 0.8)) or (
-            max_reqs and self.run["metrics"]["modelRequests"] >= int(max_reqs * 0.8)
+            effective_max_reqs and self.run["metrics"]["modelRequests"] >= int(effective_max_reqs * 0.8)
         ):
             self.watermark_notified = True
             return "当前执行预算（时长或请求次数）已使用超过 80%。请停止局部微调或重复试探，优先完成必要校验并汇总当前已验证结果结束。"
@@ -384,3 +472,249 @@ def exception_status(error):
     if isinstance(error, TimeoutError) or getattr(error, "code", "") in ("TOOL_TIMEOUT", "MCP_TIMEOUT", "EVAL_TIMEOUT", "EVAL_RESULT_TIMEOUT"):
         return "timeout"
     return "failed"
+
+
+def empty_execution_facts() -> dict:
+    return {
+        "version": EXECUTION_FACTS_VERSION,
+        "resources": [],
+        "appliedMutations": [],
+        "uncertainCalls": [],
+        "blockers": [],
+        "verifiedRefs": [],
+        "seenKeys": [],
+    }
+
+
+def ensure_execution_facts(run: dict) -> dict:
+    facts = run.get("executionFacts")
+    if not isinstance(facts, dict):
+        facts = empty_execution_facts()
+        run["executionFacts"] = facts
+        return facts
+    facts.setdefault("version", EXECUTION_FACTS_VERSION)
+    for key in ("resources", "appliedMutations", "uncertainCalls", "blockers", "verifiedRefs", "seenKeys"):
+        if not isinstance(facts.get(key), list):
+            facts[key] = []
+    return facts
+
+
+def _fact_trust_level(*, tool_cls: str, tool_source: str | None, verified_read: bool, is_internal: bool = False) -> str:
+    if is_internal or verified_read:
+        return "host_verified"
+    if tool_source in {"mcp", "browser", "official_playwright_mcp"} and tool_cls in {"readonly", "side_effect", "unknown"}:
+        return "unverified_external"
+    return "tool_reported"
+
+
+def clear_execution_fact_blockers(run: dict, *, scope_key: str | None = None, codes: set[str] | None = None) -> int:
+    facts = ensure_execution_facts(run)
+    cleared = 0
+    for blk in facts["blockers"]:
+        if not isinstance(blk, dict) or not blk.get("active", True):
+            continue
+        if codes is not None and blk.get("code") not in codes:
+            continue
+        blk_scope = blk.get("scopeKey")
+        if scope_key is not None and blk_scope and blk_scope != scope_key:
+            continue
+        blk["active"] = False
+        cleared += 1
+    if scope_key is not None:
+        facts["uncertainCalls"] = [
+            u for u in facts["uncertainCalls"]
+            if isinstance(u, dict) and u.get("scopeKey") not in (None, scope_key)
+        ]
+    return cleared
+
+
+def record_execution_fact(
+    run: dict,
+    *,
+    call_id: str,
+    tool_name: str,
+    result: object = None,
+    trace: dict | None = None,
+    tool_effects: list[dict] | None = None,
+    failed: bool = False,
+    effect_unknown: bool = False,
+    error_code: str | None = None,
+    error_message: str | None = None,
+    tool_cls: str = "unknown",
+    tool_source: str | None = None,
+    scope_key: str | None = None,
+    is_internal: bool = False,
+) -> dict:
+    """Idempotently merge a normalized tool call outcome into run.executionFacts.
+
+    Never writes business conclusions into taskState.completed and never promotes
+    untrusted external/web payloads or self-asserted receipts to host_verified.
+    """
+    facts = ensure_execution_facts(run)
+    dedup_key = f"{call_id}:{tool_name}"
+    verified_read = bool(isinstance(trace, dict) and trace.get("verifiedRead"))
+    trust_level = _fact_trust_level(
+        tool_cls=tool_cls,
+        tool_source=tool_source,
+        verified_read=verified_read,
+        is_internal=is_internal,
+    )
+
+    if verified_read and call_id not in facts["verifiedRefs"]:
+        facts["verifiedRefs"].append(call_id)
+        if len(facts["verifiedRefs"]) > 80:
+            facts["verifiedRefs"] = facts["verifiedRefs"][-80:]
+        if scope_key:
+            clear_execution_fact_blockers(run, scope_key=scope_key)
+
+    if effect_unknown:
+        existing_u = next((u for u in facts["uncertainCalls"] if isinstance(u, dict) and u.get("callId") == call_id), None)
+        u_entry = {
+            "callId": call_id,
+            "tool": tool_name,
+            "reason": str(error_message or "执行结果未知"),
+            **({"scopeKey": scope_key} if scope_key else {}),
+        }
+        if existing_u is not None:
+            existing_u.update(u_entry)
+        else:
+            facts["uncertainCalls"].append(u_entry)
+
+    if failed and (error_code in _BLOCKING_FACT_CODES or effect_unknown):
+        code = error_code or "UNCERTAIN_EFFECT"
+        existing_b = next(
+            (
+                b for b in facts["blockers"]
+                if isinstance(b, dict) and b.get("code") == code and b.get("scopeKey") == scope_key and b.get("active", True)
+            ),
+            None,
+        )
+        b_entry = {
+            "id": f"blk_{len(facts['blockers']) + 1}",
+            "code": code,
+            "message": str(error_message or code),
+            "scopeKey": scope_key,
+            "recoverable": code in {"TAB_QUARANTINED", "TAB_RECOVERING", "BROWSER_RECHECK_REQUIRED", "UNCERTAIN_EFFECT"},
+            "active": True,
+        }
+        if existing_b is not None:
+            existing_b["message"] = b_entry["message"]
+        else:
+            facts["blockers"].append(b_entry)
+            if len(facts["blockers"]) > 40:
+                facts["blockers"] = facts["blockers"][-40:]
+    elif not failed and scope_key:
+        # Successful non-blocking call on this scope clears transient tool blockers on the same scope.
+        clear_execution_fact_blockers(run, scope_key=scope_key, codes={"TOOL_DISABLED", "TOOL_CIRCUIT_OPEN"})
+
+    if dedup_key in facts["seenKeys"]:
+        return facts
+    facts["seenKeys"].append(dedup_key)
+    if len(facts["seenKeys"]) > 200:
+        facts["seenKeys"] = facts["seenKeys"][-200:]
+
+    if not failed and isinstance(tool_effects, list):
+        for eff in tool_effects:
+            if not isinstance(eff, dict):
+                continue
+            res_id = eff.get("resourceId")
+            version = eff.get("version") if isinstance(eff.get("version"), (int, str)) else None
+            ref = (result.get("resultRef") if isinstance(result, dict) else None) or eff.get("resultRef")
+            if res_id:
+                existing_res = next(
+                    (
+                        r for r in facts["resources"]
+                        if isinstance(r, dict) and r.get("resourceId") == res_id and r.get("version") == version
+                    ),
+                    None,
+                )
+                res_entry = {
+                    "resourceId": str(res_id),
+                    "kind": str(eff.get("type") or "resource"),
+                    **({"version": version} if version is not None else {}),
+                    **({"ref": str(ref)} if ref else {}),
+                    "callId": call_id,
+                    "trustLevel": trust_level,
+                    "status": str(eff.get("status") or "observed"),
+                }
+                if existing_res is not None:
+                    existing_res.update(res_entry)
+                else:
+                    facts["resources"].append(res_entry)
+                    if len(facts["resources"]) > 80:
+                        facts["resources"] = facts["resources"][-80:]
+            if eff.get("status") == "applied" and eff.get("type") in {"mutation", "artifact"}:
+                mut_entry = {
+                    "callId": call_id,
+                    "tool": tool_name,
+                    **({"resourceId": str(res_id)} if res_id else {}),
+                    **({"version": version} if version is not None else {}),
+                    "trustLevel": trust_level,
+                    "verified": trust_level == "host_verified",
+                }
+                facts["appliedMutations"].append(mut_entry)
+                if len(facts["appliedMutations"]) > 80:
+                    facts["appliedMutations"] = facts["appliedMutations"][-80:]
+    return facts
+
+
+def build_task_snapshot(run: dict, chat: dict | None = None) -> dict:
+    """Build a single read-only TaskSnapshot projection from run state and executionFacts."""
+    notes = run.get("taskState") if isinstance(run.get("taskState"), dict) else empty_notes()
+    todos = run.get("todos") if isinstance(run.get("todos"), list) else []
+    reqs = run.get("taskRequirements") if isinstance(run.get("taskRequirements"), list) else []
+    facts = ensure_execution_facts(run)
+
+    in_progress = next(
+        (t for t in todos if isinstance(t, dict) and t.get("status") == "in_progress" and str(t.get("title") or "").strip()),
+        None,
+    )
+    current_step = str(in_progress["title"]).strip() if in_progress else str(notes.get("currentStep") or "").strip()
+    user_goal = str(run.get("userGoal") or notes.get("goal") or "").strip()
+
+    todo_counts = {"total": len(todos), "done": 0, "inProgress": 0, "pending": 0, "failed": 0}
+    for t in todos:
+        if not isinstance(t, dict):
+            continue
+        st = t.get("status")
+        if st == "done":
+            todo_counts["done"] += 1
+        elif st == "in_progress":
+            todo_counts["inProgress"] += 1
+        elif st == "failed":
+            todo_counts["failed"] += 1
+        else:
+            todo_counts["pending"] += 1
+
+    req_fulfilled = sum(1 for r in reqs if isinstance(r, dict) and r.get("status") == "fulfilled")
+    req_pending = sum(1 for r in reqs if isinstance(r, dict) and r.get("required", True) and r.get("status") != "fulfilled")
+    active_blockers = [b for b in facts["blockers"] if isinstance(b, dict) and b.get("active", True)]
+
+    snapshot = {
+        "version": EXECUTION_FACTS_VERSION,
+        "userGoal": user_goal,
+        "goalRevisions": list(run.get("goalRevisions") or []),
+        "currentStep": current_step,
+        "decisions": copy.deepcopy(notes.get("decisions") or []),
+        "openQuestions": copy.deepcopy(notes.get("openQuestions") or []),
+        "modelNotes": {
+            "goal": str(notes.get("goal") or ""),
+            "currentStep": str(notes.get("currentStep") or ""),
+            "completed": list(notes.get("completed") or []),
+            "pending": list(notes.get("pending") or []),
+            "blockers": list(notes.get("blockers") or []),
+            "references": list(notes.get("references") or []),
+        },
+        "todosSummary": todo_counts,
+        "requirementsSummary": {"total": len(reqs), "fulfilled": req_fulfilled, "pending": req_pending},
+        "facts": {
+            "resources": copy.deepcopy(facts["resources"][-20:]),
+            "appliedMutationsCount": len(facts["appliedMutations"]),
+            "uncertainCalls": copy.deepcopy(facts["uncertainCalls"]),
+            "activeBlockers": copy.deepcopy(active_blockers),
+            "verifiedRefsCount": len(facts["verifiedRefs"]),
+        },
+    }
+    if isinstance(run.get("completionSubmission"), dict):
+        snapshot["completion"] = copy.deepcopy(run["completionSubmission"])
+    return snapshot

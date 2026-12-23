@@ -338,6 +338,28 @@ class TestMediaPipeline(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("browser_screenshot:tab:tab-6", buf.transient_images)
         self.assertNotIn("att-6", buf.image_store)
 
+    def test_prune_stale_images_uses_lru_capacity_instead_of_fixed_round_eviction(self):
+        buf = RunMediaBuffer()
+        for idx in range(1, 9):
+            buf.transient_images[f"img-{idx}"] = {
+                "round": idx,
+                "is_active_reference": False,
+                "is_new": False,
+                "mimeType": "image/png",
+                "b64": "AQ==",
+            }
+        # Only excess beyond max_non_ref_slots=6 is evicted oldest-first, regardless of round age
+        removed = buf.prune_stale_images(current_round=50)
+        self.assertEqual(removed, 2)
+        self.assertNotIn("img-1", buf.transient_images)
+        self.assertNotIn("img-2", buf.transient_images)
+        for idx in range(3, 9):
+            self.assertIn(f"img-{idx}", buf.transient_images)
+
+        # Calling again at round 100 with <= 6 non-ref slots keeps all 6 intact
+        self.assertEqual(buf.prune_stale_images(current_round=100), 0)
+        self.assertEqual(len(buf.transient_images), 6)
+
 
 if __name__ == "__main__":
     unittest.main()

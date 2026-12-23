@@ -8,6 +8,7 @@ from dv_agent.errors import AppError
 from dv_agent.execution import ExecutionLedger
 from dv_agent.react_context import ContextService
 from dv_agent.research_intent import (
+    browser_environment,
     classify_conversation_intent,
     draft_research_plan,
     might_need_research_routing,
@@ -69,6 +70,13 @@ class ResearchApprovalAndIntentTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(normalize_public_origin("https://developer.mozilla.org/en-US/docs/Web/HTTP"), "https://developer.mozilla.org")
         self.assertIsNone(normalize_public_origin("http://127.0.0.1/test"))
         self.assertIsNone(normalize_public_origin("http://localhost.local/test"))
+        self.assertEqual(
+            browser_environment("https://www.figma.com/design/J91jXmBXEsNDzrwNe2lPxP/%E9%A6%96%E9%A1%B5?node-id=25-29&m=dev 实现这个效果"),
+            "user",
+        )
+        self.assertEqual(browser_environment("打开 https://example.com"), "open")
+        self.assertEqual(browser_environment("查一下 https://developer.mozilla.org 文档里的缓存头"), "work")
+        self.assertEqual(browser_environment("调研一下 React 19 新特性"), "work")
 
         model_client = _FakeModelClient([
             json.dumps({"intent": "public_research", "reason": "需要查阅 MDN 并对比输出带来源表格"}),

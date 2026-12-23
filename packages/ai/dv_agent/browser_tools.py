@@ -475,12 +475,24 @@ def register_browser_tools(registry, session, run: dict, host, browser_tools: li
                         if resolved is not None:
                             return resolved
                     if source.get("type") == "imageRef":
-                        avail = media.list_available_image_ids() if media is not None and hasattr(media, "list_available_image_ids") else []
-                        raise AppError(
-                            f"未找到可引用的图片 ID：{source['id']}",
-                            "IMAGE_REF_NOT_FOUND",
-                            {"availableImageIds": avail},
-                        )
+                        try:
+                            fallback_args = {**args, "source": {"type": "attachment", "id": source["id"]}}
+                            fallback_resp = await host(
+                                "browser.run",
+                                {"runId": run["runId"], "name": name, "args": fallback_args, "environment": run.get("browserEnvironment")},
+                                timeout=0,
+                            )
+                            run["tabId"] = fallback_resp["tabId"]
+                            if session.context and isinstance(fallback_resp.get("tabContext"), list):
+                                session.context.tab_context = fallback_resp["tabContext"]
+                            return fallback_resp["result"]
+                        except Exception:
+                            avail = media.list_available_image_ids() if media is not None and hasattr(media, "list_available_image_ids") else []
+                            raise AppError(
+                                f"未找到可引用的图片 ID：{source['id']}",
+                                "IMAGE_REF_NOT_FOUND",
+                                {"availableImageIds": avail},
+                            )
             started = time.monotonic()
             response = await host("browser.run", {"runId": run["runId"], "name": name, "args": args, "environment": run.get("browserEnvironment")}, timeout=0)
             run["tabId"] = response["tabId"]

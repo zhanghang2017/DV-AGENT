@@ -50,6 +50,7 @@ class ModelClient:
         self.client = httpx.AsyncClient(timeout=httpx.Timeout(connect=20.0, read=120.0, write=30.0, pool=20.0), follow_redirects=False)
         self._no_stream_options = set()
         self._no_reasoning_effort = set()
+        self._no_max_tokens = set()
 
     async def close(self):
         await self.client.aclose()
@@ -74,6 +75,9 @@ class ModelClient:
         no_reasoning_effort = getattr(self, "_no_reasoning_effort", None)
         if no_reasoning_effort is None:
             no_reasoning_effort = self._no_reasoning_effort = set()
+        no_max_tokens = getattr(self, "_no_max_tokens", None)
+        if no_max_tokens is None:
+            no_max_tokens = self._no_max_tokens = set()
         no_response_format = getattr(self, "_no_response_format", None)
         if no_response_format is None:
             no_response_format = self._no_response_format = set()
@@ -138,6 +142,9 @@ class ModelClient:
         reasoning_effort = config.get("reasoningEffort")
         if isinstance(reasoning_effort, str) and reasoning_effort.strip() and model_key not in no_reasoning_effort:
             payload["reasoning_effort"] = reasoning_effort.strip()
+        max_tokens = config.get("maxTokens")
+        if isinstance(max_tokens, int) and not isinstance(max_tokens, bool) and max_tokens > 0 and model_key not in no_max_tokens:
+            payload["max_tokens"] = max_tokens
         if on_usage is not None and url not in no_stream_opts:
             payload["stream_options"] = {"include_usage": True}
         if tools:
@@ -160,6 +167,10 @@ class ModelClient:
                                 if "reasoning_effort" in payload and b"reasoning_effort" in raw:
                                     no_reasoning_effort.add(model_key)
                                     payload.pop("reasoning_effort", None)
+                                    retried = True
+                                if "max_tokens" in payload and b"max_tokens" in raw:
+                                    no_max_tokens.add(model_key)
+                                    payload.pop("max_tokens", None)
                                     retried = True
                                 if "response_format" in payload and (b"response_format" in raw or b"json_object" in raw or not retried):
                                     no_response_format.add(model_key)
@@ -248,10 +259,15 @@ def resolve_step_model_config(
 
 
 def compaction_model_config(model_config: dict) -> dict:
-    """Step down reasoningEffort to 'low' for fast, single-pass history compaction."""
-    if not isinstance(model_config, dict) or model_config.get("adaptiveReasoning") is False:
+    """Step down reasoningEffort to 'low' and cap maxTokens for fast, bounded history compaction."""
+    if not isinstance(model_config, dict):
         return model_config
-    effort = str(model_config.get("reasoningEffort") or "").strip().lower()
-    if effort not in ("medium", "high", "xhigh"):
-        return model_config
-    return {**model_config, "reasoningEffort": "low"}
+    updated = dict(model_config)
+    raw_max = updated.get("maxTokens")
+    updated["maxTokens"] = min(raw_max, 4096) if isinstance(raw_max, int) and raw_max > 0 else 4096
+    if updated.get("adaptiveReasoning") is False:
+        return updated
+    effort = str(updated.get("reasoningEffort") or "").strip().lower()
+    if effort in ("medium", "high", "xhigh"):
+        updated["reasoningEffort"] = "low"
+    return updated

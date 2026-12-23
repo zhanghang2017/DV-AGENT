@@ -95,3 +95,32 @@ class ChatImageTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIn('local-image', json.dumps(history))
                 self.assertEqual(chat['messages'], before)
 
+    async def test_readImage_imageRef_falls_back_to_host_attachment(self):
+        from dv_agent.browser_tools import register_browser_tools
+
+        calls = []
+
+        async def host(method, payload=None, **_kwargs):
+            calls.append((method, payload))
+            if method == 'browser.run' and payload['args']['source']['type'] == 'attachment':
+                return {
+                    'tabId': 't1',
+                    'result': {'meta': {'id': 'att-123', 'name': 'shot.png'}, 'content': []},
+                }
+            raise AppError('not found', 'ATTACHMENT_NOT_FOUND')
+
+        registry = ToolRegistry()
+        session = SimpleNamespace(media=None, context=None)
+        run = {'runId': 'r1', 'tabId': 't1'}
+        register_browser_tools(
+            registry,
+            session,
+            run,
+            host,
+            [{'type': 'function', 'function': {'name': 'readImage', 'parameters': {'type': 'object'}}}],
+        )
+        handler = registry.entries['readImage'][1]
+        res = await handler({'source': {'type': 'imageRef', 'id': 'att-123'}})
+        self.assertEqual(res['meta']['id'], 'att-123')
+        self.assertTrue(any(m == 'browser.run' and p['args']['source'] == {'type': 'attachment', 'id': 'att-123'} for m, p in calls))
+
