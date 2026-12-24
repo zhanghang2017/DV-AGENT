@@ -13,7 +13,7 @@ from .errors import AppError, BudgetExceeded
 from .compact import estimate_messages_tokens, estimate_text_tokens
 
 DEFAULT_LIMITS = {"maxActiveMs": 0, "maxModelRequests": 0}
-DEFAULT_SAFETY_MAX_REQUESTS = 80
+DEFAULT_SAFETY_MAX_REQUESTS = 100
 DEFAULT_SAFETY_MAX_ACTIVE_MS = 0
 DEFAULT_TOOL_CLEAR = {"toolClearTriggerTokens": 72000, "toolClearKeepRecent": 6, "toolClearMinTokens": 16000}
 NOTE_FIELDS = {"goal", "currentStep", "completed", "pending", "blockers", "references"}
@@ -165,6 +165,8 @@ class ExecutionLedger:
         self.stagnation_blocked = False
         self.seen_result_hashes: set[str] = set()
         self.watermark_notified = False
+        self.watermark_75_notified = False
+        self.watermark_90_notified = False
         self.parallel_calls = 0
         self.first_artifact_request_base = None
         self.post_artifact_request_base = None
@@ -524,13 +526,16 @@ class ExecutionLedger:
         else:
             self.read_only_rounds += 1
 
+    def effective_max_requests(self) -> int:
+        max_reqs = self.limits["maxModelRequests"]
+        is_worker = bool(self.run.get("parentRunId"))
+        return max_reqs if (max_reqs > 0 or is_worker) else DEFAULT_SAFETY_MAX_REQUESTS
+
     def check_budget_watermark(self):
         if self.watermark_notified:
             return None
         max_ms = self.limits["maxActiveMs"]
-        max_reqs = self.limits["maxModelRequests"]
-        is_worker = bool(self.run.get("parentRunId"))
-        effective_max_reqs = max_reqs if (max_reqs > 0 or is_worker) else DEFAULT_SAFETY_MAX_REQUESTS
+        effective_max_reqs = self.effective_max_requests()
         if (max_ms and self.active_ms() >= int(max_ms * 0.8)) or (
             effective_max_reqs and self.run["metrics"]["modelRequests"] >= int(effective_max_reqs * 0.8)
         ):

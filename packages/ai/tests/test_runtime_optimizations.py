@@ -5,7 +5,8 @@ import tempfile
 import unittest
 from types import SimpleNamespace
 
-from dv_agent.compact import clear_tool_results, resolve_context_budget
+from dv_agent.compact import resolve_context_budget
+from dv_agent.context_projection import evict_tool_bodies_lru, replay_evicted_tool_bodies
 from dv_agent.errors import AppError
 from dv_agent.model import resolve_step_model_config
 from dv_agent.runtime import (
@@ -77,13 +78,13 @@ class RuntimeOptimizationsTest(unittest.IsolatedAsyncioTestCase):
 
     def test_clear_tool_results_excludes_skill_read_and_budget_thresholds(self):
         budget = resolve_context_budget({"contextWindow": 131072})
-        usable = 131072 - min(4096, int(131072 * 0.25)) - int(131072 * 0.05)
+        usable = 131072 - min(16384, int(131072 * 0.25)) - int(131072 * 0.05)
         self.assertEqual(budget["trigger"], int(usable * 0.75))
         self.assertEqual(budget["auto_compact_trigger"], int(usable * 0.90))
         self.assertEqual(budget["clear_at_least"], max(4000, int(usable * 0.12)))
 
-        skill_text = "S" * 4000
-        big_eval = "E" * 16000
+        skill_text = json.dumps({"resultRef": "ref-sk", "text": "S" * 4000})
+        big_eval = json.dumps({"resultRef": "ref-ev", "text": "E" * 16000})
         messages = [
             {"role": "user", "content": "start"},
             {
@@ -99,14 +100,11 @@ class RuntimeOptimizationsTest(unittest.IsolatedAsyncioTestCase):
             {"role": "assistant", "content": "", "tool_calls": [{"id": "tc_recent", "function": {"name": "browser_eval", "arguments": "{}"}}]},
             {"role": "tool", "tool_call_id": "tc_recent", "content": "recent"},
         ]
-        chat = {"messages": copy.deepcopy(messages)}
-        out, cleared = clear_tool_results(
-            chat,
+        out, _evicted, _freed, cleared = evict_tool_bodies_lru(
             copy.deepcopy(messages),
-            trigger=100,
-            keep=1,
-            clear_at_least=1000,
-            exclude=("skill_read",),
+            budget={"input_budget": 1000, "target_tokens": 100},
+            current_tokens=5000,
+            excluded_tools={"skill_read"},
         )
         self.assertTrue(cleared)
         self.assertEqual(out[2]["content"], skill_text)
@@ -411,20 +409,16 @@ class RuntimeOptimizationsTest(unittest.IsolatedAsyncioTestCase):
         self.assertGreaterEqual(len(seen_system_prompts), 2)
         self.assertEqual(len(set(seen_system_prompts)), 1)
 
-    def test_clear_tool_results_fast_path_and_mcp_doc_hardening(self):
-        from dv_agent.compact import clear_tool_results
+    def test_evict_tool_bodies_lru_fast_path_and_mcp_doc_hardening(self):
         from dv_agent.mcp_client import _stdio_env
         from dv_agent.doc_tools import read_document
 
         history = [{"role": "user", "content": "hi"}, {"role": "assistant", "content": "", "tool_calls": [{"id": "1", "function": {"name": "x"}}]}, {"role": "tool", "tool_call_id": "1", "content": "short"}]
-        chat = {"messages": list(history)}
-        out, cleared = clear_tool_results(chat, history, trigger=0)
+        out, _evicted = replay_evicted_tool_bodies(history, [])
         self.assertIs(out, history)
-        self.assertFalse(cleared)
 
-        out2, cleared2 = clear_tool_results(chat, history, trigger=1, keep=0)
+        out2, _evicted2, _freed2, cleared2 = evict_tool_bodies_lru(history, budget={"input_budget": 100, "target_tokens": 50}, current_tokens=200)
         self.assertFalse(cleared2)
-        self.assertNotIn("toolClear", chat)
 
         env = _stdio_env({"PYTHONPATH": "/evil", "LD_PRELOAD": "/evil.so", "API_KEY": "bad", "CUSTOM": "1"}, {"API_KEY": "real"})
         self.assertNotIn("PYTHONPATH", env)
@@ -589,6 +583,165 @@ class RuntimeOptimizationsTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(seen_prompts[7][0], [])
         self.assertFalse(any("[当前节点：Craft 模式]" in str(c) for c in seen_prompts[7][1]))
         self.assertIn("## 完整分析报告", chat["messages"][-1]["content"])
+
+    async def test_final_reply_with_deliverables_disables_tools_and_retries_ignored_tool_calls(self):
+        registry = ToolRegistry()
+
+        async def doc_write(_args):
+            return {"ok": True}
+
+        registry.register(
+            {"type": "function", "function": {"name": "doc_write", "parameters": {"type": "object", "properties": {}}}},
+            doc_write,
+            classification="side_effect",
+        )
+
+        seen_calls = []
+        rounds = 0
+
+        async def complete(model, key, messages, tools, delta, **kwargs):
+            nonlocal rounds
+            rounds += 1
+            seen_calls.append({
+                "tools": [t["function"]["name"] for t in tools],
+                "tool_choice": kwargs.get("tool_choice"),
+                "messages": messages,
+            })
+            if rounds == 1:
+                return {"role": "assistant", "content": "", "tool_calls": [{"id": "c1", "function": {"name": "doc_write", "arguments": "{}"}}]}
+            if rounds == 2:
+                return {"role": "assistant", "content": "", "tool_calls": [{"id": "c2", "function": {"name": "workspace_exec", "arguments": "{}"}}]}
+            return {"role": "assistant", "content": "## 最终总结\n\n已完成阶段性数据整理，未完成部分为 DOCX 导出。", "tool_calls": []}
+
+        async def noop(*_, **__):
+            pass
+
+        from unittest.mock import patch
+
+        rt = SimpleNamespace(
+            config=SimpleNamespace(settings={"skills": [], "executionLimits": {"maxModelRequests": 20}}),
+            model=SimpleNamespace(complete=complete),
+            checkpoint=noop,
+            event=noop,
+        )
+        run = {
+            "runId": "r-soft-land-deliverables",
+            "tabId": "t1",
+            "mode": "craft",
+            "deliverables": [{"id": "doc_1", "requirement": "提交 DOCX 文件", "required": True, "extension": ".docx"}],
+        }
+        chat = {"id": "c-soft-land-deliverables", "messages": [{"role": "user", "content": "帮我完成任务"}], "traces": []}
+        with patch("dv_agent.runtime.MAX_TOOL_ROUNDS", 1):
+            await AgentExecutor().execute(RunContext(run, chat, {}, "", registry, rt))
+
+        self.assertEqual(rounds, 3)
+        self.assertIn("doc_write", seen_calls[1]["tools"])
+        self.assertEqual(seen_calls[2]["tools"], [])
+        self.assertEqual(seen_calls[2]["tool_choice"], "none")
+        self.assertIn("已完成阶段性数据整理", chat["messages"][-1]["content"])
+
+    async def test_budget_watermarks_75_and_90_inject_once_with_runtime_origin(self):
+        from dv_agent.execution import ExecutionLedger
+        from dv_agent.react_context import ContextService
+
+        registry = ToolRegistry()
+        service = ContextService()
+        run = {"runId": "r-wm-75-90", "mode": "craft", "metrics": {"modelRequests": 74}}
+        chat = {"id": "c-wm", "messages": [{"role": "user", "content": "任务"}], "traces": []}
+        ledger = ExecutionLedger(run, {"maxModelRequests": 0, "maxActiveMs": 0})
+        rt = SimpleNamespace(config=SimpleNamespace(settings={}), checkpoint=lambda: asyncio.sleep(0))
+        ctx = RunContext(run, chat, {}, "", registry, rt)
+        media = SimpleNamespace(prune_stale_images=lambda *_, **__: None, build_visual_context_message=lambda: None, prune_for_compaction=lambda: None)
+        common = dict(context=ctx, rt=rt, run=run, chat=chat, ledger=ledger, summary_model=None, media=media, system={"role": "system", "content": "sys"}, workflow=None, final_reply=False, soft_land_reason=None, total_tool_rounds=1, tool_counts={}, node_prompt="", tool_filter=None, pending_feedback=None)
+
+        step74 = await service.prepare_step(**common)
+        self.assertFalse(any("[执行预算水位" in str(m.get("content")) for m in step74.model_messages))
+
+        run["metrics"]["modelRequests"] = 75
+        step75 = await service.prepare_step(**common)
+        self.assertTrue(any("[执行预算水位 75%]" in str(m.get("content")) for m in step75.model_messages))
+        self.assertTrue(ledger.watermark_75_notified)
+        self.assertFalse(ledger.watermark_90_notified)
+
+        run["metrics"]["modelRequests"] = 76
+        step76 = await service.prepare_step(**common)
+        self.assertFalse(any("[执行预算水位" in str(m.get("content")) for m in step76.model_messages))
+
+        run["metrics"]["modelRequests"] = 90
+        step90 = await service.prepare_step(**common)
+        self.assertTrue(any("[执行预算水位 90%]" in str(m.get("content")) for m in step90.model_messages))
+        self.assertTrue(ledger.watermark_90_notified)
+
+    async def test_model_output_truncated_recovers_twice_resets_on_success_and_fails_on_third(self):
+        from dv_agent.errors import AppError
+
+        registry = ToolRegistry()
+
+        async def ro_tool(_args):
+            return {"ok": True}
+
+        registry.register(
+            {"type": "function", "function": {"name": "ro_tool", "parameters": {"type": "object", "properties": {}}}},
+            ro_tool,
+            classification="readonly",
+        )
+
+        seen_feedbacks = []
+        rounds = 0
+
+        async def complete(model, key, messages, tools, delta, **kwargs):
+            nonlocal rounds
+            rounds += 1
+            seen_feedbacks.append([m.get("content", "") for m in messages if m.get("role") == "user"])
+            if rounds in (1, 2):
+                await delta("partial truncated output")
+                raise AppError("回复达到模型的输出长度上限，内容已截断", "MODEL_OUTPUT_TRUNCATED")
+            if rounds == 3:
+                return {"role": "assistant", "content": "", "tool_calls": [{"id": "c1", "function": {"name": "ro_tool", "arguments": "{}"}}]}
+            if rounds in (4, 5):
+                raise AppError("回复达到模型的输出长度上限，内容已截断", "MODEL_OUTPUT_TRUNCATED")
+            return {"role": "assistant", "content": "已分步完成所有输出。", "tool_calls": []}
+
+        async def noop(*_, **__):
+            pass
+
+        rt = SimpleNamespace(
+            config=SimpleNamespace(settings={"skills": [], "executionLimits": {"maxModelRequests": 20}}),
+            model=SimpleNamespace(complete=complete),
+            checkpoint=noop,
+            event=noop,
+        )
+        run = {"runId": "r-trunc-recover", "tabId": "t1", "mode": "craft"}
+        chat = {"id": "c-trunc-recover", "messages": [{"role": "user", "content": "请执行"}], "traces": []}
+        await AgentExecutor().execute(RunContext(run, chat, {}, "", registry, rt))
+
+        self.assertEqual(rounds, 6)
+        self.assertEqual(run.get("executionOutcome"), "completed")
+        self.assertTrue(any("拆分为更小的增量步骤" in str(c) for c in seen_feedbacks[1]))
+        self.assertTrue(any("拆分为更小的增量步骤" in str(c) for c in seen_feedbacks[4]))
+        self.assertFalse(any("partial truncated output" in str(m.get("content") or "") for m in chat["messages"]))
+        self.assertEqual(chat["messages"][-1]["content"], "已分步完成所有输出。")
+
+        # 3 consecutive truncations must still fail with MODEL_OUTPUT_TRUNCATED
+        rounds2 = 0
+
+        async def always_truncate(model, key, messages, tools, delta, **kwargs):
+            nonlocal rounds2
+            rounds2 += 1
+            raise AppError("回复达到模型的输出长度上限，内容已截断", "MODEL_OUTPUT_TRUNCATED")
+
+        rt2 = SimpleNamespace(
+            config=SimpleNamespace(settings={"skills": [], "executionLimits": {"maxModelRequests": 20}}),
+            model=SimpleNamespace(complete=always_truncate),
+            checkpoint=noop,
+            event=noop,
+        )
+        run2 = {"runId": "r-trunc-fail", "tabId": "t1", "mode": "craft"}
+        chat2 = {"id": "c-trunc-fail", "messages": [{"role": "user", "content": "请执行"}], "traces": []}
+        with self.assertRaises(AppError) as caught:
+            await AgentExecutor().execute(RunContext(run2, chat2, {}, "", registry, rt2))
+        self.assertEqual(rounds2, 3)
+        self.assertEqual(caught.exception.code, "MODEL_OUTPUT_TRUNCATED")
 
     async def test_system_prompt_identifies_host_without_promoting_shell(self):
         import platform
@@ -802,12 +955,12 @@ class RuntimeOptimizationsTest(unittest.IsolatedAsyncioTestCase):
         run2["metrics"]["modelRequests"] = 10
         self.assertIn("收敛窗口", ledger2.should_soft_land())
 
-        # Default safety cap applies to unlimited main runs (maxModelRequests=0 -> 80 requests)
+        # Default safety cap applies to unlimited main runs (maxModelRequests=0 -> 100 requests)
         run3 = {"runId": "r-safety", "mode": "craft"}
         ledger3 = ExecutionLedger(run3, {"executionLimits": {"maxActiveMs": 0, "maxModelRequests": 0}})
-        run3["metrics"]["modelRequests"] = 78
+        run3["metrics"]["modelRequests"] = 98
         self.assertIsNone(ledger3.should_soft_land())
-        run3["metrics"]["modelRequests"] = 79
+        run3["metrics"]["modelRequests"] = 99
         self.assertIn("执行轮数即将达到上限", ledger3.should_soft_land())
 
         # Scratch churn increments before formal artifact creation and stops after mark_artifact_written
@@ -1407,32 +1560,33 @@ class RuntimeOptimizationsTest(unittest.IsolatedAsyncioTestCase):
             self.assertIn("skill-2", str(ambig_ctx.exception))
 
 
-    def test_clear_tool_results_preserves_skills_when_pass1_under_trigger_even_if_below_min(self):
-        from dv_agent.compact import clear_tool_results
-
+    def test_evict_tool_bodies_lru_stops_at_target_and_excludes_protected_tools(self):
         messages = [
             {"role": "user", "content": "build dashboard"},
             {"role": "assistant", "content": "", "tool_calls": [{"id": "sk1", "type": "function", "function": {"name": "skill_read", "arguments": '{"id":"s1","file":"references/sdk.md"}'}}]},
-            {"role": "tool", "tool_call_id": "sk1", "content": "S" * 6000},
+            {"role": "tool", "tool_call_id": "sk1", "content": json.dumps({"resultRef": "ref-sk1", "text": "S" * 6000})},
             {"role": "assistant", "content": "", "tool_calls": [{"id": "t1", "type": "function", "function": {"name": "browser_read", "arguments": "{}"}}]},
-            {"role": "tool", "tool_call_id": "t1", "content": "B" * 10000},
+            {"role": "tool", "tool_call_id": "t1", "content": json.dumps({"resultRef": "ref-t1", "text": "B" * 10000})},
             {"role": "assistant", "content": "", "tool_calls": [{"id": "t2", "type": "function", "function": {"name": "browser_read", "arguments": "{}"}}]},
             {"role": "tool", "tool_call_id": "t2", "content": "recent"},
         ]
-        chat = {"id": "c-preserve-skill", "messages": messages}
-        # Pass 1 frees ~2850 tokens (bringing total well below trigger=4000) while clear_at_least=20000 is much larger.
-        result, changed = clear_tool_results(chat, messages, trigger=4000, keep=1, clear_at_least=20000)
+        result, _evicted, _freed, changed = evict_tool_bodies_lru(
+            messages,
+            budget={"input_budget": 4000, "target_tokens": 2000},
+            current_tokens=4500,
+            usage_records={"ref-sk1": {"lastUsedAt": 100}, "ref-t1": {"lastUsedAt": 50}},
+            excluded_tools={"skill_read"},
+        )
         self.assertTrue(changed)
-        self.assertTrue(chat["toolClear"]["preserveSkills"])
-        self.assertEqual(result[2]["content"], "S" * 6000)
+        self.assertIn("S" * 6000, result[2]["content"])
         self.assertTrue(result[4]["content"].startswith("[工具结果已清除] browser_read"))
 
-    async def test_prepare_step_does_not_false_autocompact_when_tool_clear_already_masked(self):
+    async def test_prepare_step_does_not_false_autocompact_when_evicted_already_masked(self):
         from dv_agent.execution import ExecutionLedger
         from dv_agent.media import RunMediaBuffer
         from dv_agent.react_context import ContextService
 
-        huge_old_tool = "X" * 320000  # ~91K tokens raw, but already cleared by chat["toolClear"]
+        huge_old_tool = json.dumps({"resultRef": "ref-huge", "text": "X" * 320000})
         messages = [
             {"role": "user", "content": "task"},
             {"role": "assistant", "content": "", "tool_calls": [{"id": "t1", "type": "function", "function": {"name": "browser_read", "arguments": "{}"}}]},
@@ -1440,7 +1594,7 @@ class RuntimeOptimizationsTest(unittest.IsolatedAsyncioTestCase):
             {"role": "assistant", "content": "", "tool_calls": [{"id": "t2", "type": "function", "function": {"name": "browser_read", "arguments": "{}"}}]},
             {"role": "tool", "tool_call_id": "t2", "content": "small recent result"},
         ]
-        chat = {"id": "c-no-false-compact", "messages": messages, "toolClear": {"upto": 3, "preserveSkills": False}}
+        chat = {"id": "c-no-false-compact", "messages": messages, "compact": {"upto": 0, "summary": "", "evicted": [{"callId": "t1"}]}}
         run = {"runId": "r-no-false-compact", "tabId": "t1", "mode": "craft", "graphNode": "craft_node", "metrics": {"modelRequests": 5}}
 
         compact_called = False
@@ -1481,7 +1635,8 @@ class RuntimeOptimizationsTest(unittest.IsolatedAsyncioTestCase):
             pending_feedback=None,
         )
         self.assertFalse(compact_called)
-        self.assertFalse(chat.get("compact"))
+        self.assertEqual(chat["compact"]["upto"], 0)
+        self.assertEqual(chat["compact"]["summary"], "")
         self.assertEqual(step_ctx.history_message_count, len(messages) + 1)
 
     async def test_craft_node_emits_once_read_only_pacing_feedback_after_8_rounds(self):
@@ -1537,78 +1692,49 @@ class RuntimeOptimizationsTest(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(any("[执行状态对齐]" in str(m.get("content", "")) for m in step3.model_messages))
         self.assertEqual(ledger.read_only_pacing_level, 1)
 
-    def test_clear_tool_results_tiny_receipts_do_not_evict_working_set(self):
-        from dv_agent.compact import clear_tool_results
-
+    def test_evict_tool_bodies_lru_tiny_receipts_never_evicted(self):
         messages = [
             {"role": "user", "content": "build dashboard"},
             {"role": "assistant", "content": "", "tool_calls": [{"id": "c1", "function": {"name": "browser_eval", "arguments": "{}"}}]},
-            {"role": "tool", "tool_call_id": "c1", "content": json.dumps({"value": {"old": "x" * 9000}})},
+            {"role": "tool", "tool_call_id": "c1", "content": json.dumps({"resultRef": "ref-c1", "value": {"old": "x" * 9000}})},
             {"role": "assistant", "content": "", "tool_calls": [{"id": "c2", "function": {"name": "mcp_figma_outline", "arguments": "{}"}}]},
-            {"role": "tool", "tool_call_id": "c2", "content": json.dumps({"frame": "recent-design", "nodes": "y" * 6000})},
+            {"role": "tool", "tool_call_id": "c2", "content": json.dumps({"resultRef": "ref-c2", "frame": "recent-design", "nodes": "y" * 6000})},
             {"role": "assistant", "content": "", "tool_calls": [
                 {"id": "e1", "function": {"name": "mcp_figma_export", "arguments": "{}"}},
                 {"id": "e2", "function": {"name": "mcp_figma_export", "arguments": "{}"}},
-                {"id": "e3", "function": {"name": "mcp_figma_export", "arguments": "{}"}},
-                {"id": "e4", "function": {"name": "mcp_figma_export", "arguments": "{}"}},
             ]},
             {"role": "tool", "tool_call_id": "e1", "content": '{"path": "C:/Downloads/a.png"}'},
             {"role": "tool", "tool_call_id": "e2", "content": '{"path": "C:/Downloads/b.png"}'},
-            {"role": "tool", "tool_call_id": "e3", "content": '{"path": "C:/Downloads/c.png"}'},
-            {"role": "tool", "tool_call_id": "e4", "content": '{"path": "C:/Downloads/d.png"}'},
         ]
-        chat = {"id": "c-tiny", "messages": messages}
-        cleared, changed = clear_tool_results(chat, copy.deepcopy(messages), trigger=3000, keep=1)
+        cleared, _evicted, _freed, changed = evict_tool_bodies_lru(
+            copy.deepcopy(messages),
+            budget={"input_budget": 4000, "target_tokens": 2000},
+            current_tokens=4200,
+            usage_records={"ref-c1": {"lastUsedAt": 10}, "ref-c2": {"lastUsedAt": 500}},
+        )
         self.assertTrue(changed)
-        # Old c1 is cleared with structural key preview; recent c2 is protected despite 4 tiny receipts after it.
         self.assertIn("[工具结果已清除]", cleared[2]["content"])
-        self.assertIn("keys=old", cleared[2]["content"])
+        self.assertIn("ref=ref-c1", cleared[2]["content"])
         self.assertIn("recent-design", cleared[4]["content"])
 
-    def test_clear_tool_results_evicts_old_skill_references_while_preserving_entry_skill_md(self):
-        from dv_agent.compact import archived_skill_reads, clear_tool_results, pinned_skill_contents
-
+    def test_evict_tool_bodies_lru_evicts_old_skill_ref_before_warm_entry(self):
         messages = [
             {"role": "user", "content": "build page"},
             {"role": "assistant", "content": "", "tool_calls": [{"id": "s0", "function": {"name": "skill_read", "arguments": '{"id":"sk1"}'}}]},
-            {"role": "tool", "tool_call_id": "s0", "content": json.dumps({"text": "# Entry Skill\n" + "e" * 1200})},
+            {"role": "tool", "tool_call_id": "s0", "content": json.dumps({"resultRef": "ref-s0", "text": "# Entry Skill\n" + "e" * 2200})},
             {"role": "assistant", "content": "", "tool_calls": [{"id": "s1", "function": {"name": "skill_read", "arguments": '{"id":"sk1","files":["references/bar.md"]}'}}]},
-            {"role": "tool", "tool_call_id": "s1", "content": json.dumps({"id": "sk1", "files": {"references/bar.md": "# Bar Chart\n" + "b" * 16000}})},
-            {"role": "assistant", "content": "", "tool_calls": [{"id": "t1", "function": {"name": "browser_eval", "arguments": "{}"}}]},
-            {"role": "tool", "tool_call_id": "t1", "content": json.dumps({"value": {"comps": [1, 2], "pad": "z" * 4000}})},
-            {"role": "assistant", "content": "", "tool_calls": [{"id": "t2", "function": {"name": "browser_eval", "arguments": "{}"}}]},
-            {"role": "tool", "tool_call_id": "t2", "content": json.dumps({"value": {"latest": "keep-me", "pad": "w" * 2000}})},
+            {"role": "tool", "tool_call_id": "s1", "content": json.dumps({"resultRef": "ref-s1", "id": "sk1", "files": {"references/bar.md": "# Bar Chart\n" + "b" * 16000}})},
         ]
-        chat = {"id": "c-lru", "messages": messages}
-        cleared, changed = clear_tool_results(chat, copy.deepcopy(messages), trigger=5500, keep=1)
+        cleared, _evicted, _freed, changed = evict_tool_bodies_lru(
+            copy.deepcopy(messages),
+            budget={"input_budget": 5500, "target_tokens": 2000},
+            current_tokens=5000,
+            usage_records={"ref-s0": {"lastUsedAt": 500}, "ref-s1": {"lastUsedAt": 10}},
+        )
         self.assertTrue(changed)
-        self.assertEqual(chat["toolClear"]["preserveSkillScope"], "entry")
-        self.assertTrue(chat["toolClear"]["preserveSkills"])
-        # Entry SKILL.md stays live in history, while heavy references/bar.md is evicted to index.
         self.assertIn("# Entry Skill", cleared[2]["content"])
         self.assertIn("[工具结果已清除]", cleared[4]["content"])
         self.assertIn("references/bar.md", cleared[4]["content"])
-        self.assertIn("keep-me", cleared[8]["content"])
-        archived = archived_skill_reads(chat)
-        self.assertTrue(any(item["file"] == "references/bar.md" for item in archived))
-        # Entry SKILL.md is still live in history so pinned_skill_contents does not duplicate it.
-        self.assertEqual(pinned_skill_contents(chat), [])
-
-    def test_clear_tool_results_respects_provider_anchored_current_tokens(self):
-        from dv_agent.compact import clear_tool_results
-
-        messages = [
-            {"role": "user", "content": "hi"},
-            {"role": "assistant", "content": "", "tool_calls": [{"id": "t1", "function": {"name": "browser_eval", "arguments": "{}"}}]},
-            {"role": "tool", "tool_call_id": "t1", "content": "x" * 20000},
-            {"role": "assistant", "content": "", "tool_calls": [{"id": "t2", "function": {"name": "browser_eval", "arguments": "{}"}}]},
-            {"role": "tool", "tool_call_id": "t2", "content": "y" * 2000},
-        ]
-        chat = {"id": "c-anchor", "messages": messages}
-        # Unanchored estimate exceeds trigger=4000, but provider-anchored current_tokens=3500 is below trigger.
-        out, changed = clear_tool_results(chat, copy.deepcopy(messages), trigger=4000, keep=1, current_tokens=3500)
-        self.assertFalse(changed)
-        self.assertNotIn("[工具结果已清除]", out[2]["content"])
 
     def test_unknown_mcp_tool_does_not_mark_mutated(self):
         from dv_agent.tool_executor import _is_mutating_tool_call
@@ -1665,34 +1791,27 @@ class RuntimeOptimizationsTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("环形样式", by_file["references/pie.md"]["headings"])
         self.assertIn("列定义", by_file["references/table.md"]["headings"])
 
-    def test_clear_tool_results_waterline_stop_preserves_recent_references(self):
-        from dv_agent.compact import clear_tool_results
-
+    def test_evict_tool_bodies_lru_waterline_stop_and_replay(self):
         messages = [
             {"role": "user", "content": "build"},
             {"role": "assistant", "content": "", "tool_calls": [{"id": "s0", "function": {"name": "skill_read", "arguments": json.dumps({"id": "dv"})}}]},
-            {"role": "tool", "tool_call_id": "s0", "content": json.dumps({"text": "# Entry SKILL\n" + ("k" * 1200)}, ensure_ascii=False)},
+            {"role": "tool", "tool_call_id": "s0", "content": json.dumps({"resultRef": "ref-s0", "text": "# Entry SKILL\n" + ("k" * 2200)}, ensure_ascii=False)},
             {"role": "assistant", "content": "", "tool_calls": [{"id": "s1", "function": {"name": "skill_read", "arguments": json.dumps({"id": "dv", "files": ["references/old.md"]})}}]},
-            {"role": "tool", "tool_call_id": "s1", "content": json.dumps({"id": "dv", "files": {"references/old.md": "# Old Ref\n## Legacy\n" + ("o" * 20000)}}, ensure_ascii=False)},
+            {"role": "tool", "tool_call_id": "s1", "content": json.dumps({"resultRef": "ref-s1", "id": "dv", "files": {"references/old.md": "# Old Ref\n## Legacy\n" + ("o" * 20000)}}, ensure_ascii=False)},
             {"role": "assistant", "content": "", "tool_calls": [{"id": "s2", "function": {"name": "skill_read", "arguments": json.dumps({"id": "dv", "files": ["references/recent.md"]})}}]},
-            {"role": "tool", "tool_call_id": "s2", "content": json.dumps({"id": "dv", "files": {"references/recent.md": "# Recent Ref\n## Active\n" + ("r" * 12000)}}, ensure_ascii=False)},
-            {"role": "assistant", "content": "", "tool_calls": [{"id": "e1", "function": {"name": "browser_eval", "arguments": "{}"}}]},
-            {"role": "tool", "tool_call_id": "e1", "content": json.dumps({"value": {"layout": {"width": 1920}, "padding": "z" * 2000}}, ensure_ascii=False)},
+            {"role": "tool", "tool_call_id": "s2", "content": json.dumps({"resultRef": "ref-s2", "id": "dv", "files": {"references/recent.md": "# Recent Ref\n## Active\n" + ("r" * 12000)}}, ensure_ascii=False)},
         ]
-        chat = {"id": "c-waterline", "messages": messages}
-        # Total ~9600 tokens, trigger=8500 -> headroom_target=5780.
-        # Evicting only s1 (~5260 tokens) brings tokens below 5780 and satisfies clear_at_least=3000,
-        # so s2 (references/recent.md) must stay live and deterministic on replay.
-        out, changed = clear_tool_results(chat, copy.deepcopy(messages), trigger=8500, keep=1, clear_at_least=3000)
+        out, evicted, _freed, changed = evict_tool_bodies_lru(
+            copy.deepcopy(messages),
+            budget={"input_budget": 9000, "target_tokens": 5000},
+            current_tokens=9600,
+            usage_records={"ref-s0": {"lastUsedAt": 900}, "ref-s1": {"lastUsedAt": 10}, "ref-s2": {"lastUsedAt": 500}},
+        )
         self.assertTrue(changed)
-        self.assertNotIn("[工具结果已清除]", out[2]["content"])  # SKILL.md pinned
-        self.assertIn("[工具结果已清除]", out[4]["content"])  # old.md evicted
-        self.assertNotIn("[工具结果已清除]", out[6]["content"])  # recent.md preserved by waterline stop
-        self.assertEqual(chat["toolClear"]["preserveSkillScope"], "entry")
-        self.assertLess(chat["toolClear"]["skillRefUpto"], 6)
-        # Replay with trigger=0 must preserve exact same boundary (prefix-cache determinism).
-        replayed, changed2 = clear_tool_results(chat, copy.deepcopy(messages), trigger=0, keep=1)
-        self.assertFalse(changed2)
+        self.assertNotIn("[工具结果已清除]", out[2]["content"])
+        self.assertIn("[工具结果已清除]", out[4]["content"])
+        self.assertNotIn("[工具结果已清除]", out[6]["content"])
+        replayed, _ = replay_evicted_tool_bodies(copy.deepcopy(messages), evicted)
         self.assertIn("[工具结果已清除]", replayed[4]["content"])
         self.assertNotIn("[工具结果已清除]", replayed[6]["content"])
 

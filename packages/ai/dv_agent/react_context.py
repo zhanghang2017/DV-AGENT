@@ -9,7 +9,8 @@ from datetime import datetime
 from typing import Any
 
 from . import deliverables
-from .compact import archived_skill_reads, compact_history, clear_tool_results, estimate_messages_tokens, estimate_request_tokens, pinned_skill_contents, resolve_context_budget
+from .compact import archived_skill_reads, compact_history, estimate_messages_tokens, estimate_request_tokens, pinned_skill_contents, resolve_context_budget
+from .context_projection import evict_tool_bodies_lru, replay_evicted_tool_bodies
 from .model import is_max_tokens_unsupported
 from .errors import AppError
 from .execution import build_task_snapshot
@@ -61,6 +62,7 @@ class ContextService:
         node_prompt: str,
         tool_filter: Any,
         pending_feedback: str | None,
+        final_reply_text_only: bool = False,
     ) -> StepContext:
         allow_max = not is_max_tokens_unsupported(context.model, getattr(rt, "model", None))
         budget = resolve_context_budget(
@@ -74,56 +76,97 @@ class ContextService:
         if media is not None and hasattr(media, "prune_stale_images"):
             media.prune_stale_images(current_round=int((run.get("metrics") or {}).get("modelRequests") or 0))
         descriptors = getattr(context.tools, "descriptors", None) or {}
-        tier1_exclude = tuple(
-            sorted(
-                CONTROL_TOOLS
-                | {
-                    name
-                    for name, cls in (getattr(context.tools, "classifications", None) or {}).items()
-                    if cls == "control"
-                }
-                | {
-                    name
-                    for name, desc in descriptors.items()
-                    if getattr(desc, "clear_policy", "ephemeral") in {"protected", "never"}
-                }
-            )
-        )
-        # Stage 1: idempotently replay already-committed toolClear masks before measuring tokens.
-        history, _ = clear_tool_results(
-            chat,
-            history,
-            system=prompt,
-            trigger=0,
-            keep=budget["keep"],
-            clear_at_least=budget["clear_at_least"],
-            exclude=tier1_exclude,
-        )
+        tier1_exclude = {
+            *CONTROL_TOOLS,
+            *(
+                name
+                for name, cls in (getattr(context.tools, "classifications", None) or {}).items()
+                if cls == "control"
+            ),
+            *(
+                name
+                for name, desc in descriptors.items()
+                if getattr(desc, "clear_policy", "ephemeral") in {"protected", "never"}
+            ),
+        }
         compact_state = chat.get("compact") if isinstance(chat.get("compact"), dict) else {}
+        upto = int(compact_state.get("upto") or 0)
+        committed_evicted = list(compact_state.get("evicted") or [])
+        legacy_tc = chat.get("toolClear") if isinstance(chat.get("toolClear"), dict) else {}
+        legacy_upto = max(0, int(legacy_tc.get("upto") or 0) - upto)
+        # Stage 1: idempotently replay already-committed evictions before measuring tokens.
+        history, replayed_indices = replay_evicted_tool_bodies(
+            history,
+            committed_evicted,
+            raw_upto=legacy_upto,
+        )
         clear_rounds = int(compact_state.get("clearRoundsSinceCompact") or 0)
         current_tokens = ledger.estimate_with_anchor([prompt, *history])
+        protected_refs: set[str] = set()
+        for todo in run.get("todos") or []:
+            if isinstance(todo, dict) and todo.get("status") != "done":
+                for ref in todo.get("inputRefs") or []:
+                    if isinstance(ref, str) and ref:
+                        protected_refs.add(ref)
+
+        usage_records: dict[str, dict[str, Any]] | None = None
+        async def _load_usage_records() -> dict[str, dict[str, Any]]:
+            nonlocal usage_records
+            if usage_records is not None:
+                return usage_records
+            usage_records = {}
+            host_fn = getattr(rt, "host", None)
+            if callable(host_fn):
+                try:
+                    res = await host_fn("resource.list", {"limit": 100})
+                    items = res.get("items") if isinstance(res, dict) else (res if isinstance(res, list) else [])
+                    for d in items or []:
+                        if not isinstance(d, dict):
+                            continue
+                        rid = str(d.get("resourceId") or "")
+                        ver = d.get("version")
+                        rec = {
+                            "lastUsedAt": int(d.get("lastUsedAt") or 0),
+                            "useCount": int(d.get("useCount") or 0),
+                            "sizeBytes": int(d.get("sizeBytes") or 0),
+                        }
+                        if rid and ver:
+                            usage_records[f"{rid}:{ver}"] = rec
+                        if rid:
+                            usage_records[rid] = rec
+                        sref = str(d.get("storageRef") or "")
+                        if sref:
+                            usage_records[sref] = rec
+                except Exception:
+                    pass
+            return usage_records
+
         cleared = False
         if current_tokens >= budget["trigger"] and clear_rounds < 2:
-            history, cleared = clear_tool_results(
-                chat,
+            loaded_usage = await _load_usage_records()
+            stop_target = min(int(budget["target_tokens"]), int(budget["trigger"] * 0.68)) if budget["trigger"] > 0 else int(budget["target_tokens"])
+            history, newly_evicted, _freed, cleared = evict_tool_bodies_lru(
                 history,
-                system=prompt,
-                trigger=budget["trigger"],
-                keep=budget["keep"],
-                clear_at_least=budget["clear_at_least"],
-                exclude=tier1_exclude,
+                budget=budget,
                 current_tokens=current_tokens,
+                usage_records=loaded_usage,
+                protected_refs=protected_refs,
+                excluded_tools=tier1_exclude,
+                already_evicted_indices=replayed_indices,
+                stop_at_tokens=stop_target,
             )
             if cleared:
                 if not isinstance(chat.get("compact"), dict):
                     chat["compact"] = {}
                 chat["compact"]["clearRoundsSinceCompact"] = clear_rounds + 1
+                chat["compact"]["evicted"] = [*committed_evicted, *newly_evicted]
                 ledger.reset_token_anchor()
                 current_tokens = estimate_messages_tokens([prompt, *history])
         auto_compacted = False
         escalate_tier2 = current_tokens >= budget["trigger"] and (not cleared or clear_rounds >= 2)
         auto_compact_due = current_tokens >= budget["auto_compact_trigger"] or escalate_tier2
         if auto_compact_due:
+            loaded_usage = await _load_usage_records()
             history, auto_compacted = await compact_history(
                 chat,
                 prompt,
@@ -132,6 +175,8 @@ class ContextService:
                 context.key,
                 auto_trigger=budget["trigger"] if escalate_tier2 else budget["auto_compact_trigger"],
                 current_tokens=current_tokens,
+                usage_records=loaded_usage,
+                protected_refs=protected_refs,
                 allow_max_tokens=allow_max,
             )
             if auto_compacted:
@@ -149,7 +194,11 @@ class ContextService:
             await rt.checkpoint()
             raise AppError("上下文已超过配置上限，请先手动压缩上下文或新建对话", "CONTEXT_LIMIT")
 
-        effective_max_reqs = ledger.limits["maxModelRequests"] if ledger.limits.get("maxModelRequests", 0) > 0 else 45
+        effective_max_reqs = (
+            ledger.effective_max_requests()
+            if hasattr(ledger, "effective_max_requests")
+            else (ledger.limits["maxModelRequests"] if ledger.limits.get("maxModelRequests", 0) > 0 else 100)
+        )
         used_reqs = int((run.get("metrics") or {}).get("modelRequests") or 0)
         remaining_reqs = effective_max_reqs - used_reqs
         explicit_max_ms = int(ledger.limits.get("maxActiveMs") or 0)
@@ -183,7 +232,8 @@ class ContextService:
             if desc and desc.visibility_check and not desc.visibility_check(run):
                 return False
             if final_reply and (
-                (not run.get("deliverables") and not run.get("confirmedDocumentTargets"))
+                final_reply_text_only
+                or (not run.get("deliverables") and not run.get("confirmedDocumentTargets"))
                 or not (desc and desc.allow_in_final_reply_with_deliverables)
             ):
                 return False
@@ -213,7 +263,10 @@ class ContextService:
                 tools.append(definition)
             if tool_search_def is not None and unactivated_deferred:
                 tools.append(tool_search_def)
-        context.active_tool_filter = lambda name, _: name in context.tools.entries and base_tool_allowed(context.tools.entries[name][0])
+        if final_reply and not tools:
+            context.active_tool_filter = lambda *_: False
+        else:
+            context.active_tool_filter = lambda name, _: name in context.tools.entries and base_tool_allowed(context.tools.entries[name][0])
         context.deferred_tool_names = frozenset(
             definition["function"]["name"] for definition in unactivated_deferred
         ) if tool_search_def is not None else frozenset()
@@ -289,30 +342,56 @@ class ContextService:
             not final_reply
             and not workflow
             and not run.get("parentRunId")
-            and (
-                used_reqs >= int(effective_max_reqs * 0.60)
-                or total_tool_rounds >= self.max_tool_rounds - 8
-                or getattr(ledger, "scratch_churn", 0) >= 10
-                or (explicit_max_ms > 0 and ledger.active_ms() >= int(explicit_max_ms * 0.60))
-            )
-            and ledger.post_artifact_request_base is None
-            and not ledger.watermark_notified
+            and getattr(ledger, "post_artifact_request_base", None) is None
         ):
-            ledger.watermark_notified = True
-            remaining_rounds = max(1, self.max_tool_rounds - total_tool_rounds)
-            budget_state: dict[str, Any] = {"remainingRounds": remaining_rounds}
-            if run.get("deliverables"):
-                budget_state["deliverables"] = deliverables.snapshot(run)
-            model_messages.append({
-                "role": "user",
-                "content": "[执行预算水位，请据此收尾]\n" + json.dumps(budget_state, ensure_ascii=False),
-            })
-        if final_reply:
-            notice = (soft_land_reason or "本轮已进入收尾。") + (
-                "\n这是本轮最后一次模型请求。请使用当前可用的工具提交已有成果，并说明缺项。" if tools
-                else "\n请根据已有结果直接答复，并说明未完成的部分。"
+            hit_90 = (
+                (effective_max_reqs > 0 and used_reqs >= int(effective_max_reqs * 0.90))
+                or (explicit_max_ms > 0 and ledger.active_ms() >= int(explicit_max_ms * 0.90))
             )
-            model_messages.append({"role": "user", "content": notice})
+            hit_75 = (
+                (effective_max_reqs > 0 and used_reqs >= int(effective_max_reqs * 0.75))
+                or (explicit_max_ms > 0 and ledger.active_ms() >= int(explicit_max_ms * 0.75))
+            )
+            watermark_stage = None
+            watermark_note = ""
+            if hit_90 and not getattr(ledger, "watermark_90_notified", False):
+                ledger.watermark_90_notified = True
+                ledger.watermark_75_notified = True
+                ledger.watermark_notified = True
+                watermark_stage = "90%"
+                watermark_note = "执行预算已使用约 90%，即将达到单次运行上限。请立即停止扩展探索，优先完成必要校验与成果收口，或准备输出最终总结。"
+            elif hit_75 and not getattr(ledger, "watermark_75_notified", False):
+                ledger.watermark_75_notified = True
+                ledger.watermark_notified = True
+                watermark_stage = "75%"
+                watermark_note = "执行预算已使用约 75%，请尽快收敛当前探索分支，优先推进核心处理、校验与交付收敛。"
+            if watermark_stage is not None:
+                remaining_rounds = max(1, self.max_tool_rounds - total_tool_rounds)
+                budget_state: dict[str, Any] = {
+                    "stage": watermark_stage,
+                    "usedRequests": used_reqs,
+                    "maxRequests": effective_max_reqs,
+                    "remainingRequests": max(0, remaining_reqs),
+                    "remainingRounds": remaining_rounds,
+                    "note": watermark_note,
+                }
+                if run.get("deliverables"):
+                    budget_state["deliverables"] = deliverables.snapshot(run)
+                model_messages.append({
+                    "role": "user",
+                    "origin": "runtime",
+                    "content": f"[执行预算水位 {watermark_stage}]\n" + json.dumps(budget_state, ensure_ascii=False),
+                })
+        if final_reply:
+            notice = (
+                (soft_land_reason or "本轮已进入收尾阶段。")
+                + (
+                    "\n这是本轮最后一次执行机会，仅允许使用当前保留的交付工具提交已有成果，或直接输出完整总结与未完成项说明。"
+                    if tools
+                    else "\n当前已禁止调用任何工具。请勿输出任何工具调用或代码块伪调用，直接基于已有结果与上下文向用户输出完整总结，并明确说明未完成的部分及原因。"
+                )
+            )
+            model_messages.append({"role": "user", "origin": "runtime", "content": notice})
         compact = chat.get("compact")
         upto = compact.get("upto") if isinstance(compact, dict) else None
         if isinstance(upto, int) and 0 < upto <= len(chat["messages"]) and run.get("runId"):
@@ -432,7 +511,7 @@ class ContextService:
                 "state": block["state"], "reason": block["reason"],
             }, ensure_ascii=False)})
         if pending_feedback:
-            model_messages.append({"role": "user", "content": pending_feedback})
+            model_messages.append({"role": "user", "origin": "runtime", "content": pending_feedback})
             pending_feedback = None
         has_repeat_warning = bool(run.get("repeatWarning"))
         if run.get("repeatWarning"):

@@ -29,6 +29,7 @@ class ModelStepResult:
 
     response: dict
     stripped_dsml: bool
+    ignored_tool_calls: bool = False
 
 
 class ModelRequestService:
@@ -128,6 +129,8 @@ class ModelRequestService:
                 kwargs["on_reasoning"] = on_reasoning
             if "strict_output_budget" in params or has_varkw:
                 kwargs["strict_output_budget"] = True
+            if final_reply and not tools and ("tool_choice" in params or has_varkw):
+                kwargs["tool_choice"] = "none"
             step_model = resolve_step_model_config(
                 context.model,
                 graph_node=str(run.get("graphNode") or ""),
@@ -147,16 +150,23 @@ class ModelRequestService:
             if assistant.get("reasoningStatus") == "thinking":
                 assistant["reasoningStatus"] = "failed"
             ledger.finish(request, exception_status(error), error)
-            if getattr(error, "code", None) == "MODEL_CONTRACT_CHANGED":
+            error_code = getattr(error, "code", None)
+            if error_code == "MODEL_CONTRACT_CHANGED":
                 _pop_empty_assistant(chat)
+            elif error_code == "MODEL_OUTPUT_TRUNCATED":
+                messages = chat.get("messages")
+                if isinstance(messages, list) and messages and messages[-1] is assistant:
+                    messages.pop()
             raise
         else:
             request["outputToolNames"] = [call["function"]["name"] for call in response.get("tool_calls") or []]
             request["outputToolCount"] = len(request["outputToolNames"])
             ledger.finish(request, "succeeded")
 
+        ignored_tool_calls = False
         if workflow or (final_reply and not tools):
             ignored = response.pop("tool_calls", None)
+            ignored_tool_calls = bool(final_reply and ignored)
             if final_reply and (ignored or not response.get("content")):
                 content = response.get("content") or ""
                 response["content"] = (content + "\n\n" if content else "") + TOOL_LIMIT_NOTICE
@@ -184,4 +194,4 @@ class ModelRequestService:
         if not response.get("tool_calls"):
             _pop_empty_assistant(chat)
         await rt.checkpoint()
-        return ModelStepResult(response=response, stripped_dsml=stripped_dsml)
+        return ModelStepResult(response=response, stripped_dsml=stripped_dsml, ignored_tool_calls=ignored_tool_calls)

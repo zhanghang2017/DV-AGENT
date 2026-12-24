@@ -70,7 +70,7 @@ flowchart TD
 位于 `packages/ai/dv_agent/compact.py` 的 `resolve_context_budget(model_config, tool_clear_overrides=None, *, allow_max_tokens=True)`：
 
 - **总窗口**：`window = context_limit(model_config)`（默认 `131072`，最低 `4096`）
-- **输出预留**：由 `resolve_effective_output_limit` 与实际模型请求共享，优先取配置 `maxTokens`，未配置时默认 `min(4096, int(window * 0.25))`；若进入 `no_max_tokens` 兼容降级则采用已知 `maxOutputTokens` 或明确标记 `guaranteed_output_budget = False`
+- **输出预留**：由 `resolve_effective_output_limit` 与实际模型请求共享，优先取配置 `maxTokens` 或已知 `maxOutputTokens`，未配置时默认 `min(16384, max(1, int(window * 0.25)))`；若进入 `no_max_tokens` 兼容降级则采用已知 `maxOutputTokens` 或明确标记 `guaranteed_output_budget = False`
 - **安全余量**：`safety_margin = int(window * 0.05)`
 - **输入预算**：`input_budget = window - output_reserve - safety_margin`（计入系统提示、消息、图片、工具定义与运行时状态）
 - **水位阈值**：`trigger = int(input_budget * 0.75)`，`auto_compact_trigger = int(input_budget * 0.90)`，`target_tokens = int(input_budget * 0.60)`

@@ -306,9 +306,10 @@ class ExecutionTests(unittest.IsolatedAsyncioTestCase):
     def test_budget_watermark_uses_default_safety_max_requests(self):
         run = {'runId': 'r-wm'}
         ledger = ExecutionLedger(run, {'maxModelRequests': 0, 'maxActiveMs': 0})
-        run['metrics']['modelRequests'] = 63
+        self.assertEqual(ledger.effective_max_requests(), 100)
+        run['metrics']['modelRequests'] = 79
         self.assertIsNone(ledger.check_budget_watermark())
-        run['metrics']['modelRequests'] = 64
+        run['metrics']['modelRequests'] = 80
         notice = ledger.check_budget_watermark()
         self.assertIsInstance(notice, str)
         self.assertIn('80%', notice)

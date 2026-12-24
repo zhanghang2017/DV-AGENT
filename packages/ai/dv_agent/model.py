@@ -8,6 +8,36 @@ import httpx
 
 from .errors import AppError
 
+DEFAULT_CONTEXT_WINDOW = 131072
+DEFAULT_MAX_OUTPUT_TOKENS = 16384
+
+
+def context_limit(model_config: dict | None) -> int:
+    limit = model_config.get("contextWindow") if isinstance(model_config, dict) else None
+    return limit if isinstance(limit, int) and not isinstance(limit, bool) and limit >= 4096 else DEFAULT_CONTEXT_WINDOW
+
+
+def resolve_effective_output_limit(
+    model_config: dict | None,
+    *,
+    allow_max_tokens: bool = True,
+) -> tuple[int | None, bool, str]:
+    """Resolve the output token limit shared between budget planning and model requests."""
+    cfg = model_config if isinstance(model_config, dict) else {}
+    window = context_limit(cfg)
+    known_cap = cfg.get("maxOutputTokens")
+    has_known_cap = isinstance(known_cap, int) and not isinstance(known_cap, bool) and known_cap > 0
+    if allow_max_tokens:
+        raw_max = cfg.get("maxTokens")
+        if isinstance(raw_max, int) and not isinstance(raw_max, bool) and raw_max > 0:
+            return raw_max, True, ""
+        if has_known_cap:
+            return known_cap, True, ""
+        return min(DEFAULT_MAX_OUTPUT_TOKENS, max(1, int(window * 0.25))), True, ""
+    if has_known_cap:
+        return known_cap, True, ""
+    return None, False, "不具备可保证的输出预算"
+
 
 def is_max_tokens_unsupported(model_config: dict | None, model_client: object | None = None) -> bool:
     if not isinstance(model_config, dict) or model_client is None:
@@ -84,6 +114,7 @@ class ModelClient:
         on_reasoning=None,
         response_format=None,
         strict_output_budget=False,
+        tool_choice=None,
     ):
         content, reasoning_text, calls, finish_reason, current_phase = "", "", {}, None, None
         no_stream_opts = getattr(self, "_no_stream_options", None)
@@ -159,18 +190,14 @@ class ModelClient:
         reasoning_effort = config.get("reasoningEffort")
         if isinstance(reasoning_effort, str) and reasoning_effort.strip() and model_key not in no_reasoning_effort:
             payload["reasoning_effort"] = reasoning_effort.strip()
-        max_tokens = config.get("maxTokens")
         if model_key not in no_max_tokens:
-            if isinstance(max_tokens, int) and not isinstance(max_tokens, bool) and max_tokens > 0:
-                payload["max_tokens"] = max_tokens
-            else:
-                window = config.get("contextWindow")
-                eff_window = window if isinstance(window, int) and not isinstance(window, bool) and window >= 4096 else 131072
-                payload["max_tokens"] = min(4096, max(1, int(eff_window * 0.25)))
+            effective_limit, _, _ = resolve_effective_output_limit(config, allow_max_tokens=True)
+            if isinstance(effective_limit, int) and effective_limit > 0:
+                payload["max_tokens"] = effective_limit
         if on_usage is not None and url not in no_stream_opts:
             payload["stream_options"] = {"include_usage": True}
         if tools:
-            payload.update(tools=tools, tool_choice="auto")
+            payload.update(tools=tools, tool_choice=tool_choice or "auto")
         if response_format is not None and model_key not in no_response_format:
             payload["response_format"] = response_format
         headers = {"Authorization": "Bearer " + key} if key else {}

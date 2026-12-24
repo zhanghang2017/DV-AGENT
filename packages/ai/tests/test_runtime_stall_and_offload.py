@@ -4,7 +4,8 @@ import unittest
 from types import SimpleNamespace
 
 from dv_agent.browser_state import RunBrowserState
-from dv_agent.compact import clear_tool_results, resolve_context_budget
+from dv_agent.compact import resolve_context_budget
+from dv_agent.context_projection import evict_tool_bodies_lru
 from dv_agent.errors import AppError
 from dv_agent.execution import ExecutionLedger
 from dv_agent.media import RunMediaBuffer
@@ -190,7 +191,8 @@ class RuntimeStallAndOffloadTests(unittest.IsolatedAsyncioTestCase):
                 "function": {"name": "skill_read", "arguments": json.dumps({"id": "s1", "file": "references/doc.md"})},
             }],
         })
-        msgs.append({"role": "tool", "tool_call_id": "sr_1", "content": "# Ref\n" + ("A" * 6000)})
+        msgs.append({"role": "tool", "tool_call_id": "sr_1", "content": json.dumps({"resultRef": "ref-sr", "text": "# Ref\n" + ("A" * 6000)})})
+        usage = {"ref-sr": {"lastUsedAt": 999}}
         for idx in range(8):
             cid = f"t_{idx}"
             msgs.append({
@@ -202,16 +204,15 @@ class RuntimeStallAndOffloadTests(unittest.IsolatedAsyncioTestCase):
                     "function": {"name": "browser_read", "arguments": "{}"},
                 }],
             })
-            msgs.append({"role": "tool", "tool_call_id": cid, "content": json.dumps({"text": "B" * 4000})})
+            msgs.append({"role": "tool", "tool_call_id": cid, "content": json.dumps({"resultRef": f"ref_{idx}", "text": "B" * 4000})})
+            usage[f"ref_{idx}"] = {"lastUsedAt": 100 + idx}
 
-        chat = {"messages": msgs}
-        cleared_hist, did_clear = clear_tool_results(
-            chat,
+        cleared_hist, _evicted, _freed, did_clear = evict_tool_bodies_lru(
             [dict(m) for m in msgs],
-            trigger=10000,
-            keep=6,
-            clear_at_least=1000,
+            budget={"input_budget": 10000, "target_tokens": 7000},
             current_tokens=10500,
+            usage_records=usage,
+            protected_refs={"ref-sr"},
         )
         self.assertTrue(did_clear)
         sr_msg = next(m for m in cleared_hist if m.get("tool_call_id") == "sr_1")

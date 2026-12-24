@@ -69,6 +69,7 @@ class ReactLoopRunner:
         run, chat, rt, ledger = self.run_dict, self.chat, self.rt, self.ledger
         node_rounds = 0
         final_reply = False
+        final_reply_text_only = False
         soft_land_reason = None
         soft_land_code = None
         mutated_page = False
@@ -79,6 +80,7 @@ class ReactLoopRunner:
         pending_feedback: str | None = None
         dsml_retries = 0
         gate_retries = 0
+        truncation_retries = 0
         only_exhausted = False
         consecutive_circuit_broken_rounds = 0
         blocker_recovery_attempts: dict[tuple, int] = {}
@@ -121,6 +123,7 @@ class ReactLoopRunner:
                 node_prompt=node_prompt,
                 tool_filter=tool_filter,
                 pending_feedback=pending_feedback,
+                final_reply_text_only=final_reply_text_only,
             )
             pending_feedback = step_ctx.pending_feedback
             if step_ctx.reset_streak:
@@ -143,12 +146,25 @@ class ReactLoopRunner:
                     history_message_count=step_ctx.history_message_count,
                 )
             except Exception as exc:
-                if getattr(exc, "code", None) == "MODEL_CONTRACT_CHANGED":
+                code = getattr(exc, "code", None)
+                if code == "MODEL_CONTRACT_CHANGED":
                     ledger.reset_token_anchor()
                     continue
+                if code == "MODEL_OUTPUT_TRUNCATED" and not self.workflow and not final_reply:
+                    max_requests = ledger.limits["maxModelRequests"]
+                    can_retry_trunc = not max_requests or run["metrics"]["modelRequests"] < max_requests
+                    if truncation_retries < 2 and can_retry_trunc:
+                        truncation_retries += 1
+                        pending_feedback = (
+                            "[执行反馈] 上一次回复因达到单次模型输出长度上限而被截断。"
+                            "请将待输出内容或工具参数拆分为更小的增量步骤分步执行，避免在单次调用中生成过长内容。"
+                        )
+                        continue
                 raise
+            truncation_retries = 0
             response = model_res.response
             stripped_dsml = model_res.stripped_dsml
+            ignored_tool_calls = bool(getattr(model_res, "ignored_tool_calls", False))
 
             if not response.get("tool_calls"):
                 if getattr(rt, "user_handoff_requested", False):
@@ -163,10 +179,11 @@ class ReactLoopRunner:
                     and len(str(response.get("content") or "").strip()) < 80
                     and dsml_retries < 1
                 ):
+                    final_reply_text_only = True
                     dsml_retries += 1
                     pending_feedback = (
-                        "[执行反馈] 当前收尾阶段所有工具调用已关闭，正文尚未包含完整结果。"
-                        "请直接在本回复中输出完整正文分析与未完成项说明。"
+                        "[执行反馈] 当前收尾阶段已禁止任何工具调用，且上一次回复未包含完整正文总结。"
+                        "请勿输出任何工具调用，直接以纯文本输出完整总结与未完成项说明。"
                     )
                     continue
                 if final_reply:
@@ -260,15 +277,24 @@ class ReactLoopRunner:
             self.same_action_streak = batch_res.same_action_streak
 
             if final_reply:
+                max_requests = ledger.limits["maxModelRequests"]
+                can_retry_reply = not max_requests or run["metrics"]["modelRequests"] < max_requests
+                if policy_blocked and dsml_retries < 1 and can_retry_reply:
+                    final_reply_text_only = True
+                    dsml_retries += 1
+                    pending_feedback = (
+                        "[执行反馈] 当前收尾阶段已禁止任何工具调用。"
+                        "请勿调用任何工具，直接以纯文本输出基于已有结果的完整总结与未完成项说明。"
+                    )
+                    continue
                 run["settled"] = True
+                return {"mutated_page": mutated_page, "failed": last_failed, "error": last_error}
             if batch_res.stop_tool_hit:
                 return {"mutated_page": mutated_page, "failed": last_failed, "circuit_broken": circuit_broken, "error": last_error}
             if stop_when_step_done is not None:
                 matched_step = next((s for s in (run.get("todos") or []) if s.get("id") == stop_when_step_done), None)
                 if matched_step and matched_step.get("status") == "done" and not browser_block_reason(run):
                     return {"mutated_page": mutated_page, "failed": last_failed, "circuit_broken": circuit_broken, "error": last_error}
-            if final_reply:
-                return {"mutated_page": mutated_page, "failed": last_failed, "error": last_error}
 
             if batch_res.circuit_broken and not batch_res.mutated_page and (all_called_exhausted or not has_other_available):
                 consecutive_circuit_broken_rounds += 1

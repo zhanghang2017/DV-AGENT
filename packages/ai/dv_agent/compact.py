@@ -12,9 +12,13 @@ from .interaction_units import (
     earlier_legal_split,
     parse_interaction_units,
 )
-from .model import compaction_model_config
+from .model import (
+    DEFAULT_CONTEXT_WINDOW,
+    compaction_model_config,
+    context_limit,
+    resolve_effective_output_limit,
+)
 
-DEFAULT_CONTEXT_WINDOW = 131072
 MIN_CLEARABLE_TOOL_CHARS = 2000
 
 
@@ -87,33 +91,6 @@ def compute_projection_fingerprint(
     }
     raw = json.dumps(payload, sort_keys=True, ensure_ascii=False, default=str)
     return hashlib.sha256(raw.encode("utf-8", errors="replace")).hexdigest()[:24]
-
-
-def _prune_tool_content(raw: str) -> str:
-    if len(raw) <= 600:
-        return raw
-    try:
-        data = json.loads(raw)
-        if isinstance(data, dict) and ("url" in data or "title" in data or "elements" in data):
-            compact = {"url": data.get("url", ""), "title": data.get("title", ""), "compacted": True}
-            return json.dumps(compact, ensure_ascii=False)
-    except (ValueError, TypeError):
-        pass
-    return raw[:400] + "\n...[已裁剪旧工具输出]"
-
-
-def prune_tool_outputs(messages: list[dict], keep_recent_turns: int = 2) -> list[dict]:
-    """Prune verbose tool outputs in older turns while keeping recent turns intact."""
-    user_indices = [i for i, m in enumerate(messages) if m.get("role") == "user"]
-    round_indices = [i for i, m in enumerate(messages) if m.get("role") == "assistant" and m.get("tool_calls")]
-    user_cut = user_indices[-keep_recent_turns] if len(user_indices) >= keep_recent_turns else 0
-    round_cut = round_indices[-keep_recent_turns] if len(round_indices) > keep_recent_turns else 0
-    protected_from = max(user_cut, round_cut)
-    pruned = copy.deepcopy(messages)
-    for i in range(protected_from):
-        if pruned[i].get("role") == "tool" and isinstance(pruned[i].get("content"), str):
-            pruned[i]["content"] = _prune_tool_content(pruned[i]["content"])
-    return pruned
 
 
 def _extract_result_ref(raw: str) -> str:
@@ -272,275 +249,6 @@ def _mask_tool_observation(raw: str, tool_name: str, tool_args: dict | None = No
     return f"[工具结果已清除] {tool_name} · {len(raw)} 字符 · {status}{extra}{action_hint}"
 
 
-def clear_tool_results(
-    chat: dict,
-    history: list[dict],
-    *,
-    system: dict | None = None,
-    trigger: int = 72_000,
-    keep: int = 4,
-    clear_at_least: int = 16_000,
-    exclude: tuple[str, ...] = (),
-    current_tokens: int | None = None,
-) -> tuple[list[dict], bool]:
-    """Prefix-cache-friendly threshold-triggered batch tool-result clearing.
-
-    Aligned with Anthropic clear_tool_uses / Claude Code:
-    - Tiny tool receipts (<= 500 chars) do not consume the working-set `keep` budget.
-    - Entry `SKILL.md` reads stay pinned while older `references/*.md` participate in
-      LRU clearing when headroom is tight (and surface in `archived_skill_reads`).
-    - When `current_tokens` is supplied (provider-anchored), threshold decisions use
-      the calibrated count rather than unanchored heuristics.
-    """
-    raw_messages = chat.get("messages") or []
-    upto, _, _ = history_parts(chat)
-    prefix_len = max(0, len(history) - (len(raw_messages) - upto))
-    tc_state = chat.get("toolClear") if isinstance(chat.get("toolClear"), dict) else {}
-    raw_upto = tc_state.get("upto", 0)
-    if not isinstance(raw_upto, int) or isinstance(raw_upto, bool) or not 0 <= raw_upto <= len(raw_messages):
-        raw_upto = 0
-    prev_preserve_skills = bool(tc_state.get("preserveSkills", False))
-    prev_scope = tc_state.get("preserveSkillScope")
-    if prev_scope not in ("all", "entry", "none"):
-        prev_scope = "all" if prev_preserve_skills else "none"
-    prev_skill_ref_upto = tc_state.get("skillRefUpto")
-    if not isinstance(prev_skill_ref_upto, int) or isinstance(prev_skill_ref_upto, bool) or not 0 <= prev_skill_ref_upto <= len(raw_messages):
-        prev_skill_ref_upto = raw_upto if prev_scope in ("entry", "none") else 0
-
-    if trigger <= 0 and raw_upto <= upto and prev_skill_ref_upto <= upto:
-        return history, False
-
-    call_names: dict[str, str] = {}
-    call_args: dict[str, dict] = {}
-    for msg in history:
-        for tc in msg.get("tool_calls") or []:
-            if isinstance(tc, dict) and tc.get("id"):
-                fn = tc.get("function") or {}
-                call_names[tc["id"]] = fn.get("name") or "tool"
-                try:
-                    parsed_args = json.loads(fn.get("arguments") or "{}")
-                    if isinstance(parsed_args, dict):
-                        call_args[tc["id"]] = parsed_args
-                except (ValueError, TypeError):
-                    pass
-
-    def _is_protected_skill(tname: str, targs: dict | None, scope: str) -> bool:
-        if tname != "skill_read":
-            return False
-        if scope == "all":
-            return True
-        if scope == "entry":
-            return _is_entry_skill_read(tname, targs)
-        return False
-
-    def _was_previously_cleared(raw_idx: int, tname: str, targs: dict | None) -> bool:
-        if tname in excluded:
-            return False
-        if tname == "skill_read":
-            if prev_scope == "all":
-                return False
-            if prev_scope == "entry":
-                return not _is_entry_skill_read(tname, targs) and raw_idx < prev_skill_ref_upto
-            return raw_idx < raw_upto
-        return raw_idx < raw_upto
-
-    excluded = set(exclude)
-    result = copy.deepcopy(history)
-    max_prev_upto = max(raw_upto, prev_skill_ref_upto)
-    active_bound = prefix_len + max(0, max_prev_upto - upto)
-    for idx in range(prefix_len, min(len(result), active_bound)):
-        msg = result[idx]
-        if msg.get("role") == "tool" and isinstance(msg.get("content"), str):
-            raw_idx = upto + (idx - prefix_len)
-            cid = msg.get("tool_call_id", "")
-            tname = call_names.get(cid, "tool")
-            targs = call_args.get(cid)
-            if _was_previously_cleared(raw_idx, tname, targs):
-                msg["content"] = _mask_tool_observation(msg["content"], tname, targs)
-
-    if trigger <= 0:
-        return result, False
-
-    base = ([system] if system else []) + result
-    tokens_now = current_tokens if (isinstance(current_tokens, int) and current_tokens > 0) else estimate_messages_tokens(base)
-    if tokens_now <= trigger:
-        return result, False
-
-    tool_indices = [i for i in range(prefix_len, len(result)) if result[i].get("role") == "tool"]
-
-    # Map each tool index to its owning assistant round start so we never split a round.
-    round_start_for: dict[int, int] = {}
-    last_assistant_idx = prefix_len
-    for i in range(prefix_len, len(result)):
-        if result[i].get("role") == "assistant" and result[i].get("tool_calls"):
-            last_assistant_idx = i
-        elif result[i].get("role") == "tool":
-            round_start_for[i] = last_assistant_idx
-
-    def _candidates_for_keep(keep_count: int) -> list[int]:
-        if keep_count <= 0:
-            return tool_indices
-        if len(tool_indices) <= keep_count:
-            return []
-        substantial_kept = 0
-        cutoff_idx = len(result)
-        for idx in reversed(tool_indices):
-            content = result[idx].get("content")
-            is_tiny = (
-                not isinstance(content, str)
-                or len(content) <= MIN_CLEARABLE_TOOL_CHARS
-                or content.startswith("[工具结果已清除]")
-            )
-            cutoff_idx = min(cutoff_idx, round_start_for.get(idx, idx))
-            if not is_tiny:
-                substantial_kept += 1
-                if substantial_kept >= keep_count:
-                    break
-        candidates = [idx for idx in tool_indices if idx < cutoff_idx] if substantial_kept >= keep_count else []
-        # Ensure we can still clear older non-skill tool outputs if skipping tiny receipts
-        # left no eligible non-skill candidates in a very short history.
-        has_clearable_non_skill = any(
-            call_names.get(result[idx].get("tool_call_id", ""), "tool") not in excluded
-            and call_names.get(result[idx].get("tool_call_id", ""), "tool") != "skill_read"
-            and isinstance(result[idx].get("content"), str)
-            and len(result[idx]["content"]) > MIN_CLEARABLE_TOOL_CHARS
-            and not result[idx]["content"].startswith("[工具结果已清除]")
-            for idx in candidates
-        )
-        if not has_clearable_non_skill and len(tool_indices) > keep_count:
-            fallback_cut = round_start_for.get(tool_indices[-keep_count], tool_indices[-keep_count])
-            fallback_candidates = [idx for idx in tool_indices if idx < fallback_cut]
-            if fallback_candidates:
-                return fallback_candidates
-        return candidates
-
-    def _clear_pass(
-        keep_count: int,
-        *,
-        skill_scope: str,
-        stop_at_tokens: int | None = None,
-        min_freed: int = 0,
-        already_freed: int = 0,
-        only_skill_refs: bool = False,
-    ) -> tuple[int, int]:
-        nonlocal tokens_now
-        candidates = _candidates_for_keep(keep_count)
-        pass_freed = 0
-        pass_upto = prev_skill_ref_upto if only_skill_refs else raw_upto
-        for idx in candidates:
-            raw_idx = upto + (idx - prefix_len)
-            msg = result[idx]
-            content = msg.get("content")
-            cid = msg.get("tool_call_id", "")
-            tname = call_names.get(cid, "tool")
-            targs = call_args.get(cid)
-            if only_skill_refs:
-                if tname != "skill_read" or _is_entry_skill_read(tname, targs):
-                    continue
-                if raw_idx < prev_skill_ref_upto:
-                    continue
-            else:
-                if _was_previously_cleared(raw_idx, tname, targs):
-                    continue
-            if tname in excluded or _is_protected_skill(tname, targs, skill_scope):
-                if not only_skill_refs:
-                    pass_upto = max(pass_upto, raw_idx + 1)
-                continue
-            if not isinstance(content, str) or len(content) <= MIN_CLEARABLE_TOOL_CHARS or content.startswith("[工具结果已清除]"):
-                pass_upto = max(pass_upto, raw_idx + 1)
-                continue
-            masked = _mask_tool_observation(content, tname, targs)
-            saved = max(0, estimate_text_tokens(content) - estimate_text_tokens(masked))
-            msg["content"] = masked
-            pass_freed += saved
-            tokens_now = max(0, tokens_now - saved)
-            pass_upto = max(pass_upto, raw_idx + 1)
-            if (
-                stop_at_tokens is not None
-                and tokens_now <= stop_at_tokens
-                and (already_freed + pass_freed) >= min_freed
-            ):
-                break
-        return pass_freed, pass_upto
-
-    headroom_target = int(trigger * 0.68)
-    min_clear = max(0, int(clear_at_least or 0))
-    has_prev_clear = raw_upto > 0 or prev_skill_ref_upto > 0
-    # Pass 1: clear older non-skill_read tool results until reaching comfortable headroom (waterline stop).
-    next_scope = prev_scope if (has_prev_clear and prev_scope in ("entry", "none")) else "all"
-    freed, new_raw_upto = _clear_pass(
-        keep,
-        skill_scope="all",
-        stop_at_tokens=headroom_target,
-        min_freed=min_clear,
-        already_freed=0,
-    )
-    new_skill_ref_upto = prev_skill_ref_upto
-    # Pass 1.5 (Skill LRU): evict oldest references/*.md only when context remains
-    # close to trigger after clearing non-skill outputs, avoiding cache/reread thrashing.
-    skill_ref_trigger = int(trigger * 0.88)
-    if tokens_now > skill_ref_trigger:
-        ref_freed, ref_upto = _clear_pass(
-            keep,
-            skill_scope="entry",
-            stop_at_tokens=headroom_target,
-            min_freed=min_clear,
-            already_freed=freed,
-            only_skill_refs=True,
-        )
-        if ref_freed > 0:
-            if next_scope == "all":
-                next_scope = "entry"
-            freed += ref_freed
-            new_skill_ref_upto = max(new_skill_ref_upto, ref_upto)
-    # Pass 2: escalate to entry SKILL.md ONLY when tokens remain above trigger.
-    if tokens_now > trigger:
-        skill_freed, skill_upto = _clear_pass(
-            keep,
-            skill_scope="none",
-            stop_at_tokens=trigger,
-            min_freed=0,
-            already_freed=freed,
-        )
-        if skill_freed > 0:
-            next_scope = "none"
-            freed += skill_freed
-            new_raw_upto = max(new_raw_upto, skill_upto)
-            new_skill_ref_upto = max(new_skill_ref_upto, new_raw_upto)
-    # Fallback when recent tool outputs dominate context and keep cannot bring tokens under trigger.
-    if tokens_now > trigger and keep > 1:
-        extra_freed, fallback_upto = _clear_pass(
-            1,
-            skill_scope="none",
-            stop_at_tokens=headroom_target,
-            min_freed=min_clear,
-            already_freed=freed,
-        )
-        if extra_freed > 0:
-            next_scope = "none"
-            freed += extra_freed
-            new_raw_upto = max(new_raw_upto, fallback_upto)
-            new_skill_ref_upto = max(new_skill_ref_upto, new_raw_upto)
-
-    scope_rank = {"all": 2, "entry": 1, "none": 0}
-    preserve_skills = next_scope != "none"
-    if freed > 0 and (
-        new_raw_upto > raw_upto
-        or new_skill_ref_upto > prev_skill_ref_upto
-        or scope_rank[next_scope] < scope_rank[prev_scope]
-    ):
-        state: dict[str, Any] = {
-            "upto": max(raw_upto, new_raw_upto),
-            "preserveSkills": preserve_skills,
-            "preserveSkillScope": next_scope,
-        }
-        if next_scope == "entry" or new_skill_ref_upto > 0:
-            state["skillRefUpto"] = max(prev_skill_ref_upto, new_skill_ref_upto)
-        chat["toolClear"] = state
-        return result, True
-    return result, False
-
-
 def _format_for_summary(previous_summary: str, messages: list[dict]) -> str:
     parts = []
     if previous_summary:
@@ -621,30 +329,6 @@ def _assemble(summary: str, messages: list[dict]) -> list[dict]:
     if not summary:
         return messages
     return [{"role": "user", "content": "[历史对话摘要]\n" + summary}, *messages]
-
-
-def context_limit(model_config):
-    limit = model_config.get("contextWindow")
-    return limit if isinstance(limit, int) and not isinstance(limit, bool) and limit >= 4096 else DEFAULT_CONTEXT_WINDOW
-
-
-def resolve_effective_output_limit(
-    model_config: dict | None,
-    *,
-    allow_max_tokens: bool = True,
-) -> tuple[int | None, bool, str]:
-    """Resolve the output token limit shared between budget planning and model requests."""
-    cfg = model_config if isinstance(model_config, dict) else {}
-    window = context_limit(cfg)
-    if allow_max_tokens:
-        raw_max = cfg.get("maxTokens")
-        if isinstance(raw_max, int) and not isinstance(raw_max, bool) and raw_max > 0:
-            return raw_max, True, ""
-        return min(4096, max(1, int(window * 0.25))), True, ""
-    known_cap = cfg.get("maxOutputTokens")
-    if isinstance(known_cap, int) and not isinstance(known_cap, bool) and known_cap > 0:
-        return known_cap, True, ""
-    return None, False, "不具备可保证的输出预算"
 
 
 def resolve_context_budget(
@@ -760,11 +444,14 @@ async def compact_history(
         compute_history_digest,
         evict_tool_bodies_lru,
         lowest_trust_level,
+        replay_evicted_tool_bodies,
         validate_candidate_projection,
     )
 
     upto, summary, tail = history_parts(chat)
     compact_state = chat.get("compact") if isinstance(chat.get("compact"), dict) else {}
+    committed_evicted = list(compact_state.get("evicted") or [])
+    tail, replayed_indices = replay_evicted_tool_bodies(tail, committed_evicted)
     failed_attempt = compact_state.get("failedAttempt") if isinstance(compact_state.get("failedAttempt"), dict) else None
     should_auto = not manual and auto_trigger > 0 and current_tokens >= auto_trigger
     compacted_now = False
@@ -784,6 +471,7 @@ async def compact_history(
             current_tokens=tokens_before,
             usage_records=usage_records,
             protected_refs=protected_refs,
+            already_evicted_indices=replayed_indices,
         )
         if did_evict:
             tail = evicted_tail

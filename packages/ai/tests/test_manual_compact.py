@@ -1,15 +1,16 @@
 import copy
+import json
 import unittest
 from types import SimpleNamespace
 
 from dv_agent.compact import (
     _mask_tool_observation,
     archived_skill_reads,
-    clear_tool_results,
     compact_history,
     estimate_messages_tokens,
     pinned_skill_contents,
 )
+from dv_agent.context_projection import evict_tool_bodies_lru, replay_evicted_tool_bodies
 from dv_agent.errors import AppError
 from dv_agent.runtime import AgentExecutor
 
@@ -193,42 +194,50 @@ class ManualCompactTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('ref=abc-999', masked)
         self.assertIn('tool_result_read(ref=abc-999)', masked)
 
-    def test_clear_tool_results_falls_back_to_keep_1_when_recent_tools_dominate(self):
+    def test_evict_tool_bodies_lru_evicts_cold_and_keeps_warm_tail(self):
         messages = [{'role': 'user', 'content': 'goal'}]
+        usage = {}
         for i in range(4):
             messages.extend([
                 {'role': 'assistant', 'content': '', 'tool_calls': [{'id': str(i), 'function': {'name': 'browser_eval', 'arguments': '{}'}}]},
-                {'role': 'tool', 'tool_call_id': str(i), 'content': 'x' * 5000},
+                {'role': 'tool', 'tool_call_id': str(i), 'content': json.dumps({'resultRef': f'ref-{i}', 'text': 'x' * 5000})},
             ])
-        chat = {'messages': messages, 'traces': []}
-        cleared_history, changed = clear_tool_results(chat, copy.deepcopy(messages), trigger=3000, keep=4, clear_at_least=1000)
+            usage[f'ref-{i}'] = {'lastUsedAt': 100 + i}
+        cleared_history, evicted, _freed, changed = evict_tool_bodies_lru(
+            copy.deepcopy(messages),
+            budget={'input_budget': 3000, 'target_tokens': 1600},
+            current_tokens=5000,
+            usage_records=usage,
+        )
         self.assertTrue(changed)
         masked_count = sum(1 for m in cleared_history if m.get('role') == 'tool' and str(m.get('content', '')).startswith('[工具结果已清除]'))
-        self.assertEqual(masked_count, 3)
+        self.assertEqual(masked_count, len(evicted))
+        self.assertGreaterEqual(masked_count, 2)
 
-    def test_clear_tool_results_clears_all_before_keep_and_preserves_skills_first(self):
+    def test_evict_tool_bodies_lru_respects_protected_refs_and_replays(self):
         messages = [{'role': 'user', 'content': 'goal'}]
         messages.extend([
             {'role': 'assistant', 'content': '', 'tool_calls': [{'id': 'sk1', 'function': {'name': 'skill_read', 'arguments': '{"id":"s","files":["references/bar.md","references/pie.md"]}'}}]},
-            {'role': 'tool', 'tool_call_id': 'sk1', 'content': '{"id":"s","files":{"references/bar.md":"' + ('s' * 1500) + '"}}'},
+            {'role': 'tool', 'tool_call_id': 'sk1', 'content': '{"resultRef":"ref-sk1","id":"s","files":{"references/bar.md":"' + ('s' * 2500) + '"}}'},
         ])
+        usage = {'ref-sk1': {'lastUsedAt': 10}}
         for i in range(6):
             messages.extend([
                 {'role': 'assistant', 'content': '', 'tool_calls': [{'id': f'e{i}', 'function': {'name': 'browser_eval', 'arguments': '{}'}}]},
-                {'role': 'tool', 'tool_call_id': f'e{i}', 'content': 'x' * 4000},
+                {'role': 'tool', 'tool_call_id': f'e{i}', 'content': json.dumps({'resultRef': f'ref-e{i}', 'text': 'x' * 4000})},
             ])
-        chat = {'messages': messages, 'traces': []}
-        cleared, changed = clear_tool_results(chat, copy.deepcopy(messages), trigger=6000, keep=2, clear_at_least=2000)
+            usage[f'ref-e{i}'] = {'lastUsedAt': 100 + i}
+        cleared, evicted, _freed, changed = evict_tool_bodies_lru(
+            copy.deepcopy(messages),
+            budget={'input_budget': 6000, 'target_tokens': 3600},
+            current_tokens=7500,
+            usage_records=usage,
+            protected_refs={'ref-sk1'},
+        )
         self.assertTrue(changed)
-        self.assertTrue(chat['toolClear']['preserveSkills'])
-        # skill_read preserved in pass 1 while older browser_eval results are cleared until waterline headroom
         sk_msg = next(m for m in cleared if m.get('tool_call_id') == 'sk1')
         self.assertFalse(sk_msg['content'].startswith('[工具结果已清除]'))
-        cleared_evals = [m for m in cleared if m.get('role') == 'tool' and m.get('tool_call_id', '').startswith('e') and m['content'].startswith('[工具结果已清除]')]
-        self.assertEqual(len(cleared_evals), 3)
-        # Replaying with trigger=0 is deterministic and still preserves skill_read
-        replayed, changed2 = clear_tool_results(chat, copy.deepcopy(messages), trigger=0, keep=2)
-        self.assertFalse(changed2)
+        replayed, _ = replay_evicted_tool_bodies(copy.deepcopy(messages), evicted)
         self.assertEqual(replayed, cleared)
 
     def test_mask_tool_observation_preserves_skill_read_files(self):
@@ -236,26 +245,24 @@ class ManualCompactTests(unittest.IsolatedAsyncioTestCase):
         masked = _mask_tool_observation(raw, 'skill_read')
         self.assertIn('files=references/bar.md, references/pie.md', masked)
 
-    def test_clear_tool_results_preserves_small_receipts_and_control_tools(self):
+    def test_evict_tool_bodies_lru_preserves_small_receipts_and_control_tools(self):
         messages = [
             {'role': 'user', 'content': 'goal'},
             {'role': 'assistant', 'content': '', 'tool_calls': [{'id': 'ask1', 'function': {'name': 'ask_user', 'arguments': '{}'}}]},
-            {'role': 'tool', 'tool_call_id': 'ask1', 'content': '{"answered":true,"selectedIds":["module"],"selectedLabels":["仅实现模块"],"detail":"' + ('u' * 2400) + '"}'},
+            {'role': 'tool', 'tool_call_id': 'ask1', 'content': '{"resultRef":"ref-ask1","answered":true,"selectedIds":["module"],"selectedLabels":["仅实现模块"],"detail":"' + ('u' * 2400) + '"}'},
             {'role': 'assistant', 'content': '', 'tool_calls': [{'id': 'rec1', 'function': {'name': 'mcp_export', 'arguments': '{}'}}]},
-            {'role': 'tool', 'tool_call_id': 'rec1', 'content': '{"filename":"out.png","path":"C:/tmp/out.png","note":"' + ('r' * 600) + '"}'},
+            {'role': 'tool', 'tool_call_id': 'rec1', 'content': '{"resultRef":"ref-rec1","filename":"out.png","path":"C:/tmp/out.png","note":"' + ('r' * 600) + '"}'},
             {'role': 'assistant', 'content': '', 'tool_calls': [{'id': 'big1', 'function': {'name': 'mcp_read', 'arguments': '{}'}}]},
-            {'role': 'tool', 'tool_call_id': 'big1', 'content': '{"content":[{"type":"text","text":"{\\"id\\":\\"item-1\\",\\"payload\\":\\"' + ('z' * 4000) + '\\"}"}]}'},
+            {'role': 'tool', 'tool_call_id': 'big1', 'content': '{"resultRef":"ref-big1","content":[{"type":"text","text":"{\\"id\\":\\"item-1\\",\\"payload\\":\\"' + ('z' * 4000) + '\\"}"}]}'},
             {'role': 'assistant', 'content': '', 'tool_calls': [{'id': 'big2', 'function': {'name': 'mcp_read', 'arguments': '{}'}}]},
-            {'role': 'tool', 'tool_call_id': 'big2', 'content': 'w' * 4000},
+            {'role': 'tool', 'tool_call_id': 'big2', 'content': json.dumps({'resultRef': 'ref-big2', 'text': 'w' * 4000})},
         ]
-        chat = {'messages': messages, 'traces': []}
-        cleared, changed = clear_tool_results(
-            chat,
+        cleared, _evicted, _freed, changed = evict_tool_bodies_lru(
             copy.deepcopy(messages),
-            trigger=1500,
-            keep=1,
-            clear_at_least=500,
-            exclude=('ask_user',),
+            budget={'input_budget': 2000, 'target_tokens': 1000},
+            current_tokens=4000,
+            usage_records={'ref-big1': {'lastUsedAt': 10}, 'ref-big2': {'lastUsedAt': 200}},
+            excluded_tools={'ask_user'},
         )
         self.assertTrue(changed)
         by_id = {m['tool_call_id']: m['content'] for m in cleared if m.get('role') == 'tool'}
@@ -263,9 +270,9 @@ class ManualCompactTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('"selectedIds":["module"]', by_id['ask1'])
         # Compact receipt (<= 2000 chars) preserved verbatim
         self.assertIn('"path":"C:/tmp/out.png"', by_id['rec1'])
-        # Large MCP envelope cleared with unwrapped inner structure and neutral hint (no re-invoke instruction)
+        # Large MCP envelope cleared with neutral hint and ref (no re-invoke instruction)
         self.assertTrue(by_id['big1'].startswith('[工具结果已清除]'))
-        self.assertIn('id=item-1', by_id['big1'])
+        self.assertIn('ref=ref-big1', by_id['big1'])
         self.assertNotIn('请重新调用', by_id['big1'])
 
     async def test_tier1_to_tier2_handoff_when_clear_cannot_free_tokens(self):
@@ -347,7 +354,7 @@ class ManualCompactTests(unittest.IsolatedAsyncioTestCase):
             for i in range(6):
                 msgs.extend([
                     {'role': 'assistant', 'content': '', 'tool_calls': [{'id': f'e{i}', 'function': {'name': 'mcp_dump', 'arguments': '{}'}}]},
-                    {'role': 'tool', 'tool_call_id': f'e{i}', 'content': 'd' * 5000},
+                    {'role': 'tool', 'tool_call_id': f'e{i}', 'content': json.dumps({'resultRef': f'ref-e{i}', 'text': 'd' * 5000})},
                 ])
             return msgs
 
@@ -397,7 +404,7 @@ class ManualCompactTests(unittest.IsolatedAsyncioTestCase):
         for i in range(6, 10):
             chat['messages'].extend([
                 {'role': 'assistant', 'content': '', 'tool_calls': [{'id': f'e{i}', 'function': {'name': 'mcp_dump', 'arguments': '{}'}}]},
-                {'role': 'tool', 'tool_call_id': f'e{i}', 'content': 'd' * 5000},
+                {'role': 'tool', 'tool_call_id': f'e{i}', 'content': json.dumps({'resultRef': f'ref-e{i}', 'text': 'd' * 5000})},
             ])
         await svc.prepare_step(
             context=context, rt=rt, run=run, chat=chat, ledger=ledger, summary_model=summary_model, media=media,
@@ -411,7 +418,7 @@ class ManualCompactTests(unittest.IsolatedAsyncioTestCase):
         for i in range(10, 14):
             chat['messages'].extend([
                 {'role': 'assistant', 'content': '', 'tool_calls': [{'id': f'e{i}', 'function': {'name': 'mcp_dump', 'arguments': '{}'}}]},
-                {'role': 'tool', 'tool_call_id': f'e{i}', 'content': 'd' * 5000},
+                {'role': 'tool', 'tool_call_id': f'e{i}', 'content': json.dumps({'resultRef': f'ref-e{i}', 'text': 'd' * 5000})},
             ])
         await svc.prepare_step(
             context=context, rt=rt, run=run, chat=chat, ledger=ledger, summary_model=summary_model, media=media,

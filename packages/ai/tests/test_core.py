@@ -14,7 +14,8 @@ from dv_agent.protocol import Peer
 from dv_agent.runtime import TaskRuntime
 from dv_agent.skills import import_skill, read_skill
 from dv_agent.context import ExecutionConfig
-from dv_agent.compact import clear_tool_results, compact_history, prune_tool_outputs
+from dv_agent.compact import compact_history
+from dv_agent.context_projection import evict_tool_bodies_lru, replay_evicted_tool_bodies
 
 
 class ModelTests(unittest.IsolatedAsyncioTestCase):
@@ -276,23 +277,29 @@ class RegistryTests(unittest.IsolatedAsyncioTestCase):
 
 
 class CompactTests(unittest.IsolatedAsyncioTestCase):
-    async def test_prune_old_browser_read_outputs_keeps_recent_turns(self):
-        big_page = json.dumps({'url': 'https://example.test/old', 'title': 'Old', 'text': 'x' * 5000, 'elements': [{'ref': '1'}]}, ensure_ascii=False)
-        recent_page = json.dumps({'url': 'https://example.test/new', 'title': 'New', 'text': 'y' * 5000, 'elements': [{'ref': '2'}]}, ensure_ascii=False)
+    async def test_evict_tool_bodies_lru_keeps_protected_frontier_and_recent_usage(self):
+        old_page = json.dumps({'resultRef': 'ref-old', 'resource': {'resourceId': 'r-old', 'version': 1}, 'url': 'https://example.test/old', 'title': 'Old', 'text': 'x' * 5000}, ensure_ascii=False)
+        recent_page = json.dumps({'resultRef': 'ref-new', 'resource': {'resourceId': 'r-new', 'version': 1}, 'url': 'https://example.test/new', 'title': 'New', 'text': 'y' * 5000}, ensure_ascii=False)
         messages = [
             {'role': 'user', 'content': 't1'},
             {'role': 'assistant', 'content': None, 'tool_calls': [{'id': 'c1', 'type': 'function', 'function': {'name': 'browser_read', 'arguments': '{}'}}]},
-            {'role': 'tool', 'tool_call_id': 'c1', 'content': big_page},
+            {'role': 'tool', 'tool_call_id': 'c1', 'content': old_page},
             {'role': 'user', 'content': 't2'},
             {'role': 'assistant', 'content': 'ok2'},
             {'role': 'user', 'content': 't3'},
             {'role': 'assistant', 'content': None, 'tool_calls': [{'id': 'c2', 'type': 'function', 'function': {'name': 'browser_read', 'arguments': '{}'}}]},
             {'role': 'tool', 'tool_call_id': 'c2', 'content': recent_page},
         ]
-        pruned = prune_tool_outputs(messages, keep_recent_turns=2)
-        self.assertIn('compacted', pruned[2]['content'])
-        self.assertNotIn('x' * 100, pruned[2]['content'])
-        self.assertEqual(pruned[7]['content'], recent_page)
+        evicted_hist, evicted, _freed, changed = evict_tool_bodies_lru(
+            messages,
+            budget={'input_budget': 3000, 'target_tokens': 1600},
+            current_tokens=2800,
+            usage_records={'r-old:1': {'lastUsedAt': 100}, 'r-new:1': {'lastUsedAt': 500}},
+        )
+        self.assertTrue(changed)
+        self.assertIn('[工具结果已清除]', evicted_hist[2]['content'])
+        self.assertEqual(evicted_hist[7]['content'], recent_page)
+        self.assertEqual(evicted[0]['callId'], 'c1')
 
     async def test_manual_compact_summarizes_and_preserves_ui_messages(self):
         calls = []
@@ -607,15 +614,23 @@ class ReviewRegressionTests(unittest.IsolatedAsyncioTestCase):
             rec['task'].cancel()
             await asyncio.gather(rec['task'], return_exceptions=True)
 
-    async def test_compact_single_turn_multi_tool_rounds_prunes_and_summarizes(self):
+    async def test_compact_single_turn_multi_tool_rounds_evicts_and_summarizes(self):
         messages = [{'role': 'user', 'content': 'do work'}]
+        usage = {}
         for i in range(6):
             messages.append({'role': 'assistant', 'content': '', 'tool_calls': [{'id': f'c{i}', 'type': 'function', 'function': {'name': 'browser_read', 'arguments': '{}'}}]})
-            messages.append({'role': 'tool', 'tool_call_id': f'c{i}', 'content': 'x' * 5000})
+            messages.append({'role': 'tool', 'tool_call_id': f'c{i}', 'content': json.dumps({'resultRef': f'ref-{i}', 'text': 'x' * 5000})})
+            usage[f'ref-{i}'] = {'lastUsedAt': 100 + i}
 
-        pruned = prune_tool_outputs(messages, keep_recent_turns=2)
-        self.assertIn('[已裁剪旧工具输出]', pruned[2]['content'])
-        self.assertEqual(pruned[-1]['content'], 'x' * 5000)
+        pruned, _evicted, _freed, changed_lru = evict_tool_bodies_lru(
+            messages,
+            budget={'input_budget': 4000, 'target_tokens': 2500},
+            current_tokens=8000,
+            usage_records=usage,
+        )
+        self.assertTrue(changed_lru)
+        self.assertIn('[工具结果已清除]', pruned[2]['content'])
+        self.assertIn('x' * 5000, pruned[-1]['content'])
 
         class FakeModel:
             async def complete(self, *_):
@@ -640,20 +655,28 @@ class ReviewRegressionTests(unittest.IsolatedAsyncioTestCase):
         finally:
             await client.close()
 
-    def test_prune_tool_outputs_prunes_older_tool_rounds_across_two_user_turns(self):
+    def test_evict_tool_bodies_lru_evicts_older_tool_rounds_across_two_user_turns(self):
         messages = [{'role': 'user', 'content': 'turn 1'}]
+        usage = {}
         for i in range(4):
             messages.append({'role': 'assistant', 'content': '', 'tool_calls': [{'id': f'a{i}', 'type': 'function', 'function': {'name': 'skill_read', 'arguments': '{}'}}]})
-            messages.append({'role': 'tool', 'tool_call_id': f'a{i}', 'content': 's' * 5000})
+            messages.append({'role': 'tool', 'tool_call_id': f'a{i}', 'content': json.dumps({'resultRef': f'ref-a{i}', 'text': 's' * 5000})})
+            usage[f'ref-a{i}'] = {'lastUsedAt': 100 + i}
         messages.append({'role': 'user', 'content': 'turn 2'})
         messages.append({'role': 'assistant', 'content': '', 'tool_calls': [{'id': 'b0', 'type': 'function', 'function': {'name': 'browser_read', 'arguments': '{}'}}]})
-        messages.append({'role': 'tool', 'tool_call_id': 'b0', 'content': 'r' * 5000})
+        messages.append({'role': 'tool', 'tool_call_id': 'b0', 'content': json.dumps({'resultRef': 'ref-b0', 'text': 'r' * 5000})})
+        usage['ref-b0'] = {'lastUsedAt': 500}
 
-        pruned = prune_tool_outputs(messages, keep_recent_turns=3)
-        self.assertIn('[已裁剪旧工具输出]', pruned[2]['content'])
-        self.assertIn('[已裁剪旧工具输出]', pruned[4]['content'])
-        self.assertEqual(pruned[6]['content'], 's' * 5000)
-        self.assertEqual(pruned[-1]['content'], 'r' * 5000)
+        pruned, _evicted, _freed, changed = evict_tool_bodies_lru(
+            messages,
+            budget={'input_budget': 4000, 'target_tokens': 3000},
+            current_tokens=7000,
+            usage_records=usage,
+        )
+        self.assertTrue(changed)
+        self.assertIn('[工具结果已清除]', pruned[2]['content'])
+        self.assertIn('[工具结果已清除]', pruned[4]['content'])
+        self.assertIn('r' * 5000, pruned[-1]['content'])
 
     async def test_model_client_distinguishes_connect_error_and_read_timeout(self):
         def raise_connect(req):
@@ -679,40 +702,43 @@ class ReviewRegressionTests(unittest.IsolatedAsyncioTestCase):
 
 
 class ContextClearAndDedupTests(unittest.TestCase):
-    def test_clear_tool_results_keeps_prefix_below_trigger_and_batches_above_trigger(self):
-        chat = {'messages': [{'role': 'user', 'content': 'start'}]}
+    def test_evict_tool_bodies_lru_batches_above_target_and_replays_idempotently(self):
+        messages = [{'role': 'user', 'content': 'start'}]
+        usage = {}
         for i in range(8):
-            chat['messages'].append({
+            messages.append({
                 'role': 'assistant', 'content': '',
                 'tool_calls': [{'id': f'tc_{i}', 'type': 'function', 'function': {'name': 'browser_read', 'arguments': '{}'}}],
             })
-            chat['messages'].append({
+            messages.append({
                 'role': 'tool', 'tool_call_id': f'tc_{i}',
-                'content': json.dumps({'url': f'https://example.test/{i}', 'title': f'Page {i}', 'text': 'a' * 7000}),
+                'content': json.dumps({
+                    'resultRef': f'ref_{i}',
+                    'resource': {'resourceId': f'res_{i}', 'version': 1},
+                    'url': f'https://example.test/{i}',
+                    'title': f'Page {i}',
+                    'text': 'a' * 7000,
+                }),
             })
+            usage[f'res_{i}:1'] = {'lastUsedAt': 100 + i}
 
-        history = copy.deepcopy(chat['messages'])
-        below, cleared = clear_tool_results(chat, history, trigger=100_000, keep=2, clear_at_least=4_000)
-        self.assertFalse(cleared)
-        self.assertNotIn('toolClear', chat)
-        self.assertEqual(below, history)
-
-        above, cleared = clear_tool_results(chat, history, trigger=10_000, keep=2, clear_at_least=4_000)
+        above, evicted, _freed, cleared = evict_tool_bodies_lru(
+            messages,
+            budget={'input_budget': 16000, 'target_tokens': 10000},
+            current_tokens=18000,
+            usage_records=usage,
+        )
         self.assertTrue(cleared)
-        self.assertGreater(chat['toolClear']['upto'], 0)
-        saved_upto = chat['toolClear']['upto']
+        self.assertGreater(len(evicted), 0)
         self.assertIn('[工具结果已清除] browser_read', above[2]['content'])
-        # Recent 2 tool results stay intact
+        # Most recently used tool results stay intact
         self.assertIn('a' * 100, above[-1]['content'])
-        self.assertIn('a' * 100, above[-3]['content'])
 
-        # Next turn still below trigger: boundary does not regress and prefix stays identical
-        chat['messages'].append({'role': 'user', 'content': 'follow up'})
-        next_history = copy.deepcopy(chat['messages'])
-        again, cleared_again = clear_tool_results(chat, next_history, trigger=100_000, keep=2, clear_at_least=4_000)
-        self.assertFalse(cleared_again)
-        self.assertEqual(chat['toolClear']['upto'], saved_upto)
-        self.assertEqual(again[:len(above)], above)
+        # Idempotent replay on subsequent turn
+        next_history = copy.deepcopy(messages) + [{'role': 'user', 'content': 'follow up'}]
+        replayed, replayed_indices = replay_evicted_tool_bodies(next_history, evicted)
+        self.assertEqual(len(replayed_indices), len(evicted))
+        self.assertEqual(replayed[:len(above)], above)
 
     def test_skill_read_dedup_respects_active_and_cleared_boundaries(self):
         from dv_agent.compact import has_active_skill_read
@@ -729,19 +755,22 @@ class ContextClearAndDedupTests(unittest.TestCase):
         chat['toolClear'] = {'upto': 2}
         self.assertFalse(has_active_skill_read(chat, 'dataview', 'SKILL.md'))
 
-    def test_trigger_zero_disables_new_clearing_and_usage_parser_tracks_prefix_cache(self):
+    def test_unpersisted_body_never_evicted_and_usage_parser_tracks_prefix_cache(self):
         from dv_agent.model import parse_usage
         from dv_agent.execution import ExecutionLedger
 
-        chat = {
-            'messages': [
-                {'role': 'user', 'content': 'u'},
-                {'role': 'assistant', 'content': '', 'tool_calls': [{'id': 'c1', 'type': 'function', 'function': {'name': 'm', 'arguments': '{}'}}]},
-                {'role': 'tool', 'tool_call_id': 'c1', 'content': 'z' * 20000},
-            ]
-        }
-        out, cleared = clear_tool_results(chat, copy.deepcopy(chat['messages']), trigger=0, keep=0, clear_at_least=1000)
+        messages = [
+            {'role': 'user', 'content': 'u'},
+            {'role': 'assistant', 'content': '', 'tool_calls': [{'id': 'c1', 'type': 'function', 'function': {'name': 'm', 'arguments': '{}'}}]},
+            {'role': 'tool', 'tool_call_id': 'c1', 'content': 'z' * 20000},
+        ]
+        out, evicted, _freed, cleared = evict_tool_bodies_lru(
+            messages,
+            budget={'input_budget': 1000, 'target_tokens': 500},
+            current_tokens=6000,
+        )
         self.assertFalse(cleared)
+        self.assertEqual(evicted, [])
         self.assertEqual(out[2]['content'], 'z' * 20000)
 
         # Volcengine Ark / OpenAI format

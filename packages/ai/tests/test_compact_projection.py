@@ -95,6 +95,16 @@ class CompactProjectionTests(unittest.IsolatedAsyncioTestCase):
         self.assertGreater(budget["input_budget"], 0)
         self.assertEqual(budget["output_reserve"], 1024)
 
+        limit_128k, guaranteed_128k, _ = resolve_effective_output_limit({"contextWindow": 131072}, allow_max_tokens=True)
+        self.assertEqual(limit_128k, 16384)
+        self.assertTrue(guaranteed_128k)
+
+        limit_known, guaranteed_known, _ = resolve_effective_output_limit(
+            {"contextWindow": 131072, "maxOutputTokens": 8192}, allow_max_tokens=True
+        )
+        self.assertEqual(limit_known, 8192)
+        self.assertTrue(guaranteed_known)
+
         # no_max_tokens without maxOutputTokens explicitly reports unguaranteed
         limit2, guaranteed2, reason2 = resolve_effective_output_limit({"contextWindow": 4096}, allow_max_tokens=False)
         self.assertIsNone(limit2)
@@ -224,3 +234,50 @@ class CompactProjectionTests(unittest.IsolatedAsyncioTestCase):
         self.assertGreaterEqual(len(calls), 1)
         self.assertTrue(chat.get("compact", {}).get("summary"))
         self.assertLessEqual(estimate_request_tokens(step_ctx.model_messages, step_ctx.tools), step_ctx.budget["input_budget"])
+
+    async def test_prepare_step_fetches_usage_records_for_run_lru_eviction(self):
+        from dv_agent.execution import ExecutionLedger
+
+        host_calls = []
+
+        async def fake_host(method, args=None):
+            host_calls.append((method, args))
+            if method == "resource.list":
+                return {
+                    "items": [
+                        {"resourceId": "r-new", "version": 1, "lastUsedAt": 900, "useCount": 3, "sizeBytes": 6000},
+                        {"resourceId": "r-old", "version": 1, "lastUsedAt": 100, "useCount": 1, "sizeBytes": 6000},
+                    ]
+                }
+            return None
+
+        chat = {
+            "id": "c-lru-run",
+            "messages": [
+                {"role": "user", "content": "start"},
+                {"role": "assistant", "content": "", "tool_calls": [{"id": "c1", "function": {"name": "fetch", "arguments": "{}"}}]},
+                {"role": "tool", "tool_call_id": "c1", "content": json.dumps({"resultRef": "ref-new", "resource": {"resourceId": "r-new", "version": 1}, "preview": "n" * 6000})},
+                {"role": "assistant", "content": "", "tool_calls": [{"id": "c2", "function": {"name": "fetch", "arguments": "{}"}}]},
+                {"role": "tool", "tool_call_id": "c2", "content": json.dumps({"resultRef": "ref-old", "resource": {"resourceId": "r-old", "version": 1}, "preview": "o" * 6000})},
+            ],
+            "traces": [],
+            "context": {"tokens": 0, "limit": 4096, "compacted": False},
+        }
+        run = {"runId": "r-lru", "metrics": {"modelRequests": 1}}
+        ledger = ExecutionLedger(run, {})
+        summary_model = SimpleNamespace(complete=AsyncMock(return_value={"role": "assistant", "content": "summary"}))
+        rt = SimpleNamespace(config=SimpleNamespace(settings={"skills": []}), checkpoint=AsyncMock(), host=fake_host)
+        tools = SimpleNamespace(entries={}, definitions=[], classifications={}, descriptors={}, limit=lambda *a: 10, descriptor=lambda *a: None)
+        ctx = SimpleNamespace(model={"id": "m1", "model": "m1", "contextWindow": 4096}, key="k", tools=tools)
+        media = SimpleNamespace(build_visual_context_message=lambda: None, prune_stale_images=lambda **k: None, prune_for_compaction=lambda: None)
+
+        svc = ContextService()
+        await svc.prepare_step(
+            context=ctx, rt=rt, run=run, chat=chat, ledger=ledger, summary_model=summary_model,
+            media=media, system={"role": "system", "content": "sys"}, workflow=None,
+            final_reply=False, soft_land_reason=None, total_tool_rounds=1, tool_counts={},
+            node_prompt="", tool_filter=None, pending_feedback=None,
+        )
+        self.assertTrue(any(m == "resource.list" for m, _ in host_calls))
+        evicted_ids = [e.get("resourceId") for e in (chat.get("compact") or {}).get("evicted") or []]
+        self.assertIn("r-old", evicted_ids)

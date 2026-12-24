@@ -80,6 +80,56 @@ def is_reliably_rereadable(raw: str) -> bool:
     return bool(info["resourceId"] or info["resultRef"])
 
 
+def replay_evicted_tool_bodies(
+    messages: list[dict[str, Any]],
+    evicted_items: list[dict[str, Any]] | None = None,
+    *,
+    raw_upto: int = 0,
+) -> tuple[list[dict[str, Any]], set[int]]:
+    """Idempotently replay previously committed tool-body evictions onto history."""
+    evicted_call_ids = {
+        str(item.get("callId") or "")
+        for item in (evicted_items or [])
+        if isinstance(item, dict) and item.get("callId")
+    }
+    if not evicted_call_ids and raw_upto <= 0:
+        return messages, set()
+
+    call_names: dict[str, str] = {}
+    call_args: dict[str, dict[str, Any]] = {}
+    for msg in messages:
+        for tc in msg.get("tool_calls") or []:
+            if isinstance(tc, dict) and tc.get("id"):
+                fn = tc.get("function") or {}
+                call_names[tc["id"]] = fn.get("name") or "tool"
+                try:
+                    parsed = json.loads(fn.get("arguments") or "{}")
+                    if isinstance(parsed, dict):
+                        call_args[tc["id"]] = parsed
+                except (ValueError, TypeError):
+                    pass
+
+    result = copy.deepcopy(messages)
+    replayed_indices: set[int] = set()
+    for idx, msg in enumerate(result):
+        if msg.get("role") != "tool" or not isinstance(msg.get("content"), str):
+            continue
+        cid = str(msg.get("tool_call_id") or "")
+        should_replay = (cid and cid in evicted_call_ids) or (raw_upto > 0 and idx < raw_upto)
+        if not should_replay:
+            continue
+        if msg["content"].startswith("[工具结果已清除]"):
+            replayed_indices.add(idx)
+            continue
+        if not is_reliably_rereadable(msg["content"]):
+            continue
+        tname = call_names.get(cid, "tool")
+        targs = call_args.get(cid)
+        msg["content"] = _mask_tool_observation(msg["content"], tname, targs)
+        replayed_indices.add(idx)
+    return result, replayed_indices
+
+
 def evict_tool_bodies_lru(
     messages: list[dict[str, Any]],
     *,
@@ -89,6 +139,7 @@ def evict_tool_bodies_lru(
     protected_refs: set[str] | None = None,
     excluded_tools: set[str] | None = None,
     already_evicted_indices: set[int] | None = None,
+    stop_at_tokens: int | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], int, bool]:
     """Evict reliably rereadable tool bodies by (lastUsedAt ASC, sizeBytes DESC) until target_tokens."""
     units = parse_interaction_units(messages)
@@ -143,7 +194,11 @@ def evict_tool_bodies_lru(
         candidates.append((last_used, -size_bytes, idx, info))
 
     candidates.sort(key=lambda item: (item[0], item[1], item[2]))
-    target_tokens = int(budget.get("target_tokens") or int(budget.get("input_budget", 0) * 0.60))
+    target_tokens = (
+        int(stop_at_tokens)
+        if stop_at_tokens is not None
+        else int(budget.get("target_tokens") or int(budget.get("input_budget", 0) * 0.60))
+    )
 
     result = copy.deepcopy(messages)
     evicted: list[dict[str, Any]] = []
