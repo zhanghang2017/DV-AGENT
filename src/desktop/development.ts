@@ -4,7 +4,7 @@ import {pathToFileURL} from 'node:url';
 import type {Tabs} from './tabs.js';
 
 interface Update {sequence:number;desktop?:boolean;ui?:boolean;python?:boolean}
-interface ViewState {draft?:string;modelId?:string;side?:boolean;settings?:boolean;bounds?:Electron.Rectangle;maximized?:boolean}
+interface ViewState {draft?:string;modelId?:string;side?:boolean;bounds?:Electron.Rectangle;maximized?:boolean}
 
 // This channel exists only for an unpackaged app launched by scripts/dev.mjs.
 export async function attachDevelopment(options:{
@@ -51,7 +51,7 @@ export async function attachDevelopment(options:{
         win.webContents.executeJavaScript("({draft:document.getElementById('prompt')?.value??'',modelId:document.getElementById('chat-model')?.dataset.modelId??''})"),
         new Promise<never>((_resolve,reject)=>{timeout=setTimeout(()=>reject(new Error('读取开发界面状态超时')),10000);})
       ]);
-      return {...draft,side:tabs.side,settings:tabs.settings,bounds:win.getNormalBounds(),maximized:win.isMaximized()};
+      return {...draft,side:tabs.side,bounds:win.getNormalBounds(),maximized:win.isMaximized()};
     }finally{clearTimeout(timeout);}
   };
   const apply=async()=>{
@@ -96,7 +96,7 @@ export async function attachDevelopment(options:{
   if(view){
     if(view.bounds)win.setBounds(view.bounds);
     if(view.maximized)win.maximize();
-    tabs.side=!!view.side;tabs.settings=!!view.settings;tabs.layout();
+    tabs.side=!!view.side;tabs.layout();
   }
   return {
     get updating(){return applying;},

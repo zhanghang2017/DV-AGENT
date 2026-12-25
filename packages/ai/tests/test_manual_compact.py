@@ -10,7 +10,7 @@ from dv_agent.compact import (
     estimate_messages_tokens,
     pinned_skill_contents,
 )
-from dv_agent.context_projection import evict_tool_bodies_lru, replay_evicted_tool_bodies
+from dv_agent.context_projection import replay_evicted_tool_bodies
 from dv_agent.errors import AppError
 from dv_agent.runtime import AgentExecutor
 
@@ -63,7 +63,10 @@ class ManualCompactTests(unittest.IsolatedAsyncioTestCase):
                              {'role': 'user', 'content': 'latest'}]}
         before = copy.deepcopy(chat['messages'])
         history, _ = await compact_history(chat, {}, Model(), {}, '', manual=True)
-        self.assertEqual(chat['compact'], {'upto': 2, 'summary': 'summary'})
+        self.assertEqual(chat['compact']['upto'], 2)
+        self.assertEqual(chat['compact']['summary'], 'summary')
+        self.assertEqual(chat['compact']['userFacts']['version'], 1)
+        self.assertEqual([r['text'] for r in chat['compact']['userFacts']['records']], ['old'])
         self.assertEqual(history[-1], before[-1])
         self.assertEqual(chat['messages'], before)
         # Existing saved summary is used without another compaction.
@@ -102,10 +105,12 @@ class ManualCompactTests(unittest.IsolatedAsyncioTestCase):
         from dv_agent.compact import resolve_context_budget
         b32 = resolve_context_budget({'contextWindow': 32768})
         b200 = resolve_context_budget({'contextWindow': 200000})
-        self.assertLess(b32['trigger'], b32['auto_compact_trigger'])
-        self.assertLess(b32['auto_compact_trigger'], b32['usable_limit'])
-        self.assertLess(b32['trigger'], 32768)
-        self.assertGreater(b200['trigger'], 100000)
+        self.assertEqual(b32['auto_compact_trigger'], int(b32['input_budget'] * 0.80))
+        self.assertEqual(b32['hard_fallback_trigger'], int(b32['input_budget'] * 0.95))
+        self.assertEqual(b32['target_tokens'], int(b32['input_budget'] * 0.50))
+        self.assertLess(b32['auto_compact_trigger'], b32['hard_fallback_trigger'])
+        self.assertLess(b32['hard_fallback_trigger'], b32['input_budget'])
+        self.assertGreater(b200['auto_compact_trigger'], 100000)
 
     async def test_auto_compact_triggers_at_85_percent_without_manual_flag(self):
         class Model:
@@ -157,10 +162,10 @@ class ManualCompactTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(seen_configs), 1)
         self.assertEqual(seen_configs[0]['reasoningEffort'], 'low')
         self.assertIn('[已读取技能文档: skill-dataview / SKILL.md]', seen_prompts[0])
-        self.assertIn('...[摘要前截断，原长', seen_prompts[0])
+        self.assertIn('...[已按 6000 字符摘要节选，原长', seen_prompts[0])
         self.assertIn('resultRef=ref-123', seen_prompts[0])
         self.assertNotIn('a' * 500, seen_prompts[0])
-        self.assertNotIn('b' * 2000, seen_prompts[0])
+        self.assertNotIn('b' * 5000, seen_prompts[0])
         self.assertEqual(history[-1]['content'], 'u2')
 
     def test_pinned_skill_contents_preserves_skill_md_and_enriches_reference_titles(self):
@@ -194,88 +199,26 @@ class ManualCompactTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('ref=abc-999', masked)
         self.assertIn('tool_result_read(ref=abc-999)', masked)
 
-    def test_evict_tool_bodies_lru_evicts_cold_and_keeps_warm_tail(self):
-        messages = [{'role': 'user', 'content': 'goal'}]
-        usage = {}
-        for i in range(4):
-            messages.extend([
-                {'role': 'assistant', 'content': '', 'tool_calls': [{'id': str(i), 'function': {'name': 'browser_eval', 'arguments': '{}'}}]},
-                {'role': 'tool', 'tool_call_id': str(i), 'content': json.dumps({'resultRef': f'ref-{i}', 'text': 'x' * 5000})},
-            ])
-            usage[f'ref-{i}'] = {'lastUsedAt': 100 + i}
-        cleared_history, evicted, _freed, changed = evict_tool_bodies_lru(
-            copy.deepcopy(messages),
-            budget={'input_budget': 3000, 'target_tokens': 1600},
-            current_tokens=5000,
-            usage_records=usage,
-        )
-        self.assertTrue(changed)
-        masked_count = sum(1 for m in cleared_history if m.get('role') == 'tool' and str(m.get('content', '')).startswith('[工具结果已清除]'))
-        self.assertEqual(masked_count, len(evicted))
-        self.assertGreaterEqual(masked_count, 2)
-
-    def test_evict_tool_bodies_lru_respects_protected_refs_and_replays(self):
-        messages = [{'role': 'user', 'content': 'goal'}]
-        messages.extend([
-            {'role': 'assistant', 'content': '', 'tool_calls': [{'id': 'sk1', 'function': {'name': 'skill_read', 'arguments': '{"id":"s","files":["references/bar.md","references/pie.md"]}'}}]},
-            {'role': 'tool', 'tool_call_id': 'sk1', 'content': '{"resultRef":"ref-sk1","id":"s","files":{"references/bar.md":"' + ('s' * 2500) + '"}}'},
-        ])
-        usage = {'ref-sk1': {'lastUsedAt': 10}}
-        for i in range(6):
-            messages.extend([
-                {'role': 'assistant', 'content': '', 'tool_calls': [{'id': f'e{i}', 'function': {'name': 'browser_eval', 'arguments': '{}'}}]},
-                {'role': 'tool', 'tool_call_id': f'e{i}', 'content': json.dumps({'resultRef': f'ref-e{i}', 'text': 'x' * 4000})},
-            ])
-            usage[f'ref-e{i}'] = {'lastUsedAt': 100 + i}
-        cleared, evicted, _freed, changed = evict_tool_bodies_lru(
-            copy.deepcopy(messages),
-            budget={'input_budget': 6000, 'target_tokens': 3600},
-            current_tokens=7500,
-            usage_records=usage,
-            protected_refs={'ref-sk1'},
-        )
-        self.assertTrue(changed)
-        sk_msg = next(m for m in cleared if m.get('tool_call_id') == 'sk1')
-        self.assertFalse(sk_msg['content'].startswith('[工具结果已清除]'))
-        replayed, _ = replay_evicted_tool_bodies(copy.deepcopy(messages), evicted)
-        self.assertEqual(replayed, cleared)
-
     def test_mask_tool_observation_preserves_skill_read_files(self):
         raw = '{"id":"s","files":{"references/bar.md":"' + ('x' * 2200) + '","references/pie.md":"ok"}}'
         masked = _mask_tool_observation(raw, 'skill_read')
         self.assertIn('files=references/bar.md, references/pie.md', masked)
 
-    def test_evict_tool_bodies_lru_preserves_small_receipts_and_control_tools(self):
+    def test_legacy_replay_evicted_tool_bodies_is_idempotent(self):
         messages = [
             {'role': 'user', 'content': 'goal'},
-            {'role': 'assistant', 'content': '', 'tool_calls': [{'id': 'ask1', 'function': {'name': 'ask_user', 'arguments': '{}'}}]},
-            {'role': 'tool', 'tool_call_id': 'ask1', 'content': '{"resultRef":"ref-ask1","answered":true,"selectedIds":["module"],"selectedLabels":["仅实现模块"],"detail":"' + ('u' * 2400) + '"}'},
-            {'role': 'assistant', 'content': '', 'tool_calls': [{'id': 'rec1', 'function': {'name': 'mcp_export', 'arguments': '{}'}}]},
-            {'role': 'tool', 'tool_call_id': 'rec1', 'content': '{"resultRef":"ref-rec1","filename":"out.png","path":"C:/tmp/out.png","note":"' + ('r' * 600) + '"}'},
             {'role': 'assistant', 'content': '', 'tool_calls': [{'id': 'big1', 'function': {'name': 'mcp_read', 'arguments': '{}'}}]},
             {'role': 'tool', 'tool_call_id': 'big1', 'content': '{"resultRef":"ref-big1","content":[{"type":"text","text":"{\\"id\\":\\"item-1\\",\\"payload\\":\\"' + ('z' * 4000) + '\\"}"}]}'},
-            {'role': 'assistant', 'content': '', 'tool_calls': [{'id': 'big2', 'function': {'name': 'mcp_read', 'arguments': '{}'}}]},
-            {'role': 'tool', 'tool_call_id': 'big2', 'content': json.dumps({'resultRef': 'ref-big2', 'text': 'w' * 4000})},
         ]
-        cleared, _evicted, _freed, changed = evict_tool_bodies_lru(
-            copy.deepcopy(messages),
-            budget={'input_budget': 2000, 'target_tokens': 1000},
-            current_tokens=4000,
-            usage_records={'ref-big1': {'lastUsedAt': 10}, 'ref-big2': {'lastUsedAt': 200}},
-            excluded_tools={'ask_user'},
-        )
-        self.assertTrue(changed)
-        by_id = {m['tool_call_id']: m['content'] for m in cleared if m.get('role') == 'tool'}
-        # Control tool excluded even when > 2000 chars
-        self.assertIn('"selectedIds":["module"]', by_id['ask1'])
-        # Compact receipt (<= 2000 chars) preserved verbatim
-        self.assertIn('"path":"C:/tmp/out.png"', by_id['rec1'])
-        # Large MCP envelope cleared with neutral hint and ref (no re-invoke instruction)
-        self.assertTrue(by_id['big1'].startswith('[工具结果已清除]'))
-        self.assertIn('ref=ref-big1', by_id['big1'])
-        self.assertNotIn('请重新调用', by_id['big1'])
+        replayed, indices = replay_evicted_tool_bodies(copy.deepcopy(messages), [{'callId': 'big1'}])
+        self.assertEqual(indices, {2})
+        self.assertTrue(replayed[2]['content'].startswith('[工具结果已清除]'))
+        self.assertIn('ref=ref-big1', replayed[2]['content'])
+        replayed2, indices2 = replay_evicted_tool_bodies(copy.deepcopy(replayed), [{'callId': 'big1'}])
+        self.assertEqual(replayed2, replayed)
+        self.assertEqual(indices2, {2})
 
-    async def test_tier1_to_tier2_handoff_when_clear_cannot_free_tokens(self):
+    async def test_single_80_percent_waterline_compacts_directly_and_prunes_media(self):
         from unittest.mock import AsyncMock
         from dv_agent.react_context import ContextService
         from dv_agent.execution import ExecutionLedger
@@ -288,156 +231,46 @@ class ManualCompactTests(unittest.IsolatedAsyncioTestCase):
             ])
         chat = {'id': 'c1', 'messages': messages, 'traces': [], 'context': {'tokens': 0, 'limit': 131072, 'compacted': False}}
         run = {'runId': 'run1', 'status': 'running', 'metrics': {'modelRequests': 1}}
-        ledger = ExecutionLedger(run, {'executionLimits': {'toolClearTriggerTokens': 4000, 'toolClearKeepRecent': 2, 'toolClearMinTokens': 1000}})
+        ledger = ExecutionLedger(run, {'executionLimits': {'toolClearTriggerTokens': 4000}})
         summary_calls = []
+        prune_calls = []
 
         async def complete(cfg, key, msgs, tools, delta):
             summary_calls.append(msgs)
             return {'content': '## 当前目标\n已完成汇总'}
 
         summary_model = SimpleNamespace(complete=complete)
-        rt = SimpleNamespace(
-            config=SimpleNamespace(settings={'skills': []}),
-            checkpoint=AsyncMock(),
-        )
-        tools = SimpleNamespace(
-            entries={},
-            definitions=[],
-            classifications={},
-            limit=lambda settings, name: 20,
-            descriptor=lambda name: None,
-        )
-        context = SimpleNamespace(
-            model={'model': 'test', 'contextWindow': 131072},
-            key='',
-            tools=tools,
-            tab_url='',
-            tab_title='',
-            tab_context=[],
-        )
-        media = SimpleNamespace(build_visual_context_message=lambda: None, prune_stale_images=lambda **kw: 0, prune_for_compaction=lambda: None)
-        svc = ContextService()
-        await svc.prepare_step(
-            context=context,
-            rt=rt,
-            run=run,
-            chat=chat,
-            ledger=ledger,
-            summary_model=summary_model,
-            media=media,
-            system={'role': 'system', 'content': 'sys'},
-            workflow=None,
-            final_reply=False,
-            soft_land_reason=None,
-            total_tool_rounds=1,
-            tool_counts={},
-            node_prompt='',
-            tool_filter=None,
-            pending_feedback=None,
-        )
-        self.assertEqual(len(summary_calls), 1)
-        self.assertIsInstance(chat.get('compact'), dict)
-        self.assertGreater(chat['compact']['upto'], 0)
-
-    async def test_protected_clear_policy_and_two_tier1_clears_escalate_to_tier2(self):
-        from unittest.mock import AsyncMock
-        from dv_agent.react_context import ContextService
-        from dv_agent.execution import ExecutionLedger
-        from dv_agent.tool_registry import ToolDescriptor
-
-        def _make_messages():
-            msgs = [{'role': 'user', 'content': 'goal'}]
-            msgs.extend([
-                {'role': 'assistant', 'content': '', 'tool_calls': [{'id': 'kb1', 'function': {'name': 'knowledge_read', 'arguments': '{}'}}]},
-                {'role': 'tool', 'tool_call_id': 'kb1', 'content': 'k' * 5000},
-            ])
-            for i in range(6):
-                msgs.extend([
-                    {'role': 'assistant', 'content': '', 'tool_calls': [{'id': f'e{i}', 'function': {'name': 'mcp_dump', 'arguments': '{}'}}]},
-                    {'role': 'tool', 'tool_call_id': f'e{i}', 'content': json.dumps({'resultRef': f'ref-e{i}', 'text': 'd' * 5000})},
-                ])
-            return msgs
-
-        chat = {'id': 'c2', 'messages': _make_messages(), 'traces': [], 'context': {'tokens': 0, 'limit': 131072, 'compacted': False}}
-        run = {'runId': 'run2', 'status': 'running', 'metrics': {'modelRequests': 3}}
-        ledger = ExecutionLedger(run, {'executionLimits': {'toolClearTriggerTokens': 4000, 'toolClearKeepRecent': 1, 'toolClearMinTokens': 500}})
-        summary_calls = []
-        prune_calls = []
-
-        async def complete(cfg, key, msgs, tools, delta):
-            summary_calls.append(msgs)
-            return {'content': '## 摘要\n已固化'}
-
-        summary_model = SimpleNamespace(complete=complete)
         rt = SimpleNamespace(config=SimpleNamespace(settings={'skills': []}), checkpoint=AsyncMock())
-        kb_desc = ToolDescriptor(
-            name='knowledge_read', category='readonly', source='builtin', protocol=None,
-            limit_key='knowledge_read', original_name='knowledge_read', deferred=False, clear_policy='protected',
-        )
-        tools = SimpleNamespace(
-            entries={}, definitions=[], classifications={}, descriptors={'knowledge_read': kb_desc},
-            limit=lambda settings, name: 20, descriptor=lambda name: kb_desc if name == 'knowledge_read' else None,
-        )
-        context = SimpleNamespace(
-            model={'model': 'test', 'contextWindow': 131072}, key='', tools=tools, tab_url='', tab_title='', tab_context=[],
-        )
+        tools = SimpleNamespace(entries={}, definitions=[], classifications={}, limit=lambda settings, name: 20, descriptor=lambda name: None)
+        context = SimpleNamespace(model={'model': 'test', 'contextWindow': 131072}, key='', tools=tools, tab_url='', tab_title='', tab_context=[])
         media = SimpleNamespace(
             build_visual_context_message=lambda: None,
             prune_stale_images=lambda **kw: prune_calls.append(kw.get('current_round')) or 0,
             prune_for_compaction=lambda: None,
         )
         svc = ContextService()
-
-        # Round 1: Tier 1 clears ephemeral outputs while protecting `knowledge_read`; image pruning runs independently
         await svc.prepare_step(
             context=context, rt=rt, run=run, chat=chat, ledger=ledger, summary_model=summary_model, media=media,
             system={'role': 'system', 'content': 'sys'}, workflow=None, final_reply=False, soft_land_reason=None,
             total_tool_rounds=1, tool_counts={}, node_prompt='', tool_filter=None, pending_feedback=None,
         )
         self.assertEqual(len(prune_calls), 1)
-        self.assertEqual(len(summary_calls), 0)
-        self.assertEqual(chat['compact']['clearRoundsSinceCompact'], 1)
-        kb_msg = next(m for m in chat['messages'] if m.get('tool_call_id') == 'kb1')
-        self.assertEqual(kb_msg['content'], 'k' * 5000)
-
-        # Round 2: Append more ephemeral output and trigger 2nd Tier 1 clear
-        for i in range(6, 10):
-            chat['messages'].extend([
-                {'role': 'assistant', 'content': '', 'tool_calls': [{'id': f'e{i}', 'function': {'name': 'mcp_dump', 'arguments': '{}'}}]},
-                {'role': 'tool', 'tool_call_id': f'e{i}', 'content': json.dumps({'resultRef': f'ref-e{i}', 'text': 'd' * 5000})},
-            ])
-        await svc.prepare_step(
-            context=context, rt=rt, run=run, chat=chat, ledger=ledger, summary_model=summary_model, media=media,
-            system={'role': 'system', 'content': 'sys'}, workflow=None, final_reply=False, soft_land_reason=None,
-            total_tool_rounds=2, tool_counts={}, node_prompt='', tool_filter=None, pending_feedback=None,
-        )
-        self.assertEqual(len(summary_calls), 0)
-        self.assertEqual(chat['compact']['clearRoundsSinceCompact'], 2)
-
-        # Round 3: Append more ephemeral output -> must escalate directly to Tier 2 autocompact and reset counter
-        for i in range(10, 14):
-            chat['messages'].extend([
-                {'role': 'assistant', 'content': '', 'tool_calls': [{'id': f'e{i}', 'function': {'name': 'mcp_dump', 'arguments': '{}'}}]},
-                {'role': 'tool', 'tool_call_id': f'e{i}', 'content': json.dumps({'resultRef': f'ref-e{i}', 'text': 'd' * 5000})},
-            ])
-        await svc.prepare_step(
-            context=context, rt=rt, run=run, chat=chat, ledger=ledger, summary_model=summary_model, media=media,
-            system={'role': 'system', 'content': 'sys'}, workflow=None, final_reply=False, soft_land_reason=None,
-            total_tool_rounds=3, tool_counts={}, node_prompt='', tool_filter=None, pending_feedback=None,
-        )
         self.assertEqual(len(summary_calls), 1)
-        self.assertEqual(chat['compact']['clearRoundsSinceCompact'], 0)
+        self.assertIsInstance(chat.get('compact'), dict)
         self.assertGreater(chat['compact']['upto'], 0)
+        self.assertNotIn('evicted', chat['compact'])
 
     def test_compaction_model_config_caps_max_tokens_and_steps_down_reasoning(self):
         from dv_agent.model import compaction_model_config
 
         cfg1 = compaction_model_config({'model': 'm', 'reasoningEffort': 'high', 'maxTokens': 16000})
         self.assertEqual(cfg1['reasoningEffort'], 'low')
-        self.assertEqual(cfg1['maxTokens'], 4096)
+        self.assertEqual(cfg1['maxTokens'], 8192)
+        self.assertTrue(cfg1.get('_disableThinking'))
 
         cfg2 = compaction_model_config({'model': 'm', 'adaptiveReasoning': False})
-        self.assertEqual(cfg2['maxTokens'], 4096)
+        self.assertEqual(cfg2['maxTokens'], 8192)
+        self.assertTrue(cfg2.get('_disableThinking'))
 
         cfg3 = compaction_model_config({'model': 'm', 'maxTokens': 1200})
         self.assertEqual(cfg3['maxTokens'], 1200)

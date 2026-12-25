@@ -3,9 +3,24 @@ import path from 'node:path';
 import {figmaPackage} from '../defaults/skills/figma/registration.js';
 import type {Repository} from './repository.js';
 
+export interface PngTransferItem {
+  url:string;
+  filename:string;
+  origin?:Record<string,unknown>;
+  transform?:Record<string,unknown>;
+  sourceKey?:string;
+  nodeId?:string;
+  purpose?:string;
+  isReference?:boolean;
+}
+
+export type PngTransferResult=
+  | (PngTransferItem&{saveTo?:'resource'|'downloads'})
+  | {items:PngTransferItem[];saveTo?:'resource'|'downloads'};
+
 export interface PngToolEffect {
   prepare(args:Record<string,unknown>):string;
-  transfer(result:unknown):{url:string;filename:string;origin?:Record<string,unknown>;transform?:Record<string,unknown>};
+  transfer(result:unknown):PngTransferResult;
 }
 
 export interface BuiltinSkillPackage {

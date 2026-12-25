@@ -13,14 +13,14 @@ export function formatDayLabel(ts) {
   return `${date.getFullYear()}年${date.getMonth() + 1}月${date.getDate()}日`;
 }
 
-export function estimateTextTokens(text) {
+function estimateTextTokens(text) {
   if (!text) return 0;
   let nonAscii = 0;
   for (let i = 0; i < text.length; i++) if (text.charCodeAt(i) > 127) nonAscii++;
   return Math.ceil(nonAscii * 1.5 + (text.length - nonAscii) / 3.5);
 }
 
-export function estimateChatTokens(chat) {
+function estimateChatTokens(chat) {
   if (!chat) return 0;
   if (typeof chat.context?.tokens === 'number') return chat.context.tokens;
   const upto = Number.isInteger(chat.compact?.upto) ? chat.compact.upto : 0;

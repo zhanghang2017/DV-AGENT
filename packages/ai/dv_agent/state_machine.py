@@ -23,7 +23,6 @@ class ModePolicy:
     replan_policy: ReplanPolicy
     visual_verify: bool
     max_step_retries: int
-    artifact_landing: bool = False
 
 
 MODE_POLICIES: dict[str, ModePolicy] = {
@@ -35,7 +34,6 @@ MODE_POLICIES: dict[str, ModePolicy] = {
         replan_policy="off",
         visual_verify=False,
         max_step_retries=0,
-        artifact_landing=False,
     ),
     "plan": ModePolicy(
         mode="plan",
@@ -45,7 +43,6 @@ MODE_POLICIES: dict[str, ModePolicy] = {
         replan_policy="on_error",
         visual_verify=False,
         max_step_retries=1,
-        artifact_landing=False,
     ),
     "craft": ModePolicy(
         mode="craft",
@@ -55,7 +52,6 @@ MODE_POLICIES: dict[str, ModePolicy] = {
         replan_policy="active",
         visual_verify=False,
         max_step_retries=3,
-        artifact_landing=True,
     ),
 }
 
@@ -252,12 +248,10 @@ class PlanExecuteStateMachine:
         context,
         run_react_loop: Callable[..., Awaitable[dict]],
         *,
-        artifact_hook: Callable[[object], Awaitable[None]] | None = None,
         research_planner: Callable[[str], Awaitable[dict]] | None = None,
     ):
         self.context = context
         self.run_react_loop = run_react_loop
-        self.artifact_hook = artifact_hook
         self.research_planner = research_planner
         self.policy = resolve_mode_policy(context.run.get("mode"))
 
@@ -269,7 +263,7 @@ class PlanExecuteStateMachine:
     def _is_budget_soft_land(run: dict) -> bool:
         if run.get("stopReason") == "budget_soft_land":
             return True
-        if run.get("settleReasonCode") in {"budget_requests", "budget_time", "budget_rounds", "tool_streak", "stagnation_blocked"}:
+        if run.get("settleReasonCode") in {"budget_requests", "budget_time", "budget_rounds", "stagnation_blocked"}:
             return True
         reason = str(run.get("settleReason") or "")
         return ("配额" in reason) or ("时间" in reason) or ("执行轮数" in reason)
@@ -324,10 +318,10 @@ class PlanExecuteStateMachine:
                 return True
         return False
 
-    def _is_readonly_tool(self, name: str, original_name: str) -> bool:
+    def _is_readonly_tool(self, name: str) -> bool:
         return self.context.tools.classifications.get(name) in {"readonly", "control"}
 
-    def _is_non_mutating_tool(self, name: str, original_name: str) -> bool:
+    def _is_non_mutating_tool(self, name: str) -> bool:
         return self.context.tools.classifications.get(name) in {"readonly", "navigation", "control"}
 
     @staticmethod
@@ -445,7 +439,6 @@ class PlanExecuteStateMachine:
                 require_answer=True,
                 error=str(result.get("error") or ""),
             )
-            await self._sync_artifacts()
             await self._set_node("end")
             return
 
@@ -453,13 +446,11 @@ class PlanExecuteStateMachine:
             plan_result = await self._auto_research_planner_node()
             if run.get("researchNeedsUserSources"):
                 self._apply_completion_decision(allow_unverified_visual=True)
-                await self._sync_artifacts()
                 await self._set_node("end")
                 return
             plan = run.get("plan") or {}
             if plan.get("status") != "approved":
                 run["outcomeReason"] = "执行计划未获批准或未有效提交"
-                await self._sync_artifacts()
                 await self._set_node("end")
                 return
         elif self.policy.entry == "craft_node":
@@ -482,7 +473,7 @@ class PlanExecuteStateMachine:
                     or (get_verification_policy(run).get("mode") == "visual" and self._has_incomplete_visual_state(run))
                 )
                 if mutated_page and dynamic_visual_verify and not craft_result.get("failed") and not requirements_pending and not budget_incomplete:
-                    passed, feedback = await self._verify_node(mutated_page=True)
+                    passed, feedback = await self._verify_node()
                     self._apply_completion_decision(
                         failed=bool(craft_result.get("failed")),
                         verify_passed=passed,
@@ -495,7 +486,6 @@ class PlanExecuteStateMachine:
                         require_answer=True,
                         error=str(craft_result.get("error") or ""),
                     )
-                    await self._sync_artifacts()
                 await self._set_node("end")
                 return
             plan_result = craft_result
@@ -508,16 +498,13 @@ class PlanExecuteStateMachine:
                     self._apply_completion_decision(require_answer=True)
                 else:
                     run["outcomeReason"] = "执行计划未获批准或未有效提交"
-                await self._sync_artifacts()
                 await self._set_node("end")
                 return
 
-        mutated_page = bool(plan_result.get("mutated_page"))
         verify_round = 0
         while True:
             while True:
                 exec_outcome = await self._executor_node()
-                mutated_page = mutated_page or bool(exec_outcome.get("mutated_page"))
                 if not exec_outcome.get("needs_replan"):
                     break
                 if self.policy.replan_policy == "off" or run.get("replanCount", 0) >= MAX_REPLANS:
@@ -540,7 +527,7 @@ class PlanExecuteStateMachine:
                 self._apply_completion_decision()
                 break
             verify_round += 1
-            passed, feedback = await self._verify_node(mutated_page=mutated_page)
+            passed, feedback = await self._verify_node()
             if passed:
                 if self._apply_completion_decision(verify_passed=True):
                     break
@@ -657,8 +644,8 @@ class PlanExecuteStateMachine:
         return await self.run_react_loop(
             self.context,
             node_prompt="\n[当前节点：Ask 只读问答] 使用只读与浏览检索工具获取信息并直接回答用户问题。",
-            tool_filter=lambda name, orig: (
-                self._is_non_mutating_tool(name, orig)
+            tool_filter=lambda name, _orig: (
+                self._is_non_mutating_tool(name)
                 and name not in ("plan_submit", "todo_update", "verification_submit")
             ),
         )
@@ -684,9 +671,9 @@ class PlanExecuteStateMachine:
             run.pop("_requireCompletionSubmit", None)
         return result
 
-    def _planning_tool_allowed(self, name: str, original_name: str) -> bool:
+    def _planning_tool_allowed(self, name: str, _original_name: str) -> bool:
         return (
-            self._is_non_mutating_tool(name, original_name)
+            self._is_non_mutating_tool(name)
             and name not in ("todo_update", "verification_submit")
         )
 
@@ -696,7 +683,7 @@ class PlanExecuteStateMachine:
         if not submit_entry:
             return await self._planner_node()
         submit_fn = submit_entry[1]
-        for rev in range(6):
+        for _ in range(6):
             await self._set_node("planner_node")
             plan = run.get("plan") or {}
             feedback = str(plan.get("feedback") or "").strip() if plan.get("status") == "rejected" else ""
@@ -832,7 +819,7 @@ class PlanExecuteStateMachine:
         )
         return (run.get("plan") or {}).get("status") == "approved"
 
-    async def _verify_node(self, *, mutated_page: bool = True) -> tuple[bool, str]:
+    async def _verify_node(self) -> tuple[bool, str]:
         await self._set_node("verify_node")
         run = self.context.run
         run.pop("verification", None)
@@ -845,9 +832,9 @@ class PlanExecuteStateMachine:
         await self.run_react_loop(
             self.context,
             node_prompt=prompt,
-            tool_filter=lambda name, orig: name == "verification_submit" or (
+            tool_filter=lambda name, _orig: name == "verification_submit" or (
                 name not in ("browser_evaluate", "browser_eval", "parallel_tasks")
-                and self._is_readonly_tool(name, orig)
+                and self._is_readonly_tool(name)
                 and self.context.tools.classifications.get(name) == "readonly"
             ),
             stop_on_tools={"verification_submit"},
@@ -856,14 +843,9 @@ class PlanExecuteStateMachine:
         verdict = run.get("verification") or {}
         return verdict.get("passed") is True, verdict.get("summary") or "未提交有效的结构化验收结果"
 
-    async def _sync_artifacts(self):
-        if self.policy.artifact_landing and callable(self.artifact_hook):
-            await self.artifact_hook(self.context)
-
     async def _finalize_node(self):
         run = self.context.run
         if (run.get("executionOutcome") == "completed" or run.get("settled")) and self._has_answer():
-            await self._sync_artifacts()
             return
         await self._set_node("finalize_node")
         await self.run_react_loop(
@@ -875,4 +857,3 @@ class PlanExecuteStateMachine:
             tool_filter=lambda _name, _orig: False,
             max_rounds=1,
         )
-        await self._sync_artifacts()

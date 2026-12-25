@@ -81,7 +81,6 @@ class TestToolContractBatchE(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(read_desc.streak_scoped)
 
         ws_desc = registry.descriptor("workspace_exec")
-        self.assertIsNotNone(ws_desc.pre_dispatch)
         self.assertIsNotNone(ws_desc.normalize_result)
         norm = ws_desc.normalize_result("workspace_exec", {"timedOut": True, "effectState": "none"})
         self.assertEqual(norm.status, "failed")

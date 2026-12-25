@@ -1,8 +1,8 @@
 import {randomUUID} from 'node:crypto';
 import {packageById} from './builtin-packages.js';
+import {isUuid} from './io-utils.js';
 
 export const DEFAULT_CONTEXT_WINDOW=131072;
-export const DEFAULT_MAX_TOOL_CALLS=50;
 export function migrateImageToolLimit(limits:Record<string,number>|undefined){
   if(!limits||!Object.hasOwn(limits,'readimage'))return false;
   if(!Object.hasOwn(limits,'readImage'))limits.readImage=limits.readimage;
@@ -144,7 +144,7 @@ export function validateData(data:Data){
         if(message.role!=='user'||!Array.isArray(message.attachments)||message.attachments.length>5)fail();
         const ids=new Set();
         for(const image of message.attachments){
-          if(!object(image)||typeof image.id!=='string'||!/^[a-f0-9-]{36}$/.test(image.id)||ids.has(image.id)||typeof image.name!=='string'||image.name.length>200||!['image/png','image/jpeg','image/webp','image/gif'].includes(image.mimeType)||!['bytes','width','height','modelWidth','modelHeight'].every(key=>Number.isSafeInteger(image[key])&&image[key]>0)||image.bytes>20*1024*1024||Math.max(image.modelWidth,image.modelHeight)>2048||Object.keys(image).some(key=>!['id','name','mimeType','bytes','width','height','modelWidth','modelHeight'].includes(key)))fail();
+          if(!object(image)||!isUuid(image.id)||ids.has(image.id)||typeof image.name!=='string'||image.name.length>200||!['image/png','image/jpeg','image/webp','image/gif'].includes(image.mimeType)||!['bytes','width','height','modelWidth','modelHeight'].every(key=>Number.isSafeInteger(image[key])&&image[key]>0)||image.bytes>20*1024*1024||Math.max(image.modelWidth,image.modelHeight)>2048||Object.keys(image).some(key=>!['id','name','mimeType','bytes','width','height','modelWidth','modelHeight'].includes(key)))fail();
           ids.add(image.id);
         }
       }

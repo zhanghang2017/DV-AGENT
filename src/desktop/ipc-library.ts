@@ -23,14 +23,10 @@ export async function handleLibraryIpcMethod(
       return { handled: true, value: !currentProfile ? { items: [] } : repository.call('historyList', { ...args, profileId: currentProfile.id }) };
     case 'history.remove':
       return { handled: true, value: !currentProfile ? true : repository.call('historyRemove', { ...args, profileId: currentProfile.id }) };
-    case 'history.clear':
-      return { handled: true, value: !currentProfile ? true : repository.call('historyClear', { ...args, profileId: currentProfile.id }) };
     case 'searchHistory.list':
       return { handled: true, value: !currentProfile ? { items: [] } : repository.call('searchHistoryList', { ...args, profileId: currentProfile.id }) };
     case 'searchHistory.remove':
       return { handled: true, value: !currentProfile ? true : repository.call('searchHistoryRemove', { ...args, profileId: currentProfile.id }) };
-    case 'searchHistory.clear':
-      return { handled: true, value: !currentProfile ? true : repository.call('searchHistoryClear', { ...args, profileId: currentProfile.id }) };
     case 'bookmark.list':
       return { handled: true, value: !currentProfile ? { folders: [], items: [] } : repository.call('bookmarkList', { ...args, profileId: currentProfile.id }) };
     case 'bookmark.save': {

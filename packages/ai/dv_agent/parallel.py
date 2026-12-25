@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import copy
 import json
-import re
 import time
 from types import SimpleNamespace
 from typing import Any
@@ -17,6 +16,7 @@ from .context import now
 from .errors import AppError
 from .execution import BudgetExceeded, ExecutionLedger, SummaryModel, empty_notes, within_budget
 from .media import RunMediaBuffer, ensure_media_buffer
+from .research_intent import extract_fenced_json
 from .skills import read_skill
 
 WORKER_ISOLATED_BROWSER_TOOLS = frozenset({
@@ -44,21 +44,6 @@ WORKER_EXCLUDED_TOOLS = PAGE_MUTATING_TOOLS | {
     "plan_submit",
     "todo_update",
 }
-
-
-def _extract_json_payload(text: str) -> Any:
-    """Parse JSON from raw assistant output or a fenced ```json block."""
-    raw = str(text or "").strip()
-    if not raw:
-        raise ValueError("empty output")
-    try:
-        return json.loads(raw)
-    except json.JSONDecodeError:
-        pass
-    match = re.search(r"```(?:json)?\s*([\s\S]*?)```", raw, re.IGNORECASE)
-    if match:
-        return json.loads(match.group(1).strip())
-    raise ValueError("output is not valid JSON")
 
 
 _MAX_RESULT_SCHEMA_BYTES = 65_536
@@ -690,7 +675,7 @@ async def run_parallel_tasks(
                     last_schema_exc: Exception | None = None
                     for attempt in range(2):
                         try:
-                            parsed = _extract_json_payload(str(last["content"]))
+                            parsed = extract_fenced_json(str(last["content"]))
                             schema_err = _validate_json_schema(parsed, item["resultSchema"])
                             if schema_err:
                                 raise ValueError(schema_err)

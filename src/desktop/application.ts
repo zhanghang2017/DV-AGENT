@@ -53,11 +53,7 @@ export class DesktopApplication {
       const skill=loaded.find((item:any)=>item.id===id)??{id,name,command,serviceId,requiresCredentials,error:'未加载'};
       return this.incompleteBuiltinSkills.has(id)?{...skill,error:'无法完整安装技能包'}:skill;
     });
-    const runs=(await Promise.all([...this.actives.values()].map(a=>this.repository.run(a.runId)))).filter(Boolean);
-    for(const r of runs){
-      const timing=this.liveTimings.get(r.runId);
-      if(timing)r.timing={elapsedMs:Math.floor(timing.elapsedMs+(['pending','running'].includes(timing.status)?Math.max(0,performance.now()-timing.anchor):0)),sampledAt:Date.now()};
-    }
+    const runs=await this.activeRunsSnapshot();
     return {settings,builtinSkills,skillMigrationIssues:this.skillMigrationIssues,mcp:this.backend.state.mcp??[],
       running:runs[0]??null,activeChat:await this.repository.call('selection')};
   }
@@ -254,66 +250,22 @@ export class DesktopApplication {
     if(method==='run.get')return this.repository.run(args.runId);
     if(method==='chat.compact'){
       this.ready();this.idle();this.compacting=true;this.startPending++;
-      const operationId=randomUUID();
       try{
         const chat=await this.repository.chat(args.chatId);
         if(!chat)throw new Error('对话不存在');
         const model=this.repository.publicSettings().models.find(m=>m.id===(args.modelId??chat.modelId));
         if(!model)throw new Error('请先配置模型');
         if(this.requireModelKey&&!(await this.repository.secret('model',model.id)))throw new Error('请先在“设置 → 模型”中配置该模型的 API Key');
-        const resCtx={profileId:this.profileId??'',chatId:chat.id,runId:''};
-        const usageRecords:Record<string,{lastUsedAt:number;useCount:number;sizeBytes:number}>={};
-        const cumulativeRefs:Array<{resourceId:string;version:number}>=[];
-        if(this.resources){
-          const existingList=await this.resources.list(resCtx,{limit:100}).catch(()=>[]);
-          for(const d of existingList){
-            usageRecords[`${d.resourceId}:${d.version}`]={lastUsedAt:d.lastUsedAt??0,useCount:d.useCount??0,sizeBytes:d.sizeBytes??0};
-            if(d.storageRef)usageRecords[d.storageRef]={lastUsedAt:d.lastUsedAt??0,useCount:d.useCount??0,sizeBytes:d.sizeBytes??0};
-          }
-          // Pre-externalize any large inline tool results before Python projection, holding compact_temp.
-          for(let i=0;i<(chat.messages?.length??0);i++){
-            const msg=chat.messages[i];
-            if(msg?.role==='tool'&&typeof msg.content==='string'&&msg.content.length>2000&&!msg.content.startsWith('[工具结果已清除]')){
-              let already=false;
-              try{
-                const parsed=JSON.parse(msg.content);
-                if(parsed?.resultRef||parsed?.resource?.resourceId||parsed?.persistFailed)already=true;
-              }catch{}
-              if(!already){
-                const saved=await this.resources.saveToolResultIdempotent(resCtx,{
-                  tool:msg.name||'tool',
-                  content:msg.content,
-                  callId:typeof msg.tool_call_id==='string'?msg.tool_call_id:undefined,
-                  outputIndex:0,
-                  holderKind:'compact_temp',
-                  holderId:operationId,
-                });
-                if(saved?.resource?.resourceId&&saved?.resource?.version){
-                  cumulativeRefs.push({resourceId:saved.resource.resourceId,version:saved.resource.version});
-                }
-                msg.content=JSON.stringify({
-                  resultRef:saved.ref,
-                  ...(saved.resource?{resource:saved.resource}:{}),
-                  tool:saved.tool,
-                  totalChars:saved.totalChars,
-                  previewChars:Math.min(4000,msg.content.length),
-                  preview:msg.content.slice(0,4000),
-                });
-              }
-            }
-          }
-        }
         const expectedMessageCount=chat.messages?.length??0;
-        const result=await this.backend.request('chat.compact',{chat,model,usageRecords},100000);
+        const result=await this.backend.request('chat.compact',{chat,model},100000);
         await this.repository.call('compactChat',{
           id:chat.id,
           expectedMessageCount,
           ...result,
-          ...(result?.checkpointPayload?{checkpointPayload:{...result.checkpointPayload,cumulativeRefs:[...(result.checkpointPayload.cumulativeRefs??[]),...cumulativeRefs]}}:{}),
+          ...(result?.checkpointPayload?{checkpointPayload:result.checkpointPayload}:{}),
         });
         this.changed();return result;
       }finally{
-        if(this.resources)await this.resources.releaseCompactOperation(operationId).catch(()=>{});
         this.compacting=false;this.startPending--;
       }
     }
@@ -327,7 +279,7 @@ export class DesktopApplication {
       if(!skill)throw new Error('技能不存在');
       return skill.directory;
     }
-    if(method==='chat.send'||method==='run.start'){
+    if(method==='chat.send'){
       this.ready();
       if(this.compacting)throw new Error('请先停止任务');
       if(this.actives.size>=5)throw new Error('最多同时运行 5 个任务，请稍候或停止部分任务');
@@ -411,6 +363,43 @@ export class DesktopApplication {
           if(index<0)settings.skills.push(record);else settings.skills[index]=record;
         });
         this.changed();await this.sync();return imported.id;
+      }finally{this.startPending--;}
+    }
+    if(method==='skill.refresh'){
+      this.ready();this.idle();this.startPending++;
+      try{
+        const id=typeof args?.id==='string'?args.id.trim():'';
+        const existing=this.repository.publicSettings().skills.find(item=>item.id===id);
+        if(!existing)throw new Error('未找到该外置技能');
+        const sourceDirectory=existing.sourceDirectory;
+        if(!sourceDirectory)throw new Error('该技能未记录源目录，请通过「导入技能」重新导入');
+        let inspected:any;
+        try{
+          inspected=await this.backend.request('skill.inspect',{directory:sourceDirectory});
+        }catch(error){
+          const msg=error instanceof Error?error.message:String(error);
+          throw new Error(`无法读取技能源目录（可能已移动或删除）：${msg}`);
+        }
+        const sourceDigest=await computeSkillDigest(inspected.directory);
+        let currentDigest=existing.contentDigest;
+        if(!currentDigest){
+          try{currentDigest=(await computeSkillDigest(existing.directory)).contentDigest;}catch{}
+        }
+        const metadataChanged=inspected.name!==existing.name||inspected.description!==existing.description;
+        if(currentDigest&&sourceDigest.contentDigest===currentDigest&&!metadataChanged){
+          return {id:existing.id,updated:false,fileCount:sourceDigest.fileCount,contentDigest:sourceDigest.contentDigest};
+        }
+        const refreshed={...inspected,id:existing.id,enabled:existing.enabled};
+        const directory=await copyImportedSkill(this.repository.directory,refreshed);
+        const {contentDigest,fileCount}=await computeSkillDigest(directory);
+        await this.repository.editConfig(({settings})=>{
+          const record={...refreshed,sourceDirectory:inspected.directory,directory,contentDigest,fileCount,importedAt:now()};
+          const index=settings.skills.findIndex(item=>item.id===existing.id);
+          if(index<0)settings.skills.push(record);else settings.skills[index]=record;
+        });
+        delete this.skillMigrationIssues[existing.id];
+        this.changed();await this.sync();
+        return {id:existing.id,updated:true,fileCount,contentDigest};
       }finally{this.startPending--;}
     }
     if(method==='mcp.tools.classify'){

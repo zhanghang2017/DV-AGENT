@@ -159,4 +159,5 @@ class McpInvocationService:
                 classification=entry.get("classification", "unknown"),
                 source=f"mcp:{entry['server']}",
                 effect_type=entry.get("effectType"),
+                builtin_trusted=bool(entry.get("builtinTrusted")),
             )

@@ -6,7 +6,6 @@ from .context import now
 from .errors import AppError
 from .uncertain_actions import find_candidate_evidence_calls, verify_evidence_for_action
 from .visual_compare import (
-    get_visual_state,
     record_visual_evidence,
     update_visual_target_status,
     validate_visual_evidence,

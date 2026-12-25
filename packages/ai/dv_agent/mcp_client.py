@@ -193,6 +193,7 @@ class MCPManager:
                     "limitKey": tool_limit_key(config["id"], tool["name"]),
                     "classification": mcp_classification(config, tool),
                     "effectType": effect_type,
+                    "builtinTrusted": config.get("builtinTrusted") is True,
                     "definition": {"type": "function", "function": {
                         "name": alias, "description": (config["name"] + ": " + tool.get("description", tool["name"]))[:2000], "parameters": tool["inputSchema"]}},
                 })

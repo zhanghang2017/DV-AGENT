@@ -1,14 +1,8 @@
-import {escapeHTML as esc} from './html.js';
+import {escapeHTML as esc,formatBytes} from './html.js';
 import {icon} from './icons.js';
 
 const api=window.agentBrowser;
 const $=id=>document.getElementById(id);
-function formatBytes(bytes){
-  if(!bytes)return '0 B';
-  const units=['B','KB','MB','GB'];let i=0,v=bytes;
-  while(v>=1024&&i<units.length-1){v/=1024;i++;}
-  return `${v>=10||i===0?Math.round(v):v.toFixed(1)} ${units[i]}`;
-}
 function render(list){
   $('downloads-clear').hidden=!list.some(item=>item.state!=='progressing');
   $('downloads-list').innerHTML=list.length?list.map(d=>{

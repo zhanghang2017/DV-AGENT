@@ -181,11 +181,11 @@ class OfficialPlaywrightMcpUpgradeTests(unittest.IsolatedAsyncioTestCase):
 
     def test_eval_effects_never_trust_untrusted_js_output_or_regex(self):
         # Untrusted JS returning {applied: true}, {changed: false}, or {ok: false} cannot forge certainty
-        self.assertFalse(is_readonly_eval_call({"function": "() => document.title"}, {"ok": False}))
-        self.assertFalse(is_readonly_eval_call({"function": "() => document.title"}, {"changed": False}))
-        self.assertFalse(is_readonly_eval_call({"script": "document.title"}, {"value": {"ok": True}}))
+        self.assertFalse(is_readonly_eval_call({"ok": False}))
+        self.assertFalse(is_readonly_eval_call({"changed": False}))
+        self.assertFalse(is_readonly_eval_call({"value": {"ok": True}}))
         # Only trusted Host metadata marks read-only
-        self.assertTrue(is_readonly_eval_call({"function": "() => 1"}, {"trustedReadOnly": True}))
+        self.assertTrue(is_readonly_eval_call({"trustedReadOnly": True}))
 
         eff_applied_claim = derive_tool_effects(
             "browser_evaluate",
@@ -328,13 +328,7 @@ class OfficialPlaywrightMcpUpgradeTests(unittest.IsolatedAsyncioTestCase):
         read_res = asyncio.run(reg.call("tool_result_read", {"ref": "ref-1"}))
         self.assertIn("<untrusted_page_content", read_res["content"])
 
-        # 3. ExecutionLedger streak ignores snapshot/screenshot immediately following browser_evaluate
-        ledger = ExecutionLedger({"runId": "r-sync"}, {})
-        ledger.record_tool_streak("browser_evaluate")
-        self.assertFalse(ledger.record_tool_streak("browser_snapshot"))
-        self.assertFalse(ledger.record_tool_streak("browser_take_screenshot"))
-
-        # 4. RunBrowserState handles official browser_tabs(action="select") for tab visual switching
+        # 3. RunBrowserState handles official browser_tabs(action="select") for tab visual switching
         bs = RunBrowserState()
         run = {"runId": "r-sync", "tabId": "tab-1"}
         bs.on_tool_outcome(

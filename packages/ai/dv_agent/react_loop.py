@@ -91,7 +91,13 @@ class ReactLoopRunner:
                 run["loopPhase"] = "finishing"
                 return {"mutated_page": mutated_page, "failed": True, "error": "本轮已用完收尾机会"}
             if not self.workflow and not final_reply:
-                soft_land_reason, soft_land_code = ledger.soft_land_info()
+                try:
+                    soft_land_reason, soft_land_code = ledger.soft_land_info(
+                        total_tool_rounds=self.total_tool_rounds,
+                        max_tool_rounds=self.max_tool_rounds,
+                    )
+                except TypeError:
+                    soft_land_reason, soft_land_code = ledger.soft_land_info()
                 final_reply = bool(soft_land_reason)
             if final_reply:
                 run["loopPhase"] = "finishing"
@@ -101,8 +107,12 @@ class ReactLoopRunner:
                     else "node_rounds"
                 )
                 run["settleReasonCode"] = reason_code
-                run["settleReason"] = soft_land_reason or ("工具执行轮数已达到上限" if reason_code == "budget_rounds" else "本轮已达到收敛条件")
-                if reason_code in {"budget_requests", "budget_time", "budget_rounds", "tool_streak", "stagnation_blocked"}:
+                run["settleReason"] = soft_land_reason or (
+                    "工具执行轮数已达到上限" if reason_code == "budget_rounds"
+                    else "当前可用工具已达调用上限或停用" if reason_code == "tools_exhausted"
+                    else "本轮已达到收敛条件"
+                )
+                if reason_code in {"budget_requests", "budget_time", "budget_rounds", "stagnation_blocked"}:
                     run["stopReason"] = "budget_soft_land"
                 await rt.checkpoint()
 
@@ -118,6 +128,7 @@ class ReactLoopRunner:
                 workflow=self.workflow,
                 final_reply=final_reply,
                 soft_land_reason=soft_land_reason,
+                soft_land_code=soft_land_code if final_reply else None,
                 total_tool_rounds=self.total_tool_rounds,
                 tool_counts=self.tool_counts,
                 node_prompt=node_prompt,
@@ -140,10 +151,11 @@ class ReactLoopRunner:
                     tools=step_ctx.tools,
                     workflow=self.workflow,
                     final_reply=final_reply,
+                    history_message_count=step_ctx.history_message_count,
                     node_rounds=node_rounds,
                     last_failed=last_failed,
                     has_repeat_warning=step_ctx.has_repeat_warning,
-                    history_message_count=step_ctx.history_message_count,
+                    needs_replan=bool(getattr(ledger, "no_progress_streak", 0) >= 3),
                 )
             except Exception as exc:
                 code = getattr(exc, "code", None)
@@ -164,7 +176,6 @@ class ReactLoopRunner:
             truncation_retries = 0
             response = model_res.response
             stripped_dsml = model_res.stripped_dsml
-            ignored_tool_calls = bool(getattr(model_res, "ignored_tool_calls", False))
 
             if not response.get("tool_calls"):
                 if getattr(rt, "user_handoff_requested", False):
@@ -267,7 +278,6 @@ class ReactLoopRunner:
                 same_action_streak=self.same_action_streak,
             )
             mutated_page = mutated_page or batch_res.mutated_page
-            ledger.record_round_progress(mutated=batch_res.wrote_state or batch_res.mutated_page)
             last_failed = batch_res.last_failed
             last_error = batch_res.last_error
             policy_blocked = batch_res.policy_blocked
@@ -316,7 +326,13 @@ class ReactLoopRunner:
                         "[执行反馈] 部分工具已达上限或已局部熔断，但当前仍有其他可用工具可以继续推进任务。"
                         "请改用其他可用工具或合法参数继续执行，切勿重复调用已停用工具。"
                     )
-            soft_land_reason, soft_land_code = ledger.soft_land_info()
+            try:
+                soft_land_reason, soft_land_code = ledger.soft_land_info(
+                    total_tool_rounds=self.total_tool_rounds,
+                    max_tool_rounds=self.max_tool_rounds,
+                )
+            except TypeError:
+                soft_land_reason, soft_land_code = ledger.soft_land_info()
             facts = run.get("executionFacts") if isinstance(run.get("executionFacts"), dict) else {}
             active_blockers = [b for b in (facts.get("blockers") or []) if isinstance(b, dict) and b.get("active", True)]
             blocker_exhausted = False
@@ -347,7 +363,7 @@ class ReactLoopRunner:
                 ):
                     blocker_exhausted = True
                     run["loopPhase"] = "finishing"
-                    soft_land_reason = soft_land_reason or f"作用域阻塞未解除（{active_blockers[0].get('code')}），停止重复尝试并保留状态收尾"
+                    soft_land_reason = soft_land_reason or f"存在未解除的运行阻塞（{active_blockers[0].get('code')}），已保留当前状态并停止重复尝试"
                     soft_land_code = soft_land_code or "blocker_unrecoverable"
             elif getattr(rt, "user_handoff_requested", False):
                 run["loopPhase"] = "waiting_user"

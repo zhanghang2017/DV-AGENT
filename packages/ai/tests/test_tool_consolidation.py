@@ -65,18 +65,20 @@ class ToolConsolidationTests(unittest.IsolatedAsyncioTestCase):
 
     def test_deferred_list_tools_are_run_scoped_not_seeded_from_history(self):
         registry = ToolRegistry()
-        for n in ("browser_tabs", "artifact_list", "browser_drag"):
+        for n in ("browser_tabs", "artifact_list", "browser_console_messages", "browser_drag"):
             registry.register({"type": "function", "function": {"name": n}}, lambda _: None)
         run = {"runId": "r-new", "activatedTools": []}
         chat = {
             "traces": [
                 {"name": "browser_tabs", "invocationStatus": "succeeded", "reportedError": False},
                 {"name": "artifact_list", "invocationStatus": "succeeded", "reportedError": False},
+                {"name": "browser_console_messages", "invocationStatus": "succeeded", "reportedError": False},
                 {"name": "browser_drag", "invocationStatus": "succeeded", "reportedError": False},
             ]
         }
         seeded = seed_activated_tools(run, chat, registry)
-        self.assertIn("browser_drag", seeded)
+        self.assertIn("browser_console_messages", seeded)
+        self.assertNotIn("browser_drag", seeded)
         self.assertNotIn("browser_tabs", seeded)
         self.assertNotIn("artifact_list", seeded)
 
@@ -108,7 +110,7 @@ class ToolConsolidationTests(unittest.IsolatedAsyncioTestCase):
             rt=SimpleNamespace(config=cfg, host=host, checkpoint=noop, browser_state=None),
             run=run,
             chat=chat,
-            ledger=SimpleNamespace(limits={}, active_ms=lambda: 0, estimate_with_anchor=lambda m: 100, reset_token_anchor=lambda: None, watermark_notified=False, post_artifact_request_base=None, check_budget_watermark=lambda: None),
+            ledger=SimpleNamespace(limits={}, active_ms=lambda: 0, estimate_with_anchor=lambda m: 100, reset_token_anchor=lambda: None, watermark_notified=False, post_artifact_request_base=None),
             summary_model=None,
             media=SimpleNamespace(inject_into_messages=lambda m, **_: m, build_visual_context_message=lambda: None),
             system={"role": "system", "content": "sys"},

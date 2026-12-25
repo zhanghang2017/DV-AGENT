@@ -891,6 +891,22 @@ export function createSettingsView({ $, getState, setSection, call, act, api, re
       await act('skill.openDirectory', { id: d.skillDirectory, source: d.skillSource ?? 'external' });
       return true;
     }
+    if (d.skillRefresh) {
+      b.disabled = true;
+      toast('正在同步技能…');
+      try {
+        const result = await call('skill.refresh', { id: d.skillRefresh });
+        if (result?.updated) {
+          toast(`已同步更新（${result.fileCount ?? 0} 个文件）`);
+        } else {
+          toast('技能已是最新，无需更新');
+        }
+      } catch {
+      } finally {
+        b.disabled = false;
+      }
+      return true;
+    }
     const removal = settingsRemovals.find(({ flag }) => d[flag]);
     if (removal) {
       const id = d[removal.flag];
@@ -942,7 +958,10 @@ export function createSettingsView({ $, getState, setSection, call, act, api, re
     $('imported-skills').innerHTML = state.settings.skills
       .map((s) => {
         const issue = Object.hasOwn(state.skillMigrationIssues ?? {}, s.id) ? state.skillMigrationIssues[s.id] : '';
-        return `<article class="config-card"><div class="config-top"><h3>${esc(s.name)}</h3><span class="badge">${s.enabled ? '已启用' : '已停用'}</span></div><p>${esc(s.description)}</p>${issue ? `<div class="meta">${esc(issue)}</div>` : ''}<div class="config-actions"><button type="button" data-skill-directory="${esc(s.id)}" title="打开技能目录">查看</button><button data-skill-toggle="${esc(s.id)}" data-enabled="${!s.enabled}">${s.enabled ? '停用' : '启用'}</button><button data-skill-remove="${esc(s.id)}">移除</button></div></article>`;
+        const refreshBtn = s.sourceDirectory
+          ? `<button type="button" data-skill-refresh="${esc(s.id)}" title="${esc('从源目录同步：' + s.sourceDirectory)}" ${state.running ? 'disabled' : ''}>更新</button>`
+          : '';
+        return `<article class="config-card"><div class="config-top"><h3>${esc(s.name)}</h3><span class="badge">${s.enabled ? '已启用' : '已停用'}</span></div><p>${esc(s.description)}</p>${issue ? `<div class="meta">${esc(issue)}</div>` : ''}<div class="config-actions"><button type="button" data-skill-directory="${esc(s.id)}" title="打开技能目录">查看</button>${refreshBtn}<button data-skill-toggle="${esc(s.id)}" data-enabled="${!s.enabled}">${s.enabled ? '停用' : '启用'}</button><button data-skill-remove="${esc(s.id)}">移除</button></div></article>`;
       })
       .join('');
     renderConfigCards(

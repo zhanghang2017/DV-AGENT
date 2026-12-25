@@ -1,4 +1,5 @@
 import {open} from 'node:fs/promises';
+import {readHandleBytes} from './io-utils.js';
 import path from 'node:path';
 import {MAX_ARTIFACT_BYTES,type ArtifactsStore} from './artifacts.js';
 import type {ChatImages} from './chat-images.js';
@@ -27,11 +28,8 @@ export const WORKSPACE_HOST_METHODS = new Set([
   'toolResult.save',
   'toolResult.read',
   'resource.register',
-  'resource.resolve',
   'resource.read',
   'resource.list',
-  'resource.pin',
-  'resource.touch',
   'artifact.submit',
   'artifact.write',
   'artifact.edit',
@@ -78,22 +76,40 @@ export async function handleWorkspaceHostMethod(
   }
   if(method==='toolResult.read'){
     const purpose=args?.purpose==='maintenance'||args?.purpose==='summary'?args.purpose:'agent_read';
+    const formatResourceAsToolResult=(read:any,refFallback:unknown)=>({
+      ref:refFallback??read.ref.resourceId,
+      tool:read.descriptor.name,
+      totalChars:read.totalChars??0,
+      offset:read.offset??0,
+      limit:read.limit??0,
+      hasMore:!!read.hasMore,
+      nextOffset:read.nextOffset??null,
+      ...(read.matches?{matchCount:read.matches.length}:{}),
+      content:read.text??'',
+    });
     if(ctx.resources&&args?.resourceId){
       const read=await ctx.resources.read(resCtx,{resourceId:args.resourceId,version:args.version},{offset:args.offset,limit:args.limit,query:args.query,purpose});
-      return {
-        ref:args.ref??read.ref.resourceId,
-        tool:read.descriptor.name,
-        totalChars:read.totalChars??0,
-        offset:read.offset??0,
-        limit:read.limit??0,
-        hasMore:!!read.hasMore,
-        nextOffset:read.nextOffset??null,
-        ...(read.matches?{matchCount:read.matches.length}:{}),
-        content:read.text??'',
-      };
+      return formatResourceAsToolResult(read,args.ref);
     }
     if(!ctx.toolResults)throw new Error('结果外存功能未配置');
-    const out=await ctx.toolResults.read(active.chatId,args.ref,{offset:args.offset,limit:args.limit,query:args.query});
+    let out;
+    try{
+      out=await ctx.toolResults.read(active.chatId,args.ref,{offset:args.offset,limit:args.limit,query:args.query});
+    }catch(err:any){
+      const msg=String(err?.message??err??'');
+      const isNotFound=msg==='外存工具结果不存在或已过期';
+      if(isNotFound&&ctx.resources&&typeof args?.ref==='string'&&args.ref.trim()){
+        try{
+          const read=await ctx.resources.read(resCtx,{resourceId:args.ref.trim()},{offset:args.offset,limit:args.limit,query:args.query,purpose});
+          return formatResourceAsToolResult(read,args.ref.trim());
+        }catch(resErr:any){
+          const resMsg=String(resErr?.message??resErr??'');
+          if(resMsg==='资源或指定版本不存在')throw err;
+          throw resErr;
+        }
+      }
+      throw err;
+    }
     if(ctx.resources&&purpose==='agent_read'&&typeof args?.ref==='string'){
       const resolved=await ctx.resources.resolve(resCtx,{resultRef:args.ref}).catch(()=>null);
       if(resolved)await ctx.resources.touch(resCtx,resolved.resourceId,resolved.version).catch(()=>{});
@@ -104,26 +120,31 @@ export async function handleWorkspaceHostMethod(
     if(!ctx.resources)throw new Error('统一资源服务未配置');
     return ctx.resources.register(resCtx,args);
   }
-  if(method==='resource.resolve'){
-    if(!ctx.resources)throw new Error('统一资源服务未配置');
-    return ctx.resources.resolve(resCtx,args);
-  }
   if(method==='resource.read'){
     if(!ctx.resources)throw new Error('统一资源服务未配置');
     const purpose=args?.purpose==='maintenance'||args?.purpose==='summary'?args.purpose:'agent_read';
-    return ctx.resources.read(resCtx,args.ref??args,{offset:args.offset,limit:args.limit,query:args.query,encoding:args.encoding,refresh:args.refresh,purpose});
+    const refInput=args.ref??args;
+    try{
+      return await ctx.resources.read(resCtx,refInput,{offset:args.offset,limit:args.limit,query:args.query,encoding:args.encoding,refresh:args.refresh,purpose});
+    }catch(err:any){
+      const msg=String(err?.message??err??'');
+      const hasExplicitVersion=refInput?.version!==undefined&&refInput?.version!==null;
+      const rawId=typeof refInput?.resourceId==='string'?refInput.resourceId.trim():'';
+      if(msg==='资源或指定版本不存在'&&!hasExplicitVersion&&rawId&&ctx.toolResults){
+        try{
+          return await ctx.resources.read(resCtx,{resultRef:rawId},{offset:args.offset,limit:args.limit,query:args.query,encoding:args.encoding,refresh:args.refresh,purpose});
+        }catch(fbErr:any){
+          const fbMsg=String(fbErr?.message??fbErr??'');
+          if(fbMsg==='外存工具结果不存在或已过期'||fbMsg==='无效结果句柄')throw err;
+          throw fbErr;
+        }
+      }
+      throw err;
+    }
   }
   if(method==='resource.list'){
     if(!ctx.resources)throw new Error('统一资源服务未配置');
     return {items:await ctx.resources.list(resCtx,{provider:args?.provider,limit:args?.limit})};
-  }
-  if(method==='resource.pin'){
-    if(!ctx.resources)throw new Error('统一资源服务未配置');
-    return ctx.resources.pin(args.resourceId,args.version,args.holderKind,args.holderId,active.chatId,active.runId);
-  }
-  if(method==='resource.touch'){
-    if(!ctx.resources)throw new Error('统一资源服务未配置');
-    return ctx.resources.touch(resCtx,args.resourceId,args.version);
   }
   if(method==='artifact.submit'){
     if(!ctx.artifacts||args.scoped!==true)throw new Error('本轮产物工作区未配置');
@@ -240,15 +261,9 @@ export async function handleWorkspaceHostMethod(
         try{
           const stat=await file.stat();
           if(!stat.isFile()||stat.size>MAX_ARTIFACT_BYTES)throw new Error('分析输入必须是 10 MiB 以内的普通产物文件');
-          const bytes=Buffer.alloc(stat.size+1);
-          let offset=0;
-          while(offset<bytes.length){
-            const {bytesRead}=await file.read(bytes,offset,bytes.length-offset,null);
-            if(!bytesRead)break;
-            offset+=bytesRead;
-          }
-          if(offset!==stat.size)throw new Error('分析输入在读取期间发生变化');
-          return bytes.subarray(0,offset);
+          const data=await readHandleBytes(file,stat.size+1,null);
+          if(data.length!==stat.size)throw new Error('分析输入在读取期间发生变化');
+          return data;
         }finally{await file.close();}
       },
       publish:(name,bytes)=>artifacts.write(active.chatId,name,bytes.toString('base64'),'base64',runId),

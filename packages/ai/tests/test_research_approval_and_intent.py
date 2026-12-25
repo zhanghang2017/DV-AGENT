@@ -11,7 +11,6 @@ from dv_agent.research_intent import (
     browser_environment,
     classify_conversation_intent,
     draft_research_plan,
-    might_need_research_routing,
     normalize_public_origin,
     should_classify_intent,
 )
@@ -63,7 +62,7 @@ class ResearchApprovalAndIntentTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_intent_routing_and_toolless_research_plan_generation(self):
         self.assertTrue(should_classify_intent("查一下 MDN，GET 和 HEAD 有什么区别？给我一张对比表，附上来源。"))
-        self.assertTrue(might_need_research_routing("总结 React 19 与 18 的变化并附官方出处"))
+        self.assertTrue(should_classify_intent("总结 React 19 与 18 的变化并附官方出处"))
         self.assertFalse(should_classify_intent(""))
         self.assertFalse(should_classify_intent("/plan 整理笔记"))
         self.assertFalse(should_classify_intent("你好"))

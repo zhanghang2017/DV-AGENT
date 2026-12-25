@@ -1,4 +1,4 @@
-export const MAX_IMAGE_BYTES=20*1024*1024;
+const MAX_IMAGE_BYTES=20*1024*1024;
 const supported=new Set(['image/png','image/jpeg','image/webp','image/gif']);
 export function clipboardImages(clipboard){
   return [...(clipboard?.files??[])].filter(file=>supported.has(file.type)||/\.(png|jpe?g|webp|gif)$/i.test(file.name));

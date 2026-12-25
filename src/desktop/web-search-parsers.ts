@@ -145,33 +145,3 @@ export function parseBingSearchResults(html: string, limit = DEFAULT_SEARCH_LIMI
 
   return items;
 }
-
-export function parseGenericSearchLinks(html: string, baseUrl: string, limit = DEFAULT_SEARCH_LIMIT): WebSearchResultItem[] {
-  const items: WebSearchResultItem[] = [];
-  const seen = new Set<string>();
-  const baseOrigin = new URL(baseUrl).origin;
-  const anchorRegex = /<a\b[^>]*href="([^"]+)"[^>]*>([\s\S]*?)<\/a>/gi;
-  let match: RegExpExecArray | null;
-  while ((match = anchorRegex.exec(html)) !== null) {
-    const rawHref = decodeHtmlEntities(match[1]).trim();
-    if (!rawHref || rawHref.startsWith('#') || rawHref.startsWith('javascript:')) continue;
-    let resolved: string;
-    try {
-      resolved = unwrapSearchRedirect(new URL(rawHref, baseUrl).href);
-    } catch {
-      continue;
-    }
-    if (!/^https?:\/\//i.test(resolved) || isSearchEngineUrl(resolved)) continue;
-    try {
-      if (new URL(resolved).origin === baseOrigin) continue;
-    } catch {
-      continue;
-    }
-    const title = stripHtmlTags(match[2]);
-    if (title.length < 4 || seen.has(resolved)) continue;
-    seen.add(resolved);
-    items.push({ title, url: resolved, snippet: '' });
-    if (items.length >= limit) break;
-  }
-  return items;
-}

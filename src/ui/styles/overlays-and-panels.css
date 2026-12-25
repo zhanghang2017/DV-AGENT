@@ -95,7 +95,6 @@ html.omnibox-overlay .omnibox-row:has(.omnibox-remove):hover .omnibox-badge,html
 :is(.inline-search,.find-float input,.tools-toolbar input,.tools-toolbar .ui-picker-trigger,.tools-pagination .ui-picker-trigger):focus-visible{outline:2px solid var(--accent);outline-offset:1px}
 .browser-records-actions{display:flex;align-items:center;gap:8px}
 .browser-records-actions button{padding:5px 10px;font-size:11px}
-.browser-records{margin-top:10px;max-height:240px;overflow-y:auto;display:flex;flex-direction:column;gap:4px}
 .browser-record{display:flex;align-items:center;gap:8px;padding:6px 8px;border-radius:6px;background:transparent}
 .browser-record:hover,.browser-record:focus-within{background:#edf2f0}
 .browser-record-open{flex:1;min-width:0;border:0;background:transparent!important;padding:2px 4px;text-align:left;display:flex;flex-direction:column;gap:2px}
@@ -368,7 +367,6 @@ html.downloads-overlay .downloads-menu{position:static;margin:6px 14px 18px;widt
 #remove-selected-skill:hover::before{background:#dce9e2}
 .config-list .editor{margin:4px 0 8px}
 @media(prefers-reduced-motion:reduce){.icon-spin,.todo-status-icon.is-spinning,.work-step[data-live=true]>summary::before{animation:none}.composer #send,.composer #stop,#new-tab{transition:none}.composer #send:active:enabled,.composer #stop:active:enabled,#new-tab:active{transform:none}.composer #stop[data-phase=running] .svg-icon{animation:none}}
-.execution-content{padding:6px 0;overflow-wrap:anywhere}.execution-content p{margin:6px 0;white-space:pre-wrap}
 .image-attachments,.message-images{display:flex;gap:8px;flex-wrap:wrap;padding:8px 0}
 .image-attachments[hidden]{display:none}
 .image-attachment{position:relative;width:72px;height:72px}

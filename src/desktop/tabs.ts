@@ -22,7 +22,7 @@ const INTERNAL_PAGES:Record<string,string>={
   'dv://passwords':'密码管理'
 };
 export const isInternalUrl=(url:string)=>url in INTERNAL_PAGES;
-export function isSearchInput(value:string):boolean{
+function isSearchInput(value:string):boolean{
   const trimmed=value.trim();
   if(!trimmed)return false;
   const lower=trimmed.toLowerCase().replace(/\/+$/,'');
@@ -222,7 +222,7 @@ export async function resolveWebContentsTargetId(wc: Electron.WebContents): Prom
   }
 }
 export class Tabs {
-  items:Tab[]=[];active='';settings=false;findOpen=false;sideWidth=DEFAULT_SIDE_WIDTH;
+  items:Tab[]=[];active='';findOpen=false;sideWidth=DEFAULT_SIDE_WIDTH;
   private faviconCache=new Map<string,string>();
   constructor(private win:BrowserWindow,private store:TabStore,private emit:()=>void,private closed:(id:string)=>void,private saveError:(error:Error)=>void=()=>{},private onViewCreated:()=>void=()=>{},private onViewFocus:()=>void=()=>{},private onVisit:(url:string,title:string,tabId?:string)=>void=()=>{},private onFindEvent:(event:any)=>void=()=>{},private onContextMenu?:(tabId:string,params:Electron.ContextMenuParams)=>void,private getPartition:()=>string=()=>'persist:browser',private onSearch:(query:string)=>void=()=>{},private onNewIncognito:()=>void=()=>{},private certPolicy:CertificatePolicy=new CertificatePolicy()){}
   get side(){return this.items.find(t=>t.id===this.active)?.sideOpen??false;}
@@ -370,8 +370,7 @@ export class Tabs {
     delete tab.agentWorkOrigin;
     this.layout();this.persist();this.emit();
   }
-  reveal(id:string){const t=this.get(id);if(t.hidden){t.hidden=false;}this.select(id);}
-  select(id:string){const t=this.get(id);if(t.researchReady)throw new Error('调研标签页在后台运行');if(t.hidden)t.hidden=false;t.agentWork=false;if(this.active!==id)this.selectionChanged?.();this.active=id;this.settings=false;this.layout();this.persist();this.emit();}
+  select(id:string){const t=this.get(id);if(t.researchReady)throw new Error('调研标签页在后台运行');if(t.hidden)t.hidden=false;t.agentWork=false;if(this.active!==id)this.selectionChanged?.();this.active=id;this.layout();this.persist();this.emit();}
   async navigate(id:string,value:string){
     const t=this.get(id);
     if(isSearchInput(value))this.onSearch(value.trim());

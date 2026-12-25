@@ -22,8 +22,9 @@ from .dsml import fill_missing_tool_responses
 from .skill_workflow import SkillDefinition, SkillWorkflowService
 from .media import RunMediaBuffer
 from .react_loop import ReactLoopRunner
+from .model_service import _pop_empty_assistant
 from .parallel import RunParallelTracker, register_parallel_tool, run_parallel_tasks
-from .research_intent import browser_environment, classify_conversation_intent, draft_research_plan, might_need_research_routing
+from .research_intent import browser_environment, classify_conversation_intent, draft_research_plan, should_classify_intent
 from .tool_registry import ToolRegistry, activate_skill_tools, activate_tools, register_tool_result_read, register_tool_search
 from .control_tools import register_control_tools
 from .artifact_receipts import artifact_host
@@ -38,14 +39,6 @@ from .browser_state import (
 
 
 MAX_TOOL_ROUNDS = 80
-TOOL_LIMIT_NOTICE = "本轮工具调用已达到上限，请发送新消息继续。"
-
-
-def _pop_empty_assistant(chat: dict) -> None:
-    messages = chat.get("messages")
-    if messages and messages[-1].get("role") == "assistant" and not messages[-1].get("content") and not messages[-1].get("tool_calls"):
-        if not messages[-1].get("reasoning"):
-            messages.pop()
 
 
 def _stop_notice(run):
@@ -137,7 +130,7 @@ class AgentExecutor:
         user_text = str(getattr(context, "text", None) or current_user.get("content") or "")
         tab_url = getattr(context, "tab_url", None) or run.get("tabUrl") or ""
         run["browserEnvironment"] = browser_environment(user_text)
-        if not workflow and not context.skill and not run.get("parentRunId") and run.get("mode") == "craft" and might_need_research_routing(user_text):
+        if not workflow and not context.skill and not run.get("parentRunId") and run.get("mode") == "craft" and should_classify_intent(user_text):
             intent_info = await classify_conversation_intent(rt.model, context.model, context.key, user_text, tab_url)
             run["intent"] = intent_info["intent"]
             environments = {"public_research": "work", "external_lookup": "work", "open_site": "open", "current_page": "user"}
@@ -398,8 +391,21 @@ class RunSession:
                 message['runId'] = run['runId']
             sequence = self.sequence + 1
             cancelled = False
+            chat_copy = copy.deepcopy(chat)
+            checkpoint_payload = chat_copy.pop("_checkpointPayload", None)
+            expected_digest = chat_copy.pop("_expectedHistoryDigest", None)
+            checkpoint_args = {
+                "runId": run["runId"],
+                "sequence": sequence,
+                "run": copy.deepcopy(run),
+                "chat": chat_copy,
+            }
+            if isinstance(checkpoint_payload, dict):
+                checkpoint_args["checkpointPayload"] = checkpoint_payload
+            if isinstance(expected_digest, str) and expected_digest:
+                checkpoint_args["expectedHistoryDigest"] = expected_digest
             try:
-                commit = asyncio.create_task(self.host("run.checkpoint", {"runId": run["runId"], "sequence": sequence, "run": copy.deepcopy(run), "chat": copy.deepcopy(chat)}))
+                commit = asyncio.create_task(self.host("run.checkpoint", checkpoint_args))
                 try:
                     response = await asyncio.shield(commit)
                 except asyncio.CancelledError:
@@ -411,6 +417,10 @@ class RunSession:
                 if cancelled:
                     raise asyncio.CancelledError() from None
                 raise AppError("任务记录保存失败；已发出的操作可能已生效，请重启应用恢复", "STORAGE_FAILED") from None
+            if isinstance(checkpoint_payload, dict):
+                chat.pop("_checkpointPayload", None)
+            if isinstance(expected_digest, str) and expected_digest:
+                chat.pop("_expectedHistoryDigest", None)
             self.sequence = sequence
             if cancelled:
                 raise asyncio.CancelledError()
@@ -576,29 +586,6 @@ class TaskRuntime:
             mcp=self.mcp,
             host=self.host,
             mcp_service=self.mcp_service,
-        )
-
-    async def authorize_mcp(self, run, server_id, name, args, session=None):
-        await self.mcp_service.authorize(
-            host=self.host,
-            mcp=self.mcp,
-            run=run,
-            server_id=server_id,
-            name=name,
-            args=args,
-            session=session or self.runs.get(run["runId"]) or self,
-        )
-
-    async def invoke_mcp(self, run, server, name, args, *, authorize=True, session=None):
-        return await self.mcp_service.invoke(
-            host=self.host,
-            mcp=self.mcp,
-            run=run,
-            server=server,
-            name=name,
-            args=args,
-            session=session or self.runs.get(run["runId"]) or self,
-            authorize=authorize,
         )
 
     def make_tools(self, run, session=None):

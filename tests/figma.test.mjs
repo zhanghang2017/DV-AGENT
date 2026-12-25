@@ -100,10 +100,12 @@ test('Figma image export resolves only the selected node as a 1x PNG',async()=>{
   assert.deepEqual(await reader.exportImage({url:frameURL}),{
     downloadUrl:signed,
     filename:'figma-ABC123-12-34.png',
+    sourceKey:'figma:ABC123:12:34@1',
     origin:{provider:'figma',source:'figma',resourceId:'ABC123:12:34',uri:frameURL,fileKey:'ABC123',nodeId:'12:34',scale:1},
     transform:{scaleX:1,scaleY:1,offsetX:0,offsetY:0},
-    purpose:'reference',
-    isReference:true,
+    saveTo:'resource',
+    purpose:'asset',
+    isReference:false,
   });
   assert.equal((await reader.exportImage({url:file,nodeId:'31:4'})).filename,'figma-ABC123-31-4.png');
   await assert.rejects(reader.exportImage({url:file,nodeId:'0:0'}),/无法渲染/);
@@ -296,8 +298,96 @@ test('Figma renderPreview and exportImage return normalized origin metadata',asy
   assert.equal(prev.origin.sourceHeight,1080);
 
   const exp=await reader.exportImage({url:frameURL,scale:1});
-  assert.equal(exp.isReference,true);
+  assert.equal(exp.purpose,'asset');
+  assert.equal(exp.isReference,false);
+  assert.equal(exp.saveTo,'resource');
+  assert.equal(exp.sourceKey,'figma:ABC123:12:34@1');
   assert.equal(exp.origin.fileKey,'ABC123');
   assert.equal(exp.origin.nodeId,'12:34');
   assert.equal(exp.origin.scale,1);
+});
+
+test('Figma cursor rejects wrong-tool reuse with explicit tool name and retains up to 32 snapshots',async()=>{
+  const makeFrame=(idx)=>({
+    id:`1:${idx}`,name:`Frame ${idx}`,type:'FRAME',absoluteBoundingBox:box(0,0,1920,1080),
+    children:Array.from({length:120},(_,i)=>({
+      id:`${idx}:${i+10}`,name:`Layer ${'X'.repeat(40)} ${i}`,type:'TEXT',characters:`Content ${'Y'.repeat(50)} ${i}`,
+      absoluteBoundingBox:box(0,i*20,200,18),
+    })),
+  });
+  const reader=createFigmaReader({token:'test-token',fetcher:async(url)=>{
+    const id=url.searchParams.get('ids');
+    const idx=Number(id.split(':')[1]);
+    return Response.json({name:'首页',nodes:{[id]:{document:makeFrame(idx)}}});
+  }});
+  const f1=await reader.readFrame({url:file,nodeId:'1:1'});
+  assert.equal(f1.truncated,true);
+  await assert.rejects(()=>reader.readOutline({url:file,nodeId:'1:1',cursor:f1.nextCursor}),/figma_read_frame/);
+  const o1=await reader.readOutline({url:file,nodeId:'1:1'});
+  assert.equal(o1.truncated,true);
+  await assert.rejects(()=>reader.readFrame({url:file,nodeId:'1:1',cursor:o1.nextCursor}),/figma_outline/);
+  // Create 20 additional snapshots; original f1 cursor must still survive under 32-slot LRU
+  for(let k=2;k<=21;k++)await reader.readFrame({url:file,nodeId:`1:${k}`});
+  const f1Next=await reader.readFrame({url:file,nodeId:'1:1',cursor:f1.nextCursor});
+  assert.ok(Array.isArray(f1Next.layers)&&f1Next.layers.length>0);
+});
+
+test('Figma exportImage supports batch nodeIds in one request and explicit saveTo=downloads',async()=>{
+  const calls=[];
+  const reader=createFigmaReader({token:'test-token',fetcher:async(url)=>{
+    calls.push({ids:url.searchParams.get('ids'),scale:url.searchParams.get('scale')});
+    return Response.json({images:{
+      '20:10':'https://assets.example.test/20-10.png',
+      '20:11':'https://assets.example.test/20-11.png',
+    }});
+  }});
+  const batch=await reader.exportImage({url:file,nodeIds:['20-10','20:11','20:10'],scale:2});
+  assert.equal(calls.length,1);
+  assert.equal(calls[0].ids,'20:10,20:11');
+  assert.equal(calls[0].scale,'2');
+  assert.equal(batch.saveTo,'resource');
+  assert.equal(batch.purpose,'asset');
+  assert.equal(batch.isReference,false);
+  assert.equal(batch.items.length,2);
+  assert.equal(batch.items[0].sourceKey,'figma:ABC123:20:10@2');
+  assert.equal(batch.items[1].filename,'figma-ABC123-20-11.png');
+
+  const dl=await reader.exportImage({url:file,nodeId:'20:10',scale:2,saveTo:'downloads'});
+  assert.equal(dl.saveTo,'downloads');
+  assert.equal(dl.purpose,'asset');
+  assert.equal(dl.isReference,false);
+});
+
+test('Figma readFrame compacts 8-row module below 11KB inline budget while preserving text, colors, gradients and asset candidates',async()=>{
+  const rows=Array.from({length:8},(_,i)=>({
+    id:`25:${17+i}`,name:`Row ${i+1}`,type:'FRAME',layoutMode:'HORIZONTAL',itemSpacing:8,
+    absoluteBoundingBox:box(20+(i>=4?250:0),613+(i%4)*34,210,32),
+    fills:[{type:'GRADIENT_LINEAR',gradientHandlePositions:[{x:0,y:0},{x:1,y:0}],gradientStops:[{position:0,color:{r:0.1,g:0.3,b:0.7,a:1}},{position:1,color:{r:0.0,g:0.1,b:0.4,a:0.6}}]}],
+    children:[
+      {id:`30:${i}`,name:'badge',type:'RECTANGLE',absoluteBoundingBox:box(22,617,16,24),fills:[{type:'IMAGE',imageRef:`img-${i}`}]},
+      {id:`31:${i}`,name:'company',type:'TEXT',characters:`企业名称${i+1}`,absoluteBoundingBox:box(44,619,100,20),fills:[{type:'SOLID',color:{r:1,g:1,b:1,a:0.7}}],style:{fontFamily:'Alibaba PuHuiTi',fontSize:14,fontWeight:400,textAlignHorizontal:'LEFT',lineHeightPx:20.123456,letterSpacing:0}},
+      {id:`32:${i}`,name:'score',type:'TEXT',characters:String(95-i),absoluteBoundingBox:box(160,618,40,22),fills:[{type:'SOLID',color:{r:1,g:1,b:1,a:1}}],style:{fontFamily:'Alibaba PuHuiTi',fontSize:16,fontWeight:500,textAlignHorizontal:'RIGHT',lineHeightPx:21.953125,letterSpacing:0}},
+    ],
+  }));
+  const card={
+    id:'25:29',name:'RISE品牌竞争力',type:'FRAME',layoutMode:'VERTICAL',itemSpacing:10,
+    absoluteBoundingBox:box(20,577,460,170),
+    children:[
+      {id:'1:159',name:'RISE品牌竞争力',type:'TEXT',characters:'RISE品牌竞争力',absoluteBoundingBox:box(20,577,460,26),fills:[{type:'SOLID',color:{r:0,g:0.843,b:1,a:1}}],style:{fontFamily:'Alibaba PuHuiTi',fontSize:20,fontWeight:500,textAlignHorizontal:'LEFT',lineHeightPx:26,letterSpacing:0.4}},
+      ...rows,
+    ],
+  };
+  const reader=createFigmaReader({token:'test-token',fetcher:async()=>Response.json({name:'首页',nodes:{'25:29':{document:card}}})});
+  const res=await reader.readFrame({url:file,nodeId:'25:29'});
+  const bytes=Buffer.byteLength(JSON.stringify(res));
+  assert.equal(res.truncated,false,'8-row card must fit in a single page');
+  assert.ok(bytes<11000,`expected compact payload < 11000 bytes, got ${bytes}`);
+  const row0=res.layers.find(l=>l.id==='25:17');
+  assert.match(row0.style.css.background,/linear-gradient/);
+  assert.equal(row0.style.fills,undefined,'translated linear gradient should not duplicate fills stops');
+  const text0=res.layers.find(l=>l.id==='31:0');
+  assert.equal(text0.text,'企业名称1');
+  assert.equal(text0.style.font.align,undefined,'default LEFT align omitted');
+  assert.equal(text0.style.font.letterSpacing,undefined,'zero letterSpacing omitted');
+  assert.equal(text0.style.font.lineHeight,20.12);
 });

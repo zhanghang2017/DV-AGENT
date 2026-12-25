@@ -71,23 +71,11 @@ export class BuiltinMcpRegistry {
     return this.services.get(id) as BuiltinMcpService<TContext> | undefined;
   }
 
-  list(): BuiltinMcpService<any>[] {
-    return [...this.services.values()];
-  }
-
   onToolsUpdated(listener: (id: string, tools: BuiltinMcpToolDefinition[]) => void | Promise<void>): () => void {
     this.listeners.add(listener);
     return () => {
       this.listeners.delete(listener);
     };
-  }
-
-  async connect(id: string): Promise<void> {
-    const service = this.services.get(id);
-    if (!service) {
-      throw new Error(`未注册内置 MCP 服务: ${id}`);
-    }
-    await service.connect();
   }
 
   async listTools(id: string): Promise<BuiltinMcpToolDefinition[]> {

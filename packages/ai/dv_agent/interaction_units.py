@@ -170,22 +170,6 @@ def parse_interaction_units(messages: list[dict[str, Any]]) -> list[InteractionU
     return resolved
 
 
-def legal_compact_splits(units: list[InteractionUnit]) -> list[int]:
-    """Return all legal message split indices (strictly > 0) before any frontier."""
-    splits: list[int] = []
-    for idx, unit in enumerate(units):
-        if unit.is_frontier:
-            break
-        # Never compact past the last non-frontier unit if it leaves nothing unless caller decides,
-        # but every unit boundary before a frontier is structurally legal.
-        if idx > 0:
-            splits.append(unit.start)
-    # Also include the end of the last complete non-frontier unit if followed by another unit.
-    if units and not units[-1].is_frontier and units[-1].end not in splits and units[-1].start > 0:
-        pass
-    return splits
-
-
 def default_compact_split(units: list[InteractionUnit]) -> int:
     """Choose the default compaction split boundary preserving the latest user turn or recent rounds."""
     non_frontier = [u for u in units if not u.is_frontier]

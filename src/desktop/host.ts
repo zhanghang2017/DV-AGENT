@@ -3,7 +3,8 @@ import path from 'node:path';
 import {BrowserTools,handoffPageUrl} from './browser-tools.js';
 import {buildTabContext,MAX_SHARED_TABS,sanitizeOrigin,type SharedTabGrant} from './tabs.js';
 import type {Tabs} from './tabs.js';
-import {builtinPackages,type BuiltinSkillPackage,type PngToolEffect} from './builtin-packages.js';
+import {builtinPackages,type BuiltinSkillPackage,type PngToolEffect,type PngTransferItem} from './builtin-packages.js';
+import {fetchValidatedPngBytes} from './downloads.js';
 import type {ChatImages} from './chat-images.js';
 import type {ToolResults} from './tool-results.js';
 import {type ArtifactsStore} from './artifacts.js';
@@ -20,8 +21,9 @@ import {classifyHttpResponse} from './web-tools.js';
 interface PngDownloads {
   directory():string;
   save(url:string,filename:string,signal:AbortSignal):Promise<unknown>;
+  fetchBytes?(url:string,filename:string,signal:AbortSignal):Promise<Buffer>;
 }
-interface EffectTicket {id:string;server:string;tool:string}
+interface EffectTicket {id:string;server:string;tool:string;saveTo?:'resource'|'downloads'}
 const effectScopePrefix=(server:string)=>'mcp-effect:'+encodeURIComponent(server)+':';
 const toolScopeServer=(scope:string)=>{
   if(!scope.startsWith('mcp-tool:'))return undefined;
@@ -625,15 +627,6 @@ export class DesktopHost {
       if(!this.builtinMcp.get('playwright'))return {tools:[]};
       return {tools:await this.builtinMcp.listTools('playwright')};
     }
-    if(method==='mcp.builtin.status'){
-      return {services:this.builtinMcp.statusSnapshot()};
-    }
-    if(method==='mcp.builtin.reconnect'){
-      const id=typeof args?.id==='string'&&args.id?args.id:'playwright';
-      const tools=await this.builtinMcp.reconnect(id);
-      this.changed();
-      return {id,tools,services:this.builtinMcp.statusSnapshot()};
-    }
     const active=this.get(args.runId);active.controller.signal.throwIfAborted();
     if(method==='run.handoff.pending'||method==='browser.handoff_state')return this.handoff(active,method==='browser.handoff_state',args.tabId);
     if(WORKSPACE_HOST_METHODS.has(method)){
@@ -668,6 +661,7 @@ export class DesktopHost {
           tools:this.tools,
           builtinMcp:this.builtinMcp,
           images:this.images,
+          artifacts:this.artifacts,
           resources:this.resources,
           get:runId=>this.get(runId),
           assertBrowserAvailable:runActive=>this.assertBrowserAvailable(runActive),
@@ -700,33 +694,113 @@ export class DesktopHost {
       return this.authorize(args.runId,args.scope,String(args.detail??'').slice(0,4000));
     }
     if(method==='mcp.effect.prepare'||method==='mcp.effect.complete'){
-      if(!this.downloads)throw new Error('桌面下载能力不可用');
       const {server,tool}=args,effect=this.effect(server,tool);
       if(method==='mcp.effect.prepare'){
         if(!args.input||typeof args.input!=='object'||Array.isArray(args.input))throw new Error('无效工具参数');
+        const requestedSaveTo=(args.input as Record<string,unknown>).saveTo;
+        const saveTo:'resource'|'downloads'=requestedSaveTo==='downloads'?'downloads':(this.resources&&requestedSaveTo!=='downloads'&&server==='builtin-figma'?'resource':'downloads');
+        if(saveTo==='downloads'&&!this.downloads)throw new Error('桌面下载能力不可用');
         delete active.effectTicket;
         const detail=effect.prepare(args.input).slice(0,4000);
-        await this.authorize(args.runId,effectScopePrefix(server)+tool,detail+'\n保存到 '+this.downloads.directory());
+        const destLine=saveTo==='resource'
+          ?'\n保存到受控任务资源区（随任务生命周期自动管理）'
+          :'\n保存到 '+this.downloads!.directory();
+        await this.authorize(args.runId,effectScopePrefix(server)+tool,detail+destLine);
         this.get(args.runId).controller.signal.throwIfAborted();
         const id=randomUUID();
-        active.effectTicket={id,server,tool};
+        active.effectTicket={id,server,tool,saveTo};
         return id;
       }
       const ticket=active.effectTicket;
       if(!ticket||ticket.id!==args.ticket||ticket.server!==server||ticket.tool!==tool)throw new Error('工具操作尚未授权或授权已失效');
       delete active.effectTicket;
       const transfer=effect.transfer(args.result);
-      const saved=await this.downloads.save(transfer.url,transfer.filename,active.controller.signal);
-      if(saved&&typeof saved==='object'&&(transfer.origin||transfer.transform)){
-        return {
-          ...(saved as Record<string,unknown>),
-          ...(transfer.origin?{origin:transfer.origin}:{}),
-          ...(transfer.transform?{transform:transfer.transform}:{}),
-          purpose:'reference',
-          isReference:true,
-        };
+      const isBatch='items' in transfer&&Array.isArray(transfer.items);
+      const items:PngTransferItem[]=isBatch?transfer.items:[transfer as PngTransferItem];
+      const useResource=(ticket.saveTo==='resource'||transfer.saveTo==='resource')&&ticket.saveTo!=='downloads'&&transfer.saveTo!=='downloads'&&Boolean(this.resources);
+      if(!useResource&&!this.downloads)throw new Error('桌面下载能力不可用');
+
+      const saveOne=async(item:PngTransferItem)=>{
+        const resolvedPurpose=item.purpose||'asset';
+        const resolvedIsRef=item.isReference===true;
+        if(useResource&&this.resources){
+          const fetcher=this.downloads?.fetchBytes
+            ?this.downloads.fetchBytes(item.url,item.filename,active.controller.signal)
+            :fetchValidatedPngBytes(item.url,item.filename,active.controller.signal);
+          const pngBytes=await fetcher;
+          const desc=await this.resources.register(
+            {profileId:active.profileId??'',chatId:active.chatId,runId:args.runId,parentRunId:args.runId!==active.runId?active.runId:undefined},
+            {
+              provider:'external_mcp',
+              sourceKey:item.sourceKey||`mcp-png:${server}:${item.filename}`,
+              name:item.filename,
+              mimeType:'image/png',
+              capabilities:['read','preview','mount'],
+              trustLevel:'unverified_external',
+              hostSaved:true,
+              contentVerified:true,
+              origin:{provider:'external_mcp',server,...(item.origin??{})},
+              content:pngBytes,
+              holderKind:'run_temp',
+              holderId:active.runId,
+            },
+          );
+          return {
+            resourceId:desc.resourceId,
+            imageId:desc.resourceId,
+            version:desc.version,
+            filename:desc.name,
+            path:desc.storageRef,
+            mimeType:'image/png',
+            sizeBytes:desc.sizeBytes,
+            ...(item.nodeId?{nodeId:item.nodeId}:{}),
+            ...(item.origin?{origin:item.origin}:{}),
+            ...(item.transform?{transform:item.transform}:{}),
+            purpose:resolvedPurpose,
+            isReference:resolvedIsRef,
+            saveTo:'resource' as const,
+            uploadHint:'已保存至受控任务资源区；如需传给页面 JS 上传（如 sdk.uploadImage(File)），请调用 browser_evaluate 并传 files=[{key, filename, source:{type:"imageRef", id: resourceId}}]；如需查看图像请调用 readImage(source:{type:"imageRef", id: resourceId})。',
+          };
+        }
+        const saved=await this.downloads!.save(item.url,item.filename,active.controller.signal);
+        if(saved&&typeof saved==='object'&&(item.origin||item.transform||isBatch||transfer.saveTo)){
+          return {
+            ...(saved as Record<string,unknown>),
+            ...(item.nodeId?{nodeId:item.nodeId}:{}),
+            ...(item.origin?{origin:item.origin}:{}),
+            ...(item.transform?{transform:item.transform}:{}),
+            purpose:resolvedPurpose,
+            isReference:resolvedIsRef,
+            saveTo:'downloads' as const,
+            uploadHint:'已保存为本地图片；如需传入页面 JS 上传（如 sdk.uploadImage(File)），可直接调用 browser_evaluate 并通过 files=[{key, source:{type:"file", path}}] 注入为浏览器 File 对象。',
+          };
+        }
+        return saved;
+      };
+
+      if(!isBatch){
+        return await saveOne(items[0]);
       }
-      return saved;
+      // Bounded concurrency (max 4 in-flight downloads) for batch PNG exports.
+      const results:unknown[]=new Array(items.length);
+      let cursor=0;
+      const workerCount=Math.min(4,items.length);
+      await Promise.all(Array.from({length:workerCount},async()=>{
+        while(cursor<items.length){
+          const idx=cursor++;
+          results[idx]=await saveOne(items[idx]);
+        }
+      }));
+      return {
+        items:results,
+        count:results.length,
+        saveTo:useResource?'resource':'downloads',
+        purpose:'asset',
+        isReference:false,
+        uploadHint:useResource
+          ?'批量切图已保存至受控任务资源区；如需上传请调用 browser_evaluate 并通过 files=[{key, filename, source:{type:"imageRef", id: item.resourceId}}] 注入；如需查看图像请调用 readImage(source:{type:"imageRef", id: item.resourceId})。'
+          :'批量切图已保存至下载目录；如需上传请调用 browser_evaluate 并通过 files=[{key, source:{type:"file", path: item.path}}] 注入。',
+      };
     }
     throw new Error('不支持的桌面能力');
   }

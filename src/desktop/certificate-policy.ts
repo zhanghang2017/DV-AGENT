@@ -55,7 +55,7 @@ export function isCertificateError(code: number, description = ''): boolean {
   return upper.includes('ERR_CERT_') || upper.includes('ERR_SSL_PINNED') || upper.includes('ERR_CERTIFICATE_');
 }
 
-export function normalizeCertOrigin(rawUrl: string): { origin: string; host: string } {
+function normalizeCertOrigin(rawUrl: string): { origin: string; host: string } {
   try {
     const parsed = new URL(rawUrl);
     if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {

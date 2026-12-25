@@ -348,18 +348,18 @@ def register_workspace_tools(registry, session, run: dict, host, config) -> None
 
     async def submit_artifact(args):
         item = next((item for item in run.get("deliverables", []) if item["id"] == args.get("id")), None)
+        if not item:
+            raise AppError("请提供已登记的交付项 ID", "INVALID_ARGUMENT")
         name = args.get("name")
-        if not item or not isinstance(name, str) or not name.strip():
-            raise AppError("请提供已登记的交付项 ID 和文件相对路径", "INVALID_ARGUMENT")
-        receipts = run.setdefault("deliveryReceipts", {})
-        prior = receipts.get(item["id"])
-        name = args.get("name")
+        name = name.strip() if isinstance(name, str) and name.strip() else None
         res_ref = args.get("resourceRef") if isinstance(args.get("resourceRef"), dict) else None
         if not name and not res_ref:
-            raise AppError("artifact_submit 需要 name 或 resourceRef", "INVALID_ARGUMENT")
+            raise AppError("请提供已登记的交付项 ID 和文件相对路径或 resourceRef", "INVALID_ARGUMENT")
+        receipts = run.setdefault("deliveryReceipts", {})
+        prior = receipts.get(item["id"])
         if name:
             if any(
-                other["sourceName"].casefold() == name.strip().replace("\\", "/").casefold()
+                other["sourceName"].casefold() == name.replace("\\", "/").casefold()
                 for key, other in receipts.items()
                 if key != item["id"]
             ):
@@ -591,9 +591,16 @@ def register_workspace_tools(registry, session, run: dict, host, config) -> None
                     results[rel_path] = {"error": str(err)}
             activate_skill_tools(run, registry, results.get("SKILL.md"), allowed)
             return {"id": selected["id"], "files": results}
-        target_file = args.get("file", "SKILL.md")
+        target_file = str(args.get("file") or "SKILL.md").strip() or "SKILL.md"
+        if context and any(has_active_skill_read(context.chat, ref, target_file) for ref in {skill_ref, selected["id"]}):
+            return {
+                "id": selected["id"],
+                "file": target_file,
+                "deduplicated": True,
+                "note": "该技能文档已在当前活跃上下文中，无需重复读取，请直接基于已读内容推进执行。",
+            }
         content = await asyncio.to_thread(read_skill, selected["directory"], target_file)
-        if str(target_file or "SKILL.md") == "SKILL.md":
+        if target_file == "SKILL.md":
             activate_skill_tools(run, registry, content, allowed)
         return content
 
@@ -650,10 +657,6 @@ def register_workspace_tools(registry, session, run: dict, host, config) -> None
             round_idx=int((run.get("metrics") or {}).get("toolCalls") or 0),
         )
 
-    def _workspace_pre_dispatch(*, run, chat, args, **_kw):
-        if isinstance(args, dict) and "command" in args:
-            deliverables.check_workspace_retry(chat["traces"], run["runId"], args)
-
     async def read_resource(args):
         if not isinstance(args, dict) or not isinstance(args.get("resourceId"), str) or not args["resourceId"].strip():
             raise AppError("resource_read 需要非空 resourceId", "INVALID_ARGUMENT")
@@ -701,11 +704,8 @@ def register_workspace_tools(registry, session, run: dict, host, config) -> None
             extra["commit"] = commit_document
         if name in {"skill_read", "skill_image_read", "image_crop"}:
             extra["execution"] = ExecutionPolicy()
-        if name == "skill_read":
-            extra["clear_policy"] = "protected"
         if name == "workspace_exec":
             extra["execution"] = ExecutionPolicy("host", track_uncertain_effects=False)
-            extra["pre_dispatch"] = _workspace_pre_dispatch
             extra["normalize_result"] = default_workspace_normalize_result
         elif name == "artifact_submit":
             extra["visibility_check"] = lambda r: bool(r.get("deliverables"))

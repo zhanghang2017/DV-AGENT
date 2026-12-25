@@ -15,7 +15,7 @@ interface BoundTabEntry {
 }
 
 const CDP_TOKEN_PATH_RE = /\/cdp\/[0-9a-fA-F]{16,}/g;
-const CDP_BEARER_RE = /\bBearer\s+[A-Za-z0-9\-._~+/]+=*/gi;
+export const BEARER_TOKEN_RE = /\bBearer\s+[A-Za-z0-9\-._~+/]+=*/gi;
 
 /**
  * Redacts bridge path tokens and Bearer headers from connection errors, logs, and diagnostics.
@@ -23,7 +23,7 @@ const CDP_BEARER_RE = /\bBearer\s+[A-Za-z0-9\-._~+/]+=*/gi;
 export function redactCdpCredentials(text: string, token?: string): string {
   let out = String(text ?? '')
     .replace(CDP_TOKEN_PATH_RE, '/cdp/[REDACTED]')
-    .replace(CDP_BEARER_RE, 'Bearer [REDACTED]');
+    .replace(BEARER_TOKEN_RE, 'Bearer [REDACTED]');
   if (token && token.length >= 8) {
     out = out.split(token).join('[REDACTED]');
   }

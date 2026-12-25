@@ -186,17 +186,6 @@ class Phase4AInteractionsTest(unittest.IsolatedAsyncioTestCase):
                 ]
             })
 
-    def test_tool_streak_keeps_eval_count_across_passive_reads(self):
-        from dv_agent.execution import ExecutionLedger
-        _, _, run, _ = _make_session()
-        ledger = ExecutionLedger(run, {"maxModelRequests": 30, "maxActiveMs": 0})
-        for _ in range(5):
-            self.assertFalse(ledger.record_tool_streak("browser_eval"))
-        self.assertFalse(ledger.record_tool_streak("browser_screenshot"))
-        self.assertFalse(ledger.record_tool_streak("browser_snapshot"))
-        self.assertTrue(ledger.record_tool_streak("browser_eval"))
-        self.assertEqual(ledger.tool_streak, 6)
-
     async def test_browser_handoff_isolates_credentials_and_reports_url_change(self):
         runtime, session, run, _ = _make_session()
         task = asyncio.create_task(handle_browser_handoff(runtime.host, session, run, {

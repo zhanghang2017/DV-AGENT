@@ -300,8 +300,8 @@ def register_browser_tools(registry, session, run: dict, host, browser_tools: li
         host_scope = shot.get("captureScope") if isinstance(shot, dict) and isinstance(shot.get("captureScope"), str) and shot["captureScope"].strip() else ""
         if host_scope:
             capture_scope = host_scope.strip()
-        elif shot_args.get("selector"):
-            capture_scope = f"selector:{shot_args['selector']}"
+        elif raw_selector:
+            capture_scope = f"selector:{raw_selector}"
         elif isinstance(shot, dict) and isinstance(shot.get("fullPage"), bool):
             capture_scope = "full_page" if shot["fullPage"] else "viewport"
         else:
@@ -361,7 +361,7 @@ def register_browser_tools(registry, session, run: dict, host, browser_tools: li
         await session.checkpoint()
         ratio_hint = (
             "当前整页截图与参考图宽高比差异较大（可能包含设计器侧边栏/工具栏），建议传入纯净画布容器的 selector（如画布根节点）或切换到预览页重新对比"
-            if diff.get("ratioMismatch") and not shot_args.get("selector")
+            if diff.get("ratioMismatch") and not raw_selector
             else None
         )
         return {
@@ -466,6 +466,11 @@ def register_browser_tools(registry, session, run: dict, host, browser_tools: li
             if name in ("readImage", "readimage") and isinstance(args, dict):
                 media = getattr(session, "media", None)
                 source = args.get("source")
+                if isinstance(source, dict) and source.get("type") == "file" and isinstance(source.get("path"), str):
+                    if media is not None and hasattr(media, "resolve_file_for_read"):
+                        cached_file = media.resolve_file_for_read(source["path"])
+                        if cached_file is not None:
+                            return cached_file
                 if isinstance(source, dict) and source.get("type") in ("attachment", "imageRef") and isinstance(source.get("id"), str):
                     if source.get("type") == "imageRef":
                         await restore_image_reference(session, run, host, source["id"])
@@ -486,6 +491,15 @@ def register_browser_tools(registry, session, run: dict, host, browser_tools: li
                             if session.context and isinstance(fallback_resp.get("tabContext"), list):
                                 session.context.tab_context = fallback_resp["tabContext"]
                             return fallback_resp["result"]
+                        except AppError as err:
+                            if err.code in ("PERMISSION_DENIED", "FORBIDDEN"):
+                                raise
+                            avail = media.list_available_image_ids() if media is not None and hasattr(media, "list_available_image_ids") else []
+                            raise AppError(
+                                f"未找到可引用的图片 ID：{source['id']}",
+                                "IMAGE_REF_NOT_FOUND",
+                                {"availableImageIds": avail},
+                            )
                         except Exception:
                             avail = media.list_available_image_ids() if media is not None and hasattr(media, "list_available_image_ids") else []
                             raise AppError(
@@ -493,8 +507,41 @@ def register_browser_tools(registry, session, run: dict, host, browser_tools: li
                                 "IMAGE_REF_NOT_FOUND",
                                 {"availableImageIds": avail},
                             )
+            dispatch_args = args
+            if name == "browser_evaluate" and isinstance(args, dict) and isinstance(args.get("files"), list):
+                media = getattr(session, "media", None)
+                resolved_files = []
+                for item in args["files"]:
+                    if not isinstance(item, dict):
+                        resolved_files.append(item)
+                        continue
+                    source = item.get("source")
+                    if isinstance(source, dict) and source.get("type") == "imageRef" and isinstance(source.get("id"), str):
+                        ref_id = source["id"].strip()
+                        if ref_id:
+                            await restore_image_reference(session, run, host, ref_id)
+                            media = getattr(session, "media", None)
+                            if media is not None and hasattr(media, "_resolve_source_entry"):
+                                try:
+                                    resolved_id, entry = media._resolve_source_entry(ref_id)
+                                    b64 = entry.get("b64")
+                                    if isinstance(b64, str) and b64:
+                                        mime_type = str(entry.get("mimeType") or "image/png")
+                                        ext = mime_type.split("/")[-1].replace("jpeg", "jpg").replace("svg+xml", "svg")
+                                        default_name = str(entry.get("name") or f"{resolved_id}.{ext}")
+                                        resolved_files.append({
+                                            "key": item.get("key"),
+                                            "filename": item.get("filename") or default_name,
+                                            "mimeType": mime_type,
+                                            "dataBase64": b64,
+                                        })
+                                        continue
+                                except AppError:
+                                    pass
+                    resolved_files.append(item)
+                dispatch_args = {**args, "files": resolved_files}
             started = time.monotonic()
-            response = await host("browser.run", {"runId": run["runId"], "name": name, "args": args, "environment": run.get("browserEnvironment")}, timeout=0)
+            response = await host("browser.run", {"runId": run["runId"], "name": name, "args": dispatch_args, "environment": run.get("browserEnvironment")}, timeout=0)
             run["tabId"] = response["tabId"]
             if session.context and isinstance(response.get("tabContext"), list):
                 session.context.tab_context = response["tabContext"]
@@ -506,14 +553,20 @@ def register_browser_tools(registry, session, run: dict, host, browser_tools: li
                 media = getattr(session, "media", None)
                 source = args.get("source")
                 if isinstance(source, dict) and source.get("type") == "file" and isinstance(source.get("path"), str):
+                    disk_path = source["path"].strip()
+                    if disk_path:
+                        result = {**result, "path": disk_path}
+                        if isinstance(result.get("meta"), dict) and not result["meta"].get("path"):
+                            result["meta"] = {**result["meta"], "path": disk_path}
                     origin_info = media.lookup_path_origin(source["path"]) if media is not None and hasattr(media, "lookup_path_origin") else None
                     if isinstance(origin_info, dict):
+                        resolved_purpose = origin_info.get("purpose", "asset")
                         result = {
                             **result,
                             "kind": origin_info.get("kind", "original"),
-                            "purpose": origin_info.get("purpose", "reference"),
-                            "imageKind": origin_info.get("imageKind", "design_reference"),
-                            "isReference": origin_info.get("purpose") == "reference",
+                            "purpose": resolved_purpose,
+                            "imageKind": origin_info.get("imageKind", "design_reference" if resolved_purpose == "reference" else "other"),
+                            "isReference": resolved_purpose == "reference",
                             **({"origin": origin_info["origin"]} if isinstance(origin_info.get("origin"), dict) else {}),
                             **({"transform": origin_info["transform"]} if isinstance(origin_info.get("transform"), dict) else {}),
                         }

@@ -6,9 +6,8 @@ import unittest
 from types import SimpleNamespace
 
 from dv_agent.compact import resolve_context_budget
-from dv_agent.context_projection import evict_tool_bodies_lru, replay_evicted_tool_bodies
+from dv_agent.context_projection import replay_evicted_tool_bodies
 from dv_agent.errors import AppError
-from dv_agent.model import resolve_step_model_config
 from dv_agent.runtime import (
     AgentExecutor,
     RunContext,
@@ -76,39 +75,13 @@ class RuntimeOptimizationsTest(unittest.IsolatedAsyncioTestCase):
         for i in range(1, 6):
             self.assertTrue(any(f"img-{i}" in txt for txt in seen_images))
 
-    def test_clear_tool_results_excludes_skill_read_and_budget_thresholds(self):
+    def test_unified_80_percent_budget_thresholds_and_95_hard_fallback(self):
         budget = resolve_context_budget({"contextWindow": 131072})
         usable = 131072 - min(16384, int(131072 * 0.25)) - int(131072 * 0.05)
-        self.assertEqual(budget["trigger"], int(usable * 0.75))
-        self.assertEqual(budget["auto_compact_trigger"], int(usable * 0.90))
-        self.assertEqual(budget["clear_at_least"], max(4000, int(usable * 0.12)))
-
-        skill_text = json.dumps({"resultRef": "ref-sk", "text": "S" * 4000})
-        big_eval = json.dumps({"resultRef": "ref-ev", "text": "E" * 16000})
-        messages = [
-            {"role": "user", "content": "start"},
-            {
-                "role": "assistant",
-                "content": "",
-                "tool_calls": [
-                    {"id": "tc_skill", "function": {"name": "skill_read", "arguments": "{}"}},
-                    {"id": "tc_eval", "function": {"name": "browser_eval", "arguments": "{}"}},
-                ],
-            },
-            {"role": "tool", "tool_call_id": "tc_skill", "content": skill_text},
-            {"role": "tool", "tool_call_id": "tc_eval", "content": big_eval},
-            {"role": "assistant", "content": "", "tool_calls": [{"id": "tc_recent", "function": {"name": "browser_eval", "arguments": "{}"}}]},
-            {"role": "tool", "tool_call_id": "tc_recent", "content": "recent"},
-        ]
-        out, _evicted, _freed, cleared = evict_tool_bodies_lru(
-            copy.deepcopy(messages),
-            budget={"input_budget": 1000, "target_tokens": 100},
-            current_tokens=5000,
-            excluded_tools={"skill_read"},
-        )
-        self.assertTrue(cleared)
-        self.assertEqual(out[2]["content"], skill_text)
-        self.assertIn("[工具结果已清除]", out[3]["content"])
+        self.assertEqual(budget["input_budget"], usable)
+        self.assertEqual(budget["auto_compact_trigger"], int(usable * 0.80))
+        self.assertEqual(budget["hard_fallback_trigger"], int(usable * 0.95))
+        self.assertEqual(budget["target_tokens"], int(usable * 0.50))
 
     async def test_parallel_tasks_worker_uses_low_reasoning_effort(self):
         registry = ToolRegistry()
@@ -185,30 +158,6 @@ class RuntimeOptimizationsTest(unittest.IsolatedAsyncioTestCase):
                             for snapshot in snapshots for row in snapshot))
         self.assertTrue(all(set(row) == {"id", "kind", "label", "status", "durationMs"}
                             for snapshot in snapshots for row in snapshot))
-
-    def test_resolve_step_model_config_routes_reasoning_effort(self):
-        base = {"model": "m1", "reasoningEffort": "medium"}
-        self.assertEqual(
-            resolve_step_model_config(base, graph_node="planner_node", node_rounds=2, last_failed=False, has_repeat_warning=False)["reasoningEffort"],
-            "medium",
-        )
-        self.assertEqual(
-            resolve_step_model_config(base, graph_node="craft_node", node_rounds=0, last_failed=False, has_repeat_warning=False)["reasoningEffort"],
-            "medium",
-        )
-        self.assertEqual(
-            resolve_step_model_config(base, graph_node="craft_node", node_rounds=1, last_failed=False, has_repeat_warning=False)["reasoningEffort"],
-            "low",
-        )
-        self.assertEqual(
-            resolve_step_model_config(base, graph_node="craft_node", node_rounds=3, last_failed=True, has_repeat_warning=False)["reasoningEffort"],
-            "medium",
-        )
-        self.assertEqual(
-            resolve_step_model_config(base, graph_node="executor_node", node_rounds=2, last_failed=False, has_repeat_warning=True)["reasoningEffort"],
-            "medium",
-        )
-        self.assertEqual(base["reasoningEffort"], "medium")
 
     async def test_workspace_exec_failure_marks_trace_failed(self):
         async def workspace_exec(_args):
@@ -409,16 +358,13 @@ class RuntimeOptimizationsTest(unittest.IsolatedAsyncioTestCase):
         self.assertGreaterEqual(len(seen_system_prompts), 2)
         self.assertEqual(len(set(seen_system_prompts)), 1)
 
-    def test_evict_tool_bodies_lru_fast_path_and_mcp_doc_hardening(self):
+    def test_replay_fast_path_and_mcp_doc_hardening(self):
         from dv_agent.mcp_client import _stdio_env
         from dv_agent.doc_tools import read_document
 
         history = [{"role": "user", "content": "hi"}, {"role": "assistant", "content": "", "tool_calls": [{"id": "1", "function": {"name": "x"}}]}, {"role": "tool", "tool_call_id": "1", "content": "short"}]
         out, _evicted = replay_evicted_tool_bodies(history, [])
         self.assertIs(out, history)
-
-        out2, _evicted2, _freed2, cleared2 = evict_tool_bodies_lru(history, budget={"input_budget": 100, "target_tokens": 50}, current_tokens=200)
-        self.assertFalse(cleared2)
 
         env = _stdio_env({"PYTHONPATH": "/evil", "LD_PRELOAD": "/evil.so", "API_KEY": "bad", "CUSTOM": "1"}, {"API_KEY": "real"})
         self.assertNotIn("PYTHONPATH", env)
@@ -528,18 +474,19 @@ class RuntimeOptimizationsTest(unittest.IsolatedAsyncioTestCase):
         self.assertNotEqual(run.get("outcomeReason"), "workspace_exec 执行超时")
         self.assertIn("仍有未完成的任务步骤", run.get("outcomeReason", ""))
 
-    def test_workspace_exec_different_commands_do_not_trigger_tool_streak_soft_land(self):
+    def test_workspace_exec_new_outputs_progress_while_repeated_outputs_stagnate(self):
         from dv_agent.execution import ExecutionLedger
 
         ledger = ExecutionLedger({"runId": "r-streak", "metrics": {}}, {})
         for i in range(16):
-            ledger.record_tool_streak("workspace_exec", {"command": f"echo step-{i}"})
-            ledger.record_progress_outcome("workspace_exec", {"command": f"echo step-{i}"}, {"stdout": f"out-{i}"})
-        self.assertIsNone(ledger.should_soft_land())
+            self.assertTrue(ledger.evaluate_call_evidence("workspace_exec", {"stdout": f"out-{i}"}, failed=False, tool_name="workspace_exec"))
+            ledger.record_batch_progress(progress_kind="new_evidence")
+        self.assertIsNone(ledger.soft_land_info()[0])
 
         for _ in range(6):
-            ledger.record_progress_outcome("workspace_exec", {"command": "echo same"}, {"stdout": "out-0"})
-        self.assertIsNotNone(ledger.should_soft_land())
+            self.assertFalse(ledger.evaluate_call_evidence("workspace_exec", {"stdout": "out-0"}, failed=False, tool_name="workspace_exec"))
+            ledger.record_batch_progress(progress_kind="no_progress")
+        self.assertIsNotNone(ledger.soft_land_info()[0])
 
     async def test_final_reply_skips_node_prompt_and_retries_stripped_dsml_stub(self):
         registry = ToolRegistry()
@@ -640,13 +587,13 @@ class RuntimeOptimizationsTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(seen_calls[2]["tool_choice"], "none")
         self.assertIn("已完成阶段性数据整理", chat["messages"][-1]["content"])
 
-    async def test_budget_watermarks_75_and_90_inject_once_with_runtime_origin(self):
+    async def test_unified_80_budget_watermark_injects_once_with_runtime_origin(self):
         from dv_agent.execution import ExecutionLedger
         from dv_agent.react_context import ContextService
 
         registry = ToolRegistry()
-        service = ContextService()
-        run = {"runId": "r-wm-75-90", "mode": "craft", "metrics": {"modelRequests": 74}}
+        service = ContextService(max_tool_rounds=80)
+        run = {"runId": "r-wm-80", "mode": "craft", "metrics": {"modelRequests": 79}}
         chat = {"id": "c-wm", "messages": [{"role": "user", "content": "任务"}], "traces": []}
         ledger = ExecutionLedger(run, {"maxModelRequests": 0, "maxActiveMs": 0})
         rt = SimpleNamespace(config=SimpleNamespace(settings={}), checkpoint=lambda: asyncio.sleep(0))
@@ -654,23 +601,34 @@ class RuntimeOptimizationsTest(unittest.IsolatedAsyncioTestCase):
         media = SimpleNamespace(prune_stale_images=lambda *_, **__: None, build_visual_context_message=lambda: None, prune_for_compaction=lambda: None)
         common = dict(context=ctx, rt=rt, run=run, chat=chat, ledger=ledger, summary_model=None, media=media, system={"role": "system", "content": "sys"}, workflow=None, final_reply=False, soft_land_reason=None, total_tool_rounds=1, tool_counts={}, node_prompt="", tool_filter=None, pending_feedback=None)
 
-        step74 = await service.prepare_step(**common)
-        self.assertFalse(any("[执行预算水位" in str(m.get("content")) for m in step74.model_messages))
+        step79 = await service.prepare_step(**common)
+        self.assertFalse(any("[执行预算水位" in str(m.get("content")) for m in step79.model_messages))
 
-        run["metrics"]["modelRequests"] = 75
-        step75 = await service.prepare_step(**common)
-        self.assertTrue(any("[执行预算水位 75%]" in str(m.get("content")) for m in step75.model_messages))
-        self.assertTrue(ledger.watermark_75_notified)
-        self.assertFalse(ledger.watermark_90_notified)
+        # Reaching 80% enters unified wrap-up stage once
+        run["metrics"]["modelRequests"] = 80
+        step80 = await service.prepare_step(**common)
+        self.assertTrue(any("[执行预算水位 80%]" in str(m.get("content")) for m in step80.model_messages))
+        self.assertTrue(ledger.watermark_notified)
 
-        run["metrics"]["modelRequests"] = 76
-        step76 = await service.prepare_step(**common)
-        self.assertFalse(any("[执行预算水位" in str(m.get("content")) for m in step76.model_messages))
+        # Does not duplicate on subsequent steps
+        run["metrics"]["modelRequests"] = 81
+        step81 = await service.prepare_step(**common)
+        self.assertFalse(any("[执行预算水位" in str(m.get("content")) for m in step81.model_messages))
 
-        run["metrics"]["modelRequests"] = 90
-        step90 = await service.prepare_step(**common)
-        self.assertTrue(any("[执行预算水位 90%]" in str(m.get("content")) for m in step90.model_messages))
-        self.assertTrue(ledger.watermark_90_notified)
+        # Tool rounds dimension independently triggers unified 80% wrap-up even when modelRequests is low
+        run2 = {"runId": "r-wm-rounds", "mode": "craft", "metrics": {"modelRequests": 10}}
+        ledger2 = ExecutionLedger(run2, {"maxModelRequests": 100, "maxActiveMs": 0})
+        ctx2 = RunContext(run2, chat, {}, "", registry, rt)
+        step_rounds = await service.prepare_step(**{**common, "context": ctx2, "run": run2, "ledger": ledger2, "total_tool_rounds": 64})
+        self.assertTrue(any("[执行预算水位 80%]" in str(m.get("content")) for m in step_rounds.model_messages))
+        self.assertTrue(ledger2.watermark_notified)
+
+        # final_reply never injects a late budget watermark
+        run3 = {"runId": "r-wm-final", "mode": "craft", "metrics": {"modelRequests": 85}}
+        ledger3 = ExecutionLedger(run3, {"maxModelRequests": 100, "maxActiveMs": 0})
+        ctx3 = RunContext(run3, chat, {}, "", registry, rt)
+        step_final = await service.prepare_step(**{**common, "context": ctx3, "run": run3, "ledger": ledger3, "final_reply": True})
+        self.assertFalse(any("[执行预算水位" in str(m.get("content")) or "[预算提醒]" in str(m.get("content")) for m in step_final.model_messages))
 
     async def test_model_output_truncated_recovers_twice_resets_on_success_and_fails_on_third(self):
         from dv_agent.errors import AppError
@@ -949,27 +907,19 @@ class RuntimeOptimizationsTest(unittest.IsolatedAsyncioTestCase):
         ledger2 = ExecutionLedger(run2, {"executionLimits": {"maxActiveMs": 0, "maxModelRequests": 0}})
         run2["metrics"]["modelRequests"] = 5
         ledger2.mark_artifact_written()
-        self.assertIsNone(ledger2.should_soft_land())
+        self.assertIsNone(ledger2.soft_land_info()[0])
         run2["metrics"]["modelRequests"] = 9
-        self.assertIsNone(ledger2.should_soft_land())
+        self.assertIsNone(ledger2.soft_land_info()[0])
         run2["metrics"]["modelRequests"] = 10
-        self.assertIn("收敛窗口", ledger2.should_soft_land())
+        self.assertIn("收敛窗口", ledger2.soft_land_info()[0])
 
         # Default safety cap applies to unlimited main runs (maxModelRequests=0 -> 100 requests)
         run3 = {"runId": "r-safety", "mode": "craft"}
         ledger3 = ExecutionLedger(run3, {"executionLimits": {"maxActiveMs": 0, "maxModelRequests": 0}})
         run3["metrics"]["modelRequests"] = 98
-        self.assertIsNone(ledger3.should_soft_land())
+        self.assertIsNone(ledger3.soft_land_info()[0])
         run3["metrics"]["modelRequests"] = 99
-        self.assertIn("执行轮数即将达到上限", ledger3.should_soft_land())
-
-        # Scratch churn increments before formal artifact creation and stops after mark_artifact_written
-        for _ in range(14):
-            ledger3.record_scratch_activity("workspace_exec", {"command": "echo 1"})
-        self.assertEqual(ledger3.scratch_churn, 14)
-        ledger3.mark_artifact_written()
-        ledger3.record_scratch_activity("artifact_write", {"name": ".scratch/tmp.py"})
-        self.assertEqual(ledger3.scratch_churn, 14)
+        self.assertIn("执行轮数即将达到上限", ledger3.soft_land_info()[0])
 
         # Multi-deliverable run: post_artifact_window must not fire while required deliverables are missing
         run_multi = {
@@ -986,7 +936,7 @@ class RuntimeOptimizationsTest(unittest.IsolatedAsyncioTestCase):
         ledger_multi.mark_artifact_written()
         self.assertIsNone(ledger_multi.post_artifact_request_base)
         run_multi["metrics"]["modelRequests"] = 15
-        self.assertIsNone(ledger_multi.should_soft_land())
+        self.assertIsNone(ledger_multi.soft_land_info()[0])
         run_multi["deliveryReceipts"]["d1"] = {"id": "a1"}
         ledger_multi.mark_artifact_written()
         self.assertIsNone(ledger_multi.post_artifact_request_base)
@@ -994,9 +944,9 @@ class RuntimeOptimizationsTest(unittest.IsolatedAsyncioTestCase):
         ledger_multi.mark_artifact_written()
         self.assertEqual(ledger_multi.post_artifact_request_base, 15)
         run_multi["metrics"]["modelRequests"] = 19
-        self.assertIsNone(ledger_multi.should_soft_land())
+        self.assertIsNone(ledger_multi.soft_land_info()[0])
         run_multi["metrics"]["modelRequests"] = 20
-        self.assertIn("收敛窗口", ledger_multi.should_soft_land())
+        self.assertIn("收敛窗口", ledger_multi.soft_land_info()[0])
 
         # Refreshing artifact_write extends post_artifact_request_base up to post_artifact_max_window (10)
         run_two = {"runId": "r-two", "mode": "craft"}
@@ -1008,9 +958,9 @@ class RuntimeOptimizationsTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(ledger_two.first_artifact_request_base, 10)
         self.assertEqual(ledger_two.post_artifact_request_base, 13)
         run_two["metrics"]["modelRequests"] = 17
-        self.assertIsNone(ledger_two.should_soft_land())
+        self.assertIsNone(ledger_two.soft_land_info()[0])
         run_two["metrics"]["modelRequests"] = 18
-        self.assertIn("收敛窗口", ledger_two.should_soft_land())
+        self.assertIn("收敛窗口", ledger_two.soft_land_info()[0])
 
         run_cap = {"runId": "r-cap", "mode": "craft"}
         ledger_cap = ExecutionLedger(run_cap, {"executionLimits": {"maxActiveMs": 0, "maxModelRequests": 0}})
@@ -1021,7 +971,7 @@ class RuntimeOptimizationsTest(unittest.IsolatedAsyncioTestCase):
         run_cap["metrics"]["modelRequests"] = 18
         ledger_cap.mark_artifact_written()
         run_cap["metrics"]["modelRequests"] = 20
-        self.assertIn("收敛窗口", ledger_cap.should_soft_land())
+        self.assertIn("收敛窗口", ledger_cap.soft_land_info()[0])
 
         # Unfinished todos prevent deliverable_ready soft-landing
         run_todos = {
@@ -1033,9 +983,9 @@ class RuntimeOptimizationsTest(unittest.IsolatedAsyncioTestCase):
         run_todos["metrics"]["modelRequests"] = 5
         ledger_todos.mark_artifact_written()
         run_todos["metrics"]["modelRequests"] = 12
-        self.assertIsNone(ledger_todos.should_soft_land())
+        self.assertIsNone(ledger_todos.soft_land_info()[0])
         run_todos["todos"][0]["status"] = "completed"
-        self.assertIn("收敛窗口", ledger_todos.should_soft_land())
+        self.assertIn("收敛窗口", ledger_todos.soft_land_info()[0])
 
     async def test_workspace_exec_artifacts_do_not_trigger_deliverable_ready(self):
         from dv_agent.execution import ExecutionLedger
@@ -1068,7 +1018,7 @@ class RuntimeOptimizationsTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(run["artifacts"]), 1)
         self.assertIsNone(ledger.post_artifact_request_base)
         run["metrics"]["modelRequests"] = 15
-        self.assertIsNone(ledger.should_soft_land())
+        self.assertIsNone(ledger.soft_land_info()[0])
 
     async def test_plan_revision_loop_and_craft_requires_explicit_todo_completion(self):
         from dv_agent.runtime import TaskRuntime
@@ -1363,7 +1313,7 @@ class RuntimeOptimizationsTest(unittest.IsolatedAsyncioTestCase):
         # 4. Claude SDK alignment: maxActiveMs=0 does not inject 480s wall-clock soft-land; BUDGET_LOW blocks near-limit fan-out; worker 1-shot synthesis recovers partial findings
         ledger_no_wall = ExecutionLedger({"runId": "r-no-wall", "metrics": {"modelRequests": 5}}, {"executionLimits": {"maxActiveMs": 0, "maxModelRequests": 0}})
         ledger_no_wall.active_ms = lambda: 600_000
-        self.assertIsNone(ledger_no_wall.should_soft_land())
+        self.assertIsNone(ledger_no_wall.soft_land_info()[0])
 
         ledger_low = ExecutionLedger({"runId": "r-low", "metrics": {"modelRequests": 42}}, {"executionLimits": {"maxActiveMs": 0, "maxModelRequests": 0}})
         rt_low = SimpleNamespace(config=cfg, model=BudgetWorkerModel(), checkpoint=noop, event=noop, host=host_plan, execution=ledger_low)
@@ -1560,27 +1510,6 @@ class RuntimeOptimizationsTest(unittest.IsolatedAsyncioTestCase):
             self.assertIn("skill-2", str(ambig_ctx.exception))
 
 
-    def test_evict_tool_bodies_lru_stops_at_target_and_excludes_protected_tools(self):
-        messages = [
-            {"role": "user", "content": "build dashboard"},
-            {"role": "assistant", "content": "", "tool_calls": [{"id": "sk1", "type": "function", "function": {"name": "skill_read", "arguments": '{"id":"s1","file":"references/sdk.md"}'}}]},
-            {"role": "tool", "tool_call_id": "sk1", "content": json.dumps({"resultRef": "ref-sk1", "text": "S" * 6000})},
-            {"role": "assistant", "content": "", "tool_calls": [{"id": "t1", "type": "function", "function": {"name": "browser_read", "arguments": "{}"}}]},
-            {"role": "tool", "tool_call_id": "t1", "content": json.dumps({"resultRef": "ref-t1", "text": "B" * 10000})},
-            {"role": "assistant", "content": "", "tool_calls": [{"id": "t2", "type": "function", "function": {"name": "browser_read", "arguments": "{}"}}]},
-            {"role": "tool", "tool_call_id": "t2", "content": "recent"},
-        ]
-        result, _evicted, _freed, changed = evict_tool_bodies_lru(
-            messages,
-            budget={"input_budget": 4000, "target_tokens": 2000},
-            current_tokens=4500,
-            usage_records={"ref-sk1": {"lastUsedAt": 100}, "ref-t1": {"lastUsedAt": 50}},
-            excluded_tools={"skill_read"},
-        )
-        self.assertTrue(changed)
-        self.assertIn("S" * 6000, result[2]["content"])
-        self.assertTrue(result[4]["content"].startswith("[工具结果已清除] browser_read"))
-
     async def test_prepare_step_does_not_false_autocompact_when_evicted_already_masked(self):
         from dv_agent.execution import ExecutionLedger
         from dv_agent.media import RunMediaBuffer
@@ -1654,7 +1583,7 @@ class RuntimeOptimizationsTest(unittest.IsolatedAsyncioTestCase):
         ctx = RunContext(run, chat, {"model": "m1", "contextWindow": 131072}, "", ToolRegistry(), rt)
         ledger = ExecutionLedger(run, {})
         for _ in range(8):
-            ledger.record_round_progress(mutated=False)
+            ledger.record_batch_progress(progress_kind="new_evidence")
 
         svc = ContextService()
         step1 = await svc.prepare_step(
@@ -1665,7 +1594,7 @@ class RuntimeOptimizationsTest(unittest.IsolatedAsyncioTestCase):
             tool_counts={}, node_prompt="", tool_filter=None, pending_feedback=None,
         )
         self.assertTrue(any("[执行状态对齐]" in str(m.get("content", "")) for m in step1.model_messages))
-        self.assertTrue(ledger.read_only_pacing_notified)
+        self.assertEqual(ledger.read_only_pacing_level, 1)
 
         # One-shot per level: subsequent turn at round 9 does not repeat level 1
         step2 = await svc.prepare_step(
@@ -1680,7 +1609,7 @@ class RuntimeOptimizationsTest(unittest.IsolatedAsyncioTestCase):
         # No repeated escalation prompt is emitted at 12 read-only rounds
         ledger.reset_token_anchor()
         for _ in range(4):
-            ledger.record_round_progress(mutated=False)
+            ledger.record_batch_progress(progress_kind="new_evidence")
         self.assertEqual(ledger.read_only_rounds, 12)
         step3 = await svc.prepare_step(
             context=ctx, rt=rt, run=run, chat=chat, ledger=ledger,
@@ -1692,59 +1621,19 @@ class RuntimeOptimizationsTest(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(any("[执行状态对齐]" in str(m.get("content", "")) for m in step3.model_messages))
         self.assertEqual(ledger.read_only_pacing_level, 1)
 
-    def test_evict_tool_bodies_lru_tiny_receipts_never_evicted(self):
-        messages = [
-            {"role": "user", "content": "build dashboard"},
-            {"role": "assistant", "content": "", "tool_calls": [{"id": "c1", "function": {"name": "browser_eval", "arguments": "{}"}}]},
-            {"role": "tool", "tool_call_id": "c1", "content": json.dumps({"resultRef": "ref-c1", "value": {"old": "x" * 9000}})},
-            {"role": "assistant", "content": "", "tool_calls": [{"id": "c2", "function": {"name": "mcp_figma_outline", "arguments": "{}"}}]},
-            {"role": "tool", "tool_call_id": "c2", "content": json.dumps({"resultRef": "ref-c2", "frame": "recent-design", "nodes": "y" * 6000})},
-            {"role": "assistant", "content": "", "tool_calls": [
-                {"id": "e1", "function": {"name": "mcp_figma_export", "arguments": "{}"}},
-                {"id": "e2", "function": {"name": "mcp_figma_export", "arguments": "{}"}},
-            ]},
-            {"role": "tool", "tool_call_id": "e1", "content": '{"path": "C:/Downloads/a.png"}'},
-            {"role": "tool", "tool_call_id": "e2", "content": '{"path": "C:/Downloads/b.png"}'},
-        ]
-        cleared, _evicted, _freed, changed = evict_tool_bodies_lru(
-            copy.deepcopy(messages),
-            budget={"input_budget": 4000, "target_tokens": 2000},
-            current_tokens=4200,
-            usage_records={"ref-c1": {"lastUsedAt": 10}, "ref-c2": {"lastUsedAt": 500}},
-        )
-        self.assertTrue(changed)
-        self.assertIn("[工具结果已清除]", cleared[2]["content"])
-        self.assertIn("ref=ref-c1", cleared[2]["content"])
-        self.assertIn("recent-design", cleared[4]["content"])
+    def test_unknown_mcp_tool_does_not_produce_applied_mutation_effect(self):
+        from dv_agent.tool_executor import derive_tool_effect
 
-    def test_evict_tool_bodies_lru_evicts_old_skill_ref_before_warm_entry(self):
-        messages = [
-            {"role": "user", "content": "build page"},
-            {"role": "assistant", "content": "", "tool_calls": [{"id": "s0", "function": {"name": "skill_read", "arguments": '{"id":"sk1"}'}}]},
-            {"role": "tool", "tool_call_id": "s0", "content": json.dumps({"resultRef": "ref-s0", "text": "# Entry Skill\n" + "e" * 2200})},
-            {"role": "assistant", "content": "", "tool_calls": [{"id": "s1", "function": {"name": "skill_read", "arguments": '{"id":"sk1","files":["references/bar.md"]}'}}]},
-            {"role": "tool", "tool_call_id": "s1", "content": json.dumps({"resultRef": "ref-s1", "id": "sk1", "files": {"references/bar.md": "# Bar Chart\n" + "b" * 16000}})},
-        ]
-        cleared, _evicted, _freed, changed = evict_tool_bodies_lru(
-            copy.deepcopy(messages),
-            budget={"input_budget": 5500, "target_tokens": 2000},
-            current_tokens=5000,
-            usage_records={"ref-s0": {"lastUsedAt": 500}, "ref-s1": {"lastUsedAt": 10}},
-        )
-        self.assertTrue(changed)
-        self.assertIn("# Entry Skill", cleared[2]["content"])
-        self.assertIn("[工具结果已清除]", cleared[4]["content"])
-        self.assertIn("references/bar.md", cleared[4]["content"])
-
-    def test_unknown_mcp_tool_does_not_mark_mutated(self):
-        from dv_agent.tool_executor import _is_mutating_tool_call
-
-        self.assertFalse(_is_mutating_tool_call("mcp_94d1ba6174fd_0", {"url": "https://example.com"}, "unknown", False))
-        self.assertFalse(_is_mutating_tool_call("mcp_export_asset", {"resourceId": "1:2"}, "side_effect", False, effect_type="read"))
-        self.assertFalse(_is_mutating_tool_call("browser_snapshot", {}, "readonly", False))
-        self.assertTrue(_is_mutating_tool_call("browser_eval", {"script": "return window.__DVSDK__.setProps({})"}, "side_effect", False))
-        self.assertTrue(_is_mutating_tool_call("browser_eval", {"script": "return 1", "files": {"a": "x.png"}}, "side_effect", False))
-        self.assertTrue(_is_mutating_tool_call("artifact_write", {"name": "a.md"}, "side_effect", False))
+        unknown_eff = derive_tool_effect("mcp_94d1ba6174fd_0", {"url": "https://example.com"}, "unknown", False)
+        self.assertNotEqual(unknown_eff["status"], "applied")
+        self.assertEqual(derive_tool_effect("mcp_export_asset", {"resourceId": "1:2"}, "side_effect", False, effect_type="read")["type"], "read")
+        self.assertEqual(derive_tool_effect("browser_snapshot", {}, "readonly", False)["type"], "read")
+        eval_eff = derive_tool_effect("browser_evaluate", {"function": "() => window.__DVSDK__.setProps({})"}, "side_effect", False)
+        self.assertEqual(eval_eff["type"], "mutation")
+        self.assertEqual(eval_eff["status"], "unknown")
+        art_eff = derive_tool_effect("artifact_write", {"name": "a.md"}, "side_effect", False)
+        self.assertEqual(art_eff["type"], "artifact")
+        self.assertEqual(art_eff["status"], "applied")
 
     def test_skill_read_batch_offload_preserves_file_index_and_headings(self):
         from dv_agent.tool_executor import ToolExecutionService
@@ -1778,7 +1667,7 @@ class RuntimeOptimizationsTest(unittest.IsolatedAsyncioTestCase):
                 trace=trace,
                 ledger=ledger,
                 model_messages=[],
-                budget={"usable_limit": 100000},
+                budget={"input_budget": 100000},
             )
         )
         payload = json.loads(serialized)
@@ -1790,30 +1679,6 @@ class RuntimeOptimizationsTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("柱状图", by_file["references/bar.md"]["headings"])
         self.assertIn("环形样式", by_file["references/pie.md"]["headings"])
         self.assertIn("列定义", by_file["references/table.md"]["headings"])
-
-    def test_evict_tool_bodies_lru_waterline_stop_and_replay(self):
-        messages = [
-            {"role": "user", "content": "build"},
-            {"role": "assistant", "content": "", "tool_calls": [{"id": "s0", "function": {"name": "skill_read", "arguments": json.dumps({"id": "dv"})}}]},
-            {"role": "tool", "tool_call_id": "s0", "content": json.dumps({"resultRef": "ref-s0", "text": "# Entry SKILL\n" + ("k" * 2200)}, ensure_ascii=False)},
-            {"role": "assistant", "content": "", "tool_calls": [{"id": "s1", "function": {"name": "skill_read", "arguments": json.dumps({"id": "dv", "files": ["references/old.md"]})}}]},
-            {"role": "tool", "tool_call_id": "s1", "content": json.dumps({"resultRef": "ref-s1", "id": "dv", "files": {"references/old.md": "# Old Ref\n## Legacy\n" + ("o" * 20000)}}, ensure_ascii=False)},
-            {"role": "assistant", "content": "", "tool_calls": [{"id": "s2", "function": {"name": "skill_read", "arguments": json.dumps({"id": "dv", "files": ["references/recent.md"]})}}]},
-            {"role": "tool", "tool_call_id": "s2", "content": json.dumps({"resultRef": "ref-s2", "id": "dv", "files": {"references/recent.md": "# Recent Ref\n## Active\n" + ("r" * 12000)}}, ensure_ascii=False)},
-        ]
-        out, evicted, _freed, changed = evict_tool_bodies_lru(
-            copy.deepcopy(messages),
-            budget={"input_budget": 9000, "target_tokens": 5000},
-            current_tokens=9600,
-            usage_records={"ref-s0": {"lastUsedAt": 900}, "ref-s1": {"lastUsedAt": 10}, "ref-s2": {"lastUsedAt": 500}},
-        )
-        self.assertTrue(changed)
-        self.assertNotIn("[工具结果已清除]", out[2]["content"])
-        self.assertIn("[工具结果已清除]", out[4]["content"])
-        self.assertNotIn("[工具结果已清除]", out[6]["content"])
-        replayed, _ = replay_evicted_tool_bodies(copy.deepcopy(messages), evicted)
-        self.assertIn("[工具结果已清除]", replayed[4]["content"])
-        self.assertNotIn("[工具结果已清除]", replayed[6]["content"])
 
     def test_clear_tool_results_masked_skill_read_includes_headings(self):
         from dv_agent.compact import _mask_tool_observation
@@ -1843,8 +1708,8 @@ class RuntimeOptimizationsTest(unittest.IsolatedAsyncioTestCase):
             {"purpose": "reference", "isReference": True, "content": [_img_part("A")]},
             round_idx=1,
         )
-        # Three readImage calls across different rounds -> cap at 2 non-reference images
-        for i, tag in enumerate(("B", "C", "D"), start=2):
+        # Five readImage calls across different rounds -> cap at 4 non-reference images
+        for i, tag in enumerate(("B", "C", "D", "F", "G"), start=2):
             buf.ingest_tool_result_details(
                 "readImage",
                 f"c{i}",
@@ -1855,7 +1720,7 @@ class RuntimeOptimizationsTest(unittest.IsolatedAsyncioTestCase):
             k for k, v in buf.transient_images.items()
             if not v.get("is_active_reference") and k != "browser_screenshot:latest"
         ]
-        self.assertEqual(len(non_ref), 2)
+        self.assertEqual(len(non_ref), 4)
 
         # browser_screenshot marks visualContextLoaded=True
         res = buf.ingest_tool_result_details(
@@ -1868,7 +1733,7 @@ class RuntimeOptimizationsTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("browser_screenshot:latest", buf.transient_images)
 
         # prune_stale_images with max_non_ref_slots=1 keeps active reference and latest screenshot, drops oldest non-ref slot
-        removed = buf.prune_stale_images(keep_recent_rounds=4, current_round=10, max_non_ref_slots=1)
+        removed = buf.prune_stale_images(max_non_ref_slots=1)
         self.assertGreaterEqual(removed, 1)
         self.assertIn("browser_screenshot:latest", buf.transient_images)
         self.assertTrue(any(v.get("is_active_reference") for v in buf.transient_images.values()))
@@ -2565,6 +2430,502 @@ class RuntimeOptimizationsTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(session.running["status"], "succeeded")
 
         asyncio.run(run_case())
+
+    def test_circuit_breaker_blockers_prevent_false_success(self):
+        from dv_agent.runtime import TaskRuntime
+
+        async def run_case():
+            async def host(method, args, timeout=0):
+                if method == "run.checkpoint":
+                    return {"sequence": args["sequence"]}
+                if method == "browser.run":
+                    raise AppError("点击失败", "PLAYWRIGHT_MCP_EXECUTION_FAILED")
+                return None
+
+            turn = 0
+
+            async def complete(config, key, messages, tools, delta, **kwargs):
+                nonlocal turn
+                turn += 1
+                if turn <= 4:
+                    return {
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [{"id": f"clk_{turn}", "type": "function", "function": {"name": "browser_click", "arguments": json.dumps({"target": "e1"})}}],
+                    }
+                if turn == 5:
+                    # 5th identical call hits 4x circuit breaker (TOOL_CIRCUIT_OPEN)
+                    return {
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [{"id": "clk_5", "type": "function", "function": {"name": "browser_click", "arguments": json.dumps({"target": "e1"})}}],
+                    }
+                return {"role": "assistant", "content": "点击按钮连续失败，已停止。", "tool_calls": []}
+
+            async def noop(*_, **__):
+                pass
+
+            cfg = SimpleNamespace(
+                settings={"models": [{"id": "m1", "model": "m1", "maxContextTokens": 32000}], "skills": [], "mcp": [], "executionLimits": {}},
+                secret=lambda _k: asyncio.sleep(0, result=""),
+            )
+            rt = TaskRuntime(
+                cfg,
+                SimpleNamespace(complete=complete),
+                SimpleNamespace(tools=lambda: []),
+                host,
+                noop,
+                noop,
+                [{"type": "function", "function": {"name": "browser_click"}}],
+                {},
+            )
+            await rt.start({
+                "run": {"runId": "r-cb-no-fake-ok", "kind": "agent", "mode": "craft", "tabId": "t1", "chatId": "c-cb", "modelId": "m1"},
+                "chat": {"id": "c-cb", "messages": [{"role": "user", "content": "点击提交"}], "traces": [], "context": {"tokens": 0, "limit": 32000}},
+                "model": {"id": "m1", "model": "m1", "maxContextTokens": 32000},
+                "config": {"skills": [], "mcp": []},
+            })
+            session = rt.runs["r-cb-no-fake-ok"]
+            await session.task
+            self.assertEqual(session.running["executionOutcome"], "incomplete")
+            self.assertNotEqual(session.running["status"], "succeeded")
+            blockers = (session.running.get("executionFacts") or {}).get("blockers") or []
+            self.assertTrue(any(b.get("code") == "TOOL_CIRCUIT_OPEN" and b.get("active") for b in blockers))
+
+        asyncio.run(run_case())
+
+    def test_soft_land_reason_excludes_model_prompt_directives(self):
+        from dv_agent.execution import ExecutionLedger, soft_land_model_instruction
+        from dv_agent.react_context import ContextService
+        from dv_agent.tool_registry import ToolRegistry
+
+        run = {"runId": "r-sl-clean", "mode": "craft", "metrics": {}, "executionLimits": {}}
+        ledger = ExecutionLedger(run, {"executionLimits": {"maxActiveMs": 0, "maxModelRequests": 4}})
+        run["metrics"]["modelRequests"] = 3
+        reason, code = ledger.soft_land_info()
+        self.assertEqual(code, "budget_requests")
+        self.assertIn("执行轮数即将达到上限", reason)
+        self.assertNotIn("请基于已有结果", reason)
+        self.assertNotIn("请立即完成", reason)
+
+        model_prompt = soft_land_model_instruction(code, reason)
+        self.assertIn("请基于已有结果", model_prompt)
+
+        async def check_ctx():
+            ctx_svc = ContextService()
+            chat = {"id": "c-sl", "messages": [{"role": "user", "content": "go"}], "traces": [], "context": {"tokens": 0, "limit": 32000}}
+            async def noop(*_, **__):
+                pass
+            rt = SimpleNamespace(config=SimpleNamespace(settings={"skills": []}), checkpoint=noop)
+            ctx = SimpleNamespace(model={"id": "m1", "contextWindow": 32000}, key="", tools=ToolRegistry())
+            media = SimpleNamespace(build_visual_context_message=lambda: None, prune_stale_images=lambda **_: None)
+            step = await ctx_svc.prepare_step(
+                context=ctx, rt=rt, run=run, chat=chat, ledger=ledger, summary_model=None, media=media,
+                system={"role": "system", "content": "sys"}, workflow=None,
+                final_reply=True, soft_land_reason=reason, soft_land_code=code,
+                total_tool_rounds=1, tool_counts={}, node_prompt="", tool_filter=None, pending_feedback=None,
+            )
+            self.assertTrue(any("请基于已有结果" in str(m.get("content")) for m in step.model_messages))
+
+        asyncio.run(check_ctx())
+
+    def test_explicit_tab_id_isolates_browser_scope_and_generation_bumps(self):
+        from dv_agent.execution import ExecutionLedger
+
+        run = {"runId": "r-tab-iso", "profileId": "p1", "tabId": "tab-a", "metrics": {}, "executionLimits": {}}
+        ledger = ExecutionLedger(run, {"executionLimits": {"maxActiveMs": 0, "maxModelRequests": 0}})
+        for idx in range(6):
+            res = ledger.record_call_outcome(
+                "browser_evaluate",
+                {"tabId": "tab-b", "function": f"() => {idx}"},
+                True,
+                error_code="PLAYWRIGHT_MCP_EXECUTION_FAILED",
+                run=run,
+                scoped_browser=True,
+                tab_id="tab-b",
+            )
+        self.assertTrue(res["tool_disabled"])
+        self.assertTrue(ledger.is_tool_disabled("browser_evaluate", run, tab_id="tab-b"))
+        self.assertFalse(ledger.is_tool_disabled("browser_evaluate", run, tab_id="tab-a"))
+        self.assertFalse(ledger.is_tool_disabled("browser_evaluate", run))
+
+        old_scope = ledger.bump_tab_generation(run, tab_id="tab-b")
+        self.assertEqual(old_scope, "p1:tab-b:0")
+        self.assertEqual(ledger.browser_scope(run, tab_id="tab-b"), "p1:tab-b:1")
+        self.assertFalse(ledger.is_tool_disabled("browser_evaluate", run, tab_id="tab-b"))
+
+    def test_visual_compare_records_selector_capture_scope_without_false_ratio_hint(self):
+        import base64
+        import struct
+        import zlib
+        from dv_agent.browser_tools import register_browser_tools
+        from dv_agent.tool_registry import ToolRegistry
+
+        def make_png(w: int, h: int, rgba=(20, 40, 80, 255)) -> bytes:
+            raw = b"".join(b"\x00" + bytes(rgba) * w for _ in range(h))
+            def chunk(kind: bytes, data: bytes) -> bytes:
+                return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data) & 0xFFFFFFFF)
+            ihdr = struct.pack(">IIBBBBB", w, h, 8, 6, 0, 0, 0)
+            return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b"")
+
+        ref_b64 = base64.b64encode(make_png(40, 20)).decode("ascii")
+        cur_b64 = base64.b64encode(make_png(20, 40)).decode("ascii")  # intentionally mismatched ratio
+
+        async def host(method, args, **kwargs):
+            if method == "browser.run":
+                self.assertEqual(args["name"], "browser_take_screenshot")
+                self.assertEqual(args["args"].get("target"), ".canvas-root")
+                return {
+                    "tabId": "tab-1",
+                    "result": {
+                        "tabId": "tab-1",
+                        "url": "https://designer.local/page",
+                        "pageRevision": 1,
+                        "attachmentId": "att-shot-1",
+                        "content": [{"type": "image", "mimeType": "image/png", "data": cur_b64}],
+                    },
+                }
+            return {}
+
+        async def noop(*_, **__):
+            pass
+
+        run = {"runId": "r-vc-sel", "tabId": "tab-1", "profileId": "p1"}
+        session = SimpleNamespace(
+            active_tool_call_id="call-vc-1",
+            visual_compares={},
+            image_store={"ref-1": {"b64": ref_b64, "version": "ref-1:r0", "purpose": "reference", "tool": "direct_attachment"}},
+            media=None,
+            checkpoint=noop,
+        )
+        reg = ToolRegistry()
+        register_browser_tools(reg, session, run, host, [])
+        compare_fn = reg.entries["browser_visual_compare"][1]
+        out = asyncio.run(compare_fn({"referenceId": "ref-1", "selector": ".canvas-root", "targetKind": "canvas"}))
+        self.assertEqual(out["status"], "compared")
+        self.assertEqual(out["captureScope"], "selector:.canvas-root")
+        self.assertNotIn("hint", out)
+
+    def test_compaction_cooldown_prevents_repeated_truncation_loops_within_same_turn(self):
+        from dv_agent.compact import compact_history
+
+        class AlwaysTruncateModel:
+            def __init__(self):
+                self.calls = 0
+
+            async def complete(self, config, key, messages, tools, delta):
+                self.calls += 1
+                raise AppError("输出截断", "MODEL_OUTPUT_TRUNCATED")
+
+        chat = {
+            "messages": [
+                {"role": "user", "content": "实现 Figma 模块"},
+                {"role": "assistant", "content": "", "tool_calls": [{"id": "c1", "function": {"name": "t", "arguments": "{}"}}]},
+                {"role": "tool", "tool_call_id": "c1", "content": "a" * 300},
+                {"role": "assistant", "content": "", "tool_calls": [{"id": "c2", "function": {"name": "t", "arguments": "{}"}}]},
+                {"role": "tool", "tool_call_id": "c2", "content": "b" * 300},
+                {"role": "assistant", "content": "", "tool_calls": [{"id": "c3", "function": {"name": "t", "arguments": "{}"}}]},
+                {"role": "tool", "tool_call_id": "c3", "content": "c" * 300},
+                {"role": "assistant", "content": "", "tool_calls": [{"id": "c4", "function": {"name": "t", "arguments": "{}"}}]},
+                {"role": "tool", "tool_call_id": "c4", "content": "d" * 300},
+            ]
+        }
+        m = AlwaysTruncateModel()
+        asyncio.run(
+            compact_history(
+                chat, {"role": "system", "content": "sys"}, m, {"contextWindow": 131072}, "k",
+                auto_trigger=10, current_tokens=50000,
+            )
+        )
+        first_calls = m.calls
+        self.assertGreaterEqual(first_calls, 1)
+        self.assertEqual(chat["compact"]["failedAttempt"]["consecutiveFailures"], 1)
+
+        # Advancing by 1 tool batch within the SAME user turn must respect cooldown (zero extra compaction calls)
+        chat["messages"].extend([
+            {"role": "assistant", "content": "", "tool_calls": [{"id": "c5", "function": {"name": "t", "arguments": "{}"}}]},
+            {"role": "tool", "tool_call_id": "c5", "content": "e" * 300},
+        ])
+        asyncio.run(
+            compact_history(
+                chat, {"role": "system", "content": "sys"}, m, {"contextWindow": 131072}, "k",
+                auto_trigger=10, current_tokens=52000,
+            )
+        )
+        self.assertEqual(m.calls, first_calls)
+
+        # Adding a new user turn lifts cooldown immediately
+        chat["messages"].append({"role": "user", "content": "继续"})
+        asyncio.run(
+            compact_history(
+                chat, {"role": "system", "content": "sys"}, m, {"contextWindow": 131072}, "k",
+                auto_trigger=10, current_tokens=53000,
+            )
+        )
+        self.assertGreater(m.calls, first_calls)
+
+    def test_append_only_below_80_and_95_deterministic_hard_fallback_and_stable_prefix(self):
+        from dv_agent.compact import compact_history
+        from dv_agent.execution import ExecutionLedger
+        from dv_agent.media import RunMediaBuffer
+        from dv_agent.react_context import ContextService
+
+        # 1. Below 80% (78% of input_budget): pure Append-only, zero history mutation, zero compaction
+        async def check_append_only_and_prefix():
+            msgs = [
+                {"role": "user", "content": "turn 1"},
+                {"role": "assistant", "content": "", "tool_calls": [{"id": "c1", "function": {"name": "mcp_figma_read", "arguments": "{}"}}]},
+                {"role": "tool", "tool_call_id": "c1", "content": json.dumps({"resultRef": "ref-1", "preview": "x" * 3000})},
+                {"role": "user", "content": "turn 2"},
+                {"role": "assistant", "content": "", "tool_calls": [{"id": "c2", "function": {"name": "browser_evaluate", "arguments": "{}"}}]},
+                {"role": "tool", "tool_call_id": "c2", "content": '{"ok": true}'},
+            ]
+            original_snap = copy.deepcopy(msgs)
+            chat = {"id": "c-ao-prefix", "messages": msgs, "traces": [], "context": {"tokens": 0, "limit": 131072, "compacted": False}}
+            run = {"runId": "r-ao-prefix", "tabId": "t1", "mode": "craft", "graphNode": "craft_node", "metrics": {"modelRequests": 1}, "activatedTools": ["ext_b", "ext_a"]}
+
+            async def noop(*_, **__):
+                pass
+
+            reg = ToolRegistry()
+            async def dummy(_):
+                return {}
+            reg.register({"type": "function", "function": {"name": "core_1", "description": "c1", "parameters": {"type": "object", "properties": {}}}}, dummy, deferred=False)
+            reg.register({"type": "function", "function": {"name": "ext_a", "description": "ea", "parameters": {"type": "object", "properties": {}}}}, dummy, deferred=True)
+            reg.register({"type": "function", "function": {"name": "core_2", "description": "c2", "parameters": {"type": "object", "properties": {}}}}, dummy, deferred=False)
+            reg.register({"type": "function", "function": {"name": "ext_b", "description": "eb", "parameters": {"type": "object", "properties": {}}}}, dummy, deferred=True)
+            reg.register({"type": "function", "function": {"name": "ext_unactivated", "description": "eu", "parameters": {"type": "object", "properties": {}}}}, dummy, deferred=True)
+            reg.register({"type": "function", "function": {"name": "tool_search", "description": "search", "parameters": {"type": "object", "properties": {}}}}, dummy, deferred=False)
+
+            rt = SimpleNamespace(config=SimpleNamespace(settings={"skills": [], "executionLimits": {}}), checkpoint=noop, event=noop)
+            ctx = RunContext(run, chat, {"model": "m1", "contextWindow": 131072}, "", reg, rt)
+            ctx.tab_context = [{"id": "t1", "url": "https://example.test", "revision": 7}]
+            ledger = ExecutionLedger(run, {})
+            budget = resolve_context_budget(ctx.model)
+            ledger.update_token_anchor(int(budget["input_budget"] * 0.78), len(msgs) + 1)
+
+            compact_called = False
+            class GuardModel:
+                async def complete(self, *_, **__):
+                    nonlocal compact_called
+                    compact_called = True
+                    return {"content": "should not compact"}
+
+            step = await ContextService().prepare_step(
+                context=ctx, rt=rt, run=run, chat=chat, ledger=ledger,
+                summary_model=GuardModel(), media=RunMediaBuffer(),
+                system={"role": "system", "content": "sys"}, workflow=None,
+                final_reply=False, soft_land_reason=None, total_tool_rounds=1,
+                tool_counts={}, node_prompt="node", tool_filter=None, pending_feedback=None,
+            )
+            self.assertFalse(compact_called)
+            self.assertEqual(chat["messages"], original_snap)
+            tool_names = [t["function"]["name"] for t in step.tools]
+            self.assertEqual(tool_names, ["core_1", "core_2", "tool_search", "ext_b", "ext_a"])
+            self.assertEqual(step.model_messages[0]["role"], "system")
+            self.assertEqual(step.model_messages[1 : 1 + len(original_snap)], original_snap)
+            trailing_texts = "\n".join(str(m.get("content") or "") for m in step.model_messages[1 + len(original_snap) :])
+            self.assertIn("当前浏览器标签页状态", trailing_texts)
+
+        asyncio.run(check_append_only_and_prefix())
+
+        # 2. At >= 80%, auto-compact retains 2-4 complete interaction units and packs early rounds into 1 summary message
+        class GoodModel:
+            async def complete(self, cfg, key, messages, tools, delta):
+                return {"content": "## 当前目标与已确认约束\n保留 2-4 单元摘要"}
+
+        chat_80 = {"messages": [{"role": "user", "content": "goal"}]}
+        for i in range(7):
+            chat_80["messages"].extend([
+                {"role": "assistant", "content": "", "tool_calls": [{"id": f"u{i}", "function": {"name": "fetch", "arguments": "{}"}}]},
+                {"role": "tool", "tool_call_id": f"u{i}", "content": json.dumps({"resultRef": f"r{i}", "data": "x" * 2000})},
+            ])
+        assembled_80, changed_80 = asyncio.run(
+            compact_history(
+                chat_80, {"role": "system", "content": "sys"}, GoodModel(), {"contextWindow": 131072}, "k",
+                auto_trigger=100, current_tokens=90000,
+            )
+        )
+        self.assertTrue(changed_80)
+        self.assertIn("[用户要求与已确认问答", assembled_80[0]["content"])
+        self.assertIn("[历史对话摘要]", assembled_80[0]["content"])
+        self.assertEqual(len(assembled_80) - 1, 8)
+
+        # 3. At >= 95% hard fallback when LLM summarization fails, deterministic mechanical summary rescues the run
+        class FailingModel:
+            async def complete(self, cfg, key, messages, tools, delta):
+                raise AppError("输出截断", "MODEL_OUTPUT_TRUNCATED")
+
+        chat_95 = {"messages": [{"role": "user", "content": "实现 RISE 模块"}]}
+        for i in range(6):
+            chat_95["messages"].extend([
+                {"role": "assistant", "content": "", "tool_calls": [{"id": f"f{i}", "function": {"name": "figma_read", "arguments": json.dumps({"nodeId": f"25:{i}"})}}]},
+                {"role": "tool", "tool_call_id": f"f{i}", "content": json.dumps({"resultRef": f"ref-f{i}", "data": "y" * 2500})},
+            ])
+        budget_small = resolve_context_budget({"contextWindow": 8192})
+        assembled_95, changed_95 = asyncio.run(
+            compact_history(
+                chat_95, {"role": "system", "content": "sys"}, FailingModel(), {"contextWindow": 8192}, "k",
+                auto_trigger=budget_small["auto_compact_trigger"],
+                current_tokens=budget_small["hard_fallback_trigger"] + 100,
+            )
+        )
+        self.assertTrue(changed_95)
+        self.assertEqual(chat_95["compact"].get("fallback"), "deterministic")
+        self.assertIn("[确定性操作历史摘要", assembled_95[0]["content"])
+        self.assertIn("ref-f0", assembled_95[0]["content"])
+        self.assertIn("实现 RISE 模块", assembled_95[0]["content"])
+
+    def test_visual_context_labels_include_resource_id_and_dedup_file_reads(self):
+        import tempfile
+        from pathlib import Path
+        from dv_agent.media import RunMediaBuffer
+
+        buf = RunMediaBuffer()
+        with tempfile.TemporaryDirectory() as td:
+            img_path = Path(td) / "designer-before.png"
+            img_path.write_bytes(b"\x89PNG\r\n\x1a\n" + b"0" * 32)
+            shot = {
+                "tabId": "tab-1",
+                "attachmentId": "att-56a3f409",
+                "path": str(img_path),
+                "content": [{"type": "image", "mimeType": "image/png", "data": "iVBORw0KGgoAAAANSUhEUg=="}],
+            }
+            cleaned = buf.ingest_tool_result("browser_take_screenshot", "call_shot", shot, round_idx=1)
+            self.assertTrue(cleaned.get("visualContextLoaded"))
+            self.assertIn("att-56a3f409", str(cleaned.get("note") or ""))
+
+            visual_msg = buf.build_visual_context_message()
+            texts = [p["text"] for p in visual_msg["content"] if p.get("type") == "text"]
+            self.assertTrue(any("引用 ID: att-56a3f409" in t for t in texts))
+
+            # Reading the exact same unchanged local file path reuses the cached imageId without host roundtrip
+            cached = buf.resolve_file_for_read(str(img_path))
+            self.assertIsNotNone(cached)
+            self.assertEqual(cached["imageId"], "att-56a3f409")
+
+    def test_skill_read_single_file_deduplication(self):
+        import tempfile
+        from pathlib import Path
+        from dv_agent.workspace_tools import register_workspace_tools
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "SKILL.md").write_text("# Skill", encoding="utf-8")
+            (root / "references").mkdir()
+            (root / "references" / "layout.md").write_text("# Layout Guide\nDetails here.", encoding="utf-8")
+
+            chat = {"id": "c-skill", "messages": [], "traces": []}
+            run = {"runId": "r-skill", "metrics": {"toolCalls": 0}}
+            config = SimpleNamespace(settings={"skills": [{"id": "s1", "name": "skill-dv", "enabled": True, "directory": str(root)}]})
+            session = SimpleNamespace(context=SimpleNamespace(chat=chat, active_tool_filter=None))
+
+            async def noop_host(*_, **__):
+                return {}
+
+            reg = ToolRegistry()
+            register_workspace_tools(reg, session, run, noop_host, config)
+            skill_fn = reg.entries["skill_read"][1]
+
+            first = asyncio.run(skill_fn({"id": "s1", "file": "references/layout.md"}))
+            self.assertIn("Layout Guide", first)
+            chat["messages"].extend([
+                {"role": "assistant", "content": "", "tool_calls": [{"id": "sk1", "function": {"name": "skill_read", "arguments": json.dumps({"id": "s1", "file": "references/layout.md"})}}]},
+                {"role": "tool", "tool_call_id": "sk1", "content": json.dumps(first, ensure_ascii=False)},
+            ])
+
+            second = asyncio.run(skill_fn({"id": "s1", "file": "references/layout.md"}))
+            self.assertIsInstance(second, dict)
+            self.assertTrue(second.get("deduplicated"))
+
+    def test_read_only_pacing_escalates_three_levels(self):
+        from dv_agent.execution import ExecutionLedger
+        from dv_agent.media import RunMediaBuffer
+        from dv_agent.react_context import ContextService
+
+        async def run_check():
+            chat = {"id": "c-p3", "messages": [{"role": "user", "content": "build"}]}
+            run = {"runId": "r-p3", "tabId": "t1", "mode": "craft", "graphNode": "craft_node", "metrics": {"modelRequests": 16}}
+
+            async def noop(*_, **__):
+                pass
+
+            rt = SimpleNamespace(config=SimpleNamespace(settings={"skills": [], "executionLimits": {}}), checkpoint=noop, event=noop)
+            ctx = RunContext(run, chat, {"model": "m1", "contextWindow": 131072}, "", ToolRegistry(), rt)
+            ledger = ExecutionLedger(run, {})
+            for _ in range(16):
+                ledger.record_batch_progress(progress_kind="new_evidence")
+            ledger.read_only_pacing_level = 1
+
+            svc = ContextService()
+            step16 = await svc.prepare_step(
+                context=ctx, rt=rt, run=run, chat=chat, ledger=ledger,
+                summary_model=SimpleNamespace(), media=RunMediaBuffer(),
+                system={"role": "system", "content": "sys"}, workflow=None,
+                final_reply=False, soft_land_reason=None, total_tool_rounds=16,
+                tool_counts={"readImage": 9, "skill_read": 6}, node_prompt="", tool_filter=None, pending_feedback=None,
+            )
+            self.assertEqual(ledger.read_only_pacing_level, 2)
+            self.assertTrue(any("readImage×9" in str(m.get("content", "")) for m in step16.model_messages))
+
+            for _ in range(12):
+                ledger.record_batch_progress(progress_kind="new_evidence")
+            step28 = await svc.prepare_step(
+                context=ctx, rt=rt, run=run, chat=chat, ledger=ledger,
+                summary_model=SimpleNamespace(), media=RunMediaBuffer(),
+                system={"role": "system", "content": "sys"}, workflow=None,
+                final_reply=False, soft_land_reason=None, total_tool_rounds=28,
+                tool_counts={"readImage": 14}, node_prompt="", tool_filter=None, pending_feedback=None,
+            )
+            self.assertEqual(ledger.read_only_pacing_level, 3)
+            self.assertTrue(any("高优先级" in str(m.get("content", "")) for m in step28.model_messages))
+
+        asyncio.run(run_check())
+
+    def test_browser_evaluate_preresolves_image_ref_files(self):
+        from dv_agent.browser_tools import register_browser_tools
+        from dv_agent.media import RunMediaBuffer
+
+        buf = RunMediaBuffer()
+        buf.image_store["ref-badge-1"] = {
+            "id": "ref-badge-1",
+            "b64": "iVBORw0KGgo=",
+            "mimeType": "image/png",
+            "name": "medal1.png",
+            "version": "ref-badge-1:r1",
+        }
+        captured = {}
+
+        async def host(method, args, **kwargs):
+            if method == "browser.run":
+                captured["args"] = args["args"]
+                return {"tabId": "tab-1", "result": {"ok": True}}
+            return {}
+
+        run = {"runId": "r-eval-files", "tabId": "tab-1"}
+        session = SimpleNamespace(media=buf, image_store=buf.image_store, context=None, visual_compares={})
+        reg = ToolRegistry()
+        eval_def = {
+            "type": "function",
+            "function": {
+                "name": "browser_evaluate",
+                "description": "eval",
+                "parameters": {"type": "object", "properties": {"function": {"type": "string"}, "files": {"type": "array"}}},
+            },
+            "mcpSource": "official_playwright_mcp",
+        }
+        register_browser_tools(reg, session, run, host, [eval_def])
+        fn = reg.entries["browser_evaluate"][1]
+        asyncio.run(fn({
+            "function": "async (files) => files.badge.name",
+            "files": [{"key": "badge", "source": {"type": "imageRef", "id": "ref-badge-1"}}],
+        }))
+        dispatched_files = captured["args"]["files"]
+        self.assertEqual(len(dispatched_files), 1)
+        self.assertEqual(dispatched_files[0]["key"], "badge")
+        self.assertEqual(dispatched_files[0]["filename"], "medal1.png")
+        self.assertEqual(dispatched_files[0]["mimeType"], "image/png")
+        self.assertEqual(dispatched_files[0]["dataBase64"], "iVBORw0KGgo=")
 
 
 if __name__ == "__main__":

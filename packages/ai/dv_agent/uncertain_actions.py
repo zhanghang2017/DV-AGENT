@@ -6,8 +6,6 @@ import json
 from hashlib import sha256
 
 from .browser_state import browser_url_key
-from .context import now
-from .errors import AppError
 
 MAX_CONTEXT_UNCERTAIN_SUMMARY = 5
 NON_EVIDENCE_READONLY_TOOLS = {
@@ -98,15 +96,6 @@ def extract_action_target(tool_name: str, args, run: dict | None, *, last_known_
             if node_id:
                 target["nodeId"] = node_id[:120]
             return target
-        return None
-    if tool_name == "workspace_exec":
-        cmd = str(arg_dict.get("command") or "")
-        if cmd:
-            return {
-                "kind": "workspace",
-                "cwd": str(arg_dict.get("cwd") or "")[:200],
-                "command": cmd[:120],
-            }
         return None
     return None
 

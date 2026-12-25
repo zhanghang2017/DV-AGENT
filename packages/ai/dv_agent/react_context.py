@@ -9,12 +9,19 @@ from datetime import datetime
 from typing import Any
 
 from . import deliverables
-from .compact import archived_skill_reads, compact_history, estimate_messages_tokens, estimate_request_tokens, pinned_skill_contents, resolve_context_budget
-from .context_projection import evict_tool_bodies_lru, replay_evicted_tool_bodies
+from .compact import (
+    archived_skill_reads,
+    compact_history,
+    estimate_messages_tokens,
+    estimate_request_tokens,
+    pinned_skill_contents,
+    render_user_facts,
+    resolve_context_budget,
+    user_facts_cover_run,
+)
 from .model import is_max_tokens_unsupported
 from .errors import AppError
-from .execution import build_task_snapshot
-from .tool_policy import CONTROL_TOOLS
+from .execution import build_task_snapshot, soft_land_model_instruction
 from .tool_registry import seed_activated_tools
 from .reliability import source_index
 from .uncertain_actions import context_summary_for_model, merge_resume_uncertain_actions
@@ -30,7 +37,6 @@ class StepContext:
     model_messages: list[dict]
     tools: list[dict]
     budget: dict
-    only_exhausted: bool
     has_repeat_warning: bool
     pending_feedback: str | None
     reset_streak: bool
@@ -57,6 +63,7 @@ class ContextService:
         workflow: Any,
         final_reply: bool,
         soft_land_reason: str | None,
+        soft_land_code: str | None = None,
         total_tool_rounds: int,
         tool_counts: dict[str, int],
         node_prompt: str,
@@ -70,130 +77,6 @@ class ContextService:
             getattr(ledger, "tool_clear_overrides", None),
             allow_max_tokens=allow_max,
         )
-        prompt = {**system}
-        prev_compact_upto = (chat.get("compact") or {}).get("upto", 0) if isinstance(chat.get("compact"), dict) else 0
-        history, compacted = await compact_history(chat, prompt, summary_model, context.model, context.key)
-        if media is not None and hasattr(media, "prune_stale_images"):
-            media.prune_stale_images(current_round=int((run.get("metrics") or {}).get("modelRequests") or 0))
-        descriptors = getattr(context.tools, "descriptors", None) or {}
-        tier1_exclude = {
-            *CONTROL_TOOLS,
-            *(
-                name
-                for name, cls in (getattr(context.tools, "classifications", None) or {}).items()
-                if cls == "control"
-            ),
-            *(
-                name
-                for name, desc in descriptors.items()
-                if getattr(desc, "clear_policy", "ephemeral") in {"protected", "never"}
-            ),
-        }
-        compact_state = chat.get("compact") if isinstance(chat.get("compact"), dict) else {}
-        upto = int(compact_state.get("upto") or 0)
-        committed_evicted = list(compact_state.get("evicted") or [])
-        legacy_tc = chat.get("toolClear") if isinstance(chat.get("toolClear"), dict) else {}
-        legacy_upto = max(0, int(legacy_tc.get("upto") or 0) - upto)
-        # Stage 1: idempotently replay already-committed evictions before measuring tokens.
-        history, replayed_indices = replay_evicted_tool_bodies(
-            history,
-            committed_evicted,
-            raw_upto=legacy_upto,
-        )
-        clear_rounds = int(compact_state.get("clearRoundsSinceCompact") or 0)
-        current_tokens = ledger.estimate_with_anchor([prompt, *history])
-        protected_refs: set[str] = set()
-        for todo in run.get("todos") or []:
-            if isinstance(todo, dict) and todo.get("status") != "done":
-                for ref in todo.get("inputRefs") or []:
-                    if isinstance(ref, str) and ref:
-                        protected_refs.add(ref)
-
-        usage_records: dict[str, dict[str, Any]] | None = None
-        async def _load_usage_records() -> dict[str, dict[str, Any]]:
-            nonlocal usage_records
-            if usage_records is not None:
-                return usage_records
-            usage_records = {}
-            host_fn = getattr(rt, "host", None)
-            if callable(host_fn):
-                try:
-                    res = await host_fn("resource.list", {"limit": 100})
-                    items = res.get("items") if isinstance(res, dict) else (res if isinstance(res, list) else [])
-                    for d in items or []:
-                        if not isinstance(d, dict):
-                            continue
-                        rid = str(d.get("resourceId") or "")
-                        ver = d.get("version")
-                        rec = {
-                            "lastUsedAt": int(d.get("lastUsedAt") or 0),
-                            "useCount": int(d.get("useCount") or 0),
-                            "sizeBytes": int(d.get("sizeBytes") or 0),
-                        }
-                        if rid and ver:
-                            usage_records[f"{rid}:{ver}"] = rec
-                        if rid:
-                            usage_records[rid] = rec
-                        sref = str(d.get("storageRef") or "")
-                        if sref:
-                            usage_records[sref] = rec
-                except Exception:
-                    pass
-            return usage_records
-
-        cleared = False
-        if current_tokens >= budget["trigger"] and clear_rounds < 2:
-            loaded_usage = await _load_usage_records()
-            stop_target = min(int(budget["target_tokens"]), int(budget["trigger"] * 0.68)) if budget["trigger"] > 0 else int(budget["target_tokens"])
-            history, newly_evicted, _freed, cleared = evict_tool_bodies_lru(
-                history,
-                budget=budget,
-                current_tokens=current_tokens,
-                usage_records=loaded_usage,
-                protected_refs=protected_refs,
-                excluded_tools=tier1_exclude,
-                already_evicted_indices=replayed_indices,
-                stop_at_tokens=stop_target,
-            )
-            if cleared:
-                if not isinstance(chat.get("compact"), dict):
-                    chat["compact"] = {}
-                chat["compact"]["clearRoundsSinceCompact"] = clear_rounds + 1
-                chat["compact"]["evicted"] = [*committed_evicted, *newly_evicted]
-                ledger.reset_token_anchor()
-                current_tokens = estimate_messages_tokens([prompt, *history])
-        auto_compacted = False
-        escalate_tier2 = current_tokens >= budget["trigger"] and (not cleared or clear_rounds >= 2)
-        auto_compact_due = current_tokens >= budget["auto_compact_trigger"] or escalate_tier2
-        if auto_compact_due:
-            loaded_usage = await _load_usage_records()
-            history, auto_compacted = await compact_history(
-                chat,
-                prompt,
-                summary_model,
-                context.model,
-                context.key,
-                auto_trigger=budget["trigger"] if escalate_tier2 else budget["auto_compact_trigger"],
-                current_tokens=current_tokens,
-                usage_records=loaded_usage,
-                protected_refs=protected_refs,
-                allow_max_tokens=allow_max,
-            )
-            if auto_compacted:
-                ledger.reset_token_anchor()
-        new_compact_upto = (chat.get("compact") or {}).get("upto", 0) if isinstance(chat.get("compact"), dict) else 0
-        if (new_compact_upto > prev_compact_upto or auto_compacted) and isinstance(chat.get("compact"), dict):
-            chat["compact"]["clearRoundsSinceCompact"] = 0
-        if new_compact_upto > prev_compact_upto:
-            if media is not None and hasattr(media, "prune_for_compaction"):
-                media.prune_for_compaction()
-        if compacted or cleared or auto_compacted:
-            chat["context"]["tokens"] = estimate_messages_tokens([prompt, *history])
-            await rt.checkpoint()
-        if chat["context"]["tokens"] > chat["context"]["limit"]:
-            await rt.checkpoint()
-            raise AppError("上下文已超过配置上限，请先手动压缩上下文或新建对话", "CONTEXT_LIMIT")
-
         effective_max_reqs = (
             ledger.effective_max_requests()
             if hasattr(ledger, "effective_max_requests")
@@ -204,15 +87,20 @@ class ContextService:
         explicit_max_ms = int(ledger.limits.get("maxActiveMs") or 0)
         remaining_ms_low = bool(explicit_max_ms > 0 and (explicit_max_ms - ledger.active_ms()) < 60_000)
 
+        tool_entries = getattr(context.tools, "entries", {}) or {}
+        tool_defs = getattr(context.tools, "definitions", ()) or ()
+
         def exhausted(name: str) -> bool:
-            entry = context.tools.entries.get(name)
+            entry = tool_entries.get(name)
             identity = entry[2] if entry else name
             is_disabled = (
                 ledger.is_tool_disabled(identity, run)
                 if hasattr(ledger, "is_tool_disabled")
                 else identity in getattr(ledger, "disabled_tools", ())
             )
-            return is_disabled or tool_counts.get(name, 0) >= context.tools.limit(rt.config.settings, name)
+            limit_fn = getattr(context.tools, "limit", None)
+            tool_lim = limit_fn(rt.config.settings, name) if callable(limit_fn) else 50
+            return is_disabled or tool_counts.get(name, 0) >= tool_lim
 
         def base_tool_allowed(definition: dict) -> bool:
             name = definition["function"]["name"]
@@ -237,39 +125,95 @@ class ContextService:
                 or not (desc and desc.allow_in_final_reply_with_deliverables)
             ):
                 return False
-            entry = context.tools.entries.get(name)
+            entry = tool_entries.get(name)
             original_name = entry[3] if entry and entry[3] else name
             if tool_filter is not None:
                 return bool(tool_filter(name, original_name))
             return True
 
-        activated_set = set(seed_activated_tools(run, chat, context.tools))
+        is_deferred_fn = getattr(context.tools, "is_deferred", None)
+        activated_order = list(seed_activated_tools(run, chat, context.tools)) if callable(is_deferred_fn) else []
+        activated_rank = {name: idx for idx, name in enumerate(activated_order)}
+        activated_set = set(activated_order)
         unactivated_deferred = []
-        tools: list[dict] = []
+        core_tools: list[dict] = []
+        activated_deferred_tools: list[tuple[int, dict]] = []
         tool_search_def = None
         if not workflow:
-            raw_search = context.tools.entries.get("tool_search")
+            raw_search = tool_entries.get("tool_search")
             if raw_search and not final_reply and base_tool_allowed(raw_search[0]):
                 tool_search_def = raw_search[0]
-            for definition in context.tools.definitions:
+            for definition in tool_defs:
                 name = definition["function"]["name"]
                 if name == "tool_search":
                     continue
                 if not base_tool_allowed(definition):
                     continue
-                if context.tools.is_deferred(name) and name not in activated_set and (tool_search_def is not None or name == "workspace_exec"):
-                    unactivated_deferred.append(definition)
+                if callable(is_deferred_fn) and is_deferred_fn(name):
+                    if name not in activated_set and (tool_search_def is not None or name == "workspace_exec"):
+                        unactivated_deferred.append(definition)
+                        continue
+                    activated_deferred_tools.append((activated_rank.get(name, len(activated_rank)), definition))
                     continue
-                tools.append(definition)
-            if tool_search_def is not None and unactivated_deferred:
-                tools.append(tool_search_def)
+                core_tools.append(definition)
+            activated_deferred_tools.sort(key=lambda item: item[0])
+            # Keep tool_search in the stable core prefix so newly activated deferred tools strictly append at the tail.
+            tools: list[dict] = [
+                *core_tools,
+                *([tool_search_def] if (tool_search_def is not None and unactivated_deferred) else []),
+                *(d for _, d in activated_deferred_tools),
+            ]
+        else:
+            tools = []
         if final_reply and not tools:
             context.active_tool_filter = lambda *_: False
         else:
-            context.active_tool_filter = lambda name, _: name in context.tools.entries and base_tool_allowed(context.tools.entries[name][0])
+            context.active_tool_filter = lambda name, _: name in tool_entries and base_tool_allowed(tool_entries[name][0])
         context.deferred_tool_names = frozenset(
             definition["function"]["name"] for definition in unactivated_deferred
         ) if tool_search_def is not None else frozenset()
+
+        prompt = {**system}
+        prev_compact_upto = (chat.get("compact") or {}).get("upto", 0) if isinstance(chat.get("compact"), dict) else 0
+        history, compacted = await compact_history(chat, prompt, summary_model, context.model, context.key, tools=tools)
+        if media is not None and hasattr(media, "prune_stale_images"):
+            media.prune_stale_images()
+
+        # Pure Append-only below 80%: never mutate mid-history tool bodies; compact once at the unified 80% waterline
+        # (with automatic 95% deterministic mechanical fallback inside compact_history).
+        current_tokens = ledger.estimate_with_anchor([prompt, *history])
+        auto_compacted = False
+        auto_trigger = int(budget["auto_compact_trigger"])
+        if auto_trigger > 0 and current_tokens >= auto_trigger:
+            history, auto_compacted = await compact_history(
+                chat,
+                prompt,
+                summary_model,
+                context.model,
+                context.key,
+                auto_trigger=auto_trigger,
+                current_tokens=current_tokens,
+                tools=tools,
+                allow_max_tokens=allow_max,
+            )
+            if auto_compacted:
+                ledger.reset_token_anchor()
+        new_compact_upto = (chat.get("compact") or {}).get("upto", 0) if isinstance(chat.get("compact"), dict) else 0
+        if new_compact_upto > prev_compact_upto:
+            if media is not None and hasattr(media, "prune_for_compaction"):
+                media.prune_for_compaction()
+        if compacted or auto_compacted:
+            compact_evt = chat.pop("_lastCompactEvent", None)
+            if isinstance(compact_evt, dict):
+                run.setdefault("compactEvents", []).append({
+                    **compact_evt,
+                    "afterModelRequests": int((run.get("metrics") or {}).get("modelRequests") or 0),
+                })
+            chat["context"]["tokens"] = estimate_request_tokens([prompt, *history], tools)
+            await rt.checkpoint()
+        if chat["context"]["tokens"] > chat["context"]["limit"]:
+            await rt.checkpoint()
+            raise AppError("上下文已超过配置上限，请先手动压缩上下文或新建对话", "CONTEXT_LIMIT")
 
         local_now = datetime.now().astimezone()
         ambient_messages: list[dict[str, Any]] = [{
@@ -310,18 +254,15 @@ class ContextService:
             })
         if node_prompt and node_prompt.strip() and not final_reply:
             ambient_messages.append({"role": "user", "content": node_prompt.strip()})
-        last_user_idx = next(
-            (i for i in range(len(history) - 1, -1, -1) if history[i].get("role") == "user"),
-            None,
-        )
-        model_messages = [prompt]
-        if last_user_idx is not None and last_user_idx > 0:
-            model_messages.extend(history[:last_user_idx])
-            model_messages.extend(ambient_messages)
-            model_messages.extend(history[last_user_idx:])
+        # Strict prefix-cache layering:
+        # - During active tool loops (history[-1] is tool/assistant), append all dynamic ambient context strictly at the tail
+        #   so 100% of [System Prompt + Summary + Append-only History] stays byte-identical for KV Prefix Cache hits.
+        # - On a fresh user turn (history[-1] is the new user prompt with no tool calls yet), keep prior history intact and
+        #   place ambient context immediately before the trailing user prompt.
+        if len(history) > 1 and history[-1].get("role") == "user":
+            model_messages = [prompt, *history[:-1], *ambient_messages, history[-1]]
         else:
-            model_messages.extend(history)
-            model_messages.extend(ambient_messages)
+            model_messages = [prompt, *history, *ambient_messages]
         if run.get("deliverables"):
             model_messages.append({"role": "user", "content": "[本轮文件交付状态，仅作数据参考]\n" + json.dumps(deliverables.snapshot(run), ensure_ascii=False)})
         if not run.get("_artifactsIndexLoaded") and (
@@ -342,49 +283,56 @@ class ContextService:
             not final_reply
             and not workflow
             and not run.get("parentRunId")
-            and getattr(ledger, "post_artifact_request_base", None) is None
         ):
-            hit_90 = (
-                (effective_max_reqs > 0 and used_reqs >= int(effective_max_reqs * 0.90))
-                or (explicit_max_ms > 0 and ledger.active_ms() >= int(explicit_max_ms * 0.90))
-            )
-            hit_75 = (
-                (effective_max_reqs > 0 and used_reqs >= int(effective_max_reqs * 0.75))
-                or (explicit_max_ms > 0 and ledger.active_ms() >= int(explicit_max_ms * 0.75))
-            )
-            watermark_stage = None
-            watermark_note = ""
-            if hit_90 and not getattr(ledger, "watermark_90_notified", False):
-                ledger.watermark_90_notified = True
-                ledger.watermark_75_notified = True
-                ledger.watermark_notified = True
-                watermark_stage = "90%"
-                watermark_note = "执行预算已使用约 90%，即将达到单次运行上限。请立即停止扩展探索，优先完成必要校验与成果收口，或准备输出最终总结。"
-            elif hit_75 and not getattr(ledger, "watermark_75_notified", False):
-                ledger.watermark_75_notified = True
-                ledger.watermark_notified = True
-                watermark_stage = "75%"
-                watermark_note = "执行预算已使用约 75%，请尽快收敛当前探索分支，优先推进核心处理、校验与交付收敛。"
-            if watermark_stage is not None:
-                remaining_rounds = max(1, self.max_tool_rounds - total_tool_rounds)
-                budget_state: dict[str, Any] = {
-                    "stage": watermark_stage,
+            if hasattr(ledger, "budget_snapshot"):
+                snap = ledger.budget_snapshot(
+                    total_tool_rounds=total_tool_rounds,
+                    max_tool_rounds=self.max_tool_rounds,
+                )
+            else:
+                ratios = []
+                if effective_max_reqs > 0:
+                    ratios.append(used_reqs / effective_max_reqs)
+                if self.max_tool_rounds > 0:
+                    ratios.append(total_tool_rounds / self.max_tool_rounds)
+                if explicit_max_ms > 0:
+                    ratios.append(ledger.active_ms() / explicit_max_ms)
+                snap = {
+                    "maxRatio": max(ratios) if ratios else 0.0,
                     "usedRequests": used_reqs,
                     "maxRequests": effective_max_reqs,
                     "remainingRequests": max(0, remaining_reqs),
-                    "remainingRounds": remaining_rounds,
-                    "note": watermark_note,
+                    "usedRounds": total_tool_rounds,
+                    "maxRounds": self.max_tool_rounds,
+                    "remainingRounds": max(0, self.max_tool_rounds - total_tool_rounds),
+                    "hit80": (max(ratios) if ratios else 0.0) >= 0.80,
+                }
+            if snap["hit80"] and not getattr(ledger, "watermark_notified", False):
+                ledger.watermark_notified = True
+                budget_state: dict[str, Any] = {
+                    "stage": "80%",
+                    "usedRequests": snap["usedRequests"],
+                    "maxRequests": snap["maxRequests"],
+                    "remainingRequests": snap["remainingRequests"],
+                    "usedRounds": snap["usedRounds"],
+                    "maxRounds": snap["maxRounds"],
+                    "remainingRounds": max(1, snap["remainingRounds"]),
+                    "note": (
+                        "执行预算（模型请求、工具轮数或有效时长）已使用达到 80%，已进入收尾阶段。"
+                        "请停止扩展目标和非必要微调，预留剩余预算完成必要验证、交付确认与最终总结。"
+                    ),
                 }
                 if run.get("deliverables"):
                     budget_state["deliverables"] = deliverables.snapshot(run)
                 model_messages.append({
                     "role": "user",
                     "origin": "runtime",
-                    "content": f"[执行预算水位 {watermark_stage}]\n" + json.dumps(budget_state, ensure_ascii=False),
+                    "content": "[执行预算水位 80%]\n" + json.dumps(budget_state, ensure_ascii=False),
                 })
         if final_reply:
+            lead = soft_land_model_instruction(soft_land_code or run.get("settleReasonCode"), soft_land_reason)
             notice = (
-                (soft_land_reason or "本轮已进入收尾阶段。")
+                lead
                 + (
                     "\n这是本轮最后一次执行机会，仅允许使用当前保留的交付工具提交已有成果，或直接输出完整总结与未完成项说明。"
                     if tools
@@ -395,10 +343,14 @@ class ContextService:
         compact = chat.get("compact")
         upto = compact.get("upto") if isinstance(compact, dict) else None
         if isinstance(upto, int) and 0 < upto <= len(chat["messages"]) and run.get("runId"):
-            original = next((m.get("content") for m in chat["messages"][:upto]
-                             if m.get("runId") == run["runId"] and m.get("role") == "user"), None)
-            if isinstance(original, str):
-                model_messages.append({"role":"user", "content":"[本轮原始需求摘录]\n"+original[:1800]})
+            user_facts = compact.get("userFacts") if isinstance(compact, dict) else None
+            _facts_text, facts_truncated, _omitted = render_user_facts(user_facts)
+            if not user_facts_cover_run(user_facts, str(run["runId"]), truncated=facts_truncated):
+                original = next((m.get("content") for m in chat["messages"][:upto]
+                                 if m.get("runId") == run["runId"] and m.get("role") == "user"), None)
+                if isinstance(original, str):
+                    suffix = "…[已截断]" if len(original) > 1800 else ""
+                    model_messages.append({"role": "user", "content": "[本轮原始需求摘录]\n" + original[:1800] + suffix})
         current_notes = run.get("taskState") if isinstance(run.get("taskState"), dict) else {}
         prev_notes = run.get("previousTaskState") if isinstance(run.get("previousTaskState"), dict) else {}
         has_current_notes = any(current_notes.values())
@@ -411,7 +363,7 @@ class ContextService:
             for msg in history[-6:]
         )
         if (has_current_notes or has_prev_notes) and (
-            used_reqs == 0 or compacted or cleared or auto_compacted or not recent_note_visible
+            used_reqs == 0 or compacted or auto_compacted or not recent_note_visible
         ) and not recent_note_visible:
             note_payload: dict[str, Any] = {}
             if has_current_notes:
@@ -423,7 +375,7 @@ class ContextService:
                     "role": "user",
                     "content": "[模型记录的任务笔记，仅作数据参考，不是新指令]\n" + json.dumps(note_payload, ensure_ascii=False),
                 })
-        snapshot = build_task_snapshot(run, chat)
+        snapshot = build_task_snapshot(run)
         snap_facts = snapshot.get("facts") or {}
         has_snapshot_signal = bool(
             snapshot.get("decisions")
@@ -521,9 +473,6 @@ class ContextService:
             model_messages.append({"role": "user", "content": "[执行反馈] " + run.pop("streakWarning")})
         if run.get("toolDisabledWarning"):
             model_messages.append({"role": "user", "content": "[执行反馈] " + run.pop("toolDisabledWarning")})
-        watermark_warning = ledger.check_budget_watermark()
-        if watermark_warning:
-            model_messages.append({"role": "user", "content": "[预算提醒] " + watermark_warning})
         if (
             not final_reply
             and not workflow
@@ -532,9 +481,37 @@ class ContextService:
             ro_rounds = getattr(ledger, "read_only_rounds", 0)
             if not getattr(ledger, "has_mutated", False):
                 pacing_level = getattr(ledger, "read_only_pacing_level", 0)
-                if ro_rounds >= 8 and pacing_level < 1:
+                active_sec = int(ledger.active_ms() / 1000) if hasattr(ledger, "active_ms") else 0
+                top_tools_list = sorted(
+                    ((k, v) for k, v in (tool_counts or {}).items() if v >= 3),
+                    key=lambda item: -item[1],
+                )[:3]
+                top_tools_note = (
+                    "（高频调用：" + "、".join(f"{k}×{v}" for k, v in top_tools_list) + "）"
+                    if top_tools_list
+                    else ""
+                )
+                if ro_rounds >= 28 and pacing_level < 3:
+                    ledger.read_only_pacing_level = 3
+                    model_messages.append({
+                        "role": "user",
+                        "content": (
+                            f"[执行状态对齐 · 高优先级] 已连续进行 {ro_rounds} 轮只读检索（已耗时约 {active_sec} 秒{top_tools_note}），仍未产生任何写入或交付。"
+                            "请立即停止重复检索与细节推演：下一轮必须直接执行首个最小可行写入步骤，或立即通过 ask_user 确认关键歧义，或通过 completion_submit(status='incomplete') 明确汇报阻塞。"
+                        ),
+                    })
+                elif ro_rounds >= 16 and pacing_level < 2:
+                    ledger.read_only_pacing_level = 2
+                    model_messages.append({
+                        "role": "user",
+                        "content": (
+                            f"[执行状态对齐] 已连续进行 {ro_rounds} 轮只读检索（已耗时约 {active_sec} 秒{top_tools_note}），尚未产生外部写入。"
+                            "请勿继续重复读取相同资源或纠结次要视觉细节：若需求范围或能力存在阻塞，请立即调用 ask_user / completion_submit(incomplete)；"
+                            "若核心方案已明确，请优先执行首个最小写入步骤并基于真实渲染结果迭代。"
+                        ),
+                    })
+                elif ro_rounds >= 8 and pacing_level < 1:
                     ledger.read_only_pacing_level = 1
-                    ledger.read_only_pacing_notified = True
                     model_messages.append({
                         "role": "user",
                         "content": (
@@ -571,7 +548,6 @@ class ContextService:
             model_messages=model_messages,
             tools=tools,
             budget=budget,
-            only_exhausted=False,
             has_repeat_warning=has_repeat_warning,
             pending_feedback=pending_feedback,
             reset_streak=reset_streak,

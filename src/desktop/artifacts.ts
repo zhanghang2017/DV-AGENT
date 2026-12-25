@@ -1,6 +1,7 @@
 import {createHash,randomUUID} from 'node:crypto';
 import {link,lstat,mkdir,open,readdir,readFile,realpath,rename,rm,stat} from 'node:fs/promises';
 import path from 'node:path';
+import {chatStorageHash,readHandleBytes} from './io-utils.js';
 
 export const MAX_ARTIFACT_BYTES=10*1024*1024;
 const DEFAULT_READ_LIMIT=8000;
@@ -52,10 +53,7 @@ export function artifactMimeType(filename:string){
   return MIME_TYPES[path.extname(filename).toLowerCase()]??'application/octet-stream';
 }
 
-export function chatArtifactHash(chatId:string){
-  if(typeof chatId!=='string'||!chatId||chatId.length>100)throw new Error('无效对话 ID');
-  return createHash('sha256').update(chatId).digest('hex');
-}
+export const chatArtifactHash=chatStorageHash;
 
 export function normalizeArtifactName(raw:unknown):string{
   if(typeof raw!=='string')throw new Error('产物文件名必须为字符串');
@@ -278,12 +276,6 @@ export class ArtifactsStore{
     }
   }
 
-  async workspace(chatId:string,runId:string){
-    const {dir,target}=this.resolvePath(chatId,`${RUN_DRAFTS}/${runKey(runId)}`);
-    await this.ensureDirectory(dir,target);
-    return this.assertExistingWithin(dir,target);
-  }
-
   async submit(
     chatId:string,runId:string,filename:unknown,constraints:{filename?:string;extension?:string},
     prior:{name:string;digest:string}|undefined,signal:AbortSignal,
@@ -301,15 +293,9 @@ export class ArtifactsStore{
     try{
       const info=await sourceFile.stat();
       if(!info.isFile()||info.size>MAX_ARTIFACT_BYTES)throw new Error('交付文件无效或超过大小上限');
-      const buffer=Buffer.alloc(info.size+1);
-      let offset=0;
-      while(offset<buffer.length){
-        const {bytesRead}=await sourceFile.read(buffer,offset,buffer.length-offset,offset);
-        if(!bytesRead)break;
-        offset+=bytesRead;
-      }
-      if(offset!==info.size||(await sourceFile.stat()).mtimeMs!==info.mtimeMs)throw new Error('源文件正在变化，请重新提交');
-      content=buffer.subarray(0,offset);
+      const data=await readHandleBytes(sourceFile,info.size+1,0);
+      if(data.length!==info.size||(await sourceFile.stat()).mtimeMs!==info.mtimeMs)throw new Error('源文件正在变化，请重新提交');
+      content=data;
     }finally{
       await sourceFile.close();
     }

@@ -1,15 +1,9 @@
+import {formatBytes,reconcileChildren as reconcile} from './html.js';
 import {patchWorkerPanel} from './task-panels.js';
 
 export function formatWorkTime(milliseconds=0){
   const seconds=Math.floor(Math.max(0,milliseconds)/1000);
   return `${seconds>=60?`${Math.floor(seconds/60)}m `:''}${seconds%60}s`;
-}
-
-function formatBytes(bytes=0){
-  const n=Math.max(0,Number(bytes)||0);
-  if(n<1024)return `${n} B`;
-  if(n<1024*1024)return `${(n/1024).toFixed(1)} KB`;
-  return `${(n/(1024*1024)).toFixed(1)} MB`;
 }
 
 function previewableArtifact(name=''){
@@ -99,15 +93,6 @@ function renderArtifactCards(container,artifacts,chatId,delivery){
     nodes.unshift(status);
   }
   reconcile(container,nodes);
-}
-
-function reconcile(parent,children){
-  let next=parent.firstChild;
-  for(const child of children){
-    if(child!==next)parent.insertBefore(child,next);
-    next=child.nextSibling;
-  }
-  while(next){const obsolete=next;next=next.nextSibling;obsolete.remove();}
 }
 
 function patchTurnWorkers(turn,workers){

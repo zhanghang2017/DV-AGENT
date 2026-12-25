@@ -2,6 +2,7 @@ import {createHash,randomUUID} from 'node:crypto';
 import {open,rm} from 'node:fs/promises';
 import path from 'node:path';
 import {ArtifactsStore,chatArtifactHash,normalizeArtifactName} from './artifacts.js';
+import {readHandleBytes} from './io-utils.js';
 import type {Repository} from './repository.js';
 
 const TEXT_LIMIT=1024*1024;
@@ -26,15 +27,8 @@ export class ArtifactRevisions {
   private async read(chatId:string,name:string,expected?:string){
     const file=await open(await this.artifacts.resolveExisting(chatId,name),'r');
     try{
-      const bytes=Buffer.alloc(TEXT_LIMIT+1);
-      let offset=0;
-      while(offset<bytes.length){
-        const {bytesRead}=await file.read(bytes,offset,bytes.length-offset,offset);
-        if(!bytesRead)break;
-        offset+=bytesRead;
-      }
-      if(offset>TEXT_LIMIT)throw new Error('文本编辑支持最多 1 MiB');
-      const data=bytes.subarray(0,offset);
+      const data=await readHandleBytes(file,TEXT_LIMIT+1,0);
+      if(data.length>TEXT_LIMIT)throw new Error('文本编辑支持最多 1 MiB');
       if(expected&&digest(data)!==expected)throw new Error('修订文件已发生外部更改');
       return new TextDecoder('utf-8',{fatal:true,ignoreBOM:true}).decode(data);
     }finally{await file.close();}

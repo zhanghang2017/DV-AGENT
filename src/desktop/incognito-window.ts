@@ -3,7 +3,7 @@ import { BrowserWindow, Menu, WebContentsView, clipboard, session, type WebConte
 import { randomUUID } from 'node:crypto';
 import path from 'node:path';
 import type { Repository } from './repository.js';
-import { Tabs, address, buildOmniboxDirectSuggestion, isInternalUrl, clampSideWidth, SASH_WIDTH, MIN_SIDE_WIDTH, MAX_SIDE_WIDTH, MIN_WORKSPACE_WIDTH } from './tabs.js';
+import { Tabs, address, buildOmniboxDirectSuggestion, isInternalUrl, clampSideWidth, SASH_WIDTH } from './tabs.js';
 import type { CertificatePolicy } from './certificate-policy.js';
 import { rankOmniboxSuggestions } from './omnibox-ranker.js';
 import { TabStore } from './tab-store.js';
@@ -375,9 +375,7 @@ export async function createIncognitoWindow(deps: IncognitoWindowDeps): Promise<
       case 'side': tabs.side = !!args.open; tabs.layout(); emit(); return tabs.side;
       case 'side.resize': {
         const [contentWidth] = win.getContentSize();
-        const maxWidth = Math.max(MIN_SIDE_WIDTH, Math.min(MAX_SIDE_WIDTH, contentWidth - MIN_WORKSPACE_WIDTH - SASH_WIDTH));
         tabs.sideWidth = clampSideWidth(Number(args.width), contentWidth);
-        if (tabs.sideWidth > maxWidth) tabs.sideWidth = maxWidth;
         tabs.layout();
         return tabs.sideWidth;
       }
@@ -389,7 +387,7 @@ export async function createIncognitoWindow(deps: IncognitoWindowDeps): Promise<
         return true;
       }
       case 'history.list': case 'searchHistory.list': return { items: [] };
-      case 'history.remove': case 'history.clear': case 'searchHistory.remove': case 'searchHistory.clear': return true;
+      case 'history.remove': case 'searchHistory.remove': return true;
       case 'bookmark.list': return { folders: [], items: [] };
       case 'login.list': return { items: [], neverList: [] };
       case 'chat.list': return { items: [...chats.values()], nextCursor: null };

@@ -41,7 +41,6 @@ test('F12 and Ctrl+Shift+I toggle DevTools on visible webpage tab and fall back 
   assert.deepEqual(winWc.calls,[['openDevTools',{mode:'detach'}]]);
 
   // New tab (empty url) also targets the browser shell.
-  tabs.settings=false;
   tabs.items[0].url='';
   assert.equal(tabs.shortcut(key('F12')),true);
   assert.deepEqual(winWc.calls,[['openDevTools',{mode:'detach'}],['closeDevTools']]);

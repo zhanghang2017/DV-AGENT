@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import datetime
 import base64
 import hashlib
 import io
@@ -211,6 +212,24 @@ def _extract_embedded_origin(cleaned: Any) -> dict[str, Any] | None:
     return None
 
 
+def _extract_embedded_field(cleaned: Any, key: str) -> Any:
+    """Extract a metadata field from top-level result, preview dict, or embedded MCP JSON text block."""
+    if not isinstance(cleaned, dict):
+        return None
+    if key in cleaned and cleaned[key] is not None:
+        return cleaned[key]
+    preview = cleaned.get("preview")
+    if isinstance(preview, dict) and key in preview and preview[key] is not None:
+        return preview[key]
+    parsed = _extract_embedded_json(cleaned)
+    if isinstance(parsed, dict):
+        if key in parsed and parsed[key] is not None:
+            return parsed[key]
+        if isinstance(parsed.get("preview"), dict) and key in parsed["preview"] and parsed["preview"][key] is not None:
+            return parsed["preview"][key]
+    return None
+
+
 def _extract_embedded_transform(cleaned: Any) -> dict[str, float] | None:
     """Extract normalized coordinate transform metadata from a cleaned tool result or its JSON text part."""
     if not isinstance(cleaned, dict):
@@ -252,8 +271,12 @@ def _is_inspected_screenshot_slot(key: str) -> bool:
     return key == "browser_screenshot:inspected" or key.startswith("browser_screenshot:inspected:")
 
 
+def _is_historical_screenshot_slot(key: str) -> bool:
+    return key == "browser_screenshot:history" or key.startswith("browser_screenshot:history:")
+
+
 def _is_any_screenshot_slot(key: str) -> bool:
-    return _is_live_screenshot_slot(key) or _is_inspected_screenshot_slot(key)
+    return _is_live_screenshot_slot(key) or _is_inspected_screenshot_slot(key) or _is_historical_screenshot_slot(key)
 
 
 class RunMediaBuffer:
@@ -271,6 +294,7 @@ class RunMediaBuffer:
         self.screenshot_tab_by_id: dict[str, str] = {}
         self.screenshot_tab_by_path: dict[str, str] = {}
         self.path_origins: dict[str, dict[str, Any]] = {}
+        self.path_to_resource: dict[str, tuple[str, int, int]] = {}
         # Model 3: ImageBinding — per-target ("targetId") and task-level ("__task__") purpose bindings.
         self.image_bindings: dict[str, dict[str, str]] = {}
         # Backward-compatible flat alias for task-level bindings.
@@ -278,7 +302,47 @@ class RunMediaBuffer:
         # Resources pinned by visual targets or bindings (protected from screenshot/cache eviction).
         self.pinned_resources: set[str] = set()
         # Context slot -> backing ImageResource ID pointer (e.g. "browser_screenshot:tab:t1" -> "shot_abc").
+        # Strictly transient slot mapping; never used for durable resourceId/attachmentId aliases.
         self.slot_to_resource: dict[str, str] = {}
+        # Independent durable alias index: alias_id (resourceId/attachmentId) -> (canonical_image_id, version).
+        self.image_aliases: dict[str, tuple[str, str]] = {}
+
+    def register_image_alias(self, alias_id: str, canonical_id: str, version: str = "") -> None:
+        """Bind a resourceId/attachmentId alias to a specific canonical image resource and version."""
+        alias = str(alias_id or "").strip()
+        target = str(canonical_id or "").strip()
+        if not alias or not target or alias == target:
+            return
+        self.image_aliases[alias] = (target, str(version or ""))
+
+    def _remove_aliases_for(self, canonical_id: str) -> None:
+        """Remove all aliases pointing to an evicted image resource (and its sub-image indices)."""
+        target = str(canonical_id or "").strip()
+        if not target:
+            return
+        prefix = f"{target}:"
+        for alias, (mapped, _ver) in list(self.image_aliases.items()):
+            if mapped == target or mapped.startswith(prefix) or alias == target:
+                self.image_aliases.pop(alias, None)
+
+    def resolve_alias(self, image_id: str) -> str:
+        """Resolve an alias (resourceId/attachmentId) or transient slot key to the canonical image ID."""
+        raw = str(image_id or "").strip()
+        if not raw:
+            return ""
+        if raw in self.image_store:
+            return raw
+        alias_hit = self.image_aliases.get(raw)
+        if alias_hit:
+            target, bound_ver = alias_hit
+            entry = self.image_store.get(target)
+            if isinstance(entry, dict):
+                if not bound_ver or str(entry.get("version") or "") == bound_ver:
+                    return target
+            else:
+                # Target was evicted outside our helper; clean stale alias.
+                self.image_aliases.pop(raw, None)
+        return self.slot_to_resource.get(raw, raw)
 
     def register_artifact(self, receipt, *, from_index=False):
         """Register host-issued image receipts without loading image data."""
@@ -308,16 +372,17 @@ class RunMediaBuffer:
         key = str(image_id or "").strip()
         if not key:
             return
-        resolved = self.slot_to_resource.get(key, key)
+        resolved = self.resolve_alias(key)
         self.pinned_resources.add(resolved)
 
     def is_resource_pinned(self, image_id: str) -> bool:
         key = str(image_id or "").strip()
         if not key:
             return False
-        if key in self.pinned_resources or key in self.task_purposes:
+        resolved = self.resolve_alias(key)
+        if key in self.pinned_resources or resolved in self.pinned_resources or key in self.task_purposes or resolved in self.task_purposes:
             return True
-        return any(key in bindings for bindings in self.image_bindings.values())
+        return any(key in bindings or resolved in bindings for bindings in self.image_bindings.values())
 
     def bind_image_purpose(
         self,
@@ -342,7 +407,7 @@ class RunMediaBuffer:
     def effective_purpose(self, image_id: str, *, target_id: str | None = None) -> str:
         """Resolve image purpose: target binding > task binding > tool metadata > default 'asset'."""
         raw_key = str(image_id or "").strip()
-        key = self.slot_to_resource.get(raw_key, raw_key)
+        key = self.resolve_alias(raw_key)
         norm_target = str(target_id or "").strip()
         if norm_target:
             target_map = self.image_bindings.get(norm_target)
@@ -385,30 +450,14 @@ class RunMediaBuffer:
             resource["transform"] = dict(entry["transform"])
         return resource
 
-    def list_reference_candidates(self) -> list[dict[str, Any]]:
-        """List all image resources currently eligible as task references."""
-        candidates: list[dict[str, Any]] = []
-        seen: set[str] = set()
-        for key in reversed(list(self.image_store.keys())):
-            if key in seen or _is_any_screenshot_slot(key):
-                continue
-            entry = self.image_store.get(key)
-            if not isinstance(entry, dict) or not entry.get("b64"):
-                continue
-            if self.effective_purpose(key) != "reference":
-                continue
-            seen.add(key)
-            candidates.append(self.get_image_resource(key))
-        return candidates
-
     def register_path_origin(
         self,
         raw_path: Any,
         *,
         origin: dict[str, Any] | None = None,
         transform: dict[str, float] | None = None,
-        purpose: str = "reference",
-        image_kind: str = "design_reference",
+        purpose: str = "asset",
+        image_kind: str = "other",
         kind: str = "original",
     ) -> None:
         norm = _normalize_media_path(raw_path)
@@ -441,6 +490,23 @@ class RunMediaBuffer:
                 ids.append(k)
         return ids
 
+    def resolve_file_for_read(self, raw_path: str) -> dict[str, Any] | None:
+        """Reuse an already-loaded image resource when the same on-disk file is unchanged."""
+        norm = _normalize_media_path(raw_path)
+        if not norm:
+            return None
+        cached = self.path_to_resource.get(norm)
+        if not cached:
+            return None
+        res_id, prev_mtime, prev_size = cached
+        try:
+            st = Path(raw_path).stat()
+        except OSError:
+            return None
+        if st.st_mtime_ns != prev_mtime or st.st_size != prev_size:
+            return None
+        return self.resolve_image_for_read(res_id)
+
     def resolve_image_for_read(self, image_id: str) -> dict[str, Any] | None:
         """Resolve a runtime image reference (crop_*, skill_img:*, reference, direct attachment) without Host roundtrip."""
         key = str(image_id or "").strip()
@@ -468,6 +534,10 @@ class RunMediaBuffer:
             resolved_id in self.transient_images
             or f"active_reference:{resolved_id}" in self.transient_images
             or resolved_id in self.direct_images
+            or any(
+                isinstance(v, dict) and v.get("resource_id") == resolved_id
+                for v in self.transient_images.values()
+            )
         )
         meta: dict[str, Any] = {
             "id": resolved_id,
@@ -532,29 +602,40 @@ class RunMediaBuffer:
         embedded_origin = _extract_embedded_origin(cleaned)
         embedded_transform = _extract_embedded_transform(cleaned)
         if not new_images:
-            if isinstance(cleaned, dict) and isinstance(cleaned.get("path"), str) and cleaned["path"]:
-                declared_purpose = (
-                    cleaned.get("purpose")
-                    if isinstance(cleaned.get("purpose"), str) and cleaned["purpose"] in _VALID_IMAGE_PURPOSES
-                    else ("reference" if cleaned.get("isReference") is True else None)
-                )
-                if embedded_origin or embedded_transform or declared_purpose:
-                    self.register_path_origin(
-                        cleaned["path"],
-                        origin=embedded_origin,
-                        transform=embedded_transform,
-                        purpose=declared_purpose or "reference",
-                        image_kind="design_reference" if (declared_purpose or "reference") == "reference" else "other",
-                        kind=str(cleaned.get("kind") or "original"),
+            if isinstance(cleaned, dict):
+                candidates = []
+                if isinstance(cleaned.get("path"), str) and cleaned["path"]:
+                    candidates.append(cleaned)
+                if isinstance(cleaned.get("items"), list):
+                    for item in cleaned["items"]:
+                        if isinstance(item, dict) and isinstance(item.get("path"), str) and item["path"]:
+                            candidates.append(item)
+                for cand in candidates:
+                    cand_origin = _extract_embedded_origin(cand) or embedded_origin
+                    cand_transform = _extract_embedded_transform(cand) or embedded_transform
+                    cand_purpose = (
+                        str(cand.get("purpose")).strip().lower()
+                        if isinstance(cand.get("purpose"), str) and str(cand.get("purpose")).strip().lower() in _VALID_IMAGE_PURPOSES
+                        else ("reference" if cand.get("isReference") is True else "asset")
                     )
+                    if cand_origin or cand_transform or cand.get("purpose") or cand.get("isReference") is not None:
+                        self.register_path_origin(
+                            cand["path"],
+                            origin=cand_origin,
+                            transform=cand_transform,
+                            purpose=cand_purpose,
+                            image_kind="design_reference" if cand_purpose == "reference" else "other",
+                            kind=str(cand.get("kind") or "original"),
+                        )
             return MediaIngestResult(cleaned, 0)
 
+        raw_declared_purpose = _extract_embedded_field(cleaned, "purpose")
         declared_purpose = (
-            str(cleaned.get("purpose")).strip().lower()
-            if isinstance(cleaned, dict) and isinstance(cleaned.get("purpose"), str) and cleaned["purpose"].strip().lower() in _VALID_IMAGE_PURPOSES
+            str(raw_declared_purpose).strip().lower()
+            if isinstance(raw_declared_purpose, str) and raw_declared_purpose.strip().lower() in _VALID_IMAGE_PURPOSES
             else None
         )
-        declared_reference = cleaned.get("isReference") if isinstance(cleaned, dict) else None
+        declared_reference = _extract_embedded_field(cleaned, "isReference")
         is_screenshot_tool = (
             tool_name in ("browser_take_screenshot", "browser_screenshot")
             or (
@@ -590,11 +671,14 @@ class RunMediaBuffer:
                 self.screenshot_paths.add(norm_path)
                 if shot_tab_id:
                     self.screenshot_tab_by_path[norm_path] = shot_tab_id
-            # A fresh live screenshot supersedes only the same tab's older inspected screenshot context slot.
+            # A fresh live screenshot supersedes the same tab's older inspected & historical screenshot context slots.
+            # Keep backing image_store entries under MAX_UNPINNED_SCREENSHOT_RESOURCES GC so prior IDs stay resolvable.
             if shot_tab_id:
-                self.drop_slot(f"browser_screenshot:inspected:{shot_tab_id}", drop_store=True)
+                self.drop_slot(f"browser_screenshot:inspected:{shot_tab_id}", drop_store=False)
+                self.drop_slot(f"browser_screenshot:history:{shot_tab_id}", drop_store=False)
             else:
-                self.drop_slot("browser_screenshot:inspected", drop_store=True)
+                self.drop_slot("browser_screenshot:inspected", drop_store=False)
+                self.drop_slot("browser_screenshot:history", drop_store=False)
             cleaned["visualContextLoaded"] = True
         meta_id = meta.get("id") if isinstance(meta, dict) and isinstance(meta.get("id"), str) else None
         meta_path = _normalize_media_path(meta.get("path")) if isinstance(meta, dict) else ""
@@ -640,12 +724,6 @@ class RunMediaBuffer:
             purpose = declared_purpose or "asset"
 
         existing_entry = self.image_store.get(image_id) if isinstance(image_id, str) else None
-        prev_content_hash = str(existing_entry.get("content_hash") or "") if isinstance(existing_entry, dict) else ""
-        preserved_version = (
-            str(existing_entry.get("version"))
-            if tool_name in ("readImage", "readimage") and isinstance(existing_entry, dict) and existing_entry.get("version")
-            else None
-        )
         preserved_origin = (
             dict(existing_entry["origin"])
             if isinstance(existing_entry, dict) and isinstance(existing_entry.get("origin"), dict)
@@ -665,6 +743,21 @@ class RunMediaBuffer:
 
         first_b64 = ""
         updated_resource_ids: list[str] = []
+        captured_at_str = datetime.now().astimezone().strftime("%H:%M:%S")
+        image_resources_meta: list[dict[str, Any]] = []
+        if isinstance(cleaned, dict):
+            raw_res_list = cleaned.get("resources")
+            if isinstance(raw_res_list, list):
+                for item in raw_res_list:
+                    if isinstance(item, dict) and isinstance(item.get("resourceId"), str) and item["resourceId"].strip():
+                        rmime = str(item.get("mimeType") or "").lower()
+                        if not rmime or rmime.startswith("image/"):
+                            image_resources_meta.append(item)
+            raw_single_res = cleaned.get("resource")
+            if isinstance(raw_single_res, dict) and isinstance(raw_single_res.get("resourceId"), str) and raw_single_res["resourceId"].strip():
+                rmime = str(raw_single_res.get("mimeType") or "").lower()
+                if not rmime or rmime.startswith("image/"):
+                    image_resources_meta.append(raw_single_res)
         for idx_img, part in enumerate(new_images):
             url_val = (part.get("image_url") or {}).get("url") or ""
             mime_type, raw_b64 = _parse_data_url(url_val)
@@ -714,6 +807,7 @@ class RunMediaBuffer:
                     "height": height,
                     "version": version_str,
                     "content_hash": part_hash,
+                    "capturedAt": captured_at_str,
                     "tool": (
                         existing_entry.get("tool", tool_name)
                         if (idx_img == 0 and tool_name in ("readImage", "readimage") and isinstance(existing_entry, dict))
@@ -750,9 +844,31 @@ class RunMediaBuffer:
                     if isinstance(cleaned, dict) and "transform" not in cleaned:
                         cleaned["transform"] = norm_transform
                 self.image_store[store_id] = entry_meta
+                if idx_img < len(image_resources_meta):
+                    res_alias = str(image_resources_meta[idx_img].get("resourceId") or "").strip()
+                    if res_alias:
+                        entry_meta["resourceId"] = res_alias
+                        self.register_image_alias(res_alias, store_id, version_str)
+                if idx_img == 0 and shot_att_id and shot_att_id != store_id:
+                    self.register_image_alias(shot_att_id, store_id, version_str)
                 if idx_img == 0 and isinstance(cleaned, dict):
                     cleaned.setdefault("imageId", store_id)
                     cleaned.setdefault("imageVersion", version_str)
+                    if part_hash:
+                        cleaned.setdefault("imageContentHash", part_hash)
+                    if is_screenshot_tool or tool_name in ("readImage", "readimage", "image_crop", "skill_image_read"):
+                        cleaned["visualContextLoaded"] = True
+                        cleaned.setdefault(
+                            "note",
+                            f"图片已加载至当前视觉上下文（图片 ID: {store_id}），请直接查看末尾视觉上下文，无需重复调用 readImage。",
+                        )
+                    raw_disk_path = entry_meta.get("path")
+                    if isinstance(raw_disk_path, str) and raw_disk_path:
+                        try:
+                            st = Path(raw_disk_path).stat()
+                            self.path_to_resource[_normalize_media_path(raw_disk_path)] = (store_id, st.st_mtime_ns, st.st_size)
+                        except OSError:
+                            pass
 
         if slot_key != image_id:
             self.slot_to_resource[slot_key] = image_id
@@ -806,6 +922,8 @@ class RunMediaBuffer:
                 "is_new": True,
                 "content_hash": content_hash,
                 "display_label": display_label,
+                "captured_at": captured_at_str,
+                **({"page_revision": shot_page_rev} if shot_page_rev is not None else {}),
                 **({"tab_id": shot_tab_id or inspected_tab_id} if (shot_tab_id or inspected_tab_id) else {}),
             }
 
@@ -828,8 +946,8 @@ class RunMediaBuffer:
         while sum(
             1
             for k, v in self.transient_images.items()
-            if not v.get("is_active_reference") and not _is_live_screenshot_slot(k)
-        ) > 2:
+            if not v.get("is_active_reference") and not _is_live_screenshot_slot(k) and not _is_historical_screenshot_slot(k)
+        ) > 4:
             oldest_key = next(
                 (
                     k
@@ -837,6 +955,7 @@ class RunMediaBuffer:
                     if v.get("round") != round_idx
                     and not v.get("is_active_reference")
                     and not _is_live_screenshot_slot(k)
+                    and not _is_historical_screenshot_slot(k)
                 ),
                 None,
             )
@@ -857,6 +976,7 @@ class RunMediaBuffer:
         while len(unpinned_shots) > self.MAX_UNPINNED_SCREENSHOT_RESOURCES:
             evict_id = unpinned_shots.pop(0)
             self.image_store.pop(evict_id, None)
+            self._remove_aliases_for(evict_id)
 
         return MediaIngestResult(
             cleaned,
@@ -876,11 +996,13 @@ class RunMediaBuffer:
             for store_key in [k for k in list(self.image_store.keys()) if k == mapped_id or k.startswith(prefix)]:
                 if not self.is_resource_pinned(store_key):
                     self.image_store.pop(store_key, None)
+                    self._remove_aliases_for(store_key)
         if not self.is_resource_pinned(slot_key):
             prefix = f"{slot_key}:"
             for store_key in [k for k in list(self.image_store.keys()) if k == slot_key or k.startswith(prefix)]:
                 if not self.is_resource_pinned(store_key):
                     self.image_store.pop(store_key, None)
+                    self._remove_aliases_for(store_key)
 
     def drop_slot(self, slot_key: str, *, drop_store: bool = False) -> None:
         """Evict a transient context slot; never evict pinned ImageResources."""
@@ -889,29 +1011,60 @@ class RunMediaBuffer:
             self._drop_image_store_for_slot(slot_key)
 
     def clear_all_screenshots(self) -> None:
-        """Evict all live and inspected browser screenshot slots and unpinned screenshot resources."""
+        """Evict all live, historical, and inspected browser screenshot slots and unpinned screenshot resources."""
         for key in [k for k in list(self.transient_images.keys()) if _is_any_screenshot_slot(k)]:
             self.drop_slot(key, drop_store=True)
         for key in [k for k in list(self.image_store.keys()) if _is_any_screenshot_slot(k) and not self.is_resource_pinned(k)]:
             self.image_store.pop(key, None)
+            self._remove_aliases_for(key)
 
-    def invalidate_latest_screenshot(self, *, round_idx: int | None = None, tab_id: str | None = None) -> None:
-        """Drop cached live/inspected browser screenshots after a page-mutating tool runs.
+    def invalidate_latest_screenshot(
+        self,
+        *,
+        round_idx: int | None = None,
+        tab_id: str | None = None,
+        demote_to_history: bool = False,
+        clear_history: bool = False,
+        keep_store: bool = False,
+        reason: str = "",
+    ) -> None:
+        """Invalidate live browser screenshots after a page-mutating or navigation tool runs.
 
-        When tab_id is provided, only screenshots belonging to that tab (plus unscoped
-        legacy slots) are invalidated, preserving reference screenshots of other tabs.
+        When demote_to_history=True, live screenshots move out of the current-page slot into a clearly
+        labeled historical reference slot while preserving image_store and aliases (bounded by GC).
+        When tab_id is provided, only screenshots belonging to that tab (plus unscoped legacy slots)
+        are affected, preserving reference screenshots of other tabs.
         """
         norm_tab = tab_id.strip() if isinstance(tab_id, str) and tab_id.strip() else None
         if norm_tab:
-            target_slots = (
-                f"browser_screenshot:tab:{norm_tab}",
-                f"browser_screenshot:inspected:{norm_tab}",
-                "browser_screenshot:latest",
-                "browser_screenshot:inspected",
-            )
+            live_slots = (f"browser_screenshot:tab:{norm_tab}", "browser_screenshot:latest")
+            inspected_slots = (f"browser_screenshot:inspected:{norm_tab}", "browser_screenshot:inspected")
+            history_slots = (f"browser_screenshot:history:{norm_tab}", "browser_screenshot:history")
         else:
-            target_slots = tuple(k for k in list(self.transient_images.keys()) if _is_any_screenshot_slot(k))
-        for slot in target_slots:
+            live_slots = tuple(k for k in list(self.transient_images.keys()) if _is_live_screenshot_slot(k))
+            inspected_slots = tuple(k for k in list(self.transient_images.keys()) if _is_inspected_screenshot_slot(k))
+            history_slots = tuple(k for k in list(self.transient_images.keys()) if _is_historical_screenshot_slot(k))
+
+        if demote_to_history and not clear_history:
+            for slot in live_slots:
+                entry = self.transient_images.pop(slot, None)
+                self.slot_to_resource.pop(slot, None)
+                if not isinstance(entry, dict):
+                    continue
+                entry_tab = str(entry.get("tab_id") or norm_tab or "").strip()
+                hist_key = f"browser_screenshot:history:{entry_tab}" if entry_tab else "browser_screenshot:history"
+                self.transient_images[hist_key] = {
+                    **entry,
+                    "is_new": False,
+                    "stale_after_capture": False,
+                    "is_historical_screenshot": True,
+                    "stale_reason": reason or "页面此后可能已变更",
+                }
+            for slot in inspected_slots:
+                self.drop_slot(slot, drop_store=False)
+            return
+
+        for slot in (*live_slots, *inspected_slots):
             entry = self.transient_images.get(slot)
             if (
                 isinstance(entry, dict)
@@ -921,13 +1074,14 @@ class RunMediaBuffer:
             ):
                 entry["stale_after_capture"] = True
             else:
-                self.drop_slot(slot, drop_store=True)
+                self.drop_slot(slot, drop_store=not keep_store)
+        if clear_history:
+            for slot in history_slots:
+                self.drop_slot(slot, drop_store=not keep_store)
 
     def prune_stale_images(
         self,
         *,
-        keep_recent_rounds: int = 4,
-        current_round: int | None = None,
         max_non_ref_slots: int = 6,
     ) -> int:
         """Evict stale screenshots and enforce an LRU capacity cap on non-reference transient images."""
@@ -975,10 +1129,21 @@ class RunMediaBuffer:
         for identifier, entry in self.transient_images.items():
             stale_note = "（注意：同轮后续操作可能已变更页面，仅作截图时刻参考）" if entry.get("stale_after_capture") else ""
             file_note = f" · 文件: {entry['display_label']}" if entry.get("display_label") else ""
-            if entry["is_new"]:
-                label = f"[本轮工具新产出图像] 图片 ID: {identifier}{file_note}（由 {entry['tool']} 于第 {entry['round']} 轮刚刚生成）{stale_note}"
+            res_id = str(entry.get("resource_id") or "")
+            res_note = f"（引用 ID: {res_id}）" if res_id and res_id != identifier else ""
+            if entry.get("is_historical_screenshot"):
+                tab_note = f" · 标签页: {entry['tab_id']}" if entry.get("tab_id") else ""
+                time_note = f" · 捕获时间: {entry['captured_at']}" if entry.get("captured_at") else ""
+                rev_note = f" · 页面版本: r{entry['page_revision']}" if entry.get("page_revision") is not None else ""
+                reason_note = f" · {entry['stale_reason']}" if entry.get("stale_reason") else ""
+                label = (
+                    f"[历史页面参考截图 - 已过时，不可作为当前视觉验收依据] 图片 ID: {res_id or identifier}"
+                    f"{file_note}{tab_note}{rev_note}{time_note}（由 {entry['tool']} 于第 {entry['round']} 轮捕获{reason_note}；可供对照参考，验收前须重新截图）"
+                )
+            elif entry["is_new"]:
+                label = f"[本轮工具新产出图像] 图片 ID: {identifier}{res_note}{file_note}（由 {entry['tool']} 于第 {entry['round']} 轮刚刚生成）{stale_note}"
             else:
-                label = f"[历史视觉上下文缓存 - 非本轮新输入] 图片 ID: {identifier}{file_note}（由 {entry['tool']} 于第 {entry['round']} 轮生成，已缓存供对照，请勿当作新指令或重复核对）{stale_note}"
+                label = f"[历史视觉上下文缓存 - 非本轮新输入] 图片 ID: {identifier}{res_note}{file_note}（由 {entry['tool']} 于第 {entry['round']} 轮生成，已缓存供对照，请勿当作新指令或重复核对）{stale_note}"
             image_parts.append({"type": "text", "text": label})
             image_parts.extend(entry["parts"])
             if entry.get("stale_after_capture"):
@@ -990,11 +1155,11 @@ class RunMediaBuffer:
         return {"role": "user", "content": image_parts}
 
     def _resolve_source_entry(self, image_id: str) -> tuple[str, dict[str, Any]]:
-        """Resolve an image entry from image_store, slot_to_resource, direct_images, or on-disk path."""
+        """Resolve an image entry from image_store, image_aliases, slot_to_resource, direct_images, or on-disk path."""
         raw_key = str(image_id or "").strip()
         if not raw_key:
             raise AppError("请提供有效的 imageId", "INVALID_ARGUMENT")
-        key = self.slot_to_resource.get(raw_key, raw_key)
+        key = self.resolve_alias(raw_key)
         entry = self.image_store.get(key) or self.image_store.get(raw_key)
         if isinstance(entry, dict):
             resolved_key = key if key in self.image_store else raw_key
@@ -1134,7 +1299,6 @@ class RunMediaBuffer:
         crop_b64 = base64.b64encode(buf.getvalue()).decode("ascii")
         crop_w, crop_h = cropped.size
         crop_id = f"crop_{uuid4().hex[:10]}"
-        src_kind = str(src_entry.get("imageKind") or "other")
         src_purpose = self.effective_purpose(src_id)
         if src_purpose == "reference":
             crop_kind = "design_crop"
@@ -1230,7 +1394,6 @@ class RunMediaBuffer:
             if not mime_type.startswith("image/"):
                 mime_type = "image/png"
             image_kind = str(entry.get("imageKind") or "other")
-            purpose = str(entry.get("purpose") or _purpose_from_kind(image_kind, str(entry.get("tool") or "")))
             width = int(entry.get("width") or 0)
             height = int(entry.get("height") or 0)
             if width <= 0 or height <= 0:
@@ -1280,10 +1443,12 @@ class RunMediaBuffer:
         self.screenshot_tab_by_id.clear()
         self.screenshot_tab_by_path.clear()
         self.path_origins.clear()
+        self.path_to_resource.clear()
         self.task_purposes.clear()
         self.image_bindings.clear()
         self.pinned_resources.clear()
         self.slot_to_resource.clear()
+        self.image_aliases.clear()
 
 
 def ensure_media_buffer(rt: Any) -> RunMediaBuffer:

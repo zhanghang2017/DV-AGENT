@@ -6,8 +6,8 @@ const API_ORIGIN='https://api.figma.com';
 const MAX_RESPONSE_BYTES=8*1024*1024;
 const MAX_PREVIEW_BYTES=4*1024*1024;
 const MAX_LAYERS=200;
-const PAGE_BYTES=20000;
-const OUTLINE_BYTES=24000;
+const PAGE_BYTES=11000;
+const OUTLINE_BYTES=11000;
 const OUTLINE_MAX_LINES=600;
 const PNG_MAGIC=Buffer.from([0x89,0x50,0x4e,0x47,0x0d,0x0a,0x1a,0x0a]);
 const VECTOR_TYPES=new Set(['VECTOR','LINE','STAR','POLYGON','BOOLEAN_OPERATION']);
@@ -56,12 +56,15 @@ function color(value){
   return {hex:'#'+channel(value.r)+channel(value.g)+channel(value.b),alpha:value.a??1};
 }
 
-function paints(values){
+function paints(values,{omitTranslatedLinear=false}={}){
   if(!Array.isArray(values))return undefined;
-  return values.filter(paint=>paint.visible!==false).slice(0,3).map(paint=>compact({
-    type:paint.type,color:color(paint.color),opacity:paint.opacity!==1?paint.opacity:undefined,
-    stops:paint.gradientStops?.slice(0,4).map(stop=>({position:stop.position,color:color(stop.color)})),
-  }));
+  return values
+    .filter(paint=>paint.visible!==false&&!(omitTranslatedLinear&&paint.type==='GRADIENT_LINEAR'))
+    .slice(0,3)
+    .map(paint=>compact({
+      type:paint.type,color:color(paint.color),opacity:paint.opacity!==1?round(paint.opacity):undefined,
+      stops:paint.gradientStops?.slice(0,4).map(stop=>({position:round(stop.position),color:color(stop.color)})),
+    }));
 }
 
 function rgbaStr(c,paintOpacity=1){
@@ -130,21 +133,26 @@ function translateCss(node){
 function summarize(node,origin){
   const font=node.style;
   const {css,unsupportedCss}=translateCss(node);
+  const omitTranslatedLinear=Boolean(css?.background&&!unsupportedCss?.some(u=>u.startsWith('fill:GRADIENT_LINEAR')));
   const rawEffects=Array.isArray(node.effects)?node.effects.filter(e=>e.visible!==false).slice(0,4).map(e=>compact({type:e.type,radius:e.radius,spread:e.spread,offset:e.offset,color:color(e.color)})):undefined;
+  const radii=Array.isArray(node.rectangleCornerRadii)&&node.rectangleCornerRadii.some(r=>r>0)&&!(node.cornerRadius&&node.rectangleCornerRadii.every(r=>r===node.cornerRadius))
+    ?node.rectangleCornerRadii.map(round):undefined;
   return compact({
     id:node.id,name:short(node.name),type:node.type,bounds:bounds(node,origin),
     rotation:node.rotation?round(node.rotation):undefined,
     assetCandidate:hasVisibleImageFill(node)?true:undefined,
     text:short(node.characters,320),textTruncated:node.characters?.length>320||undefined,
     style:compact({
-      fills:paints(node.fills),strokes:paints(node.strokes),strokeWeight:node.strokeWeight||undefined,
+      fills:paints(node.fills,{omitTranslatedLinear}),strokes:paints(node.strokes),strokeWeight:node.strokeWeight?round(node.strokeWeight):undefined,
       effects:unsupportedCss?.length?rawEffects:undefined,
       blendMode:node.blendMode&&node.blendMode!=='PASS_THROUGH'&&node.blendMode!=='NORMAL'?node.blendMode:undefined,
-      opacity:node.opacity!==undefined&&node.opacity!==1?node.opacity:undefined,
-      cornerRadius:node.cornerRadius||undefined,cornerRadii:node.rectangleCornerRadii,
+      opacity:node.opacity!==undefined&&node.opacity!==1?round(node.opacity):undefined,
+      cornerRadius:node.cornerRadius?round(node.cornerRadius):undefined,cornerRadii:radii,
       font:font&&compact({
-        family:short(font.fontFamily),size:font.fontSize,weight:font.fontWeight,
-        align:font.textAlignHorizontal,lineHeight:font.lineHeightPx,letterSpacing:font.letterSpacing,
+        family:short(font.fontFamily),size:font.fontSize?round(font.fontSize):undefined,weight:font.fontWeight,
+        align:font.textAlignHorizontal&&font.textAlignHorizontal!=='LEFT'?font.textAlignHorizontal:undefined,
+        lineHeight:Number.isFinite(font.lineHeightPx)?round(font.lineHeightPx):undefined,
+        letterSpacing:Number.isFinite(font.letterSpacing)&&font.letterSpacing!==0?round(font.letterSpacing):undefined,
       }),
       css,
       unsupportedCss,
@@ -183,15 +191,25 @@ export function createFigmaReader({token,fetcher=fetch}){
   const remember=(slot,snap)=>{
     const prev=snapshots.get(slot);
     if(prev)byKey.delete(prev.key);
-    snapshots.set(slot,snap);
-    byKey.set(snap.key,snap);
-    if(snapshots.size>8){
+    snapshots.delete(slot);
+    snapshots.set(slot,{...snap,slot});
+    byKey.set(snap.key,snapshots.get(slot));
+    if(snapshots.size>32){
       const oldestSlot=snapshots.keys().next().value;
       const oldest=snapshots.get(oldestSlot);
       snapshots.delete(oldestSlot);
       if(oldest)byKey.delete(oldest.key);
     }
-    return snap;
+    return snapshots.get(slot);
+  };
+  const lookupCursor=(key)=>{
+    const hit=byKey.get(key);
+    if(!hit)return null;
+    if(hit.slot&&snapshots.has(hit.slot)){
+      snapshots.delete(hit.slot);
+      snapshots.set(hit.slot,hit);
+    }
+    return hit;
   };
   async function get(path,params){
     if(!token)throw new FigmaError('请先在 DV-AGENT 设置中填写 Figma 个人访问令牌');
@@ -249,9 +267,12 @@ export function createFigmaReader({token,fetcher=fetch}){
     let start=0,snap;
     if(cursor!==undefined){
       const match=typeof cursor==='string'&&/^([a-f\d-]{36}):(\d{1,8})$/.exec(cursor);
-      snap=match?byKey.get(match[1]):null;
-      if(!match||snap?.mode!=='outline'){
+      snap=match?lookupCursor(match[1]):null;
+      if(!match||!snap){
         throw new FigmaError('Figma 分页游标已失效，请重新读取大纲');
+      }
+      if(snap.mode!=='outline'){
+        throw new FigmaError('该分页游标属于 figma_read_frame，请改用 figma_read_frame 传入相同 cursor 继续翻页');
       }
       if(snap.fileKey!==fileKey){
         throw new FigmaError(`Figma 分页游标参数冲突：当前 url 指向文件 ${fileKey}，与首页游标文件 ${snap.fileKey} 不一致`);
@@ -350,9 +371,12 @@ export function createFigmaReader({token,fetcher=fetch}){
     let start=0,snap;
     if(cursor!==undefined){
       const match=typeof cursor==='string'&&/^([a-f\d-]{36}):(\d{1,8})$/.exec(cursor);
-      snap=match?byKey.get(match[1]):null;
-      if(!match||snap?.mode!=='frame'){
+      snap=match?lookupCursor(match[1]):null;
+      if(!match||!snap){
         throw new FigmaError('Figma 分页游标已失效，请重新读取画板');
+      }
+      if(snap.mode!=='frame'){
+        throw new FigmaError('该分页游标属于 figma_outline，请改用 figma_outline 传入相同 cursor 继续翻页');
       }
       if(snap.fileKey!==fileKey){
         throw new FigmaError(`Figma 分页游标参数冲突：当前 url 指向文件 ${fileKey}，与首页游标文件 ${snap.fileKey} 不一致`);
@@ -447,16 +471,58 @@ export function createFigmaReader({token,fetcher=fetch}){
     return {fileKey,nodeId:id,scale:parsedScale,sourceWidth,sourceHeight,imageWidth,imageHeight,origin,transform,kind:'original',purpose:'reference',isReference:true,mimeType:'image/png',bytes:size,data:buffer.subarray(0,size).toString('base64')};
   }
 
-  async function exportImage({url,nodeId,scale='1'}){
+  async function exportImage({url,nodeId,nodeIds,scale='1',saveTo='resource'}){
     const {fileKey,selection}=parseLink(url);
-    const id=normalizeNodeId(nodeId??selection);
     const parsedScale=Math.min(4,Math.max(0.5,Number(scale)||1));
+    const targetSaveTo=saveTo==='downloads'?'downloads':'resource';
+    const buildEntry=(id,downloadUrl)=>{
+      const origin=compact({provider:'figma',source:'figma',resourceId:`${fileKey}:${id}`,uri:url,fileKey,nodeId:id,scale:parsedScale});
+      const transform={scaleX:parsedScale,scaleY:parsedScale,offsetX:0,offsetY:0};
+      const filename=`figma-${fileKey.slice(0,12)}-${id.replaceAll(':','-').replaceAll(';','-').slice(0,100)}.png`;
+      return {
+        nodeId:id,
+        downloadUrl,
+        filename,
+        sourceKey:`figma:${fileKey}:${id}@${parsedScale}`,
+        origin,
+        transform,
+        purpose:'asset',
+        isReference:false,
+      };
+    };
+    if(Array.isArray(nodeIds)&&nodeIds.length>0){
+      const ids=[];
+      for(const rawId of nodeIds){
+        const normalized=normalizeNodeId(rawId);
+        if(!ids.includes(normalized))ids.push(normalized);
+      }
+      if(ids.length>12)throw new FigmaError('单次最多批量导出 12 个节点');
+      const data=await get('/v1/images/'+fileKey,{ids:ids.join(','),format:'png',scale:String(parsedScale)});
+      const items=[];
+      for(const id of ids){
+        const downloadUrl=data?.images?.[id];
+        if(typeof downloadUrl!=='string'||!downloadUrl){
+          throw new FigmaError(`Figma 无法渲染节点 ${id}，请检查节点是否存在且可见`);
+        }
+        items.push(buildEntry(id,downloadUrl));
+      }
+      return {items,saveTo:targetSaveTo,purpose:'asset',isReference:false};
+    }
+    const id=normalizeNodeId(nodeId??selection);
     const data=await get('/v1/images/'+fileKey,{ids:id,format:'png',scale:String(parsedScale)});
     const downloadUrl=data?.images?.[id];
     if(typeof downloadUrl!=='string'||!downloadUrl)throw new FigmaError('Figma 无法渲染该画板或图层，请检查节点是否存在且可见');
-    const origin=compact({provider:'figma',source:'figma',resourceId:`${fileKey}:${id}`,uri:url,fileKey,nodeId:id,scale:parsedScale});
-    const transform={scaleX:parsedScale,scaleY:parsedScale,offsetX:0,offsetY:0};
-    return {downloadUrl,filename:`figma-${fileKey.slice(0,12)}-${id.replaceAll(':','-').replaceAll(';','-').slice(0,100)}.png`,origin,transform,purpose:'reference',isReference:true};
+    const entry=buildEntry(id,downloadUrl);
+    return {
+      downloadUrl:entry.downloadUrl,
+      filename:entry.filename,
+      sourceKey:entry.sourceKey,
+      origin:entry.origin,
+      transform:entry.transform,
+      saveTo:targetSaveTo,
+      purpose:'asset',
+      isReference:false,
+    };
   }
 
   return {listFrames,readOutline,readFrame,renderPreview,exportImage};

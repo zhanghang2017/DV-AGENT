@@ -538,7 +538,6 @@ app
         running,
         runs,
         builtinTools: buildBuiltinToolsSnapshot(),
-        builtinMcp: host.builtinMcp.statusSnapshot(),
         aiFloating: !!aiFloatWin && !aiFloatWin.isDestroyed(),
         aiFloatPinned,
         sandboxPreparation: host.sandbox.preparationStatus,

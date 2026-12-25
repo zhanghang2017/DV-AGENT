@@ -2,9 +2,11 @@
 import copy
 import hashlib
 import json
+import re
 import time
 import asyncio
 import inspect
+from typing import Any
 from uuid import uuid4
 
 from . import deliverables
@@ -14,8 +16,7 @@ from .compact import estimate_messages_tokens, estimate_text_tokens
 
 DEFAULT_LIMITS = {"maxActiveMs": 0, "maxModelRequests": 0}
 DEFAULT_SAFETY_MAX_REQUESTS = 100
-DEFAULT_SAFETY_MAX_ACTIVE_MS = 0
-DEFAULT_TOOL_CLEAR = {"toolClearTriggerTokens": 72000, "toolClearKeepRecent": 6, "toolClearMinTokens": 16000}
+DEFAULT_TOOL_CLEAR = {"toolClearTriggerTokens": 72000}
 NOTE_FIELDS = {"goal", "currentStep", "completed", "pending", "blockers", "references"}
 OPTIONAL_NOTE_FIELDS = {"decisions", "openQuestions"}
 EXECUTION_FACTS_VERSION = 1
@@ -130,20 +131,9 @@ class ExecutionLedger:
         trigger = limits.get("toolClearTriggerTokens", DEFAULT_TOOL_CLEAR["toolClearTriggerTokens"])
         if type(trigger) is not int or (trigger != 0 and not 4000 <= trigger <= 1000000):
             trigger = DEFAULT_TOOL_CLEAR["toolClearTriggerTokens"]
-        keep = limits.get("toolClearKeepRecent", DEFAULT_TOOL_CLEAR["toolClearKeepRecent"])
-        if type(keep) is not int or not 0 <= keep <= 50:
-            keep = DEFAULT_TOOL_CLEAR["toolClearKeepRecent"]
-        min_tokens = limits.get("toolClearMinTokens", DEFAULT_TOOL_CLEAR["toolClearMinTokens"])
-        if type(min_tokens) is not int or not 1000 <= min_tokens <= 500000:
-            min_tokens = DEFAULT_TOOL_CLEAR["toolClearMinTokens"]
-        self.tool_clear = {"trigger": trigger, "keep": keep, "clear_at_least": min_tokens}
         self.tool_clear_overrides = {
             "trigger": trigger,
-            "keep": keep,
-            "clear_at_least": min_tokens,
             "explicit_trigger": "toolClearTriggerTokens" in limits and limits["toolClearTriggerTokens"] != DEFAULT_TOOL_CLEAR["toolClearTriggerTokens"],
-            "explicit_keep": "toolClearKeepRecent" in limits and limits["toolClearKeepRecent"] != DEFAULT_TOOL_CLEAR["toolClearKeepRecent"],
-            "explicit_min": "toolClearMinTokens" in limits and limits["toolClearMinTokens"] != DEFAULT_TOOL_CLEAR["toolClearMinTokens"],
         }
         run["executionLimits"] = self.limits.copy()
         run["metrics"] = {"modelMs": 0, "toolMs": 0, "authorizationMs": 0, "modelRequests": 0, "toolCalls": 0, "systemPreloads": 0}
@@ -155,31 +145,26 @@ class ExecutionLedger:
         self.scoped_consecutive_failures = {}
         self.scoped_disabled_tools = {}
         self.tab_generation = 0
+        self.tab_generations: dict[str, int] = {}
         self.waiting_since = None
         self.authorization_ms = 0
         self.origin = time.monotonic()
-        self.last_tool_identity = None
-        self.tool_streak = 0
         self.no_progress_streak = 0
         self.stagnation_replan_notified = False
         self.stagnation_blocked = False
         self.seen_result_hashes: set[str] = set()
         self.watermark_notified = False
-        self.watermark_75_notified = False
-        self.watermark_90_notified = False
         self.parallel_calls = 0
         self.first_artifact_request_base = None
         self.post_artifact_request_base = None
         self.post_artifact_window = 5
         self.post_artifact_max_window = 10
         self.max_parallel_calls = 3
-        self.scratch_churn = 0
         self.last_prompt_tokens = 0
         self.last_message_count = 0
         self.last_projection_fingerprint = ""
         self.has_mutated = False
         self.read_only_rounds = 0
-        self.read_only_pacing_notified = False
         self.read_only_pacing_level = 0
         self.post_mutation_stall_notified = False
 
@@ -256,30 +241,45 @@ class ExecutionLedger:
                     delta_val = val - (prev if type(prev) is int else 0)
                     self.run["metrics"][key] = self.run["metrics"].get(key, 0) + delta_val
 
-    def browser_scope(self, run=None):
+    def browser_scope(self, run=None, *, tab_id=None):
         r = run or self.run
         profile = str(r.get("profileId") or "default")
-        tab = str(r.get("tabId") or "none")
-        return f"{profile}:{tab}:{self.tab_generation}"
+        tab = str(tab_id or r.get("tabId") or "none")
+        gen = self.tab_generations.get(tab, self.tab_generation)
+        return f"{profile}:{tab}:{gen}"
 
-    def is_tool_disabled(self, identity, run=None):
+    def bump_tab_generation(self, run=None, *, tab_id=None) -> str:
+        r = run or self.run
+        tab = str(tab_id or r.get("tabId") or "none")
+        old_scope = self.browser_scope(r, tab_id=tab)
+        self.clear_browser_scope(old_scope)
+        next_gen = self.tab_generations.get(tab, self.tab_generation) + 1
+        self.tab_generations[tab] = next_gen
+        if tab == str(r.get("tabId") or "none"):
+            self.tab_generation = next_gen
+        return old_scope
+
+    def is_tool_disabled(self, identity, run=None, *, tab_id=None):
         if identity in self.disabled_tools:
             return True
-        scope = self.browser_scope(run)
+        scope = self.browser_scope(run, tab_id=tab_id)
         return identity in self.scoped_disabled_tools.get(scope, ())
 
-    def clear_browser_scope(self, scope=None):
-        target_scope = scope or self.browser_scope(self.run)
+    def clear_browser_scope(self, scope=None, *, tab_id=None):
+        target_scope = scope or self.browser_scope(self.run, tab_id=tab_id)
         self.scoped_disabled_tools.pop(target_scope, None)
         for k in [k for k in self.scoped_consecutive_failures if k[0] == target_scope]:
             self.scoped_consecutive_failures.pop(k, None)
 
     def _call_key(self, identity, args, scope=None):
-        raw = json.dumps([scope, identity, args] if scope else [identity, args], sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+        norm_args = args
+        if identity in ("browser_take_screenshot", "browser_screenshot") and isinstance(args, dict) and "filename" in args:
+            norm_args = {k: v for k, v in args.items() if k != "filename"}
+        raw = json.dumps([scope, identity, norm_args] if scope else [identity, norm_args], sort_keys=True, ensure_ascii=False, separators=(",", ":"))
         return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
-    def check_call_circuit(self, identity, args, *, run=None, scope=None):
-        if self.is_tool_disabled(identity, run):
+    def check_call_circuit(self, identity, args, *, run=None, scope=None, tab_id=None):
+        if self.is_tool_disabled(identity, run, tab_id=tab_id):
             return "熔断拦截：该工具连续失败次数过多，当前作用域已停用。请改用其他方式、切换正常标签页或向用户汇报当前进度。"
         key = self._call_key(identity, args, scope=scope)
         if self.failures.get(key, 0) >= 4:
@@ -313,8 +313,8 @@ class ExecutionLedger:
         "PLAYWRIGHT_MCP_TOOL_ERROR",
     })
 
-    def record_call_outcome(self, identity, args, failed, *, error_code=None, run=None, scoped_browser=False):
-        scope = self.browser_scope(run) if scoped_browser else None
+    def record_call_outcome(self, identity, args, failed, *, error_code=None, run=None, scoped_browser=False, tab_id=None):
+        scope = self.browser_scope(run, tab_id=tab_id) if scoped_browser else None
         key = self._call_key(identity, args, scope=scope)
         norm_code = str(error_code or "").strip().upper()
         if failed and norm_code in self._PRE_EXECUTION_BLOCK_CODES:
@@ -347,76 +347,117 @@ class ExecutionLedger:
             newly_disabled = False
         return {"repeat_warning": self.failures[key] == 3, "tool_disabled": newly_disabled}
 
-    def repeat_notice(self, identity, args, failed):
-        return self.record_call_outcome(identity, args, failed)["repeat_warning"]
-
-    def record_tool_streak(self, identity, args=None):
-        streak_key = self._call_key(identity, args) if identity == "workspace_exec" and args is not None else identity
-        if self.last_tool_identity in ("browser_evaluate", "browser_eval") and streak_key in (
-            "browser_take_screenshot",
-            "browser_snapshot",
-            "browser_screenshot",
-            "browser_read",
-        ):
-            return False
-        if streak_key == self.last_tool_identity:
-            self.tool_streak += 1
-        else:
-            self.last_tool_identity = streak_key
-            self.tool_streak = 1
-        return self.tool_streak in (6, 12)
+    @staticmethod
+    def _extract_denoised_browser_text(raw_text: str) -> str:
+        text = raw_text.strip()
+        if not text:
+            return ""
+        # Strip <untrusted_page_content nonce="..."> wrapper
+        text = re.sub(r'^<untrusted_page_content\s+nonce="[^"]*">\s*', "", text)
+        text = re.sub(r"\s*</untrusted_page_content>\s*$", "", text)
+        # For Playwright MCP markdown output, isolate actual ### Result section and drop ### Ran Playwright code / ### Events noise
+        if "### Result" in text:
+            after_result = text.split("### Result", 1)[1]
+            for marker in ("\n### Ran Playwright code", "\n### Page", "\n### Events", "\n### Console", "\n### New console messages"):
+                if marker in after_result:
+                    after_result = after_result.split(marker, 1)[0]
+            text = after_result.strip()
+        # Strip screenshot file path links whose filename varies per call
+        text = re.sub(r"- \[Screenshot[^\]]*\]\([^\)]+\)", "[Screenshot]", text)
+        return text.strip()
 
     @staticmethod
-    def _result_fingerprint(result) -> str:
+    def _result_fingerprint(result, *, tool_name: str = "") -> str:
         if result is None:
             return "empty"
         if isinstance(result, dict):
-            if isinstance(result.get("contentHash"), str) and result["contentHash"]:
-                return result["contentHash"]
+            # Deduplicate screenshots and image reads strictly by actual decoded image content hash.
+            img_hash = result.get("imageContentHash")
+            if isinstance(img_hash, str) and img_hash.strip():
+                return f"img:{img_hash.strip()}"
+            if tool_name in ("browser_take_screenshot", "browser_screenshot", "readImage", "readimage"):
+                meta = result.get("meta")
+                if isinstance(meta, dict) and isinstance(meta.get("sha256"), str) and meta["sha256"].strip():
+                    return f"img:{meta['sha256'].strip()}"
+            # Extract real payload from official Playwright MCP / content envelopes, stripping code & wrapper noise.
+            if result.get("source") == "official_playwright_mcp" or (
+                isinstance(result.get("content"), list)
+                and any(isinstance(p, dict) and p.get("type") == "text" for p in result["content"])
+            ):
+                parts = []
+                for p in result.get("content") or []:
+                    if isinstance(p, dict) and p.get("type") == "text" and isinstance(p.get("text"), str):
+                        extracted = ExecutionLedger._extract_denoised_browser_text(p["text"])
+                        if extracted:
+                            parts.append(extracted)
+                if parts:
+                    joined = "\n".join(parts).strip()
+                    if joined and joined not in {"{}", "[]", "null", '""', "[Screenshot]"}:
+                        return hashlib.sha256(joined.encode("utf-8", errors="replace")).hexdigest()[:24]
+                    if joined == "[Screenshot]":
+                        return "screenshot:no_hash"
             cleaned = {
                 k: v for k, v in result.items()
-                if k not in {"runId", "tabId", "pageRevision", "revision", "timing", "durationMs", "executionContext", "tabContext"}
+                if k not in {
+                    "runId", "tabId", "profileId", "pageRevision", "revision",
+                    "timing", "durationMs", "wallMs", "authorizationMs",
+                    "executionContext", "tabContext", "contentHash",
+                    "timestamp", "sampledAt", "createdAt", "updatedAt",
+                    "logCount", "callId", "outputDir", "playwrightOutputs",
+                    "resources", "attachmentId", "imageId", "imageVersion",
+                    "filename", "path", "executionState", "source", "tool",
+                    "visualContextLoaded", "note",
+                }
             }
             text_val = json.dumps(cleaned, sort_keys=True, ensure_ascii=False, default=str)
         else:
-            text_val = str(result)
+            text_val = ExecutionLedger._extract_denoised_browser_text(str(result))
         stripped = text_val.strip()
         if not stripped or stripped in {"{}", "[]", "null", '""'}:
             return "empty"
         return hashlib.sha256(stripped.encode("utf-8", errors="replace")).hexdigest()[:24]
 
-    def record_progress_outcome(
-        self,
-        identity: str,
-        args: Any,
-        result: Any,
-        *,
-        failed: bool = False,
-        state_changed: bool = False,
-        new_resources: bool = False,
-        polling_active: bool = False,
-    ) -> str | None:
-        """Evaluate real execution progress using normalized result fingerprints and state deltas.
+    def evaluate_call_evidence(self, identity: str, result: Any, *, failed: bool = False, tool_name: str = "") -> bool:
+        """Return True when a successful call yields a genuinely new denoised evidence fingerprint."""
+        if failed:
+            return False
+        res_fp = self._result_fingerprint(result, tool_name=tool_name or identity)
+        if res_fp == "empty":
+            return False
+        if res_fp in self.seen_result_hashes:
+            return False
+        self.seen_result_hashes.add(res_fp)
+        if len(self.seen_result_hashes) > 400:
+            self.seen_result_hashes = set(list(self.seen_result_hashes)[-200:])
+        return True
 
-        Returns:
-            "replan" when 3 consecutive calls produce no new result and no state change;
-            "stagnation_blocked" when 3 more calls still produce no progress after replanning;
-            None otherwise.
-        """
-        if failed or polling_active:
+    def record_batch_progress(
+        self,
+        *,
+        progress_kind: str,
+        uncertain_side_effect: bool = False,
+        tool_names: list[str] | None = None,
+    ) -> str | None:
+        """Settle progress & stagnation once per tool batch (applies both before and after writes)."""
+        if progress_kind == "waiting":
             return None
-        res_fp = self._result_fingerprint(result)
-        is_empty = res_fp == "empty"
-        is_new_result = (not is_empty) and (res_fp not in self.seen_result_hashes)
-        if is_new_result:
-            self.seen_result_hashes.add(res_fp)
-            if len(self.seen_result_hashes) > 400:
-                self.seen_result_hashes = set(list(self.seen_result_hashes)[-200:])
-        if is_new_result or state_changed or new_resources:
+        if progress_kind == "confirmed_write":
+            self.has_mutated = True
+            self.read_only_rounds = 0
+            self.post_mutation_stall_notified = False
             self.no_progress_streak = 0
             self.stagnation_replan_notified = False
             self.stagnation_blocked = False
             return None
+        if progress_kind == "new_evidence":
+            self.read_only_rounds += 1
+            self.no_progress_streak = 0
+            self.stagnation_replan_notified = False
+            self.stagnation_blocked = False
+            return None
+
+        # progress_kind == "no_progress"
+        self.read_only_rounds += 1
         self.no_progress_streak += 1
         if self.no_progress_streak == 3 and not self.stagnation_replan_notified:
             self.stagnation_replan_notified = True
@@ -454,34 +495,28 @@ class ExecutionLedger:
     def record_parallel_call(self):
         self.parallel_calls += 1
 
-    def record_scratch_activity(self, tool_name: str, args=None):
-        if self.post_artifact_request_base is not None:
-            return
-        if tool_name == "workspace_exec":
-            self.scratch_churn += 1
-        elif tool_name in ("artifact_write", "artifact_edit") and isinstance(args, dict):
-            name = str(args.get("name") or "").lstrip("/")
-            if name.startswith(".scratch/"):
-                self.scratch_churn += 1
+    def soft_land_info(self, *, total_tool_rounds: int = 0, max_tool_rounds: int = 0):
+        """Return factual user-facing (reason, code) when a soft-landing condition is met.
 
-    def should_soft_land(self):
-        reason, _code = self.soft_land_info()
-        return reason
-
-    def soft_land_info(self):
+        Imperative LLM wrap-up instructions are generated separately via
+        `soft_land_model_instruction()` so internal prompts never leak into
+        persisted run.settleReason / outcomeReason / error fields.
+        """
         max_reqs = self.limits["maxModelRequests"]
         max_ms = self.limits["maxActiveMs"]
         is_worker = bool(self.run.get("parentRunId"))
         effective_max_reqs = max_reqs if (max_reqs > 0 or is_worker) else DEFAULT_SAFETY_MAX_REQUESTS
         effective_max_ms = max_ms if max_ms > 0 else 0
         if effective_max_reqs > 1 and self.run["metrics"]["modelRequests"] >= effective_max_reqs - 1:
-            return "单次任务执行轮数即将达到上限，请基于已有结果向用户完整总结当前进度与后续建议。", "budget_requests"
+            return "单次任务执行轮数即将达到上限，已自动收尾", "budget_requests"
+        if max_tool_rounds >= 5 and total_tool_rounds >= max_tool_rounds - 1:
+            return "工具执行轮数即将达到上限，已自动收尾", "budget_rounds"
         if effective_max_ms:
             reserve = min(45_000, max(15_000, int(effective_max_ms * 0.35)))
             if self.active_ms() >= max(10_000, effective_max_ms - reserve):
-                return "有效执行时间即将到达上限，请基于已有结果向用户完整总结当前进度与后续建议。", "budget_time"
+                return "有效执行时间即将到达上限，已自动收尾", "budget_time"
         if self.stagnation_blocked:
-            return "连续多轮调用均未产生新的有效结果或任务状态变化，已触发停滞阻塞保护，请汇总当前已验证进展与未完成原因。", "stagnation_blocked"
+            return "连续多轮调用均未产生新的有效结果或任务状态变化，已触发停滞阻塞保护", "stagnation_blocked"
         if (
             self.post_artifact_request_base is not None
             and not self.run.get("parentRunId")
@@ -495,7 +530,7 @@ class ExecutionLedger:
                 )
             )
         ):
-            return "正式交付产物已生成且写后复核/微调轮次已达收敛窗口上限，请立即完成最终总结并结束本轮。", "deliverable_ready"
+            return "正式交付产物已生成且写后复核/微调轮次已达收敛窗口上限，已自动收尾", "deliverable_ready"
         return None, None
 
     def update_token_anchor(self, prompt_tokens: int, message_count: int, *, fingerprint: str = ""):
@@ -518,30 +553,57 @@ class ExecutionLedger:
             return self.last_prompt_tokens + estimate_messages_tokens(messages[self.last_message_count:])
         return estimate_messages_tokens(messages)
 
-    def record_round_progress(self, *, mutated: bool) -> None:
-        if mutated:
-            self.has_mutated = True
-            self.read_only_rounds = 0
-            self.post_mutation_stall_notified = False
-        else:
-            self.read_only_rounds += 1
-
     def effective_max_requests(self) -> int:
         max_reqs = self.limits["maxModelRequests"]
         is_worker = bool(self.run.get("parentRunId"))
         return max_reqs if (max_reqs > 0 or is_worker) else DEFAULT_SAFETY_MAX_REQUESTS
 
-    def check_budget_watermark(self):
-        if self.watermark_notified:
-            return None
-        max_ms = self.limits["maxActiveMs"]
-        effective_max_reqs = self.effective_max_requests()
-        if (max_ms and self.active_ms() >= int(max_ms * 0.8)) or (
-            effective_max_reqs and self.run["metrics"]["modelRequests"] >= int(effective_max_reqs * 0.8)
-        ):
-            self.watermark_notified = True
-            return "当前执行预算（时长或请求次数）已使用超过 80%。请停止局部微调或重复试探，优先完成必要校验并汇总当前已验证结果结束。"
-        return None
+    def budget_snapshot(self, *, total_tool_rounds: int = 0, max_tool_rounds: int = 0) -> dict[str, Any]:
+        """Compute unified remaining budget across model requests, tool rounds, and active time."""
+        used_reqs = int((self.run.get("metrics") or {}).get("modelRequests") or 0)
+        max_reqs = self.effective_max_requests()
+        max_ms = int(self.limits.get("maxActiveMs") or 0)
+        elapsed_ms = int(self.active_ms())
+        ratios: list[float] = []
+        if max_reqs > 0:
+            ratios.append(used_reqs / max_reqs)
+        if max_tool_rounds > 0:
+            ratios.append(total_tool_rounds / max_tool_rounds)
+        if max_ms > 0:
+            ratios.append(elapsed_ms / max_ms)
+        max_ratio = max(ratios) if ratios else 0.0
+        return {
+            "maxRatio": max_ratio,
+            "usedRequests": used_reqs,
+            "maxRequests": max_reqs,
+            "remainingRequests": max(0, max_reqs - used_reqs) if max_reqs > 0 else 0,
+            "usedRounds": total_tool_rounds,
+            "maxRounds": max_tool_rounds,
+            "remainingRounds": max(0, max_tool_rounds - total_tool_rounds) if max_tool_rounds > 0 else 0,
+            "activeMs": elapsed_ms,
+            "maxActiveMs": max_ms,
+            "hit80": max_ratio >= 0.80,
+        }
+
+
+def soft_land_model_instruction(code: str | None, reason: str | None = None) -> str:
+    """Build transient LLM wrap-up instruction for final_reply without polluting persisted run fields."""
+    if code == "budget_requests":
+        return "单次任务执行轮数即将达到上限，请基于已有结果向用户完整总结当前进度与后续建议。"
+    if code == "budget_time":
+        return "有效执行时间即将到达上限，请基于已有结果向用户完整总结当前进度与后续建议。"
+    if code == "stagnation_blocked":
+        return "连续多轮调用均未产生新的有效结果或任务状态变化，已触发停滞阻塞保护，请汇总当前已验证进展与未完成原因。"
+    if code == "deliverable_ready":
+        return "正式交付产物已生成且写后复核/微调轮次已达收敛窗口上限，请立即完成最终总结并结束本轮。"
+    if code == "blocker_unrecoverable":
+        prefix = reason or "存在未解除的运行阻塞"
+        return f"{prefix}，请停止重复尝试并向用户说明当前已验证进展与阻塞原因。"
+    if code == "budget_rounds":
+        return "工具执行轮数已达到上限，请基于已有结果向用户完整总结当前进度与未完成项。"
+    if code == "tools_exhausted":
+        return "当前可用工具已达调用上限或停用，请基于已有结果向用户完整总结当前进度与未完成项。"
+    return reason or "本轮已进入收尾阶段。"
 
 
 def exception_status(error):
@@ -773,7 +835,7 @@ def record_execution_fact(
     return facts
 
 
-def build_task_snapshot(run: dict, chat: dict | None = None) -> dict:
+def build_task_snapshot(run: dict) -> dict:
     """Build a single read-only TaskSnapshot projection from run state and executionFacts."""
     notes = run.get("taskState") if isinstance(run.get("taskState"), dict) else empty_notes()
     todos = run.get("todos") if isinstance(run.get("todos"), list) else []

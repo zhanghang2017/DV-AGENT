@@ -7,7 +7,7 @@ import path from 'node:path';
 import readline from 'node:readline';
 import electron from 'electron';
 import { DesktopHost } from '../dist/desktop/host.js';
-import { BrowserMcpHost } from '../dist/desktop/browser-mcp-host.js';
+import { BrowserMcpHost, classifyPlaywrightFailureStage } from '../dist/desktop/browser-mcp-host.js';
 
 const PNG_MAGIC = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
 
@@ -464,4 +464,206 @@ test('Phase 1.2: Real Electron + DesktopHost + BrowserMcpHost concurrent profile
     server.close();
     await rm(profileDir, { recursive: true, force: true, maxRetries: 15, retryDelay: 100 });
   }
+});
+
+test('Phase 1.3: Read-only observation abort does not quarantine tab and browser_close enforces unified tab governance', async () => {
+  await mkdir('artifacts', { recursive: true });
+  const tmpDir = await mkdtemp(path.resolve('artifacts/mcp-host-p13-'));
+
+  try {
+    const tabInitial = { id: 'tab-init', url: 'https://a.example/home', title: 'Home', revision: 1, hidden: false, view: { webContents: { getURL: () => 'https://a.example/home', getTitle: () => 'Home', isDestroyed: () => false } } };
+    const tabAgent = { id: 'tab-agent', url: 'https://a.example/work', title: 'Work', revision: 1, hidden: false, agentWork: true, view: { webContents: { getURL: () => 'https://a.example/work', getTitle: () => 'Work', isDestroyed: () => false } } };
+    const tabShared = { id: 'tab-shared', url: 'https://b.example/doc', title: 'Shared', revision: 1, hidden: false, view: { webContents: { getURL: () => 'https://b.example/doc', getTitle: () => 'Shared', isDestroyed: () => false } } };
+
+    const items = [tabInitial, tabAgent, tabShared];
+    const closedTabs = [];
+    const tabsProxy = {
+      items,
+      active: tabInitial.id,
+      get(id) {
+        const found = items.find((t) => t.id === id);
+        if (!found) throw new Error('目标标签已关闭');
+        return found;
+      },
+      create(url) {
+        return tabAgent.id;
+      },
+      select(id) {
+        tabsProxy.active = id;
+      },
+      close(id) {
+        closedTabs.push(id);
+        const idx = items.findIndex((t) => t.id === id);
+        if (idx >= 0) items.splice(idx, 1);
+      },
+      async getCdpTargetId(id) {
+        return `target-${id}`;
+      },
+    };
+
+    // 1. Verify BrowserMcpHost.call with a read-only observation (browser_take_screenshot) aborted in-flight does NOT quarantine tab
+    const fakePageListeners = new Map();
+    const fakePage = {
+      isClosed: () => false,
+      context: () => ({
+        pages: () => [fakePage],
+        newCDPSession: async () => ({
+          send: async () => ({ targetInfo: { targetId: 'target-tab-init' } }),
+          detach: async () => {},
+        }),
+        on: () => {},
+        once: () => {},
+        addListener: () => {},
+      }),
+      once(ev, fn) {
+        fakePageListeners.set(ev, fn);
+      },
+      off(ev) {
+        fakePageListeners.delete(ev);
+      },
+    };
+    const fakeBrowser = {
+      isConnected: () => true,
+      contexts: () => [fakePage.context()],
+      on: () => {},
+      once: () => {},
+      off: () => {},
+      close: async () => {},
+    };
+
+    const mcpHost = new BrowserMcpHost({
+      tabs: tabsProxy,
+      endpoint: 'http://127.0.0.1:1',
+      outputDir: path.join(tmpDir, 'out'),
+      connectOverCDP: async () => fakeBrowser,
+    });
+    // Stub getOrCreateSession to simulate an in-flight call waiting on AbortSignal
+    mcpHost.getOrCreateSession = async (target, page, targetId) => ({
+      key: `${target.runId}::${target.tabId}`,
+      runId: target.runId,
+      tabId: target.tabId,
+      targetId,
+      page,
+      closed: false,
+      server: { close: async () => {} },
+      client: {
+        close: async () => {},
+        callTool: (_req, _schema, opts) => new Promise((_res, rej) => {
+          opts?.signal?.addEventListener('abort', () => rej(Object.assign(new Error('aborted'), { name: 'AbortError' })), { once: true });
+        }),
+      },
+    });
+
+    const roController = new AbortController();
+    const roCall = mcpHost.call(
+      { runId: 'run-ro', profileId: 'p1', tabId: tabInitial.id, pageRevision: 1 },
+      'browser_take_screenshot',
+      { scale: 'css' },
+      roController.signal,
+    );
+    await new Promise((r) => setTimeout(r, 40));
+    roController.abort();
+    await assert.rejects(
+      roCall,
+      (err) => err.code === 'ABORTED' && err.phase === 'failed',
+    );
+    assert.equal(mcpHost.isTabQuarantined(tabInitial.id), false, 'Aborted read-only observation must never quarantine the tab');
+    assert.equal(mcpHost.getTabExecutionState(tabInitial.id).state, 'idle');
+
+    // Confirm mutating call aborted in-flight STILL quarantines the tab
+    const writeController = new AbortController();
+    const writeCall = mcpHost.call(
+      { runId: 'run-wr', profileId: 'p1', tabId: tabInitial.id, pageRevision: 1 },
+      'browser_click',
+      { target: 'e1' },
+      writeController.signal,
+    );
+    await new Promise((r) => setTimeout(r, 40));
+    writeController.abort();
+    await assert.rejects(
+      writeCall,
+      (err) => err.code === 'EXECUTION_ABORTED_UNKNOWN' && err.phase === 'unknown',
+    );
+    assert.equal(mcpHost.isTabQuarantined(tabInitial.id), true, 'Aborted mutating call must still quarantine the tab');
+    mcpHost.clearTabQuarantine(tabInitial.id);
+
+    // 2. Verify browser_close routes through unified tab governance:
+    //    - blocks shared_readonly tab (TAB_CLOSE_FORBIDDEN)
+    //    - can close a quarantined agent tab and clears its quarantine
+    //    - requires critical confirmation to close user's initial tab
+    const host = new DesktopHost(tabsProxy, () => {}, () => {}, () => false, undefined, undefined, () => true);
+    host.setBrowserProvider(mcpHost);
+    host.register({
+      runId: 'run-close',
+      chatId: 'chat-close',
+      tabId: tabInitial.id,
+      profileId: 'p1',
+      sharedTabGrants: [{ id: tabShared.id, grantedOrigin: 'https://b.example' }],
+    });
+
+    // Shared readonly tab cannot be closed via browser_close
+    await assert.rejects(
+      host.execute('browser.run', { runId: 'run-close', name: 'browser_close', args: { tabId: tabShared.id } }),
+      (err) => err.code === 'TAB_CLOSE_FORBIDDEN' && err.executionStarted === false,
+    );
+
+    // Quarantine agent tab via a simulated aborted write, then verify browser_close closes it and lifts quarantine
+    const activeRun = host.active;
+    activeRun.agentTabs.add(tabAgent.id);
+    activeRun.target.tabId = tabAgent.id;
+    mcpHost.markTabOutcomeUnknown(tabAgent.id, 'run-close', 'browser_evaluate', 'aborted', Date.now());
+    assert.equal(mcpHost.isTabQuarantined(tabAgent.id), true);
+
+    const closedAgent = await host.execute('browser.run', { runId: 'run-close', name: 'browser_close', args: {} });
+    assert.equal(closedAgent.result.tool, 'browser_close');
+    assert.equal(closedAgent.result.closedTabId, tabAgent.id);
+    assert.equal(closedAgent.tabId, tabInitial.id);
+    assert.equal(mcpHost.isTabQuarantined(tabAgent.id), false, 'browser_close must lift quarantine on closed agent tab');
+    assert.deepEqual(closedTabs, [tabAgent.id]);
+
+    // Closing user's initial tab via browser_close requires critical confirmation even in full_access mode
+    const closeInitPromise = host.execute('browser.run', { runId: 'run-close', name: 'browser_close', args: {} });
+    let closePerm;
+    for (let i = 0; i < 50; i++) {
+      closePerm = host.permissionFor(tabInitial.id, 'chat-close');
+      if (closePerm) break;
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    assert.ok(closePerm && closePerm.critical === true, 'Closing user initial tab via browser_close must require critical confirmation');
+    host.answer(closePerm.id, 'deny');
+    await assert.rejects(closeInitPromise, /拒绝/);
+    assert.equal(items.some((t) => t.id === tabInitial.id), true, 'Denied close must keep user initial tab intact');
+
+    host.finish('run-close');
+    await mcpHost.dispose();
+  } finally {
+    await rm(tmpDir, { recursive: true, force: true, maxRetries: 15, retryDelay: 100 });
+  }
+});
+
+test('Phase 1.4: Playwright failure stage classification distinguishes fonts, animations, close, cancel, and timeout without bypassing official MCP', () => {
+  assert.equal(
+    classifyPlaywrightFailureStage('TimeoutError: page.screenshot: Timeout 15000ms exceeded.\n  - waiting for fonts to load...\n  - fonts loaded'),
+    'post_fonts_render_timeout',
+  );
+  assert.equal(
+    classifyPlaywrightFailureStage('TimeoutError: page.screenshot: Timeout 15000ms exceeded.\n  - waiting for fonts to load...'),
+    'waiting_for_fonts',
+  );
+  assert.equal(
+    classifyPlaywrightFailureStage('TimeoutError: waiting for element to be stable / animation'),
+    'waiting_for_animations',
+  );
+  assert.equal(
+    classifyPlaywrightFailureStage('Target page, context or browser has been closed', { pageClosed: true }),
+    'page_closed',
+  );
+  assert.equal(
+    classifyPlaywrightFailureStage('Aborted', { aborted: true }),
+    'cancelled',
+  );
+  assert.equal(
+    classifyPlaywrightFailureStage('TimeoutError: page.screenshot: Timeout 15000ms exceeded.'),
+    'timeout',
+  );
 });

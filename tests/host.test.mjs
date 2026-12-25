@@ -5,6 +5,7 @@ import {tmpdir} from 'node:os';
 import path from 'node:path';
 import {DesktopHost} from '../dist/desktop/host.js';
 import {ToolResults} from '../dist/desktop/tool-results.js';
+import {ResourceService} from '../dist/desktop/resource-service.js';
 import {address} from '../dist/desktop/tabs.js';
 import {bounded} from '../dist/desktop/control.js';
 import {parseUpstreamProxy,startResearchNetwork} from '../dist/desktop/research-scope.js';
@@ -84,9 +85,9 @@ test('Figma download permission is separate from reading and uses a single-use t
   host.register({runId,chatId:'figma-chat',tabId:'t'});
   const read=()=>host.execute('authorization.request',{runId,scope:'mcp:builtin-figma'});
   const tool={runId,server:'builtin-figma',tool:'figma_download_image'};
-  const authorize=()=>host.execute('mcp.effect.prepare',{...tool,input:{url:'https://www.figma.com/design/ABC123/Frame?node-id=12-34'}});
+  const authorize=()=>host.execute('mcp.effect.prepare',{...tool,input:{url:'https://www.figma.com/design/ABC123/Frame?node-id=12-34',saveTo:'downloads'}});
   const save=ticket=>host.execute('mcp.effect.complete',{...tool,ticket,result:{structuredContent:{
-    downloadUrl:'https://assets.example.test/signed',filename:'figma-ABC123-12-34.png'
+    downloadUrl:'https://assets.example.test/signed',filename:'figma-ABC123-12-34.png',saveTo:'downloads'
   }}});
   const reading=read();host.answer(host.permission.id,'session');await reading;
   const denied=authorize();
@@ -97,12 +98,70 @@ test('Figma download permission is separate from reading and uses a single-use t
   assert.equal(saves,0);
   const approved=authorize();host.answer(host.permission.id,'session');
   const ticket=await approved;
-  assert.equal(await save(ticket),true);
+  const done=await save(ticket);
+  assert.equal(done,true);
   await assert.rejects(save(ticket),/尚未授权/);
   assert.equal(saves,1);
   host.revokeMcp('builtin-figma');
   const nextRead=read();assert.ok(host.permission);host.answer(host.permission.id,'once');await nextRead;
   const nextDownload=authorize();assert.ok(host.permission);host.answer(host.permission.id,'deny');await assert.rejects(nextDownload,/拒绝/);
+});
+
+test('Figma batch export defaults to ResourceService with idempotent sourceKey and never touches Downloads',async()=>{
+  const dir=await mkdtemp(path.join(tmpdir(),'dv-host-figma-res-'));
+  try{
+    const resources=new ResourceService(path.join(dir,'resources'));
+    let downloadSaves=0;
+    const pngBytes=Buffer.from([0x89,0x50,0x4e,0x47,0x0d,0x0a,0x1a,0x0a,0,0,0,13,73,72,68,82,0,0,0,1,0,0,0,1,8,2,0,0,0,144,119,83,222]);
+    const host=new DesktopHost(
+      tabs(),()=>{},()=>{},id=>id==='builtin-figma',
+      {
+        directory:()=> 'C:/Downloads',
+        save:async()=>{downloadSaves++;return {filename:'unused.png',path:'C:/Downloads/unused.png'};},
+        fetchBytes:async()=>pngBytes,
+      },
+      undefined,()=>false,undefined,undefined,undefined,undefined,resources,
+    );
+    const runId='figma-batch-run';
+    host.register({runId,chatId:'figma-batch-chat',tabId:'t',profileId:'prof-1'});
+    const tool={runId,server:'builtin-figma',tool:'figma_download_image'};
+    const prep=host.execute('mcp.effect.prepare',{...tool,input:{url:'https://www.figma.com/design/ABC123/Frame',nodeIds:['20:10','20:11']}});
+    assert.match(host.permission.detail,/批量导出[\s\S]*20:10, 20:11[\s\S]*受控任务资源区/);
+    host.answer(host.permission.id,'session');
+    const ticket1=await prep;
+    const batch1=await host.execute('mcp.effect.complete',{...tool,ticket:ticket1,result:{structuredContent:{
+      saveTo:'resource',
+      items:[
+        {nodeId:'20:10',downloadUrl:'https://assets.example.test/a.png',filename:'figma-ABC123-20-10.png',sourceKey:'figma:ABC123:20:10@2',purpose:'asset',isReference:false},
+        {nodeId:'20:11',downloadUrl:'https://assets.example.test/b.png',filename:'figma-ABC123-20-11.png',sourceKey:'figma:ABC123:20:11@2',purpose:'asset',isReference:false},
+      ],
+    }}});
+    assert.equal(downloadSaves,0);
+    assert.equal(batch1.saveTo,'resource');
+    assert.equal(batch1.purpose,'asset');
+    assert.equal(batch1.isReference,false);
+    assert.equal(batch1.count,2);
+    assert.ok(batch1.items[0].resourceId);
+    assert.equal(batch1.items[0].purpose,'asset');
+    assert.equal(batch1.items[0].isReference,false);
+
+    // Re-exporting same nodeId@scale reuses identical resourceId via sourceKey
+    const ticket2=await host.execute('mcp.effect.prepare',{...tool,input:{url:'https://www.figma.com/design/ABC123/Frame?node-id=20-10'}});
+    const single=await host.execute('mcp.effect.complete',{...tool,ticket:ticket2,result:{structuredContent:{
+      saveTo:'resource',
+      nodeId:'20:10',downloadUrl:'https://assets.example.test/a.png',filename:'figma-ABC123-20-10.png',sourceKey:'figma:ABC123:20:10@2',purpose:'asset',isReference:false,
+    }}});
+    assert.equal(single.resourceId,batch1.items[0].resourceId);
+    assert.equal(downloadSaves,0);
+
+    // Resource is readable as base64 image via unified resource.read
+    const readBack=await host.execute('resource.read',{runId,resourceId:single.resourceId,encoding:'base64'});
+    assert.equal(readBack.mimeType,'image/png');
+    assert.equal(readBack.dataBase64,pngBytes.toString('base64'));
+    host.finish(runId);
+  }finally{
+    await rm(dir,{recursive:true,force:true});
+  }
 });
 
 test('a second package registers PNG effects and keeps tickets bound to its tool and task',async()=>{
@@ -787,4 +846,130 @@ test('Phase 1: DesktopHost pins official Playwright MCP backend per run, enforce
   assert.equal(tabs.items.length,3,'Releasing Playwright runs must preserve all user tabs');
   host.forget('tab-a');
   assert.ok(invalidated.includes('tab-a'));
+});
+
+test('browser_evaluate files injects controlled File wrapper for local files and pre-resolved imageRef and rejects relative paths',async()=>{
+  const dir=await mkdtemp(path.join(tmpdir(),'dv-eval-files-'));
+  try{
+    const imgPath=path.join(dir,'badge.png');
+    const pngBytes=Buffer.concat([Buffer.from([0x89,0x50,0x4e,0x47,0x0d,0x0a,0x1a,0x0a]),Buffer.from('badge-payload')]);
+    await writeFile(imgPath,pngBytes);
+
+    let capturedEvalArgs=null;
+    const tab={id:'tab-eval',url:'https://designer.example/app',title:'Designer',revision:1,view:{webContents:{getURL:()=>'https://designer.example/app',getTitle:()=>'Designer',isDestroyed:()=>false}}};
+    const tabs={items:[tab],get:id=>id==='tab-eval'?tab:null};
+    const host=new DesktopHost(tabs,()=>{},()=>{},()=>true,undefined,undefined,()=>true);
+    host.setBrowserProvider({
+      listTools:async()=>[{name:'browser_evaluate',inputSchema:{type:'object',properties:{}}}],
+      hasTool:async name=>name==='browser_evaluate',
+      getRunOutputDir:()=>dir,
+      call:async(_t,name,callArgs)=>{
+        if(name==='browser_evaluate')capturedEvalArgs=callArgs;
+        return {source:'official_playwright_mcp',tool:name,content:[{type:'text',text:'### Result\n{"ok":true}'}]};
+      },
+      release:async()=>{},
+    });
+    host.register({runId:'r-ef',chatId:'c-ef',tabId:'tab-eval',profileId:'p-ef'});
+
+    // 1. Pre-resolved imageRef (dataBase64) wraps function cleanly without extra local-file critical prompt
+    await host.execute('browser.run',{
+      runId:'r-ef',
+      name:'browser_evaluate',
+      args:{
+        function:'async (files) => files.medal.name',
+        files:[{key:'medal',filename:'medal1.png',mimeType:'image/png',dataBase64:pngBytes.toString('base64')}],
+      },
+    });
+    assert.ok(capturedEvalArgs&&!('files' in capturedEvalArgs),'files field must be stripped before upstream Playwright MCP');
+    assert.match(capturedEvalArgs.function,/new File\(\[__bytes\], __item\.filename/);
+    assert.match(capturedEvalArgs.function,/medal1\.png/);
+
+    // 2. Local file path triggers critical authorization and injects File bytes
+    const localCall=host.execute('browser.run',{
+      runId:'r-ef',
+      name:'browser_evaluate',
+      args:{
+        function:'async (files) => files.bg.size',
+        files:[{key:'bg',source:{type:'file',path:imgPath}}],
+      },
+    });
+    let pending=null;
+    for(let i=0;i<50&&!pending;i++){
+      pending=host.permissionFor('tab-eval','c-ef');
+      if(!pending)await new Promise(r=>setTimeout(r,10));
+    }
+    assert.ok(pending,'Expected critical permission prompt for local file injection');
+    assert.equal(pending.critical,true,'Local file injection must require critical confirmation');
+    host.answer(pending.id,'once');
+    await localCall;
+    assert.match(capturedEvalArgs.function,/badge\.png/);
+
+    // 3. Relative path is rejected before execution
+    await assert.rejects(
+      host.execute('browser.run',{
+        runId:'r-ef',
+        name:'browser_evaluate',
+        args:{
+          function:'async (files) => files.bad.size',
+          files:[{key:'bad',source:{type:'file',path:'relative/secret.png'}}],
+        },
+      }),
+      err=>err.code==='INVALID_UPLOAD_PATH'
+    );
+    host.finish('r-ef');
+  }finally{
+    await rm(dir,{recursive:true,force:true});
+  }
+});
+
+test('toolResult.read and resource.read resolve not-found across namespaces while preserving permission, deleted, and version errors',async()=>{
+  const dir=await mkdtemp(path.join(tmpdir(),'dv-res-compat-'));
+  try{
+    const toolResults=new ToolResults(path.join(dir,'tool-results'));
+    const resources=new ResourceService(path.join(dir,'blobs'),undefined,{toolResults});
+    const host=new DesktopHost(tabs(),()=>{},()=>{},()=>false,undefined,undefined,()=>false,undefined,toolResults,undefined,undefined,resources);
+    host.register({runId:'r-a',chatId:'chat-a',tabId:'t',profileId:'prof-a'});
+
+    // 1. Register a resource in chat-a and read it via toolResult.read(ref=resourceId)
+    const reg=await resources.register(
+      {profileId:'prof-a',chatId:'chat-a',runId:'r-a'},
+      {provider:'playwright_output',name:'dv-scene.json',mimeType:'application/json; charset=utf-8',content:'{"components":["p1","p2"]}'},
+    );
+    const viaToolRead=await host.execute('toolResult.read',{runId:'r-a',ref:reg.resourceId,limit:2000});
+    assert.equal(viaToolRead.content,'{"components":["p1","p2"]}');
+    assert.equal('note' in viaToolRead,false,'No prompt-style note should be injected');
+
+    // 2. Save a toolResult in chat-a and read it via resource.read(resourceId=resultRef)
+    const saved=await toolResults.save('chat-a','mcp_figma','{"frame":"RISE"}');
+    const viaResRead=await host.execute('resource.read',{runId:'r-a',resourceId:saved.ref,limit:2000});
+    assert.equal(viaResRead.text,'{"frame":"RISE"}');
+
+    // 3. Explicit wrong version does NOT fall back to toolResults
+    await assert.rejects(
+      host.execute('resource.read',{runId:'r-a',resourceId:reg.resourceId,version:99}),
+      /资源或指定版本不存在/,
+    );
+
+    // 4. Deleted resource error is preserved and never swallowed
+    const regDel=await resources.register(
+      {profileId:'prof-a',chatId:'chat-a',runId:'r-a'},
+      {provider:'playwright_output',name:'deleted.json',mimeType:'application/json; charset=utf-8',content:'{"x":1}'},
+    );
+    resources.memory.call('resourceMarkDeleted',{resourceId:regDel.resourceId});
+    await assert.rejects(
+      host.execute('toolResult.read',{runId:'r-a',ref:regDel.resourceId,limit:2000}),
+      /资源已删除/,
+    );
+    host.finish('r-a');
+
+    // 5. Cross-profile/chat permission error is NEVER swallowed
+    host.register({runId:'r-b',chatId:'chat-b',tabId:'t',profileId:'prof-b'});
+    await assert.rejects(
+      host.execute('toolResult.read',{runId:'r-b',ref:reg.resourceId,limit:2000}),
+      /无权访问其他身份或会话的资源/,
+    );
+    host.finish('r-b');
+  }finally{
+    await rm(dir,{recursive:true,force:true});
+  }
 });

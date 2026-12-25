@@ -2,15 +2,19 @@ const TOOL_OPERATIONS={
   web_search:{current:'正在搜索网页',done:'已搜索网页',count:n=>`已搜索网页 ${n} 次`},
   web_fetch:{current:'正在读取网页',done:'已读取网页',count:n=>`已读取网页 ${n} 次`},
   browser_read:{current:'正在读取网页',done:'已读取网页',count:n=>`已读取网页 ${n} 次`},
+  browser_snapshot:{current:'正在读取网页',done:'已读取网页',count:n=>`已读取网页 ${n} 次`},
   browser_open:{current:'正在打开网页',done:'已打开网页'},
   browser_navigate:{current:'正在打开网页',done:'已打开网页'},
   browser_screenshot:{current:'正在截取网页',done:'已截取网页'},
+  browser_take_screenshot:{current:'正在截取网页',done:'已截取网页'},
+  browser_tabs:{current:'正在切换标签页',done:'已操作标签页'},
+  browser_close:{current:'正在关闭标签页',done:'已关闭标签页'},
   parallel_tasks:{current:'子任务执行中',done:'子任务已返回'},
   todo_update:{current:'正在更新任务清单',done:'已更新任务清单'},
   artifact_write:{current:'正在写入文件',done:'已写入文件'},
   artifact_edit:{current:'正在修改文件',done:'已修改文件'},
   artifact_submit:{current:'正在提交产物',done:'已提交产物'},
-  workspace_exec:{current:'正在运行命令',done:'已运行命令'}
+  workspace_exec:{current:'正在运行代码',done:'已运行代码'}
 };
 const UNKNOWN_TOOL={current:'正在调用工具',done:'工具调用已完成'};
 const OUTCOMES={blocked:'访问受限',rate_limited:'访问频率受限',empty:'无可用内容',failed:'失败',timeout:'超时',cancelled:'已取消',interrupted:'已中断',circuit_broken:'已熔断'};

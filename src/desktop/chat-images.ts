@@ -1,14 +1,14 @@
-import {createHash,randomUUID} from 'node:crypto';
+import {randomUUID} from 'node:crypto';
 import {mkdir,open,readFile,writeFile,rm,realpath} from 'node:fs/promises';
 import path from 'node:path';
 import {identifyImage} from './image-upload.js';
+import {chatStorageHash,isUuid} from './io-utils.js';
 
 export const MAX_CHAT_IMAGE_BYTES=20*1024*1024;
 export const MAX_CHAT_IMAGES=5;
 export interface ImageMeta {id:string;name:string;mimeType:string;bytes:number;width:number;height:number;modelWidth:number;modelHeight:number}
 type DecodedImage={png:Buffer;thumbnail?:Buffer;width:number;height:number;modelWidth:number;modelHeight:number};
 export type ImageCodec=(bytes:Buffer)=>DecodedImage|Promise<DecodedImage>;
-const validId=(id:unknown):id is string=>typeof id==='string'&&/^[a-f0-9-]{36}$/.test(id);
 const checkSize=(size:number)=>{if(size<=0||size>MAX_CHAT_IMAGE_BYTES)throw new Error('图片不能为空且每张不能超过 20 MiB');};
 
 /** Original files and normalized model images stay outside chat/checkpoint JSON. */
@@ -16,11 +16,11 @@ export class ChatImages {
   constructor(private directory:string,private codec:ImageCodec){}
   private folder(chatId:string){
     if(typeof chatId!=='string'||!chatId||chatId.length>100)throw Object.assign(new Error('无效对话 ID'),{code:'INVALID_ARGUMENT',executionStarted:false});
-    const base=path.resolve(this.directory),folder=path.join(base,createHash('sha256').update(chatId).digest('hex'));
+    const base=path.resolve(this.directory),folder=path.join(base,chatStorageHash(chatId));
     if(path.dirname(folder)!==base)throw Object.assign(new Error('无效图片目录'),{code:'INVALID_ARGUMENT',executionStarted:false});
     return folder;
   }
-  private file(chatId:string,id:string,extension:string){if(!validId(id))throw Object.assign(new Error('无效图片 ID'),{code:'INVALID_ARGUMENT',executionStarted:false});return path.join(this.folder(chatId),id+extension);}
+  private file(chatId:string,id:string,extension:string){if(!isUuid(id))throw Object.assign(new Error('无效图片 ID'),{code:'INVALID_ARGUMENT',executionStarted:false});return path.join(this.folder(chatId),id+extension);}
   async stage(chatId:string,data:string,name:unknown='图片'){
     if(typeof data!=='string'||data.length>Math.ceil(MAX_CHAT_IMAGE_BYTES/3)*4||!data.length||/[^A-Za-z0-9+/=]/.test(data))throw new Error('图片数据无效或超过 20 MiB');
     const bytes=Buffer.from(data,'base64');

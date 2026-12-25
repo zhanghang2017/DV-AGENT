@@ -68,12 +68,6 @@ def should_classify_intent(user_text: str) -> bool:
     return bool(_RESEARCH_LOOKUP_RE.search(text) and _RESEARCH_SYNTHESIS_RE.search(text))
 
 
-_WORK_ENVIRONMENT_RE = re.compile(
-    r"(?:查一下|查阅|调研|深挖|官方|公报|采集|搜索|检索|查找|收集|\b(?:research|look\s+up|search|gather|collect)\b)",
-    re.I,
-)
-
-
 def browser_environment(text: str) -> str:
     if re.search(r"当前页|本页|这个页面|当前标签|this (?:page|tab)|current (?:page|tab)", text, re.I):
         return "user"
@@ -82,16 +76,31 @@ def browser_environment(text: str) -> str:
     return "work"
 
 
-might_need_research_routing = should_classify_intent
+def extract_fenced_json(raw: str) -> Any:
+    """Parse JSON from raw text or a fenced ```json code block; raises ValueError if invalid."""
+    text = str(raw or "").strip()
+    if not text:
+        raise ValueError("empty output")
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError:
+        pass
+    fenced = re.search(r"```(?:json)?\s*([\s\S]*?)```", text, re.I)
+    if fenced:
+        return json.loads(fenced.group(1).strip())
+    raise ValueError("output is not valid JSON")
 
 
 def _extract_json_object(raw: str) -> dict | None:
     if not isinstance(raw, str) or not raw.strip():
         return None
+    try:
+        parsed = extract_fenced_json(raw)
+        if isinstance(parsed, dict):
+            return parsed
+    except (ValueError, json.JSONDecodeError):
+        pass
     text = raw.strip()
-    fenced = re.search(r"```(?:json)?\s*([\s\S]*?)```", text, re.I)
-    if fenced:
-        text = fenced.group(1).strip()
     start = text.find("{")
     end = text.rfind("}")
     if start < 0 or end <= start:
@@ -235,7 +244,7 @@ async def draft_research_plan(
     raw_steps = parsed.get("steps")
     steps: list[dict[str, str]] = []
     if isinstance(raw_steps, list):
-        for idx, s in enumerate(raw_steps[:12]):
+        for s in raw_steps[:12]:
             title = s.get("title") if isinstance(s, dict) else s
             if isinstance(title, str) and title.strip():
                 steps.append({"id": str(len(steps) + 1), "title": title.strip()})

@@ -290,14 +290,18 @@ class SkillWorkflowService:
                 {"text": skill.body if skill.workflow else skill.text}, ensure_ascii=False
             )},
         ])
+        from .context import now
+        ts = now()
         chat["traces"].append({
             "id": call_id, "runId": run["runId"], "name": "skill_read", "target": run["tabId"],
             "status": "已完成", "detail": "已读取技能的 SKILL.md", "source": "system_preload",
+            "invocationStatus": "succeeded", "reportedError": False, "arguments": arguments,
+            "startedAt": ts, "endedAt": ts, "durationMs": 0, "wallMs": 0,
         })
         run["metrics"]["systemPreloads"] += 1
 
     async def run_workflow(self, context, workflow: dict, *, session, config, mcp, host, mcp_service) -> str:
-        from .compact import DEFAULT_CONTEXT_WINDOW
+        from .model import DEFAULT_CONTEXT_WINDOW
 
         call = workflow_call(workflow, context.user_text, context.tab_url)
         reference = workflow["server"]

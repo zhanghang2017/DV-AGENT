@@ -32,7 +32,7 @@ export interface ToolCapabilities {
 
 export type BrowserOperationScope = 'navigate' | 'interact' | 'tabs';
 
-export const UNKNOWN_TOOL_CAPABILITIES: Readonly<ToolCapabilities> = Object.freeze({
+const UNKNOWN_TOOL_CAPABILITIES: Readonly<ToolCapabilities> = Object.freeze({
   access: 'unknown',
   mutatesPage: true,
   workerAllowed: false,
@@ -80,12 +80,6 @@ const WRITE_INTERACTION: ToolCapabilities = {
   evidenceEligible: false,
   fileAccess: 'none',
   resultTrust: 'trusted',
-  deferred: true,
-  requiresRunBrowserAuth: true,
-};
-
-const WRITE_DEFERRED: ToolCapabilities = {
-  ...WRITE_INTERACTION,
   deferred: true,
   requiresRunBrowserAuth: true,
 };
@@ -151,10 +145,21 @@ export const BROWSER_TOOL_CAPABILITIES: Readonly<Record<string, ToolCapabilities
   browser_hover: WRITE_INTERACTION,
   browser_press_key: WRITE_INTERACTION,
   browser_handle_dialog: WRITE_INTERACTION,
-  browser_close: WRITE_INTERACTION,
-  browser_drag: WRITE_DEFERRED,
-  browser_resize: WRITE_DEFERRED,
-  browser_emulate_media: WRITE_DEFERRED,
+  browser_close: {
+    access: 'tab',
+    mutatesPage: true,
+    workerAllowed: false,
+    confirmation: 'origin',
+    visualInvalidation: 'invalidate_target',
+    evidenceEligible: false,
+    fileAccess: 'none',
+    resultTrust: 'trusted',
+    deferred: true,
+    requiresRunBrowserAuth: true,
+  },
+  browser_drag: WRITE_INTERACTION,
+  browser_resize: WRITE_INTERACTION,
+  browser_emulate_media: WRITE_INTERACTION,
   browser_file_upload: WRITE_FILE_UPLOAD,
   browser_drop: { ...WRITE_FILE_UPLOAD, deferred: true },
 
@@ -226,10 +231,6 @@ export const BROWSER_TOOL_CAPABILITIES: Readonly<Record<string, ToolCapabilities
 
 export function getBrowserToolCapabilities(name: string): ToolCapabilities {
   return BROWSER_TOOL_CAPABILITIES[name] ?? UNKNOWN_TOOL_CAPABILITIES;
-}
-
-export function isKnownBrowserTool(name: string): boolean {
-  return Object.prototype.hasOwnProperty.call(BROWSER_TOOL_CAPABILITIES, name);
 }
 
 export function browserOperationScopeForTool(

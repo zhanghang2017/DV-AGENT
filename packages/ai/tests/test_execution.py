@@ -40,17 +40,17 @@ class ExecutionTests(unittest.IsolatedAsyncioTestCase):
 
     def test_failure_signatures_are_generic_and_script_strings_remain_exact(self):
         ledger = ExecutionLedger({'runId': 'r'}, {})
-        self.assertFalse(ledger.repeat_notice('provider:A', {'a': 1, 'b': 2}, True))
-        self.assertFalse(ledger.repeat_notice('provider:A', {'b': 2, 'a': 1}, True))
-        self.assertTrue(ledger.repeat_notice('provider:A', {'a': 1, 'b': 2}, True))
-        self.assertFalse(ledger.repeat_notice('provider:B', {'a': 1, 'b': 2}, True))
-        self.assertFalse(ledger.repeat_notice('provider:A', {'a': 1, 'b': 2}, False))
-        self.assertFalse(ledger.repeat_notice('provider:A', {'a': 1, 'b': 2}, True))
+        self.assertFalse(ledger.record_call_outcome('provider:A', {'a': 1, 'b': 2}, True)['repeat_warning'])
+        self.assertFalse(ledger.record_call_outcome('provider:A', {'b': 2, 'a': 1}, True)['repeat_warning'])
+        self.assertTrue(ledger.record_call_outcome('provider:A', {'a': 1, 'b': 2}, True)['repeat_warning'])
+        self.assertFalse(ledger.record_call_outcome('provider:B', {'a': 1, 'b': 2}, True)['repeat_warning'])
+        self.assertFalse(ledger.record_call_outcome('provider:A', {'a': 1, 'b': 2}, False)['repeat_warning'])
+        self.assertFalse(ledger.record_call_outcome('provider:A', {'a': 1, 'b': 2}, True)['repeat_warning'])
         for _ in range(3):
-            self.assertFalse(ledger.repeat_notice('reader', {'ok': False}, False))
-        self.assertFalse(ledger.repeat_notice('script', {'script': 'x()'}, True))
-        self.assertFalse(ledger.repeat_notice('script', {'script': 'x( )'}, True))
-        self.assertFalse(ledger.repeat_notice('script', {'script': 'x()'}, True))
+            self.assertFalse(ledger.record_call_outcome('reader', {'ok': False}, False)['repeat_warning'])
+        self.assertFalse(ledger.record_call_outcome('script', {'script': 'x()'}, True)['repeat_warning'])
+        self.assertFalse(ledger.record_call_outcome('script', {'script': 'x( )'}, True)['repeat_warning'])
+        self.assertFalse(ledger.record_call_outcome('script', {'script': 'x()'}, True)['repeat_warning'])
 
     def test_notebook_validation_is_structural_and_bounded(self):
         chat = {'traces': [{'id': 'proof'}]}
@@ -206,23 +206,17 @@ class ExecutionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(final['run']['stopReason'], 'budget_exhausted')
         self.assertTrue(any('previous goal' in m.get('content', '') for m in final['chat']['messages'] if m['role'] == 'tool'))
 
-    def test_tool_streak_and_budget_watermark(self):
+    def test_budget_snapshot_active_time_watermark(self):
         seconds = 0
         run = {'runId': 'r', 'status': 'running'}
         settings = {'executionLimits': {'maxActiveMs': 1000, 'maxModelRequests': 10}}
         with patch('dv_agent.execution.time', SimpleNamespace(monotonic=lambda: seconds)):
             ledger = ExecutionLedger(run, settings)
-            for i in range(1, 6):
-                self.assertFalse(ledger.record_tool_streak('eval'))
-            self.assertTrue(ledger.record_tool_streak('eval'))
-            self.assertFalse(ledger.record_tool_streak('other'))
-            self.assertFalse(ledger.record_tool_streak('eval'))
-            self.assertIsNone(ledger.check_budget_watermark())
+            self.assertFalse(ledger.budget_snapshot()['hit80'])
             seconds = 0.8
-            msg = ledger.check_budget_watermark()
-            self.assertIsNotNone(msg)
-            self.assertIn('80%', msg)
-            self.assertIsNone(ledger.check_budget_watermark())
+            snap = ledger.budget_snapshot()
+            self.assertTrue(snap['hit80'])
+            self.assertGreaterEqual(snap['maxRatio'], 0.8)
 
     def test_has_active_skill_read_supports_strings_and_truncated_json(self):
         from dv_agent.compact import has_active_skill_read
@@ -308,12 +302,9 @@ class ExecutionTests(unittest.IsolatedAsyncioTestCase):
         ledger = ExecutionLedger(run, {'maxModelRequests': 0, 'maxActiveMs': 0})
         self.assertEqual(ledger.effective_max_requests(), 100)
         run['metrics']['modelRequests'] = 79
-        self.assertIsNone(ledger.check_budget_watermark())
+        self.assertFalse(ledger.budget_snapshot()['hit80'])
         run['metrics']['modelRequests'] = 80
-        notice = ledger.check_budget_watermark()
-        self.assertIsInstance(notice, str)
-        self.assertIn('80%', notice)
-        self.assertIsNone(ledger.check_budget_watermark())
+        self.assertTrue(ledger.budget_snapshot()['hit80'])
 
     async def test_model_client_passes_reasoning_effort_when_configured(self):
         from dv_agent.model import ModelClient
@@ -543,21 +534,24 @@ class ExecutionTests(unittest.IsolatedAsyncioTestCase):
     def test_progress_and_stagnation_detection(self):
         ledger = ExecutionLedger({'runId': 'r-prog', 'metrics': {}}, {})
         for i in range(10):
-            self.assertIsNone(ledger.record_progress_outcome('browser_evaluate', {'function': 'same()'}, {'val': i}))
-        self.assertIsNone(ledger.should_soft_land())
+            has_new = ledger.evaluate_call_evidence('browser_evaluate', {'val': i}, failed=False, tool_name='browser_evaluate')
+            self.assertTrue(has_new)
+            self.assertIsNone(ledger.record_batch_progress(progress_kind='new_evidence'))
+        self.assertIsNone(ledger.soft_land_info()[0])
 
-        self.assertIsNone(ledger.record_progress_outcome('browser_evaluate', {'function': 'f1()'}, {'val': 0}))
-        self.assertIsNone(ledger.record_progress_outcome('browser_evaluate', {'function': 'f2()'}, {'val': 0}))
-        self.assertEqual(ledger.record_progress_outcome('browser_evaluate', {'function': 'f3()'}, {'val': 0}), 'replan')
-        self.assertIsNone(ledger.record_progress_outcome('browser_evaluate', {'function': 'f4()'}, {}))
-        self.assertIsNone(ledger.record_progress_outcome('browser_evaluate', {'function': 'f5()'}, {}))
-        self.assertEqual(ledger.record_progress_outcome('browser_evaluate', {'function': 'f6()'}, {}), 'stagnation_blocked')
-        self.assertIsNotNone(ledger.should_soft_land())
+        for _ in range(2):
+            self.assertFalse(ledger.evaluate_call_evidence('browser_evaluate', {'val': 0}, failed=False, tool_name='browser_evaluate'))
+            self.assertIsNone(ledger.record_batch_progress(progress_kind='no_progress'))
+        self.assertEqual(ledger.record_batch_progress(progress_kind='no_progress'), 'replan')
+        self.assertIsNone(ledger.record_batch_progress(progress_kind='no_progress'))
+        self.assertIsNone(ledger.record_batch_progress(progress_kind='no_progress'))
+        self.assertEqual(ledger.record_batch_progress(progress_kind='no_progress'), 'stagnation_blocked')
+        self.assertIsNotNone(ledger.soft_land_info()[0])
 
         ledger2 = ExecutionLedger({'runId': 'r-poll', 'metrics': {}}, {})
         for _ in range(8):
-            self.assertIsNone(ledger2.record_progress_outcome('poll_tool', {}, {'status': 'waiting'}, polling_active=True))
-        self.assertIsNone(ledger2.should_soft_land())
+            self.assertIsNone(ledger2.record_batch_progress(progress_kind='waiting'))
+        self.assertIsNone(ledger2.soft_land_info()[0])
 
     def test_ask_user_multi_deliverables_and_work_routing(self):
         from dv_agent.control_tools import handle_ask_user

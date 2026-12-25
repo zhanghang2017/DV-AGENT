@@ -30,7 +30,7 @@ class TestBrowserState(unittest.TestCase):
 
         # 1. succeeded with zoneId -> invalidates only z1
         run1 = {"runId": "r1", "tabId": "t1", "visualState": _active_visual_state()}
-        bs.on_tool_outcome(run1, {}, "browser_click", {"zoneId": "z1"}, {"ok": True}, status="succeeded", has_new_images=True, media=media)
+        bs.on_tool_outcome(run1, {}, "browser_click", {"zoneId": "z1"}, {"ok": True}, status="succeeded", media=media)
         self.assertNotIn("z1", run1["visualState"]["verifiedZones"])
         self.assertIn("z2", run1["visualState"]["verifiedZones"])
         self.assertNotIn("browser_screenshot:latest", media.transient_images)

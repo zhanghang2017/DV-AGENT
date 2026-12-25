@@ -1,4 +1,5 @@
 import asyncio
+import hashlib
 import inspect
 import json
 import re
@@ -96,6 +97,7 @@ class ModelClient:
         self.client = httpx.AsyncClient(timeout=httpx.Timeout(connect=20.0, read=120.0, write=30.0, pool=20.0), follow_redirects=False)
         self._no_stream_options = set()
         self._no_reasoning_effort = set()
+        self._no_thinking = set()
         self._no_max_tokens = set()
 
     async def close(self):
@@ -123,6 +125,9 @@ class ModelClient:
         no_reasoning_effort = getattr(self, "_no_reasoning_effort", None)
         if no_reasoning_effort is None:
             no_reasoning_effort = self._no_reasoning_effort = set()
+        no_thinking = getattr(self, "_no_thinking", None)
+        if no_thinking is None:
+            no_thinking = self._no_thinking = set()
         no_max_tokens = getattr(self, "_no_max_tokens", None)
         if no_max_tokens is None:
             no_max_tokens = self._no_max_tokens = set()
@@ -187,8 +192,11 @@ class ModelClient:
         url = endpoint(config["baseURL"])
         model_key = (url, config["model"])
         payload = {"model": config["model"], "messages": messages, "stream": True}
+        disable_thinking = config.get("_disableThinking") is True
         reasoning_effort = config.get("reasoningEffort")
-        if isinstance(reasoning_effort, str) and reasoning_effort.strip() and model_key not in no_reasoning_effort:
+        if disable_thinking and model_key not in no_thinking:
+            payload["thinking"] = {"type": "disabled"}
+        elif isinstance(reasoning_effort, str) and reasoning_effort.strip() and model_key not in no_reasoning_effort:
             payload["reasoning_effort"] = reasoning_effort.strip()
         if model_key not in no_max_tokens:
             effective_limit, _, _ = resolve_effective_output_limit(config, allow_max_tokens=True)
@@ -203,15 +211,21 @@ class ModelClient:
         headers = {"Authorization": "Bearer " + key} if key else {}
         try:
             async with asyncio.timeout(600):
-                for attempt in range(3):
+                for attempt in range(4):
                     async with self.client.stream("POST", url, json=payload, headers=headers) as response:
                         if response.is_error or 300 <= getattr(response, "status_code", 200) < 400:
                             raw = await response.aread()
-                            if attempt < 2 and response.status_code in (400, 422):
+                            if attempt < 3 and response.status_code in (400, 422):
                                 retried = False
                                 if "stream_options" in payload and b"stream_options" in raw:
                                     no_stream_opts.add(url)
                                     payload.pop("stream_options", None)
+                                    retried = True
+                                if "thinking" in payload and (b"thinking" in raw or not retried):
+                                    no_thinking.add(model_key)
+                                    payload.pop("thinking", None)
+                                    if isinstance(reasoning_effort, str) and reasoning_effort.strip() and model_key not in no_reasoning_effort:
+                                        payload["reasoning_effort"] = reasoning_effort.strip()
                                     retried = True
                                 if "reasoning_effort" in payload and b"reasoning_effort" in raw:
                                     no_reasoning_effort.add(model_key)
@@ -296,29 +310,51 @@ def resolve_step_model_config(
     *,
     graph_node: str,
     node_rounds: int,
-    last_failed: bool,
-    has_repeat_warning: bool,
+    last_failed: bool = False,
+    has_repeat_warning: bool = False,
+    needs_replan: bool = False,
 ) -> dict:
-    """Step down reasoningEffort to 'low' for routine execution turns while preserving prefix cache."""
-    if model_config.get("adaptiveReasoning") is False:
+    """Phase-stable, hysteresis-guarded reasoning effort step-down for routine execution turns.
+
+    Keeps configured reasoningEffort on planning/initial turns (node_rounds == 0) and escalates back only
+    on repeat failure warnings or stagnation replanning (ignoring single transient tool errors to avoid
+    cross-provider config flapping).
+    """
+    if not isinstance(model_config, dict) or model_config.get("adaptiveReasoning") is False:
         return model_config
     effort = str(model_config.get("reasoningEffort") or "").strip().lower()
     if effort not in ("medium", "high", "xhigh"):
         return model_config
     if graph_node not in ("craft_node", "executor_node"):
         return model_config
-    if node_rounds == 0 or last_failed or has_repeat_warning:
+    if node_rounds == 0 or has_repeat_warning or needs_replan:
         return model_config
     return {**model_config, "reasoningEffort": "low"}
 
 
+def request_config_fingerprint(model_config: dict | None) -> str:
+    """Compute a secret-free fingerprint of request-shaping model configuration for cache attribution."""
+    cfg = model_config if isinstance(model_config, dict) else {}
+    effective_limit, _, _ = resolve_effective_output_limit(cfg, allow_max_tokens=True)
+    payload = {
+        "model": str(cfg.get("model") or ""),
+        "baseURL": str(cfg.get("baseURL") or ""),
+        "reasoningEffort": str(cfg.get("reasoningEffort") or ""),
+        "disableThinking": bool(cfg.get("_disableThinking") is True),
+        "maxTokens": effective_limit,
+    }
+    raw = json.dumps(payload, sort_keys=True, ensure_ascii=False)
+    return hashlib.sha256(raw.encode("utf-8", errors="replace")).hexdigest()[:16]
+
+
 def compaction_model_config(model_config: dict) -> dict:
-    """Step down reasoningEffort to 'low' and cap maxTokens for fast, bounded history compaction."""
+    """Disable thinking where supported, step down reasoningEffort, and grant enough output budget for compaction."""
     if not isinstance(model_config, dict):
         return model_config
     updated = dict(model_config)
     raw_max = updated.get("maxTokens")
-    updated["maxTokens"] = min(raw_max, 4096) if isinstance(raw_max, int) and raw_max > 0 else 4096
+    updated["maxTokens"] = min(raw_max, 8192) if isinstance(raw_max, int) and raw_max > 0 else 8192
+    updated["_disableThinking"] = True
     if updated.get("adaptiveReasoning") is False:
         return updated
     effort = str(updated.get("reasoningEffort") or "").strip().lower()

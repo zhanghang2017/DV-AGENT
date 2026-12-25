@@ -14,7 +14,6 @@ import {
   parseBaiduSearchResults,
   parseBingSearchResults,
   parseDuckDuckGoResults,
-  parseGenericSearchLinks,
   unwrapSearchRedirect,
   type WebSearchResultItem,
 } from './web-search-parsers.js';
@@ -30,7 +29,6 @@ export {
   parseBaiduSearchResults,
   parseBingSearchResults,
   parseDuckDuckGoResults,
-  parseGenericSearchLinks,
   stripHtmlTags,
   unwrapSearchRedirect,
   type WebSearchResultItem,
@@ -324,18 +322,6 @@ export function classifyNetworkError(error: unknown): WebClassification {
     failureReason: message || '网络请求异常',
     recovery: { retryable: true, nextAction: 'wait_and_retry', reason: message || '网络请求异常', executed: true },
   };
-}
-
-export function fetchResponseState(status: number, headers?: Headers): {
-  contentStatus: WebContentStatus;
-  retryable: boolean;
-  retryAfterMs?: number;
-  requestStatus: WebRequestStatus;
-  failureReason?: string;
-  executed: boolean;
-  recovery: WebRecoveryState;
-} {
-  return classifyHttpResponse(status, headers);
 }
 
 interface FetchPolicy {

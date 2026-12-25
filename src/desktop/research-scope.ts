@@ -16,7 +16,7 @@ nonPublicV6.addSubnet('2001::',23,'ipv6');
 nonPublicV6.addSubnet('2001:db8::',32,'ipv6');
 nonPublicV6.addSubnet('2002::',16,'ipv6');
 
-export function publicResearchAddress(address:string){
+function publicResearchAddress(address:string){
   const family=isIP(address);
   if(family===4)return !privateV4.check(address);
   return family===6&&globalV6.check(address,'ipv6')&&!nonPublicV6.check(address,'ipv6');

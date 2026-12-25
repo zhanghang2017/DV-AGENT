@@ -169,28 +169,26 @@ test('browser_navigate reports objective requestedUrl and redirected flag on cro
       if (currentUrl !== href) wc.emit('did-redirect-navigation', { isMainFrame: true });
     },
   };
-  const { BrowserTools } = await import('../dist/desktop/browser-tools.js');
+  const { BrowserTools, handoffPageUrl } = await import('../dist/desktop/browser-tools.js');
   const bt = new BrowserTools(tabs);
   const redirectedNav = await bt.navigateWithMetadata(
     't1',
     'https://github.com/settings/profile',
     new AbortController().signal,
   );
-  const redirectedRes = await bt.navigationResult(redirectedNav, new AbortController().signal, {});
-  assert.equal(redirectedRes.requestedUrl, 'https://github.com/settings/profile');
-  assert.equal(redirectedRes.url, 'https://github.com/login');
-  assert.equal(redirectedRes.tabId, 't1');
-  assert.equal(redirectedRes.revision, 1);
-  assert.equal(redirectedRes.redirected, true);
+  assert.equal(redirectedNav.requestedUrl, 'https://github.com/settings/profile');
+  assert.equal(handoffPageUrl(redirectedNav.url), 'https://github.com/login');
+  assert.equal(redirectedNav.tabId, 't1');
+  assert.equal(redirectedNav.revision, 1);
+  assert.equal(redirectedNav.redirected, true);
 
   const directNav = await bt.navigateWithMetadata(
     't1',
     'https://github.com/explore/',
     new AbortController().signal,
   );
-  const directRes = await bt.navigationResult(directNav, new AbortController().signal, {});
-  assert.equal(directRes.requestedUrl, 'https://github.com/explore/');
-  assert.equal(directRes.redirected, false);
+  assert.equal(directNav.requestedUrl, 'https://github.com/explore/');
+  assert.equal(directNav.redirected, false);
   assert.equal(wc.listenerCount('did-redirect-navigation'), 0);
 });
 

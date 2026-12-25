@@ -28,13 +28,12 @@ class ToolDescriptor:
     category: str
     source: str
     protocol: str | None
-    limit_key: str
     original_name: str
     deferred: bool
     execution: ExecutionPolicy = field(default_factory=ExecutionPolicy)
     capabilities: dict[str, Any] = field(default_factory=dict)
     effect_type: str | None = None
-    clear_policy: str = "ephemeral"
+    builtin_trusted: bool = False
     untrusted_output: bool = False
     allow_offload: bool = True
     allow_in_final_reply_with_deliverables: bool = False
@@ -119,7 +118,6 @@ def default_browser_domain_update(
     args: Any,
     result: Any,
     status: str,
-    has_new_images: bool,
     media: Any,
     round_idx: int | None = None,
     capabilities: dict[str, Any] | None = None,
@@ -132,7 +130,6 @@ def default_browser_domain_update(
         args,
         result,
         status=status,
-        has_new_images=has_new_images,
         media=media,
         round_idx=round_idx,
         capabilities=capabilities,
@@ -172,7 +169,7 @@ class ToolRegistry:
         *,
         capabilities=None,
         effect_type=None,
-        clear_policy=None,
+        builtin_trusted=False,
         untrusted_output=None,
         allow_offload=None,
         allow_in_final_reply_with_deliverables=None,
@@ -266,16 +263,11 @@ class ToolRegistry:
             source=resolved_source,
             protocol=protocol,
             execution=execution or ExecutionPolicy("host" if protocol else "inline"),
-            limit_key=resolved_limit_key,
             original_name=resolved_orig or name,
             deferred=resolved_deferred,
             capabilities=resolved_caps,
             effect_type=effect_type if effect_type in {"read", "mutation", "artifact", "navigation"} else None,
-            clear_policy=(
-                clear_policy
-                if clear_policy in {"ephemeral", "protected", "never"}
-                else ("never" if resolved_cls == "control" else "ephemeral")
-            ),
+            builtin_trusted=bool(builtin_trusted),
             untrusted_output=resolved_untrusted,
             allow_offload=(
                 name not in {"skill_read", "tool_result_read", "resource_read", "task_state_read", "task_state_update"}
@@ -336,7 +328,7 @@ def _browser_op_scope_for_tool(registry: ToolRegistry, tool_name: str) -> str | 
         return "navigate"
     if tool_name == "browser_tabs":
         return "tabs"
-    if tool_name.startswith("browser_") and desc and desc.category in {"mutating", "navigation"}:
+    if tool_name.startswith("browser_") and desc and desc.category in {"side_effect", "navigation"}:
         return "interact"
     return None
 
@@ -405,6 +397,38 @@ def register_tool_search(registry: ToolRegistry, session, run: dict, host) -> No
             matched = [item[2] for item in pool[:8]]
         else:
             matched = candidates[:8]
+
+        # Least-privilege group co-activation for small MCP servers (<= 8 deferred tools without browser op scope):
+        # - builtinTrusted servers (e.g. builtin Figma) co-activate all siblings to prevent mid-run prefix cache wipes.
+        # - Third-party MCP servers ONLY co-activate explicitly readonly siblings; never implicitly expose side_effect/unknown tools.
+        matched_set = {item["function"]["name"] for item in matched}
+        matched_mcp_sources = []
+        for item in matched:
+            tname = item["function"]["name"]
+            if registry.protocols.get(tname) == "mcp":
+                src = registry.source(tname)
+                if src not in matched_mcp_sources:
+                    matched_mcp_sources.append(src)
+        for src in matched_mcp_sources:
+            same_source = [
+                defn for defn in candidates
+                if registry.protocols.get(defn["function"]["name"]) == "mcp"
+                and registry.source(defn["function"]["name"]) == src
+                and _browser_op_scope_for_tool(registry, defn["function"]["name"]) is None
+            ]
+            if not (1 < len(same_source) <= 8):
+                continue
+            is_trusted_server = any(
+                bool(getattr(registry.descriptor(defn["function"]["name"]), "builtin_trusted", False))
+                for defn in same_source
+            )
+            for defn in same_source:
+                tname = defn["function"]["name"]
+                if tname in matched_set:
+                    continue
+                if is_trusted_server or registry.classifications.get(tname) == "readonly":
+                    matched.append(defn)
+                    matched_set.add(tname)
 
         unavailable = {}
         if any(item["function"]["name"] == "workspace_exec" for item in matched):

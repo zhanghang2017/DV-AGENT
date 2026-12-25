@@ -1,4 +1,5 @@
 import type { Repository } from './repository.js';
+import { sanitizeOrigin } from './tabs.js';
 
 export interface PendingLogin {
   profileId: string;
@@ -9,16 +10,7 @@ export interface PendingLogin {
   submittedAt: number;
 }
 
-export function normalizeOrigin(raw: unknown): string {
-  if (typeof raw !== 'string' || !raw.trim()) return '';
-  try {
-    const u = new URL(raw.trim());
-    if (u.protocol !== 'http:' && u.protocol !== 'https:') return '';
-    return u.origin;
-  } catch {
-    return '';
-  }
-}
+const normalizeOrigin = (raw: unknown): string => (typeof raw === 'string' ? sanitizeOrigin(raw.trim()) : '');
 
 export class PasswordManager {
   private pending = new Map<string, PendingLogin>();

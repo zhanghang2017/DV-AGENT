@@ -140,7 +140,7 @@ class TestReactLoopBatchD(unittest.IsolatedAsyncioTestCase):
         async def complete(_cfg, _key, _msgs, _tools, _delta, **kw):
             nonlocal step
             step += 1
-            if step <= 3:
+            if step <= 2:
                 return {
                     "content": "",
                     "tool_calls": [{"id": f"c_{step}", "type": "function", "function": {"name": "browser_evaluate", "arguments": "{}"}}],
@@ -148,7 +148,7 @@ class TestReactLoopBatchD(unittest.IsolatedAsyncioTestCase):
                 }
             return {"content": "已因工具熔断停止。", "tool_calls": [], "reasoning": ""}
 
-        runner, context, _run, chat, _events = _make_runner_env(complete)
+        runner, context, run, chat, _events = _make_runner_env(complete)
 
         async def dummy_eval(_args):
             return {"ok": True}
@@ -166,7 +166,10 @@ class TestReactLoopBatchD(unittest.IsolatedAsyncioTestCase):
         runner.ledger.disabled_tools.add("browser_evaluate")
         res = await runner.run(context)
         self.assertTrue(res["circuit_broken"])
-        self.assertEqual(step, 4)
+        self.assertEqual(step, 3)
+        self.assertEqual(run.get("settleReasonCode"), "blocker_unrecoverable")
+        blockers = (run.get("executionFacts") or {}).get("blockers") or []
+        self.assertTrue(any(b.get("code") == "TOOL_DISABLED" and b.get("active") for b in blockers))
         self.assertEqual(chat["messages"][-1]["content"], "已因工具熔断停止。")
 
 

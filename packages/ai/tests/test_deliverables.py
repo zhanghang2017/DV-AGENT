@@ -3,7 +3,6 @@ import json
 import unittest
 from types import SimpleNamespace
 
-from dv_agent.deliverables import check_workspace_retry
 from dv_agent.errors import AppError
 from dv_agent.runtime import AgentExecutor
 from test_phase4a_interactions import _make_session, _tool_response
@@ -136,18 +135,6 @@ class DeliverablesTest(unittest.IsolatedAsyncioTestCase):
         await AgentExecutor().execute(session.context)
         self.assertNotIn("deliverables", run)
         self.assertEqual(run["executionOutcome"], "completed")
-
-    def test_retry_requires_a_verification_read_after_the_timeout(self):
-        timeout = {"id": "timeout", "runId": "current", "name": "workspace_exec",
-                   "arguments": {"command": "write", "cwd": "artifacts"}, "resultState": "unknown"}
-        early = {"id": "early", "runId": "current", "verifiedRead": True}
-        current = {"id": "current", "runId": "current", "verifiedRead": True}
-        other = {"id": "other", "runId": "old", "verifiedRead": True}
-        traces = [early, timeout, other, current]
-        for ref in ("early", "other", "timeout"):
-            with self.assertRaises(AppError):
-                check_workspace_retry(traces, "current", {"command": "write", "recoveryReferences": [ref]})
-        check_workspace_retry(traces, "current", {"command": "write", "recoveryReferences": ["current"]})
 
     async def test_scratch_write_and_workspace_exec_never_leak_into_run_artifacts(self):
         runtime, session, run, _ = _make_session()

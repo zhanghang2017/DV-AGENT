@@ -1,12 +1,12 @@
-import {createHash,randomUUID} from 'node:crypto';
+import {randomUUID} from 'node:crypto';
 import {mkdir,readFile,writeFile,rm} from 'node:fs/promises';
 import path from 'node:path';
+import {chatStorageHash,isUuid} from './io-utils.js';
 
-export const MAX_TOOL_RESULT_BYTES=2*1024*1024;
+const MAX_TOOL_RESULT_BYTES=2*1024*1024;
 const DEFAULT_READ_LIMIT=6000;
 const MIN_READ_LIMIT=200;
 const MAX_READ_LIMIT=16000;
-const validId=(id:unknown):id is string=>typeof id==='string'&&/^[a-f0-9-]{36}$/.test(id);
 
 interface StoredToolResult {
   ref:string;
@@ -19,13 +19,12 @@ interface StoredToolResult {
 export class ToolResults {
   constructor(private directory:string){}
   private folder(chatId:string){
-    if(typeof chatId!=='string'||!chatId||chatId.length>100)throw new Error('无效对话 ID');
-    const base=path.resolve(this.directory),folder=path.join(base,createHash('sha256').update(chatId).digest('hex'));
+    const base=path.resolve(this.directory),folder=path.join(base,chatStorageHash(chatId));
     if(path.dirname(folder)!==base)throw new Error('无效结果存储目录');
     return folder;
   }
   private file(chatId:string,ref:string){
-    if(!validId(ref))throw new Error('无效结果句柄');
+    if(!isUuid(ref))throw new Error('无效结果句柄');
     return path.join(this.folder(chatId),ref+'.json');
   }
   async save(chatId:string,tool:unknown,content:unknown){
@@ -40,7 +39,7 @@ export class ToolResults {
     return {ref,tool:toolName,totalChars:content.length,bytes};
   }
   async read(chatId:string,ref:unknown,options:{offset?:unknown;limit?:unknown;query?:unknown}={}){
-    if(!validId(ref))throw new Error('无效结果句柄');
+    if(!isUuid(ref))throw new Error('无效结果句柄');
     let record:StoredToolResult;
     try{
       record=JSON.parse(await readFile(this.file(chatId,ref),'utf8'));
@@ -153,7 +152,7 @@ export class ToolResults {
     return {ref,tool:record.tool,totalChars:record.totalChars,offset,limit,hasMore:nextOffset!==null,nextOffset,content:slice};
   }
   async remove(chatId:string,ref:unknown){
-    if(!validId(ref))return;
+    if(!isUuid(ref))return;
     await rm(this.file(chatId,ref),{force:true}).catch(()=>{});
   }
   async removeChat(chatId:string){

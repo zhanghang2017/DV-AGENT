@@ -5,7 +5,7 @@ from types import SimpleNamespace
 
 from dv_agent.browser_state import RunBrowserState
 from dv_agent.compact import resolve_context_budget
-from dv_agent.context_projection import evict_tool_bodies_lru
+from dv_agent.context_projection import replay_evicted_tool_bodies
 from dv_agent.errors import AppError
 from dv_agent.execution import ExecutionLedger
 from dv_agent.media import RunMediaBuffer
@@ -53,7 +53,6 @@ class RuntimeStallAndOffloadTests(unittest.IsolatedAsyncioTestCase):
                 kw["args"],
                 kw["result"],
                 status=kw["status"],
-                has_new_images=kw["has_new_images"],
                 media=kw["media"],
                 round_idx=kw.get("round_idx"),
             ),
@@ -80,14 +79,14 @@ class RuntimeStallAndOffloadTests(unittest.IsolatedAsyncioTestCase):
     def test_ledger_post_mutation_read_only_rounds_and_reset(self):
         run = {"runId": "r-stall", "metrics": {"modelRequests": 10, "toolCalls": 10}}
         ledger = ExecutionLedger(run, {})
-        ledger.record_round_progress(mutated=True)
+        ledger.record_batch_progress(progress_kind="confirmed_write")
         self.assertTrue(ledger.has_mutated)
         self.assertEqual(ledger.read_only_rounds, 0)
         for _ in range(8):
-            ledger.record_round_progress(mutated=False)
+            ledger.record_batch_progress(progress_kind="new_evidence")
         self.assertEqual(ledger.read_only_rounds, 8)
         ledger.post_mutation_stall_notified = True
-        ledger.record_round_progress(mutated=True)
+        ledger.record_batch_progress(progress_kind="confirmed_write")
         self.assertEqual(ledger.read_only_rounds, 0)
         self.assertFalse(ledger.post_mutation_stall_notified)
 
@@ -105,9 +104,9 @@ class RuntimeStallAndOffloadTests(unittest.IsolatedAsyncioTestCase):
             "context": {"tokens": 0, "limit": 131072},
         }
         ledger = ExecutionLedger(run, {})
-        ledger.record_round_progress(mutated=True)
+        ledger.record_batch_progress(progress_kind="confirmed_write")
         for _ in range(8):
-            ledger.record_round_progress(mutated=False)
+            ledger.record_batch_progress(progress_kind="new_evidence")
 
         registry = ToolRegistry()
         context = SimpleNamespace(
@@ -151,7 +150,7 @@ class RuntimeStallAndOffloadTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(ledger.post_mutation_stall_notified)
 
         # Does not repeat on the very next read-only round until another mutation resets it
-        ledger.record_round_progress(mutated=False)
+        ledger.record_batch_progress(progress_kind="new_evidence")
         step2 = await ctx_svc.prepare_step(
             context=context,
             rt=rt,
@@ -174,13 +173,11 @@ class RuntimeStallAndOffloadTests(unittest.IsolatedAsyncioTestCase):
             any("[执行进度状态]" in str(m.get("content") or "") for m in step2.model_messages)
         )
 
-    def test_tool_clear_default_keep_6_and_preserves_skill_refs_below_high_water(self):
+    def test_append_only_budget_and_legacy_replay_preserves_skill_read(self):
         budget = resolve_context_budget({"contextWindow": 131072})
-        self.assertEqual(budget["keep"], 6)
+        self.assertEqual(budget["auto_compact_trigger"], int(budget["input_budget"] * 0.80))
+        self.assertEqual(budget["hard_fallback_trigger"], int(budget["input_budget"] * 0.95))
 
-        # Build a history with 1 skill reference read + 8 large non-skill tool outputs.
-        # Clearing non-skill outputs brings tokens below trigger * 0.88 (yet still > trigger * 0.68),
-        # so references/doc.md must remain intact instead of being eagerly evicted.
         msgs = [{"role": "user", "content": "task"}]
         msgs.append({
             "role": "assistant",
@@ -192,30 +189,20 @@ class RuntimeStallAndOffloadTests(unittest.IsolatedAsyncioTestCase):
             }],
         })
         msgs.append({"role": "tool", "tool_call_id": "sr_1", "content": json.dumps({"resultRef": "ref-sr", "text": "# Ref\n" + ("A" * 6000)})})
-        usage = {"ref-sr": {"lastUsedAt": 999}}
-        for idx in range(8):
-            cid = f"t_{idx}"
-            msgs.append({
-                "role": "assistant",
-                "content": "",
-                "tool_calls": [{
-                    "id": cid,
-                    "type": "function",
-                    "function": {"name": "browser_read", "arguments": "{}"},
-                }],
-            })
-            msgs.append({"role": "tool", "tool_call_id": cid, "content": json.dumps({"resultRef": f"ref_{idx}", "text": "B" * 4000})})
-            usage[f"ref_{idx}"] = {"lastUsedAt": 100 + idx}
+        msgs.append({
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [{
+                "id": "t_0",
+                "type": "function",
+                "function": {"name": "browser_read", "arguments": "{}"},
+            }],
+        })
+        msgs.append({"role": "tool", "tool_call_id": "t_0", "content": json.dumps({"resultRef": "ref_0", "text": "B" * 4000})})
 
-        cleared_hist, _evicted, _freed, did_clear = evict_tool_bodies_lru(
-            [dict(m) for m in msgs],
-            budget={"input_budget": 10000, "target_tokens": 7000},
-            current_tokens=10500,
-            usage_records=usage,
-            protected_refs={"ref-sr"},
-        )
-        self.assertTrue(did_clear)
-        sr_msg = next(m for m in cleared_hist if m.get("tool_call_id") == "sr_1")
+        replayed, indices = replay_evicted_tool_bodies([dict(m) for m in msgs], [{"callId": "t_0"}])
+        self.assertEqual(indices, {4})
+        sr_msg = next(m for m in replayed if m.get("tool_call_id") == "sr_1")
         self.assertFalse(sr_msg["content"].startswith("[工具结果已清除]"))
 
     async def test_mcp_wait_ready_waits_for_inflight_and_skips_failed_or_disabled(self):
@@ -248,10 +235,13 @@ class RuntimeStallAndOffloadTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(fut_inflight.done())
 
     def test_browser_tabs_select_does_not_count_as_mutating_progress(self):
-        from dv_agent.tool_executor import _is_mutating_tool_call
+        from dv_agent.tool_executor import derive_tool_effect
 
-        self.assertFalse(_is_mutating_tool_call("browser_tabs", {"action": "select", "index": 1}, "side_effect", False))
-        self.assertTrue(_is_mutating_tool_call("browser_click", {"ref": "r1"}, "side_effect", True))
+        tabs_eff = derive_tool_effect("browser_tabs", {"action": "select", "index": 1}, "side_effect", False)
+        self.assertNotEqual(tabs_eff["type"], "mutation")
+        click_eff = derive_tool_effect("browser_click", {"ref": "r1"}, "side_effect", True)
+        self.assertEqual(click_eff["type"], "mutation")
+        self.assertEqual(click_eff["status"], "applied")
 
 
 if __name__ == "__main__":

@@ -169,6 +169,7 @@ const aiMethods = new Set([
   'model.test',
   'skill.toggle',
   'skill.read',
+  'skill.refresh',
   'skill.remove',
   'mcp.save',
   'mcp.tools.classify',
@@ -289,7 +290,7 @@ export function registerMainIpcHandlers(ctx: MainIpcContext): void {
     const dev = ctx.getDev();
     if (method === 'dev.restore' && ctx.development) return dev?.restore() ?? null;
     if (method === 'dev.ready' && ctx.development) return dev?.rendererReady() ?? false;
-    if (dev?.updating && ['chat.send', 'run.start', 'backend.restart'].includes(method)) throw new Error('开发代码正在更新，请稍后重试');
+    if (dev?.updating && ['chat.send', 'backend.restart'].includes(method)) throw new Error('开发代码正在更新，请稍后重试');
 
     const currentProfile = ctx.getCurrentProfile();
     const browserHandled = handleBrowserIpcMethod({ win, tabs, overlays, getId }, method, args);
@@ -316,8 +317,6 @@ export function registerMainIpcHandlers(ctx: MainIpcContext): void {
         overlays.closeAllForModal();
         return historyConfirmation.ask(args);
       }
-      case 'profile.list':
-        return ctx.getProfiles();
       case 'profile.create':
         return ctx.changeProfile(async () => {
           if (ctx.getCurrentProfile()) await tabStore.save();
@@ -471,12 +470,6 @@ export function registerMainIpcHandlers(ctx: MainIpcContext): void {
         ctx.autofillAndDownloadPrefs.downloadDir = saved.downloadDir || '';
         ctx.emit();
         return saved;
-      }
-      case 'browser.downloads.openDir': {
-        const dir = ctx.activeDownloadDir();
-        await mkdir(dir, { recursive: true });
-        await shell.openPath(dir);
-        return true;
       }
       case 'login.list':
         return passwords.list(currentProfile?.id ?? '', typeof args.query === 'string' ? args.query : '');
@@ -813,7 +806,7 @@ export function registerMainIpcHandlers(ctx: MainIpcContext): void {
         }
         return;
     }
-    if (method === 'chat.send' || method === 'run.start') {
+    if (method === 'chat.send') {
       if (!tabs.side && !aiFloatWin) ctx.prepareModal();
       const tab = tabs.get(typeof args.tabId === 'string' && args.tabId ? args.tabId : undefined);
       const isHttp = /^https?:/.test(tab.url);
@@ -959,12 +952,6 @@ export function registerMainIpcHandlers(ctx: MainIpcContext): void {
         });
       planConfirmQueues.set(lockKey, current);
       return current;
-    }
-    if (method === 'mcp.builtin.status') {
-      return host.execute('mcp.builtin.status', args ?? {});
-    }
-    if (method === 'mcp.builtin.reconnect') {
-      return host.execute('mcp.builtin.reconnect', args ?? {});
     }
     if (method === 'artifact.revision') return service.request(method, args);
     if (aiMethods.has(method)) return service.request(method, args, method === 'mcp.test' ? 45000 : 30000);

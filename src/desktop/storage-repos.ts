@@ -27,7 +27,6 @@ export function createSettingsMethods(ctx:StorageDbContext):Record<string,(args?
   }
 
   return {
-    searchEngineGet:()=>meta('searchEngine','bing'),
     searchEngineSet:args=>transaction(()=>{
       const allowed=['bing','google','baidu','duckduckgo','custom'];
       const engine=typeof args?.engine==='string'&&allowed.includes(args.engine)?args.engine:'bing';
@@ -247,11 +246,6 @@ export function createBrowserMethods(ctx:StorageDbContext):Record<string,(args?:
       run('INSERT INTO saved_logins(id,profile_id,origin,signon_realm,username,password_enc,never_save,created_at,updated_at) VALUES (?,?,?,?,?,?,1,?,?)',id,pid,origin,origin,`__never__:${id}`,'',ts,ts);
       return id;
     }),
-    loginNeverCheck:args=>{
-      const pid=profileIdOf(args),origin=typeof args?.origin==='string'?args.origin.trim():'';
-      if(!origin)return false;
-      return !!get('SELECT id FROM saved_logins WHERE profile_id=? AND origin=? AND never_save=1 AND deleted_at IS NULL',pid,origin);
-    },
     loginRemove:args=>transaction(()=>{
       const pid=profileIdOf(args),id=typeof args?.id==='string'?args.id.trim():'';
       if(!id)throw new Error('无效凭据 ID');

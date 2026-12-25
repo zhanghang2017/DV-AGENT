@@ -13,8 +13,8 @@ from dv_agent.compact import (
 )
 from dv_agent.context_projection import (
     compute_history_digest,
-    evict_tool_bodies_lru,
     lowest_trust_level,
+    replay_evicted_tool_bodies,
     validate_candidate_projection,
 )
 from dv_agent.errors import AppError
@@ -131,7 +131,7 @@ class CompactProjectionTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotEqual(fp1, fp2)
         self.assertLess(ledger.estimate_with_anchor(msgs_changed, prefix_fingerprint=fp2), 500)
 
-    def test_lru_eviction_respects_usage_size_persist_failed_and_protection(self):
+    def test_legacy_replay_evicted_tool_bodies_skips_persist_failed(self):
         def make_ref_body(rid, ver, size=3000):
             return json.dumps({"resultRef": f"ref-{rid}", "resource": {"resourceId": rid, "version": ver}, "preview": "p" * size})
 
@@ -154,23 +154,9 @@ class CompactProjectionTests(unittest.IsolatedAsyncioTestCase):
                 "content": json.dumps({"ok": True, "persistFailed": True, "preview": "x" * 3000}),
             },
         ]
-        usage = {
-            "r1:1": {"lastUsedAt": 200, "sizeBytes": 3000},
-            "r2:1": {"lastUsedAt": 100, "sizeBytes": 3000},
-        }
-        budget = {"input_budget": 4000, "target_tokens": 2000}
-        projected, evicted, freed, changed = evict_tool_bodies_lru(
-            msgs,
-            budget=budget,
-            current_tokens=3200,
-            usage_records=usage,
-            protected_refs=set(),
-        )
-        self.assertTrue(changed)
-        self.assertGreater(freed, 0)
-        # r2 (lastUsedAt=100) evicted before r1 (lastUsedAt=200); persistFailed c3 never evicted
-        self.assertEqual(evicted[0]["resourceId"], "r2")
-        self.assertFalse(any(e["callId"] == "c3" for e in evicted))
+        projected, replayed = replay_evicted_tool_bodies(msgs, [{"callId": "c2"}, {"callId": "c3"}])
+        self.assertEqual(replayed, {3})
+        self.assertIn("[工具结果已清除]", projected[3]["content"])
         self.assertIn("persistFailed", projected[4]["content"])
 
     def test_mixed_summary_trust_and_validation_tiers(self):
@@ -235,37 +221,32 @@ class CompactProjectionTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(chat.get("compact", {}).get("summary"))
         self.assertLessEqual(estimate_request_tokens(step_ctx.model_messages, step_ctx.tools), step_ctx.budget["input_budget"])
 
-    async def test_prepare_step_fetches_usage_records_for_run_lru_eviction(self):
+    async def test_prepare_step_is_append_only_below_80_and_compacts_at_80_without_lru_ipc(self):
         from dv_agent.execution import ExecutionLedger
 
         host_calls = []
 
         async def fake_host(method, args=None):
             host_calls.append((method, args))
-            if method == "resource.list":
-                return {
-                    "items": [
-                        {"resourceId": "r-new", "version": 1, "lastUsedAt": 900, "useCount": 3, "sizeBytes": 6000},
-                        {"resourceId": "r-old", "version": 1, "lastUsedAt": 100, "useCount": 1, "sizeBytes": 6000},
-                    ]
-                }
             return None
 
         chat = {
-            "id": "c-lru-run",
+            "id": "c-append-only",
             "messages": [
                 {"role": "user", "content": "start"},
                 {"role": "assistant", "content": "", "tool_calls": [{"id": "c1", "function": {"name": "fetch", "arguments": "{}"}}]},
-                {"role": "tool", "tool_call_id": "c1", "content": json.dumps({"resultRef": "ref-new", "resource": {"resourceId": "r-new", "version": 1}, "preview": "n" * 6000})},
+                {"role": "tool", "tool_call_id": "c1", "content": json.dumps({"resultRef": "ref-1", "preview": "a" * 3000})},
                 {"role": "assistant", "content": "", "tool_calls": [{"id": "c2", "function": {"name": "fetch", "arguments": "{}"}}]},
-                {"role": "tool", "tool_call_id": "c2", "content": json.dumps({"resultRef": "ref-old", "resource": {"resourceId": "r-old", "version": 1}, "preview": "o" * 6000})},
+                {"role": "tool", "tool_call_id": "c2", "content": json.dumps({"resultRef": "ref-2", "preview": "b" * 3000})},
+                {"role": "assistant", "content": "", "tool_calls": [{"id": "c3", "function": {"name": "fetch", "arguments": "{}"}}]},
+                {"role": "tool", "tool_call_id": "c3", "content": json.dumps({"resultRef": "ref-3", "preview": "c" * 3000})},
             ],
             "traces": [],
             "context": {"tokens": 0, "limit": 4096, "compacted": False},
         }
-        run = {"runId": "r-lru", "metrics": {"modelRequests": 1}}
+        run = {"runId": "r-ao", "metrics": {"modelRequests": 1}}
         ledger = ExecutionLedger(run, {})
-        summary_model = SimpleNamespace(complete=AsyncMock(return_value={"role": "assistant", "content": "summary"}))
+        summary_model = SimpleNamespace(complete=AsyncMock(return_value={"role": "assistant", "content": "## 当前目标\n一次性压缩摘要"}))
         rt = SimpleNamespace(config=SimpleNamespace(settings={"skills": []}), checkpoint=AsyncMock(), host=fake_host)
         tools = SimpleNamespace(entries={}, definitions=[], classifications={}, descriptors={}, limit=lambda *a: 10, descriptor=lambda *a: None)
         ctx = SimpleNamespace(model={"id": "m1", "model": "m1", "contextWindow": 4096}, key="k", tools=tools)
@@ -278,6 +259,8 @@ class CompactProjectionTests(unittest.IsolatedAsyncioTestCase):
             final_reply=False, soft_land_reason=None, total_tool_rounds=1, tool_counts={},
             node_prompt="", tool_filter=None, pending_feedback=None,
         )
-        self.assertTrue(any(m == "resource.list" for m, _ in host_calls))
-        evicted_ids = [e.get("resourceId") for e in (chat.get("compact") or {}).get("evicted") or []]
-        self.assertIn("r-old", evicted_ids)
+        # No resource.list IPC for LRU; single-pass compaction runs directly
+        self.assertFalse(any(m == "resource.list" for m, _ in host_calls))
+        self.assertEqual(summary_model.complete.await_count, 1)
+        self.assertGreater(chat["compact"]["upto"], 0)
+        self.assertNotIn("evicted", chat["compact"])

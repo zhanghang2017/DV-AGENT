@@ -127,7 +127,6 @@ class RunBrowserState:
         result: Any,
         *,
         status: str,
-        has_new_images: bool = False,
         media: Any = None,
         round_idx: int | None = None,
         capabilities: dict[str, Any] | None = None,
@@ -136,7 +135,6 @@ class RunBrowserState:
 
         Errors after dispatch use unknown. Tool-supplied text or effectState is
         never sufficient to establish that a browser operation had no effect.
-        has_new_images is retained for caller compatibility, not invalidation.
         """
         caps = capabilities if isinstance(capabilities, dict) else {}
         is_navigation = (
@@ -151,7 +149,7 @@ class RunBrowserState:
         )
         if is_mutating and tool_name == "browser_evaluate" and status == "succeeded":
             from .tool_executor import is_readonly_eval_call
-            if is_readonly_eval_call(args, result):
+            if is_readonly_eval_call(result):
                 is_mutating = False
         is_tab_select = (
             tool_name == "browser_tabs"
@@ -181,10 +179,27 @@ class RunBrowserState:
 
         if (is_mutating or is_navigation) and may_have_side_effect:
             if media is not None:
+                is_page_boundary = is_navigation or tool_name == "browser_close" or status in ("cancelled", "unknown")
                 try:
-                    media.invalidate_latest_screenshot(round_idx=round_idx, tab_id=target_tab_id)
+                    if is_page_boundary:
+                        media.invalidate_latest_screenshot(
+                            round_idx=round_idx,
+                            tab_id=target_tab_id,
+                            clear_history=True,
+                            keep_store=True,
+                        )
+                    else:
+                        media.invalidate_latest_screenshot(
+                            round_idx=round_idx,
+                            tab_id=target_tab_id,
+                            demote_to_history=True,
+                            reason=f"执行 {tool_name} 后页面可能已变更",
+                        )
                 except TypeError:
-                    media.invalidate_latest_screenshot(round_idx=round_idx)
+                    try:
+                        media.invalidate_latest_screenshot(round_idx=round_idx, tab_id=target_tab_id)
+                    except TypeError:
+                        media.invalidate_latest_screenshot(round_idx=round_idx)
             vs = get_visual_state(run, target_tab_id, create=False, set_current=is_navigation)
             if isinstance(vs, dict) and vs.get("active"):
                 # Only allow zone-scoped invalidation when the tool succeeded cleanly;

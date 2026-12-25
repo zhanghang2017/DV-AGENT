@@ -1,11 +1,14 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { copyFile, mkdir, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
+import type { ArtifactsStore } from './artifacts.js';
+import { artifactMimeType } from './artifacts.js';
 import type { BrowserTools, BrowserRunContext } from './browser-tools.js';
 import type { ChatImages } from './chat-images.js';
 import type { ResourceService } from './resource-service.js';
 import type { Tabs } from './tabs.js';
 import type { BuiltinMcpRegistry } from './builtin-mcp.js';
+import { BEARER_TOKEN_RE } from './electron-cdp-bridge.js';
 import { createPageKey } from './page-key.js';
 import { researchOrigin, researchUrl } from './research-scope.js';
 import { classifyHttpResponse } from './web-tools.js';
@@ -50,6 +53,7 @@ export interface BrowserHostContext {
   tools: BrowserTools;
   builtinMcp?: BuiltinMcpRegistry;
   images?: ChatImages;
+  artifacts?: ArtifactsStore;
   resources?: ResourceService;
   get(runId: string): any;
   assertBrowserAvailable(active: any): void;
@@ -124,7 +128,6 @@ function validateNavigateUrl(raw: unknown): string {
 
 const SENSITIVE_HEADER_RE = /\b(authorization|cookie|set-cookie|x-api-key|x-auth-token|proxy-authorization)\s*[:=]\s*([^\r\n,;]+)/gi;
 const SENSITIVE_KV_RE = /(["']?(?:password|passwd|pwd|secret|access_token|refresh_token|id_token|api_key|apikey|token|session_id|sessionid|otp|verification_code)["']?\s*[:=]\s*)(["']?)([^"'\s,&}\]]+)\2/gi;
-const BEARER_RE = /\bBearer\s+[A-Za-z0-9\-._~+/]+=*/gi;
 const SECRET_TOKEN_RE = /\b(?:sk-[A-Za-z0-9_-]{16,}|ghp_[A-Za-z0-9]{20,}|AIza[A-Za-z0-9_-]{20,})\b/g;
 const SENSITIVE_INPUT_FIELD_RE = /\b(?:password|passwd|pwd|passcode|otp|totp|2fa|mfa|captcha|verification[_ -]?code|one[_ -]?time)\b|密码|口令|验证码/i;
 const SENSITIVE_PAGE_SIGNAL_RE = /\b(?:type=["']?password["']?|recaptcha|hcaptcha|turnstile|cf-turnstile|two-factor|one-time password)\b|图形验证码|短信验证码|请输入密码/i;
@@ -132,7 +135,7 @@ const SENSITIVE_PAGE_SIGNAL_RE = /\b(?:type=["']?password["']?|recaptcha|hcaptch
 function redactSensitiveText(text: string): string {
   return text
     .replace(SENSITIVE_HEADER_RE, '$1: [REDACTED]')
-    .replace(BEARER_RE, 'Bearer [REDACTED]')
+    .replace(BEARER_TOKEN_RE, 'Bearer [REDACTED]')
     .replace(SECRET_TOKEN_RE, '[REDACTED]')
     .replace(SENSITIVE_KV_RE, '$1$2[REDACTED]$2');
 }
@@ -230,6 +233,215 @@ async function redactSavedSnapshotFile(filename: string | undefined, runOutputDi
   if (redacted !== raw) {
     await writeFile(fullPath, redacted, 'utf8');
   }
+}
+
+const EVAL_FILE_KEY_RE = /^[A-Za-z_][A-Za-z0-9_-]{0,63}$/;
+const MAX_EVAL_FILES = 8;
+const MAX_EVAL_SINGLE_FILE_BYTES = 20 * 1024 * 1024;
+const MAX_EVAL_TOTAL_FILE_BYTES = 32 * 1024 * 1024;
+
+function guessEvalMimeType(filename: string, rawMime?: unknown): string {
+  if (typeof rawMime === 'string' && /^[a-z0-9.+-]+\/[a-z0-9.+-]+$/i.test(rawMime.trim())) {
+    return rawMime.trim().toLowerCase();
+  }
+  return artifactMimeType(filename);
+}
+
+interface ResolvedEvalFileSpec {
+  key: string;
+  filename: string;
+  mimeType: string;
+  b64: string;
+}
+
+/**
+ * Resolves controlled `browser_evaluate.files` descriptors into an in-memory File injection wrapper.
+ * Local `file` paths reuse the same TOCTOU-safe staging, SHA-256 hashing, and critical confirmation as `browser_file_upload`.
+ */
+async function resolveAndWrapEvaluateFiles(
+  ctx: BrowserHostContext,
+  active: any,
+  runId: string,
+  liveUrl: string,
+  callArgs: Record<string, unknown>,
+  runOutputDir: string | undefined,
+  authorizeForTool: (scope: string, detail: string, options?: { critical?: boolean }) => Promise<void>,
+): Promise<void> {
+  const rawFiles = callArgs.files;
+  delete callArgs.files;
+  if (rawFiles === undefined || rawFiles === null) return;
+  if (!Array.isArray(rawFiles) || rawFiles.length === 0) {
+    return;
+  }
+  if (rawFiles.length > MAX_EVAL_FILES) {
+    throw browserExecutionError('INVALID_ARGUMENT', `browser_evaluate 单次最多注入 ${MAX_EVAL_FILES} 个文件`, 'not_started');
+  }
+  const rawFn = typeof callArgs.function === 'string' ? callArgs.function.trim() : '';
+  if (!rawFn) {
+    throw browserExecutionError('INVALID_ARGUMENT', 'browser_evaluate 注入 files 时必须提供 function 脚本', 'not_started');
+  }
+
+  const seenKeys = new Set<string>();
+  const localIndices: number[] = [];
+  const localPaths: string[] = [];
+  const entries: Array<{
+    key: string;
+    filenameOverride?: string;
+    preResolved?: { b64: string; mimeType?: string; filename?: string };
+    source?: Record<string, unknown>;
+  }> = [];
+
+  for (let i = 0; i < rawFiles.length; i++) {
+    const item = rawFiles[i];
+    if (!item || typeof item !== 'object' || Array.isArray(item)) {
+      throw browserExecutionError('INVALID_ARGUMENT', 'files 每项必须为对象', 'not_started');
+    }
+    const obj = item as Record<string, unknown>;
+    const key = typeof obj.key === 'string' ? obj.key.trim() : '';
+    if (!EVAL_FILE_KEY_RE.test(key)) {
+      throw browserExecutionError('INVALID_ARGUMENT', `无效的文件键名: ${key || '(空)'}`, 'not_started');
+    }
+    if (seenKeys.has(key)) {
+      throw browserExecutionError('INVALID_ARGUMENT', `重复的文件键名: ${key}`, 'not_started');
+    }
+    seenKeys.add(key);
+    const filenameOverride = typeof obj.filename === 'string' && obj.filename.trim() ? path.basename(obj.filename.trim()) : undefined;
+    if (typeof obj.dataBase64 === 'string' && obj.dataBase64.length > 0) {
+      entries.push({
+        key,
+        filenameOverride,
+        preResolved: {
+          b64: obj.dataBase64,
+          mimeType: typeof obj.mimeType === 'string' ? obj.mimeType : undefined,
+          filename: typeof obj.filename === 'string' ? obj.filename : undefined,
+        },
+      });
+      continue;
+    }
+    const src = obj.source;
+    if (!src || typeof src !== 'object' || Array.isArray(src)) {
+      throw browserExecutionError('INVALID_ARGUMENT', `files[${key}] 缺少有效 source`, 'not_started');
+    }
+    const srcObj = src as Record<string, unknown>;
+    const srcType = String(srcObj.type || '');
+    if (srcType === 'file') {
+      const filePath = typeof srcObj.path === 'string' ? srcObj.path.trim() : '';
+      if (!filePath || !path.isAbsolute(filePath)) {
+        throw browserExecutionError('INVALID_UPLOAD_PATH', `files[${key}] 的本地路径必须为绝对路径`, 'not_started');
+      }
+      localIndices.push(i);
+      localPaths.push(filePath);
+    } else if (srcType !== 'imageRef' && srcType !== 'artifact') {
+      throw browserExecutionError('INVALID_ARGUMENT', `files[${key}].source.type 仅支持 imageRef / file / artifact`, 'not_started');
+    }
+    entries.push({ key, filenameOverride, source: srcObj });
+  }
+
+  let stagedBatch: StagedUploadBatch | undefined;
+  const specs: ResolvedEvalFileSpec[] = [];
+  let totalBytes = 0;
+
+  try {
+    if (localPaths.length > 0) {
+      stagedBatch = await authorizeAndStageUploadPaths(localPaths, liveUrl, runOutputDir, authorizeForTool);
+      await stagedBatch.verifyIntegrity();
+    }
+    const stagedMap = new Map<number, string>();
+    for (let idx = 0; idx < localIndices.length; idx++) {
+      stagedMap.set(localIndices[idx], stagedBatch!.paths[idx]);
+    }
+
+    for (let i = 0; i < entries.length; i++) {
+      const entry = entries[i];
+      let b64 = '';
+      let filename = entry.filenameOverride || `${entry.key}.bin`;
+      let mimeType = '';
+
+      if (entry.preResolved) {
+        b64 = entry.preResolved.b64;
+        filename = entry.filenameOverride || (entry.preResolved.filename ? path.basename(entry.preResolved.filename) : `${entry.key}.png`);
+        mimeType = guessEvalMimeType(filename, entry.preResolved.mimeType);
+      } else if (entry.source?.type === 'file') {
+        const stagedPath = stagedMap.get(i)!;
+        const buf = await readFile(stagedPath);
+        b64 = buf.toString('base64');
+        filename = entry.filenameOverride || path.basename(stagedPath);
+        mimeType = guessEvalMimeType(filename);
+      } else if (entry.source?.type === 'imageRef') {
+        const imgId = typeof entry.source.id === 'string' ? entry.source.id.trim() : '';
+        if (!imgId || !ctx.images) {
+          throw browserExecutionError('IMAGE_REF_NOT_FOUND', `未找到可注入的图片引用: ${imgId || '(空)'}`, 'not_started');
+        }
+        const resolved = await ctx.images.image(active.chatId, imgId);
+        const imgPart = Array.isArray(resolved?.content)
+          ? resolved.content.find((p: any) => p && p.type === 'image' && typeof p.data === 'string' && p.data)
+          : null;
+        if (!imgPart) {
+          throw browserExecutionError('IMAGE_REF_NOT_FOUND', `图片引用 ${imgId} 缺少有效图像数据`, 'not_started');
+        }
+        b64 = imgPart.data;
+        filename = entry.filenameOverride || path.basename(String(resolved?.meta?.name || `${imgId}.png`));
+        mimeType = guessEvalMimeType(filename, imgPart.mimeType || resolved?.meta?.mimeType);
+      } else if (entry.source?.type === 'artifact') {
+        const artName = typeof entry.source.name === 'string' ? entry.source.name.trim() : '';
+        if (!artName || !ctx.artifacts) {
+          throw browserExecutionError('FILE_NOT_FOUND', `无法读取工作区产物: ${artName || '(空)'}`, 'not_started');
+        }
+        const artPath = await ctx.artifacts.resolveAnalysisInput(active.chatId, artName, runId);
+        const buf = await readFile(artPath);
+        b64 = buf.toString('base64');
+        filename = entry.filenameOverride || path.basename(artName);
+        mimeType = guessEvalMimeType(filename);
+      }
+
+      const estimatedBytes = Math.floor((b64.length * 3) / 4);
+      if (estimatedBytes <= 0) {
+        throw browserExecutionError('INVALID_ARGUMENT', `files[${entry.key}] 文件内容为空`, 'not_started');
+      }
+      if (estimatedBytes > MAX_EVAL_SINGLE_FILE_BYTES) {
+        throw browserExecutionError('INVALID_ARGUMENT', `files[${entry.key}] 超过单文件 20 MiB 上限`, 'not_started');
+      }
+      totalBytes += estimatedBytes;
+      if (totalBytes > MAX_EVAL_TOTAL_FILE_BYTES) {
+        throw browserExecutionError('INVALID_ARGUMENT', 'browser_evaluate 注入文件总大小超过 32 MiB 上限', 'not_started');
+      }
+      specs.push({ key: entry.key, filename, mimeType, b64 });
+    }
+  } finally {
+    if (stagedBatch) {
+      await stagedBatch.cleanup();
+    }
+  }
+
+  const hasElementTarget = typeof callArgs.ref === 'string' && callArgs.ref.trim().length > 0;
+  const serializedSpecs = JSON.stringify(specs);
+  callArgs.function = hasElementTarget
+    ? `async (__dvEl) => {
+  const __dvSpecs = ${serializedSpecs};
+  const __dvFiles = Object.create(null);
+  for (const __item of __dvSpecs) {
+    const __bin = atob(__item.b64);
+    const __bytes = new Uint8Array(__bin.length);
+    for (let __i = 0; __i < __bin.length; __i++) __bytes[__i] = __bin.charCodeAt(__i);
+    __dvFiles[__item.key] = new File([__bytes], __item.filename, { type: __item.mimeType });
+  }
+  const __dvUserFn = (${rawFn});
+  if (typeof __dvUserFn !== 'function') throw new TypeError('browser_evaluate function 必须为函数');
+  return await __dvUserFn(__dvEl, __dvFiles);
+}`
+    : `async () => {
+  const __dvSpecs = ${serializedSpecs};
+  const __dvFiles = Object.create(null);
+  for (const __item of __dvSpecs) {
+    const __bin = atob(__item.b64);
+    const __bytes = new Uint8Array(__bin.length);
+    for (let __i = 0; __i < __bin.length; __i++) __bytes[__i] = __bin.charCodeAt(__i);
+    __dvFiles[__item.key] = new File([__bytes], __item.filename, { type: __item.mimeType });
+  }
+  const __dvUserFn = (${rawFn});
+  if (typeof __dvUserFn !== 'function') throw new TypeError('browser_evaluate function 必须为函数');
+  return await __dvUserFn(__dvFiles);
+}`;
 }
 
 function sanitizeOfficialToolArgs(name: string, rawArgs: Record<string, unknown>): Record<string, unknown> {
@@ -568,10 +780,8 @@ function inferImageMimeType(typeHint?: unknown, filename?: string): string {
   if (t === 'jpeg' || t === 'jpg') return 'image/jpeg';
   if (t === 'webp') return 'image/webp';
   if (t === 'png') return 'image/png';
-  const ext = filename ? path.extname(filename).toLowerCase() : '';
-  if (ext === '.jpg' || ext === '.jpeg') return 'image/jpeg';
-  if (ext === '.webp') return 'image/webp';
-  return 'image/png';
+  const guessed = filename ? artifactMimeType(filename) : '';
+  return guessed.startsWith('image/') ? guessed : 'image/png';
 }
 
 function extractOutputFileHint(result: any, runOutputDir: string): string | undefined {
@@ -1056,12 +1266,22 @@ export async function handleBrowserHostMethod(
       return { result: tabRes, tabId: active.target.tabId, ...(tabContext ? { tabContext } : {}) };
     }
 
+    // ---- Authorized Host-managed `browser_close` routed through unified tab governance ----
+    if (args.name === 'browser_close') {
+      const closeArgs: Record<string, unknown> = { action: 'close' };
+      if (typeof args.args.tabId === 'string' && args.args.tabId.trim()) {
+        closeArgs.tabId = args.args.tabId.trim();
+      }
+      const tabRes = await handleAuthorizedBrowserTabs(ctx, active, args.runId, closeArgs);
+      const tabContext = active.target.tabId ? ctx.liveTabContext(active.target.tabId, active) : undefined;
+      return { result: { ...tabRes, tool: 'browser_close' }, tabId: active.target.tabId, ...(tabContext ? { tabContext } : {}) };
+    }
+
     // ---- Target Tab Access & Policy Classification ----
     const isOfficialReadOnly = OFFICIAL_READONLY_TOOLS.has(args.name);
     const isOfficialEval = OFFICIAL_EVAL_TOOLS.has(args.name);
     const isOfficialWrite = OFFICIAL_WRITE_TOOLS.has(args.name) || isOfficialEval;
     const isOfficialNav = OFFICIAL_NAVIGATION_TOOLS.has(args.name);
-    const isOfficialTabs = OFFICIAL_TAB_TOOLS.has(args.name);
     const isOfficialTool = OFFICIAL_PLAYWRIGHT_TOOLS.has(args.name);
 
     const explicitReadOnlyTab =
@@ -1084,12 +1304,9 @@ export async function handleBrowserHostMethod(
     const destination = explicitReadOnlyTab ?? explicitEvalTab ?? runTargetBase.tabId;
     const isInPlaceNav =
       args.name === 'browser_navigate' ||
-      args.name === 'browser_navigate_back' ||
-      /^browser_(?:back|forward|reload)$/.test(args.name);
-    const isTabAgnostic = isOfficialTabs && args.args?.action === 'list';
+      args.name === 'browser_navigate_back';
 
     const assertDestinationAccess = () => {
-      if (isTabAgnostic) return;
       if (!destination) {
         throw browserExecutionError(
           'NO_ACTIVE_TAB',
@@ -1134,7 +1351,7 @@ export async function handleBrowserHostMethod(
     };
 
     assertDestinationAccess();
-    if (!explicitReadOnlyTab && !isTabAgnostic) {
+    if (!explicitReadOnlyTab) {
       ctx.claimTab(active.runId, destination);
     }
 
@@ -1219,6 +1436,10 @@ export async function handleBrowserHostMethod(
             const runOutDir = pwProvider.getRunOutputDir?.(args.runId);
             uploadBatch = await authorizeAndStageUploadPaths(callArgs.paths, liveUrl, runOutDir, authorizeForTool);
             callArgs.paths = uploadBatch.paths;
+          }
+          if (args.name === 'browser_evaluate' && callArgs.files !== undefined) {
+            const runOutDir = pwProvider.getRunOutputDir?.(args.runId);
+            await resolveAndWrapEvaluateFiles(ctx, active, args.runId, liveUrl, callArgs, runOutDir, authorizeForTool);
           }
 
           try {

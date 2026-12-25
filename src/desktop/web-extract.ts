@@ -189,7 +189,7 @@ function pruneHiddenElements(document: Document): void {
   }
 }
 
-export function deduplicateRepeatedSections(text: string): string {
+function deduplicateRepeatedSections(text: string): string {
   const lines = text.split('\n');
   if (lines.length < 6) return text;
   const norm = lines.map((line) => line.replace(/\s+/g, ' ').trim());

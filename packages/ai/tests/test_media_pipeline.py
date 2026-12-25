@@ -349,7 +349,7 @@ class TestMediaPipeline(unittest.IsolatedAsyncioTestCase):
                 "b64": "AQ==",
             }
         # Only excess beyond max_non_ref_slots=6 is evicted oldest-first, regardless of round age
-        removed = buf.prune_stale_images(current_round=50)
+        removed = buf.prune_stale_images()
         self.assertEqual(removed, 2)
         self.assertNotIn("img-1", buf.transient_images)
         self.assertNotIn("img-2", buf.transient_images)
@@ -357,7 +357,7 @@ class TestMediaPipeline(unittest.IsolatedAsyncioTestCase):
             self.assertIn(f"img-{idx}", buf.transient_images)
 
         # Calling again at round 100 with <= 6 non-ref slots keeps all 6 intact
-        self.assertEqual(buf.prune_stale_images(current_round=100), 0)
+        self.assertEqual(buf.prune_stale_images(), 0)
         self.assertEqual(len(buf.transient_images), 6)
 
 

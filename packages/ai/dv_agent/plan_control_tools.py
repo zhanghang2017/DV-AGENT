@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import copy
-from urllib.parse import urlsplit
 
 from . import deliverables
 from .browser_state import browser_block_reason
@@ -438,7 +437,7 @@ def register_plan_control_tools(registry, session, run: dict) -> None:
         await session.checkpoint()
         return {
             "state": copy.deepcopy(run["taskState"]),
-            "snapshot": build_task_snapshot(run, session.context.chat),
+            "snapshot": build_task_snapshot(run),
             "source": "model",
             **({"deliverables": deliverables.snapshot(run)} if "deliverables" in run else {}),
             **({"requirements": copy.deepcopy(run["taskRequirements"])} if "taskRequirements" in run else {}),
@@ -480,13 +479,9 @@ def register_plan_control_tools(registry, session, run: dict) -> None:
             if not isinstance(sources, list) or not 1 <= len(sources) <= 12:
                 raise AppError("公开调研需要在确认计划中指定 1–12 个来源网站", "INVALID_ARGUMENT")
             for source in sources:
-                try:
-                    url = urlsplit(source)
-                    if url.scheme not in ("http", "https") or not url.hostname or "." not in url.hostname or url.username or url.password or url.port is not None:
-                        raise ValueError()
-                    origin = f"{url.scheme}://{url.hostname.encode('idna').decode('ascii')}"
-                except (TypeError, ValueError, AttributeError, UnicodeError):
-                    raise AppError("调研来源需使用公开网站的 HTTP(S) 地址", "INVALID_ARGUMENT") from None
+                origin = normalize_public_origin(source)
+                if not origin:
+                    raise AppError("调研来源需使用公开网站的 HTTP(S) 地址", "INVALID_ARGUMENT")
                 if origin not in origins:
                     origins.append(origin)
         if exact_urls and any(normalize_public_origin(url) not in origins for url in exact_urls):
@@ -631,7 +626,7 @@ def register_plan_control_tools(registry, session, run: dict) -> None:
         }
         run["completionSubmission"] = submission
         await session.checkpoint()
-        return {"ok": True, **submission, "snapshot": build_task_snapshot(run, session.context.chat)}
+        return {"ok": True, **submission, "snapshot": build_task_snapshot(run)}
 
     _COMPLETION_SCHEMA = {
         "type": "object",

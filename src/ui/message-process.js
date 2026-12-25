@@ -5,7 +5,7 @@ export function mergeLinkedTraces(previous=[],latest=[]){
   return [...new Map([...previous,...latest].map(trace=>[trace.id,trace])).values()];
 }
 
-export function renderToolTrace(node,trace){
+function renderToolTrace(node,trace){
   if(!node.firstElementChild){
     node.className='trace tool-step';
     node.innerHTML='<summary><b></b><span></span></summary><pre></pre><button type="button" hidden>查看页面</button>';

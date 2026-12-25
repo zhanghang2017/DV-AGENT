@@ -47,6 +47,51 @@ export function uniqueDownloadPath(directory:string,filename:string,reserved:Set
   }
 }
 
+/** Fetches and strictly validates a remote HTTPS PNG into an in-memory Buffer without touching user Downloads. */
+export async function fetchValidatedPngBytes(value:string,filename:string,runSignal:AbortSignal,fetcher=fetch):Promise<Buffer>{
+  runSignal.throwIfAborted();
+  let url:URL;
+  try{url=new URL(value);}catch{throw new Error('无效的图片下载地址');}
+  if(url.protocol!=='https:'||url.username||url.password||url.port||typeof filename!=='string'||
+    !/^[\w-]{1,125}\.png$/i.test(filename)||/^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])\./i.test(filename)){
+    throw new Error('无效的图片下载信息');
+  }
+  const timeout=AbortSignal.timeout(90000);
+  const signal=AbortSignal.any([runSignal,timeout]);
+  let body:Response['body']=null;
+  try{
+    const response=await fetcher(url,{method:'GET',credentials:'omit',redirect:'error',signal});
+    body=response.body;
+    if(!response.ok||!body)throw new ImageDownloadError('图片下载失败，请重新导出');
+    const length=Number(response.headers.get('content-length'));
+    if(length>MAX_PNG_BYTES)throw new ImageDownloadError('PNG 超过下载大小限制');
+    const png=new PngValidator();
+    const chunks:Buffer[]=[];
+    let received=0;
+    const reader=body.getReader();
+    try{
+      while(true){
+        const {done,value:chunk}=await reader.read();
+        if(done)break;
+        const buf=Buffer.from(chunk);
+        received+=buf.byteLength;
+        if(received>MAX_PNG_BYTES)throw new ImageDownloadError('PNG 超过下载大小限制');
+        png.push(buf);
+        chunks.push(buf);
+      }
+      png.finish();
+    }finally{reader.releaseLock();}
+    return Buffer.concat(chunks,received);
+  }catch(error){
+    if(runSignal.aborted)throw new Error('图片下载已取消');
+    if(timeout.aborted)throw new Error('图片下载超时，请重试');
+    if(error instanceof ImageDownloadError||error instanceof InvalidPngError)throw error;
+    throw new Error('无法下载图片，请检查网络连接');
+  }finally{
+    if(body&&!body.locked)await body.cancel().catch(()=>{});
+  }
+}
+
 /** Tracks browser downloads for a session and exposes safe control actions to the UI. */
 export class DownloadManager{
   private entries:InternalEntry[]=[];

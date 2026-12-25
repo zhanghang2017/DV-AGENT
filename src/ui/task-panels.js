@@ -1,3 +1,4 @@
+import {reconcileChildren} from './html.js';
 import {icon} from './icons.js';
 import {toolOperation} from './activity-view.js';
 
@@ -13,7 +14,7 @@ const NODE_LABELS={
   finalize_node:'总结收尾'
 };
 
-export function taskPhaseLabel(node){
+function taskPhaseLabel(node){
   return Object.hasOwn(NODE_LABELS,node)?NODE_LABELS[node]:'';
 }
 
@@ -52,15 +53,6 @@ function setSlotIcon(slot,status,renderFn){
 
 function setText(el,value){
   if(el.textContent!==value)el.textContent=value;
-}
-
-function reconcileChildren(parent,children){
-  let next=parent.firstElementChild;
-  for(const child of children){
-    if(child!==next)parent.insertBefore(child,next);
-    next=child.nextElementSibling;
-  }
-  while(next){const obsolete=next;next=next.nextElementSibling;obsolete.remove();}
 }
 
 export function patchTodoPanel(panel,{run,collapsed=false}){

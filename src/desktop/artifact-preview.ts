@@ -3,9 +3,10 @@ import {createHash} from 'node:crypto';
 import {StringDecoder} from 'node:string_decoder';
 import {Marked} from 'marked';
 import sanitizeHtml from 'sanitize-html';
+import {readHandleBytes} from './io-utils.js';
 
 export const PREVIEW_MAX_BYTES=1024*1024;
-export const CSV_MAX_DATA_ROWS=5000;
+const CSV_MAX_DATA_ROWS=5000;
 export const CSV_MAX_COLS=64;
 export const CSV_MAX_CELLS=20_000;
 export const CSV_MAX_HTML_BYTES=2*1024*1024;
@@ -31,15 +32,7 @@ export async function readBoundedUtf8(filePath:string,maxBytes=PREVIEW_MAX_BYTES
   const fh=await open(filePath,'r');
   try{
     const st=await fh.stat();
-    const toRead=Math.min(st.size,maxBytes);
-    const buf=Buffer.allocUnsafe(toRead);
-    let offset=0;
-    while(offset<toRead){
-      const {bytesRead}=await fh.read(buf,offset,toRead-offset,offset);
-      if(bytesRead<=0)break;
-      offset+=bytesRead;
-    }
-    const slice=offset===buf.length?buf:buf.subarray(0,offset);
+    const slice=await readHandleBytes(fh,Math.min(st.size,maxBytes),0);
     const decoder=new StringDecoder('utf8');
     const text=decoder.write(slice)+(st.size>maxBytes?'':decoder.end());
     return {text,truncated:st.size>maxBytes};
@@ -60,7 +53,7 @@ export interface ParsedDelimitedResult{
   truncatedCols:boolean;
 }
 
-export function parseDelimitedTableDetailed(
+function parseDelimitedTableDetailed(
   raw:string,
   delimiter:','|'\t'=',',
   options:ParseDelimitedOptions={},

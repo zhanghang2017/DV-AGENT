@@ -1,8 +1,9 @@
 import {createHash,randomUUID} from 'node:crypto';
 import {mkdir,readdir,readFile,realpath,rename,rm,stat,writeFile} from 'node:fs/promises';
 import path from 'node:path';
-import type {ArtifactsStore} from './artifacts.js';
+import {artifactMimeType,type ArtifactsStore} from './artifacts.js';
 import type {ChatImages} from './chat-images.js';
+import {chatStorageHash} from './io-utils.js';
 import type {Repository} from './repository.js';
 import type {ToolResults} from './tool-results.js';
 
@@ -369,16 +370,8 @@ export class ResourceService{
       const imgs=this.deps.images;
       this.registerProvider({
         id:'chat_image',
-        read:async(ctx,desc,options)=>{
+        read:async(ctx,desc)=>{
           const orig=await imgs.original(ctx.chatId,desc.storageRef);
-          if(options.encoding==='utf8'){
-            return {
-              ref:{resourceId:desc.resourceId,version:desc.version,status:desc.status,name:desc.name,mimeType:orig.mimeType},
-              descriptor:desc,
-              dataBase64:orig.bytes.toString('base64'),
-              mimeType:orig.mimeType,
-            };
-          }
           return {
             ref:{resourceId:desc.resourceId,version:desc.version,status:desc.status,name:desc.name,mimeType:orig.mimeType},
             descriptor:desc,
@@ -446,7 +439,7 @@ export class ResourceService{
   }
 
   private blobPath(chatId:string,resourceId:string,version:number){
-    const chatHash=createHash('sha256').update(chatId).digest('hex');
+    const chatHash=chatStorageHash(chatId);
     return path.join(path.resolve(this.blobDirectory),chatHash,`${resourceId}-v${version}.bin`);
   }
 
@@ -733,13 +726,7 @@ export class ResourceService{
     }
     const bytes=await readFile(resolved);
     const ext=path.extname(resolved).toLowerCase();
-    const mimeType=ext==='.json'?'application/json; charset=utf-8'
-      :ext==='.png'?'image/png'
-      :ext==='.jpg'||ext==='.jpeg'?'image/jpeg'
-      :ext==='.md'?'text/markdown; charset=utf-8'
-      :ext==='.csv'?'text/csv; charset=utf-8'
-      :ext==='.txt'||ext==='.log'?'text/plain; charset=utf-8'
-      :'application/octet-stream';
+    const mimeType=ext==='.log'?'text/plain; charset=utf-8':artifactMimeType(resolved);
     const isText=mimeType.startsWith('text/')||mimeType.includes('json');
     return this.register(ctx,{
       provider:'playwright_output',
@@ -858,7 +845,7 @@ export class ResourceService{
     for(const p of res?.removedBlobs??[]){
       await rm(p,{force:true}).catch(()=>{});
     }
-    const chatDir=path.join(path.resolve(this.blobDirectory),createHash('sha256').update(chatId).digest('hex'));
+    const chatDir=path.join(path.resolve(this.blobDirectory),chatStorageHash(chatId));
     await rm(chatDir,{recursive:true,force:true}).catch(()=>{});
   }
 }

@@ -82,26 +82,3 @@ def summary(run):
     receipts = run.get("deliveryReceipts", {})
     missing = [item["requirement"] for item in run["deliverables"] if item["required"] and item["id"] not in receipts]
     return {"published": len(receipts), "missing": missing}
-
-
-def check_workspace_retry(traces, run_id, args):
-    command = str(args.get("command") or "").strip()
-    cwd = str(args.get("cwd") or "").strip()
-    cwd = "" if cwd in ("artifacts", ".") else cwd
-    check_after = -1
-    for index, trace in enumerate(traces):
-        previous = trace.get("arguments") or {}
-        if trace.get("runId") != run_id or trace.get("name") != "workspace_exec" or trace.get("resultState") != "unknown":
-            continue
-        previous_cwd = str(previous.get("cwd") or "").strip()
-        previous_cwd = "" if previous_cwd in ("artifacts", ".") else previous_cwd
-        if command == str(previous.get("command") or "").strip() and cwd == previous_cwd:
-            check_after = index
-    if check_after == -1:
-        return
-    references = args.get("recoveryReferences")
-    if not isinstance(references, list) or not any(
-        trace.get("runId") == run_id and trace.get("verifiedRead") and trace["id"] in references
-        for trace in traces[check_after + 1:]
-    ):
-        raise AppError("该命令已超时且结果未知。重试前请核实目标状态，并通过 recoveryReferences 引用本轮后续成功的只读调用。", "TOOL_RECOVERY_REQUIRED")

@@ -363,7 +363,6 @@ export function createResourceMethods(ctx:StorageDbContext):Record<string,(args?
         createdAt:row.created_at,
       };
     },
-    compactCheckpointCommit:args=>transaction(()=>commitCompactCheckpoint(ctx,args)),
     resourceTouch:args=>transaction(()=>{
       const resourceId=String(args?.resourceId??'');
       const version=Number(args?.version??0);

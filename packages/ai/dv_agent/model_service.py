@@ -3,15 +3,17 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import inspect
+import json
 import time
 from dataclasses import dataclass
 from typing import Any
-from uuid import uuid4
 
+from .compact import compute_projection_fingerprint
 from .dsml import extract_dsml_tool_calls, strip_dsml_tool_blocks, strip_dsml_tool_blocks_with_flag
 from .execution import exception_status
-from .model import resolve_step_model_config
+from .model import request_config_fingerprint, resolve_step_model_config
 
 TOOL_LIMIT_NOTICE = "本轮工具调用已达到上限，请发送新消息继续。"
 
@@ -29,7 +31,6 @@ class ModelStepResult:
 
     response: dict
     stripped_dsml: bool
-    ignored_tool_calls: bool = False
 
 
 class ModelRequestService:
@@ -47,10 +48,11 @@ class ModelRequestService:
         tools: list[dict],
         workflow: Any,
         final_reply: bool,
-        node_rounds: int,
-        last_failed: bool,
-        has_repeat_warning: bool,
         history_message_count: int | None = None,
+        node_rounds: int = 0,
+        last_failed: bool = False,
+        has_repeat_warning: bool = False,
+        needs_replan: bool = False,
     ) -> ModelStepResult:
         ledger.check(model=True)
         request = ledger.model_record(model_messages, tools)
@@ -137,6 +139,25 @@ class ModelRequestService:
                 node_rounds=node_rounds,
                 last_failed=last_failed,
                 has_repeat_warning=has_repeat_warning,
+                needs_replan=needs_replan,
+            )
+            tools_sig = json.dumps(
+                [
+                    (
+                        (t.get("function") or {}).get("name") or "",
+                        len(json.dumps(t, sort_keys=True, ensure_ascii=False)),
+                    )
+                    for t in (tools or [])
+                    if isinstance(t, dict)
+                ],
+                ensure_ascii=False,
+            )
+            request["requestConfigFingerprint"] = request_config_fingerprint(step_model)
+            request["toolsFingerprint"] = hashlib.sha256(tools_sig.encode("utf-8", errors="replace")).hexdigest()[:16]
+            request["projectionFingerprint"] = compute_projection_fingerprint(
+                str(step_model.get("id") or step_model.get("model") or ""),
+                tools,
+                model_messages,
             )
             response = await rt.model.complete(step_model, context.key, model_messages, tools, delta, **kwargs)
         except asyncio.CancelledError:
@@ -163,10 +184,8 @@ class ModelRequestService:
             request["outputToolCount"] = len(request["outputToolNames"])
             ledger.finish(request, "succeeded")
 
-        ignored_tool_calls = False
         if workflow or (final_reply and not tools):
             ignored = response.pop("tool_calls", None)
-            ignored_tool_calls = bool(final_reply and ignored)
             if final_reply and (ignored or not response.get("content")):
                 content = response.get("content") or ""
                 response["content"] = (content + "\n\n" if content else "") + TOOL_LIMIT_NOTICE
@@ -194,4 +213,4 @@ class ModelRequestService:
         if not response.get("tool_calls"):
             _pop_empty_assistant(chat)
         await rt.checkpoint()
-        return ModelStepResult(response=response, stripped_dsml=stripped_dsml, ignored_tool_calls=ignored_tool_calls)
+        return ModelStepResult(response=response, stripped_dsml=stripped_dsml)

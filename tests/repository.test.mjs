@@ -199,7 +199,7 @@ test('manual compaction locks tasks, persists metadata only and preserves histor
   const pending=service.request('chat.compact',{chatId:'c',modelId:'m'});
   await captured;
   await assert.rejects(service.request('chat.compact',{chatId:'c',modelId:'m'}),/请先停止任务/);
-  await assert.rejects(service.request('run.start',{chatId:'c',modelId:'m',text:'blocked'}),/请先停止任务/);
+  await assert.rejects(service.request('chat.send',{chatId:'c',modelId:'m',text:'blocked'}),/请先停止任务/);
   await assert.rejects(service.request('chat.remove',{id:'c'}),/请先停止任务/);
   release();await pending;
   assert.equal(service.busy,false);
@@ -661,7 +661,7 @@ test('DesktopApplication clears active run when state precedes run.end and skill
   const service=new DesktopApplication(r,{status:'ready',message:'',state:{},request:async(_m,a)=>({runId:a.run.runId,taskId:a.run.runId})},()=>{changedCalls++;},()=>{});
   await r.editConfig(data=>{data.settings.models=[{id:'m1',name:'M1',model:'m1',baseURL:'https://example.test/v1',contextWindow:131072}];data.settings.selectedModel='m1';});
   await r.call('newChat',{id:'c1',title:'C1',modelId:'m1',messages:[],traces:[],updated:Date.now()});
-  const started=await service.request('run.start',{chatId:'c1',modelId:'m1',text:'hi',tabId:'t1',tabUrl:'https://example.test/'});
+  const started=await service.request('chat.send',{chatId:'c1',modelId:'m1',text:'hi',tabId:'t1',tabUrl:'https://example.test/'});
   assert.equal(service.busy,true);
   await service.event({event:'state',state:{running:null}});
   assert.equal(service.busy,true);
@@ -911,4 +911,84 @@ test('restart distinguishes a queued call, an interrupted read, and an unacknowl
   assert.match(repaired.messages.find(m=>m.tool_call_id==='queued').content,/未执行/);
   const previous=await repo.call('previousTaskState',{chatId:chat.id});
   assert.deepEqual(previous.uncertainActions.map(action=>action.id),['write']);
+});
+
+test('skill.refresh detects unchanged vs modified sourceDirectory and atomically updates imported copy',async t=>{
+  const {directory,open}=await fixture(t,seed());
+  const sourceDir=path.join(directory,'source-skill');
+  await mkdir(path.join(sourceDir,'schemas'),{recursive:true});
+  await writeFile(path.join(sourceDir,'SKILL.md'),'---\nname: Demo Skill\ndescription: v1\n---\n# Demo\n','utf8');
+  await writeFile(path.join(sourceDir,'schemas','a.json'),'{"v":1}','utf8');
+
+  const r=await open();
+  let syncCount=0;
+  const backend={
+    status:'ready',
+    state:{},
+    request:async(method,args)=>{
+      if(method==='skill.inspect'){
+        const md=await readFile(path.join(args.directory,'SKILL.md'),'utf8');
+        const desc=(md.match(/description:\s*(.+)/)||[])[1]?.trim()||'';
+        return {id:'demo-skill',name:'Demo Skill',description:desc,directory:args.directory,enabled:true};
+      }
+      if(method==='config.update'){syncCount++;return true;}
+      return {};
+    },
+  };
+  const service=new DesktopApplication(r,backend,()=>{},()=>{});
+  const importedId=await service.request('skill.import',{directory:sourceDir});
+  assert.equal(importedId,'demo-skill');
+
+  // Unchanged source returns updated: false without extra config.sync
+  const syncBefore=syncCount;
+  const noChange=await service.request('skill.refresh',{id:importedId});
+  assert.equal(noChange.updated,false);
+  assert.equal(noChange.fileCount,2);
+  assert.equal(syncCount,syncBefore);
+
+  // Modify sourceDirectory -> refresh atomically updates copy, digest, and metadata
+  await writeFile(path.join(sourceDir,'SKILL.md'),'---\nname: Demo Skill\ndescription: v2\n---\n# Demo\n','utf8');
+  await writeFile(path.join(sourceDir,'schemas','a.json'),'{"v":2}','utf8');
+  const updated=await service.request('skill.refresh',{id:importedId});
+  assert.equal(updated.updated,true);
+  assert.notEqual(updated.contentDigest,noChange.contentDigest);
+  assert.equal(syncCount,syncBefore+1);
+
+  const saved=r.publicSettings().skills.find(s=>s.id===importedId);
+  assert.equal(saved.description,'v2');
+  assert.equal(saved.contentDigest,updated.contentDigest);
+  assert.equal(await readFile(path.join(saved.directory,'schemas','a.json'),'utf8'),'{"v":2}');
+  await r.close();
+});
+
+test('checkpoint with checkpointPayload commits compact_checkpoints row with range_digest',async t=>{
+  const {directory,open}=await fixture(t,seed());
+  const r=await open();
+  const chatId='c';
+  const run={runId:'run-cp',chatId,modelId:'m',tabId:'t',status:'running',created:100,updated:100,checkpoint:0};
+  await r.startRun({chatId,modelId:'m',text:'hello',run});
+  const started=await r.chat(chatId);
+  started.messages.push({role:'assistant',runId:'run-cp',content:'world'});
+  started.compact={upto:1,summary:'auto summary'};
+  await r.checkpoint({
+    runId:'run-cp',
+    sequence:1,
+    run:{...run,updated:200},
+    chat:started,
+    expectedHistoryDigest:'digest-abc',
+    checkpointPayload:{
+      summarySegments:[{startMsg:0,endMsg:1,trustLevel:'user_provided',text:'auto summary'}],
+      evicted:[],
+      budget:{input_budget:100000},
+      projectionFingerprint:'fp-123',
+      cumulativeRefs:[],
+    },
+  });
+  await r.close();
+  const row=sql(directory,db=>db.prepare('SELECT chat_id,run_id,upto,range_digest,projection_fingerprint FROM compact_checkpoints WHERE chat_id=?').get(chatId));
+  assert.ok(row,'compact_checkpoints row should be persisted');
+  assert.equal(row.run_id,'run-cp');
+  assert.equal(row.upto,1);
+  assert.equal(row.range_digest,'digest-abc');
+  assert.equal(row.projection_fingerprint,'fp-123');
 });

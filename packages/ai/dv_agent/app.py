@@ -123,7 +123,6 @@ class Application:
                             model,
                             await self.config.secret("model:" + model["id"]),
                             manual=True,
-                            usage_records=args.get("usageRecords"),
                         )
                 except TimeoutError:
                     raise AppError("压缩超时，原上下文已保留，请重试", "COMPACT_TIMEOUT") from None

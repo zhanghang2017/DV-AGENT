@@ -11,25 +11,8 @@ import { ProtectedElectronCdpBridge, redactCdpCredentials } from './electron-cdp
 import type { BuiltinMcpService, BuiltinMcpStatus, BuiltinMcpToolDefinition } from './builtin-mcp.js';
 import {
   getBrowserToolCapabilities,
-  OFFICIAL_EVAL_TOOLS,
-  OFFICIAL_FILE_UPLOAD_TOOLS,
-  OFFICIAL_NAVIGATION_TOOLS,
-  OFFICIAL_READONLY_TOOLS,
-  OFFICIAL_TAB_TOOLS,
-  OFFICIAL_WRITE_TOOLS,
   type ToolCapabilities,
 } from './tool-capabilities.js';
-
-export {
-  getBrowserToolCapabilities,
-  OFFICIAL_EVAL_TOOLS,
-  OFFICIAL_FILE_UPLOAD_TOOLS,
-  OFFICIAL_NAVIGATION_TOOLS,
-  OFFICIAL_READONLY_TOOLS,
-  OFFICIAL_TAB_TOOLS,
-  OFFICIAL_WRITE_TOOLS,
-  type ToolCapabilities,
-};
 
 type PlaywrightMcpConfig = NonNullable<Parameters<typeof createConnection>[0]>;
 
@@ -68,6 +51,7 @@ export interface BrowserExecutionError extends Error {
   executionStarted: boolean;
   phase: BrowserExecutionPhase;
   executionState: BrowserExecutionPhase;
+  diagnosticStage?: string;
 }
 
 export interface BrowserCallContext {
@@ -198,16 +182,42 @@ export const DEFAULT_BLOCKED_OFFICIAL_TOOLS = new Set<string>([
   'browser_run_code_unsafe',
 ]);
 
+export function classifyPlaywrightFailureStage(
+  message: string,
+  options: { aborted?: boolean; pageClosed?: boolean; disconnected?: boolean } = {},
+): string {
+  if (options.aborted) return 'cancelled';
+  const lower = String(message || '').toLowerCase();
+  if (options.pageClosed || lower.includes('target closed') || lower.includes('has been closed')) {
+    return 'page_closed';
+  }
+  if (options.disconnected || lower.includes('session closed') || lower.includes('transport closed') || lower.includes('connection closed')) {
+    return 'disconnected';
+  }
+  if (lower.includes('waiting for fonts')) {
+    return lower.includes('fonts loaded') ? 'post_fonts_render_timeout' : 'waiting_for_fonts';
+  }
+  if (lower.includes('animation') || lower.includes('waiting for element to be stable')) {
+    return 'waiting_for_animations';
+  }
+  if (lower.includes('timeouterror') || lower.includes('timeout') && lower.includes('exceeded')) {
+    return 'timeout';
+  }
+  return 'tool_error';
+}
+
 export function browserExecutionError(
   code: string,
   message: string,
   phase: BrowserExecutionPhase,
+  diagnosticStage?: string,
 ): BrowserExecutionError {
   return Object.assign(new Error(redactCdpCredentials(message)), {
     code,
     phase,
     executionState: phase,
     executionStarted: phase !== 'not_started',
+    ...(diagnosticStage ? { diagnosticStage } : {}),
   });
 }
 
@@ -230,15 +240,9 @@ function isTransportOrCloseError(error: unknown): boolean {
   );
 }
 
-const READONLY_BROWSER_OBSERVATION_TOOLS = new Set([
-  'browser_take_screenshot',
-  'browser_snapshot',
-  'browser_console_messages',
-  'browser_network_requests',
-]);
-
 function isReadonlyBrowserObservationCall(name: string, args: unknown): boolean {
-  if (READONLY_BROWSER_OBSERVATION_TOOLS.has(name)) return true;
+  const caps = getBrowserToolCapabilities(name);
+  if (caps.access === 'read' && !caps.mutatesPage) return true;
   if (name === 'browser_tabs') {
     const action = (args && typeof args === 'object' ? (args as { action?: unknown }).action : undefined);
     return action === 'list' || action === 'select';
@@ -385,6 +389,10 @@ export class BrowserMcpHost implements BrowserExecutionProvider, BuiltinMcpServi
       outputDir,
       allowUnrestrictedFileAccess: false,
       ...this.options.mcpConfig,
+      timeouts: {
+        action: 15_000,
+        ...this.options.mcpConfig?.timeouts,
+      },
     };
   }
 
@@ -421,10 +429,51 @@ export class BrowserMcpHost implements BrowserExecutionProvider, BuiltinMcpServi
             const page = await client.listTools(cursor ? { cursor } : undefined);
             for (const item of page.tools ?? []) {
               if (this.blockedTools.has(item.name)) continue;
+              let description = item.description;
+              let inputSchema = (item.inputSchema ?? { type: 'object', properties: {} }) as Record<string, unknown>;
+              if (item.name === 'browser_evaluate') {
+                const baseProps =
+                  inputSchema.properties && typeof inputSchema.properties === 'object'
+                    ? (inputSchema.properties as Record<string, unknown>)
+                    : {};
+                inputSchema = {
+                  ...inputSchema,
+                  properties: {
+                    ...baseProps,
+                    files: {
+                      type: 'array',
+                      maxItems: 8,
+                      description:
+                        '可选：将受控图片或本地文件安全注入为标准浏览器 File 对象字典，传给 function(files)（或传入 ref 时 function(element, files)）后立即释放。适用于 window.__DVSDK__.uploadImage(files.key) 等 JS 上传接口。',
+                      items: {
+                        type: 'object',
+                        required: ['key', 'source'],
+                        additionalProperties: false,
+                        properties: {
+                          key: { type: 'string', description: '脚本入参 files 对象中的键名（如 "bg"、"badge1"）' },
+                          filename: { type: 'string', description: '可选：覆盖注入 File 的文件名' },
+                          source: {
+                            type: 'object',
+                            required: ['type'],
+                            additionalProperties: false,
+                            properties: {
+                              type: { type: 'string', enum: ['imageRef', 'file', 'artifact'] },
+                              id: { type: 'string', description: 'type=imageRef 时的已加载图片或附件 ID' },
+                              path: { type: 'string', description: 'type=file 时的本地绝对路径（如 figma_download_image 返回的 path，需用户授权）' },
+                              name: { type: 'string', description: 'type=artifact 时的工作区产物相对路径' },
+                            },
+                          },
+                        },
+                      },
+                    },
+                  },
+                };
+                description = `${description || 'Evaluate JavaScript expression on page or element'}；支持可选 files 参数将 imageRef / 本地文件 / 工作区产物安全注入为标准浏览器 File 对象传给 function(files)`
+              }
               all.push({
                 name: item.name,
-                description: item.description,
-                inputSchema: (item.inputSchema ?? { type: 'object', properties: {} }) as Record<string, unknown>,
+                description,
+                inputSchema,
                 ...(item.annotations ? { annotations: item.annotations as Record<string, unknown> } : {}),
               });
             }
@@ -505,10 +554,6 @@ export class BrowserMcpHost implements BrowserExecutionProvider, BuiltinMcpServi
 
   isTabQuarantined(tabId: string): boolean {
     return this.quarantinedTabs.has(tabId);
-  }
-
-  getTabQuarantine(tabId: string): TabQuarantineLease | undefined {
-    return this.quarantinedTabs.get(tabId);
   }
 
   beginTabRecovery(tabId: string): void {
@@ -894,12 +939,21 @@ export class BrowserMcpHost implements BrowserExecutionProvider, BuiltinMcpServi
       { signal },
     );
 
+    const isReadonlyObs = isReadonlyBrowserObservationCall(name, args);
+
     const raceFailure = new Promise<never>((_resolve, reject) => {
-      const failUnknown = (code: string, message: string, shouldQuarantine: boolean, isAbort = false) => {
+      const failFailure = (
+        code: string,
+        message: string,
+        shouldQuarantine: boolean,
+        isAbort = false,
+        phase: BrowserExecutionPhase = 'unknown',
+        diagnosticStage?: string,
+      ) => {
         if (settled) return;
         settled = true;
-        lease.phase = 'unknown';
-        if (isAbort) {
+        lease.phase = phase;
+        if (isAbort && shouldQuarantine) {
           this.setTabState(target.tabId, 'cancelling', { runId: target.runId, tool: name, reason: message });
         }
         if (shouldQuarantine) {
@@ -914,23 +968,35 @@ export class BrowserMcpHost implements BrowserExecutionProvider, BuiltinMcpServi
         queueMicrotask(() => {
           void this.closeSession(session);
         });
-        reject(browserExecutionError(code, message, 'unknown'));
+        reject(browserExecutionError(code, message, phase, diagnosticStage));
       };
-      onAbort = () => failUnknown('EXECUTION_ABORTED_UNKNOWN', '操作已开始后被取消，页面执行结果未知，禁止自动重试', true, true);
+      onAbort = () => {
+        if (isReadonlyObs) {
+          failFailure('ABORTED', '只读页面观测已取消', false, true, 'failed', 'cancelled');
+        } else {
+          failFailure('EXECUTION_ABORTED_UNKNOWN', '操作已开始后被取消，页面执行结果未知，禁止自动重试', true, true, 'unknown', 'cancelled');
+        }
+      };
       onPageClose = () => {
         this.invalidateTab(target.tabId, { clearQuarantine: true });
-        failUnknown('EXECUTION_PAGE_CLOSED_UNKNOWN', '操作已开始后目标标签页关闭，执行结果未知，禁止自动重试', false);
+        if (isReadonlyObs) {
+          failFailure('TAB_CLOSED', '观测期间目标标签页已关闭', false, false, 'failed', 'page_closed');
+        } else {
+          failFailure('EXECUTION_PAGE_CLOSED_UNKNOWN', '操作已开始后目标标签页关闭，执行结果未知，禁止自动重试', false, false, 'unknown', 'page_closed');
+        }
       };
       onBrowserDisconnect = () => {
         this.pageBindings.clear();
-        failUnknown('EXECUTION_DISCONNECTED_UNKNOWN', '操作已开始后 Playwright MCP 连接断开，执行结果未知，禁止自动重试', true);
+        if (isReadonlyObs) {
+          failFailure('PLAYWRIGHT_MCP_EXECUTION_FAILED', '只读页面观测期间 Playwright MCP 连接断开', false, false, 'failed', 'disconnected');
+        } else {
+          failFailure('EXECUTION_DISCONNECTED_UNKNOWN', '操作已开始后 Playwright MCP 连接断开，执行结果未知，禁止自动重试', true, false, 'unknown', 'disconnected');
+        }
       };
       signal.addEventListener('abort', onAbort, { once: true });
       page.once('close', onPageClose);
       browserRef?.once('disconnected', onBrowserDisconnect);
     });
-
-    const isReadonlyObs = isReadonlyBrowserObservationCall(name, args);
 
     try {
       const rawResult = await Promise.race([callPromise, raceFailure]);
@@ -939,6 +1005,10 @@ export class BrowserMcpHost implements BrowserExecutionProvider, BuiltinMcpServi
       if ((rawResult as { isError?: boolean })?.isError) {
         const message = this.sanitizeError(extractMcpErrorText((rawResult as { content?: unknown }).content));
         if (isTransportOrCloseError(message)) {
+          const diagStage = classifyPlaywrightFailureStage(message, {
+            pageClosed: page.isClosed(),
+            disconnected: !page.isClosed(),
+          });
           if (!page.isClosed() && !isReadonlyObs) {
             this.markTabOutcomeUnknown(target.tabId, target.runId, name, message, lease.startedAt);
           } else {
@@ -951,12 +1021,13 @@ export class BrowserMcpHost implements BrowserExecutionProvider, BuiltinMcpServi
           this.sessions.delete(session.key);
           void this.closeSession(session);
           if (isReadonlyObs) {
-            throw browserExecutionError('PLAYWRIGHT_MCP_TOOL_ERROR', message, 'failed');
+            throw browserExecutionError('PLAYWRIGHT_MCP_TOOL_ERROR', message, 'failed', diagStage);
           }
-          throw browserExecutionError('EXECUTION_OUTCOME_UNKNOWN', message, 'unknown');
+          throw browserExecutionError('EXECUTION_OUTCOME_UNKNOWN', message, 'unknown', diagStage);
         }
         this.setTabState(target.tabId, 'idle');
-        throw browserExecutionError('PLAYWRIGHT_MCP_TOOL_ERROR', message, 'failed');
+        const diagStage = classifyPlaywrightFailureStage(message);
+        throw browserExecutionError('PLAYWRIGHT_MCP_TOOL_ERROR', message, 'failed', diagStage);
       }
 
       this.setTabState(target.tabId, 'idle');
@@ -1001,20 +1072,47 @@ export class BrowserMcpHost implements BrowserExecutionProvider, BuiltinMcpServi
         const safeMsg = `官方 Playwright MCP 操作已开始但状态不确定，禁止自动重试: ${this.sanitizeError(error)}`;
         if (page.isClosed()) {
           this.invalidateTab(target.tabId, { clearQuarantine: true });
-        } else if (!isReadonlyObs || signal.aborted || (browserRef && !browserRef.isConnected())) {
+        } else if (!isReadonlyObs) {
           this.markTabOutcomeUnknown(target.tabId, target.runId, name, safeMsg, lease.startedAt);
         } else {
           this.setTabState(target.tabId, 'idle');
         }
         this.sessions.delete(session.key);
         void this.closeSession(session);
-        throw browserExecutionError('EXECUTION_OUTCOME_UNKNOWN', safeMsg, 'unknown');
+        if (isReadonlyObs) {
+          const code = signal.aborted || isAbortError(error)
+            ? 'ABORTED'
+            : page.isClosed()
+              ? 'TAB_CLOSED'
+              : 'PLAYWRIGHT_MCP_EXECUTION_FAILED';
+          const diagStage = classifyPlaywrightFailureStage(this.sanitizeError(error), {
+            aborted: signal.aborted || isAbortError(error),
+            pageClosed: page.isClosed(),
+            disconnected: Boolean(browserRef && !browserRef.isConnected()),
+          });
+          throw browserExecutionError(code, this.sanitizeError(error), 'failed', diagStage);
+        }
+        const unknownCode = signal.aborted || isAbortError(error)
+          ? 'EXECUTION_ABORTED_UNKNOWN'
+          : page.isClosed()
+            ? 'EXECUTION_PAGE_CLOSED_UNKNOWN'
+            : browserRef && !browserRef.isConnected()
+              ? 'EXECUTION_DISCONNECTED_UNKNOWN'
+              : 'EXECUTION_OUTCOME_UNKNOWN';
+        const diagStage = classifyPlaywrightFailureStage(safeMsg, {
+          aborted: signal.aborted || isAbortError(error),
+          pageClosed: page.isClosed(),
+          disconnected: Boolean(browserRef && !browserRef.isConnected()),
+        });
+        throw browserExecutionError(unknownCode, safeMsg, 'unknown', diagStage);
       }
       this.setTabState(target.tabId, 'idle');
+      const errMsg = this.sanitizeError(error);
       throw browserExecutionError(
         'PLAYWRIGHT_MCP_EXECUTION_FAILED',
-        this.sanitizeError(error),
+        errMsg,
         'failed',
+        classifyPlaywrightFailureStage(errMsg),
       );
     } finally {
       this.activeLeases.delete(leaseKey);
