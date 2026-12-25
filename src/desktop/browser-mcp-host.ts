@@ -124,7 +124,10 @@ export function normalizePlaywrightMcpOutput(
           playwrightOutputs.push(ref);
         }
       }
-      if (toolName === 'browser_evaluate' && /^### Result\b/m.test(text)) {
+      if (
+        (toolName === 'browser_evaluate' || toolName === 'browser_take_screenshot')
+        && /^### Result\b/m.test(text)
+      ) {
         text = text.replace(codeBlockRe, '').trimEnd();
       }
       return { ...block, text };

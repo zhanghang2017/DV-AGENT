@@ -154,6 +154,7 @@ class ExecutionLedger:
         self.stagnation_blocked = False
         self.seen_result_hashes: set[str] = set()
         self.watermark_notified = False
+        self.watermark_90_notified = False
         self.parallel_calls = 0
         self.first_artifact_request_base = None
         self.post_artifact_request_base = None
@@ -164,9 +165,12 @@ class ExecutionLedger:
         self.last_message_count = 0
         self.last_projection_fingerprint = ""
         self.has_mutated = False
+        self.has_any_mutation = False
         self.read_only_rounds = 0
         self.read_only_pacing_level = 0
         self.post_mutation_stall_notified = False
+        self.post_mutation_rounds = 0
+        self.post_mutation_convergence_notified = False
 
     def waiting_ms(self):
         inherited = max(0, self.waiting_source() - self.waiting_origin) if self.waiting_source else 0
@@ -232,14 +236,13 @@ class ExecutionLedger:
     def record_usage(self, record, usage):
         if not isinstance(usage, dict):
             return
-        for key in ("promptTokens", "completionTokens", "cachedTokens"):
+        for key in ("promptTokens", "completionTokens", "cachedTokens", "reasoningTokens"):
             val = usage.get(key)
             if type(val) is int and val >= 0:
                 prev = record.get(key)
                 record[key] = val
-                if key in ("promptTokens", "completionTokens", "cachedTokens"):
-                    delta_val = val - (prev if type(prev) is int else 0)
-                    self.run["metrics"][key] = self.run["metrics"].get(key, 0) + delta_val
+                delta_val = val - (prev if type(prev) is int else 0)
+                self.run["metrics"][key] = self.run["metrics"].get(key, 0) + delta_val
 
     def browser_scope(self, run=None, *, tab_id=None):
         r = run or self.run
@@ -437,10 +440,15 @@ class ExecutionLedger:
         progress_kind: str,
         uncertain_side_effect: bool = False,
         tool_names: list[str] | None = None,
+        mutated_state: bool = False,
     ) -> str | None:
         """Settle progress & stagnation once per tool batch (applies both before and after writes)."""
         if progress_kind == "waiting":
             return None
+        if progress_kind == "confirmed_write" or mutated_state:
+            self.has_any_mutation = True
+        if self.has_any_mutation:
+            self.post_mutation_rounds += 1
         if progress_kind == "confirmed_write":
             self.has_mutated = True
             self.read_only_rounds = 0
@@ -582,7 +590,9 @@ class ExecutionLedger:
             "remainingRounds": max(0, max_tool_rounds - total_tool_rounds) if max_tool_rounds > 0 else 0,
             "activeMs": elapsed_ms,
             "maxActiveMs": max_ms,
+            "hit75": max_ratio >= 0.75,
             "hit80": max_ratio >= 0.80,
+            "hit90": max_ratio >= 0.90,
         }
 
 

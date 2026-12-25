@@ -1165,11 +1165,19 @@ class ToolExecutionService:
             progress_kind = "no_progress"
 
         if hasattr(ledger, "record_batch_progress"):
-            progress_signal = ledger.record_batch_progress(
-                progress_kind=progress_kind,
-                uncertain_side_effect=batch_uncertain_side_effect,
-                tool_names=batch_tool_names,
-            )
+            try:
+                progress_signal = ledger.record_batch_progress(
+                    progress_kind=progress_kind,
+                    uncertain_side_effect=batch_uncertain_side_effect,
+                    tool_names=batch_tool_names,
+                    mutated_state=bool(wrote_state or mutated_page),
+                )
+            except TypeError:
+                progress_signal = ledger.record_batch_progress(
+                    progress_kind=progress_kind,
+                    uncertain_side_effect=batch_uncertain_side_effect,
+                    tool_names=batch_tool_names,
+                )
             if progress_signal == "replan":
                 run["streakWarning"] = (
                     "连续 3 个工具批次均未产生新的有效证据或已确认状态变化。"

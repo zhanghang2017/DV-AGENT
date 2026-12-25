@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {mkdtemp,rm,writeFile} from 'node:fs/promises';
+import {mkdir,mkdtemp,rm,writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import path from 'node:path';
 import {DesktopHost} from '../dist/desktop/host.js';
@@ -969,6 +969,65 @@ test('toolResult.read and resource.read resolve not-found across namespaces whil
       /无权访问其他身份或会话的资源/,
     );
     host.finish('r-b');
+  }finally{
+    await rm(dir,{recursive:true,force:true});
+  }
+});
+
+test('browser_evaluate accepts up to 16 injected files and rejects 17; screenshot strips Ran Playwright code',async()=>{
+  const {normalizePlaywrightMcpOutput}=await import('../dist/desktop/browser-mcp-host.js');
+  const norm=normalizePlaywrightMcpOutput('browser_take_screenshot',[
+    {
+      type:'text',
+      text:'### Result\n- [Screenshot of viewport](data\\playwright-mcp-output\\r1\\shot.png)\n### Ran Playwright code\n```js\nawait page.screenshot();\n```',
+    },
+  ],undefined);
+  assert.deepEqual(norm.playwrightOutputs,['data\\playwright-mcp-output\\r1\\shot.png']);
+  assert.equal(norm.content[0].text.includes('Ran Playwright code'),false);
+  assert.equal(norm.content[0].text.includes('shot.png'),true);
+
+  const dir=await mkdtemp(path.join(tmpdir(),'dv-eval16-'));
+  try{
+    const runOutputDir=path.join(dir,'run-out');
+    await mkdir(runOutputDir,{recursive:true});
+    const pngBytes=Buffer.from([0x89,0x50,0x4e,0x47,0x0d,0x0a,0x1a,0x0a]);
+    const files12=[];
+    for(let i=1;i<=12;i++){
+      const p=path.join(runOutputDir,`icon-${i}.png`);
+      await writeFile(p,pngBytes);
+      files12.push({key:`k${i}`,source:{type:'file',path:p}});
+    }
+    let receivedFn='';
+    const tab={id:'t',url:'https://example.test/app',title:'App',revision:1,view:{webContents:{getURL:()=>'https://example.test/app',getTitle:()=>'App',isDestroyed:()=>false}}};
+    const mockTabs={items:[tab],get:id=>id==='t'?tab:null};
+    let host;
+    host=new DesktopHost(mockTabs,()=>{queueMicrotask(()=>{const p=host.permissionFor('t','c-16');if(p)host.answer(p.id,'once');});},()=>{},()=>true,undefined,undefined,()=>true);
+    host.setBrowserProvider({
+      listTools:async()=>[{name:'browser_evaluate',description:'eval',inputSchema:{type:'object'}}],
+      hasTool:async name=>name==='browser_evaluate',
+      getRunOutputDir:()=>runOutputDir,
+      call:async(_target,name,args)=>{receivedFn=String(args.function||'');return {source:'official_playwright_mcp',tool:name,content:[{type:'text',text:'### Result\n{"ok":true}'}]};},
+      release:async()=>{},
+    });
+    host.register({runId:'r-16',chatId:'c-16',tabId:'t',profileId:'p-16'});
+    const res12=await host.execute('browser.run',{
+      runId:'r-16',
+      name:'browser_evaluate',
+      args:{function:'async (files) => Object.keys(files).length',files:files12},
+    });
+    assert.equal(res12.result.source,'official_playwright_mcp');
+    assert.equal(receivedFn.includes('"k12"'),true);
+
+    const files17=Array.from({length:17},(_,idx)=>({key:`f${idx+1}`,dataBase64:pngBytes.toString('base64'),mimeType:'image/png'}));
+    await assert.rejects(
+      host.execute('browser.run',{
+        runId:'r-16',
+        name:'browser_evaluate',
+        args:{function:'async (files) => files',files:files17},
+      }),
+      err=>err.code==='INVALID_ARGUMENT'&&String(err.message).includes('16'),
+    );
+    host.finish('r-16');
   }finally{
     await rm(dir,{recursive:true,force:true});
   }

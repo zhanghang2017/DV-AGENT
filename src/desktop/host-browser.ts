@@ -236,7 +236,7 @@ async function redactSavedSnapshotFile(filename: string | undefined, runOutputDi
 }
 
 const EVAL_FILE_KEY_RE = /^[A-Za-z_][A-Za-z0-9_-]{0,63}$/;
-const MAX_EVAL_FILES = 8;
+const MAX_EVAL_FILES = 16;
 const MAX_EVAL_SINGLE_FILE_BYTES = 20 * 1024 * 1024;
 const MAX_EVAL_TOTAL_FILE_BYTES = 32 * 1024 * 1024;
 

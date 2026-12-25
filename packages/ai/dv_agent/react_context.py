@@ -112,13 +112,13 @@ class ContextService:
                 return False
             if exhausted(name) or workflow:
                 return False
-            if name == "parallel_tasks" and not run.get("parentRunId") and (
-                ledger.watermark_notified or remaining_reqs <= 4 or remaining_ms_low
-            ):
-                return False
+            # Keep parallel_tasks in the stable tools prefix; execution-layer BUDGET_LOW guard in parallel.py
+            # enforces watermark/remaining budget limits without busting the KV prefix cache mid-run.
             desc = context.tools.descriptor(name) if hasattr(context.tools, "descriptor") else None
-            if desc and desc.visibility_check and not desc.visibility_check(run):
-                return False
+            if desc and desc.visibility_check:
+                already_dynamic = name in activated_set and not final_reply
+                if not already_dynamic and not desc.visibility_check(run):
+                    return False
             if final_reply and (
                 final_reply_text_only
                 or (not run.get("deliverables") and not run.get("confirmedDocumentTargets"))
@@ -149,6 +149,19 @@ class ContextService:
                     continue
                 if not base_tool_allowed(definition):
                     continue
+                desc = context.tools.descriptor(name) if hasattr(context.tools, "descriptor") else None
+                if desc and desc.visibility_check and not final_reply:
+                    # Monotonic tail-append for dynamically visible tools so unlocking them mid-run
+                    # never shifts core_tools or invalidates the KV prefix cache.
+                    if name not in activated_set:
+                        activated_set.add(name)
+                        activated_rank[name] = len(activated_order)
+                        activated_order.append(name)
+                        persisted_activated = run.setdefault("activatedTools", [])
+                        if isinstance(persisted_activated, list) and name not in persisted_activated:
+                            persisted_activated.append(name)
+                    activated_deferred_tools.append((activated_rank.get(name, len(activated_rank)), definition))
+                    continue
                 if callable(is_deferred_fn) and is_deferred_fn(name):
                     if name not in activated_set and (tool_search_def is not None or name == "workspace_exec"):
                         unactivated_deferred.append(definition)
@@ -177,7 +190,17 @@ class ContextService:
         prev_compact_upto = (chat.get("compact") or {}).get("upto", 0) if isinstance(chat.get("compact"), dict) else 0
         history, compacted = await compact_history(chat, prompt, summary_model, context.model, context.key, tools=tools)
         if media is not None and hasattr(media, "prune_stale_images"):
-            media.prune_stale_images()
+            visual_budget = min(12000, max(4000, int(budget["input_budget"] * 0.08)))
+            raw_max_imgs = context.model.get("maxImagesPerRequest") if isinstance(context.model, dict) else None
+            max_imgs = raw_max_imgs if isinstance(raw_max_imgs, int) and not isinstance(raw_max_imgs, bool) and raw_max_imgs > 0 else None
+            try:
+                media.prune_stale_images(
+                    current_round=total_tool_rounds,
+                    visual_token_budget=visual_budget,
+                    max_images_per_request=max_imgs,
+                )
+            except TypeError:
+                media.prune_stale_images()
 
         # Pure Append-only below 80%: never mutate mid-history tool bodies; compact once at the unified 80% waterline
         # (with automatic 95% deterministic mechanical fallback inside compact_history).
@@ -215,6 +238,20 @@ class ContextService:
             await rt.checkpoint()
             raise AppError("上下文已超过配置上限，请先手动压缩上下文或新建对话", "CONTEXT_LIMIT")
 
+        # Stable compacted skill prefix: depends only on immutable messages[:upto], so placing it in the
+        # prefix right after system prompt keeps ~3k+ tokens of pinned SKILL.md 100% KV-cached between compactions.
+        stable_skill_prefix: list[dict[str, Any]] = []
+        if pinned_skills := pinned_skill_contents(chat):
+            stable_skill_prefix.append({
+                "role": "user",
+                "content": "[已加载的技能核心规范（跨压缩保留，无需重复调用 skill_read）]\n" + json.dumps(pinned_skills, ensure_ascii=False),
+            })
+        if archived := archived_skill_reads(chat):
+            stable_skill_prefix.append({
+                "role": "user",
+                "content": "[已归档的技能参考索引，按需用 skill_read 读取]\n" + json.dumps(archived, ensure_ascii=False),
+            })
+
         local_now = datetime.now().astimezone()
         ambient_messages: list[dict[str, Any]] = [{
             "role": "user",
@@ -223,16 +260,6 @@ class ContextService:
                 "timezone": str(local_now.tzinfo or "local"),
             }, ensure_ascii=False),
         }]
-        if pinned_skills := pinned_skill_contents(chat):
-            ambient_messages.append({
-                "role": "user",
-                "content": "[已加载的技能核心规范（跨压缩保留，无需重复调用 skill_read）]\n" + json.dumps(pinned_skills, ensure_ascii=False),
-            })
-        if archived := archived_skill_reads(chat):
-            ambient_messages.append({
-                "role": "user",
-                "content": "[已归档的技能参考索引，按需用 skill_read 读取]\n" + json.dumps(archived, ensure_ascii=False),
-            })
         tab_context = getattr(context, "tab_context", None)
         if tab_context and not final_reply:
             ambient_messages.append({
@@ -256,13 +283,13 @@ class ContextService:
             ambient_messages.append({"role": "user", "content": node_prompt.strip()})
         # Strict prefix-cache layering:
         # - During active tool loops (history[-1] is tool/assistant), append all dynamic ambient context strictly at the tail
-        #   so 100% of [System Prompt + Summary + Append-only History] stays byte-identical for KV Prefix Cache hits.
+        #   so 100% of [System Prompt + Stable Pinned Skill Prefix + Summary + Append-only History] stays byte-identical.
         # - On a fresh user turn (history[-1] is the new user prompt with no tool calls yet), keep prior history intact and
         #   place ambient context immediately before the trailing user prompt.
         if len(history) > 1 and history[-1].get("role") == "user":
-            model_messages = [prompt, *history[:-1], *ambient_messages, history[-1]]
+            model_messages = [prompt, *stable_skill_prefix, *history[:-1], *ambient_messages, history[-1]]
         else:
-            model_messages = [prompt, *history, *ambient_messages]
+            model_messages = [prompt, *stable_skill_prefix, *history, *ambient_messages]
         if run.get("deliverables"):
             model_messages.append({"role": "user", "content": "[本轮文件交付状态，仅作数据参考]\n" + json.dumps(deliverables.snapshot(run), ensure_ascii=False)})
         if not run.get("_artifactsIndexLoaded") and (
@@ -305,12 +332,17 @@ class ContextService:
                     "usedRounds": total_tool_rounds,
                     "maxRounds": self.max_tool_rounds,
                     "remainingRounds": max(0, self.max_tool_rounds - total_tool_rounds),
+                    "hit75": (max(ratios) if ratios else 0.0) >= 0.75,
                     "hit80": (max(ratios) if ratios else 0.0) >= 0.80,
+                    "hit90": (max(ratios) if ratios else 0.0) >= 0.90,
                 }
-            if snap["hit80"] and not getattr(ledger, "watermark_notified", False):
+            hit_stage1 = bool(snap.get("hit75") if "hit75" in snap else snap.get("hit80"))
+            hit_stage2 = bool(snap.get("hit90"))
+            if hit_stage2 and not getattr(ledger, "watermark_90_notified", False):
                 ledger.watermark_notified = True
-                budget_state: dict[str, Any] = {
-                    "stage": "80%",
+                ledger.watermark_90_notified = True
+                budget_state_90: dict[str, Any] = {
+                    "stage": "90%",
                     "usedRequests": snap["usedRequests"],
                     "maxRequests": snap["maxRequests"],
                     "remainingRequests": snap["remainingRequests"],
@@ -318,8 +350,30 @@ class ContextService:
                     "maxRounds": snap["maxRounds"],
                     "remainingRounds": max(1, snap["remainingRounds"]),
                     "note": (
-                        "执行预算（模型请求、工具轮数或有效时长）已使用达到 80%，已进入收尾阶段。"
-                        "请停止扩展目标和非必要微调，预留剩余预算完成必要验证、交付确认与最终总结。"
+                        "执行预算已使用达到 90%，即将触达硬上限（触顶后将禁用工具进入纯文本总结）。"
+                        "请立即停止一切非必要微调与重复观测，优先执行最终保存/持久化、必要核验与 completion_submit 交付收尾。"
+                    ),
+                }
+                if run.get("deliverables"):
+                    budget_state_90["deliverables"] = deliverables.snapshot(run)
+                model_messages.append({
+                    "role": "user",
+                    "origin": "runtime",
+                    "content": "[执行预算水位 90%]\n" + json.dumps(budget_state_90, ensure_ascii=False),
+                })
+            elif hit_stage1 and not getattr(ledger, "watermark_notified", False):
+                ledger.watermark_notified = True
+                budget_state: dict[str, Any] = {
+                    "stage": "75%",
+                    "usedRequests": snap["usedRequests"],
+                    "maxRequests": snap["maxRequests"],
+                    "remainingRequests": snap["remainingRequests"],
+                    "usedRounds": snap["usedRounds"],
+                    "maxRounds": snap["maxRounds"],
+                    "remainingRounds": max(1, snap["remainingRounds"]),
+                    "note": (
+                        "执行预算（模型请求、工具轮数或有效时长）已使用达到 75%，请进入收尾规划阶段。"
+                        "请停止扩展目标和单点反复微调，合并剩余改动并预留预算完成保存、必要验证与最终总结。"
                     ),
                 }
                 if run.get("deliverables"):
@@ -327,7 +381,7 @@ class ContextService:
                 model_messages.append({
                     "role": "user",
                     "origin": "runtime",
-                    "content": "[执行预算水位 80%]\n" + json.dumps(budget_state, ensure_ascii=False),
+                    "content": "[执行预算水位 75%]\n" + json.dumps(budget_state, ensure_ascii=False),
                 })
         if final_reply:
             lead = soft_land_model_instruction(soft_land_code or run.get("settleReasonCode"), soft_land_reason)
@@ -530,6 +584,20 @@ class ContextService:
                         "请结合 TaskSnapshot 确认当前目标是否已达成或存在未决问题，避免无进展重复观测。"
                     ),
                 })
+            post_mut_rounds = getattr(ledger, "post_mutation_rounds", 0)
+            if (
+                post_mut_rounds >= 16
+                and not getattr(ledger, "post_mutation_convergence_notified", False)
+            ):
+                ledger.post_mutation_convergence_notified = True
+                remaining_rounds = max(1, self.max_tool_rounds - total_tool_rounds)
+                model_messages.append({
+                    "role": "user",
+                    "content": (
+                        f"[执行进度状态 · 写后收敛] 自首次写入以来已迭代 {post_mut_rounds} 轮（剩余约 {remaining_rounds} 轮工具预算）。"
+                        "请对照原始需求检查核心效果是否已达成：若仍有明确偏差请一次性合并修改，避免逐像素/逐属性拉锯，尽快完成保存、必要验收并调用 completion_submit 结束。"
+                    ),
+                })
         if visual_msg := media.build_visual_context_message():
             model_messages.append(visual_msg)
         req_tokens = estimate_request_tokens(model_messages, tools)
@@ -551,5 +619,5 @@ class ContextService:
             has_repeat_warning=has_repeat_warning,
             pending_feedback=pending_feedback,
             reset_streak=reset_streak,
-            history_message_count=len(history) + 1,
+            history_message_count=len(history) + 1 + len(stable_skill_prefix),
         )

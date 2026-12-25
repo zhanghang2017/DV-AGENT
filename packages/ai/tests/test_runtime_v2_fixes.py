@@ -706,6 +706,220 @@ class RuntimeV2FixesTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("mcp_ext_delete", res_ext["activated"])
         self.assertNotIn("mcp_ext_unknown", res_ext["activated"])
 
+    async def test_tools_prefix_stays_stable_at_watermark_and_dynamic_visibility_appends_at_tail(self):
+        from dv_agent.execution import ExecutionLedger
+        from dv_agent.react_context import ContextService
+
+        reg = ToolRegistry()
+        for name in ("skill_read", "parallel_tasks", "readImage"):
+            reg.register(
+                {"type": "function", "function": {"name": name, "description": name, "parameters": {"type": "object", "properties": {}}}},
+                AsyncMock(return_value={}),
+                deferred=False,
+            )
+        reg.register(
+            {"type": "function", "function": {"name": "verification_submit", "description": "verify", "parameters": {"type": "object", "properties": {}}}},
+            AsyncMock(return_value={}),
+            deferred=False,
+            visibility_check=lambda r: bool(r.get("visualTargets")),
+        )
+        reg.register(
+            {"type": "function", "function": {"name": "tool_search", "description": "search", "parameters": {"type": "object", "properties": {}}}},
+            AsyncMock(return_value={}),
+            deferred=False,
+        )
+        reg.register(
+            {"type": "function", "function": {"name": "mcp_figma_0", "description": "figma", "parameters": {"type": "object", "properties": {}}}},
+            AsyncMock(return_value={}),
+            deferred=True,
+        )
+
+        service = ContextService(max_tool_rounds=80)
+        run = {"runId": "r-prefix", "mode": "craft", "metrics": {"modelRequests": 10}, "activatedTools": ["mcp_figma_0"]}
+        chat = {
+            "id": "c-prefix",
+            "messages": [
+                {"role": "user", "content": "task"},
+                {"role": "assistant", "content": None, "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "skill_read", "arguments": '{"id":"s1","file":"SKILL.md"}'}}]},
+                {"role": "tool", "tool_call_id": "c1", "content": json.dumps({"text": "# Core Skill Rules"})},
+                {"role": "assistant", "content": "ok"},
+            ],
+            "compact": {"upto": 3, "summary": "summary"},
+            "traces": [],
+        }
+        ledger = ExecutionLedger(run, {"maxModelRequests": 100, "maxActiveMs": 0})
+        rt = SimpleNamespace(config=SimpleNamespace(settings={}), checkpoint=AsyncMock())
+        ctx = RunContext(run, chat, {"contextWindow": 131072}, "", reg, rt)
+        media = SimpleNamespace(prune_stale_images=lambda *_, **__: 0, build_visual_context_message=lambda: None, prune_for_compaction=lambda: None)
+
+        common = dict(
+            context=ctx, rt=rt, run=run, chat=chat, ledger=ledger, summary_model=None, media=media,
+            system={"role": "system", "content": "sys"}, workflow=None, final_reply=False, soft_land_reason=None,
+            total_tool_rounds=10, tool_counts={}, node_prompt="", tool_filter=None, pending_feedback=None,
+        )
+        step1 = await service.prepare_step(**common)
+        names1 = [t["function"]["name"] for t in step1.tools]
+        self.assertIn("parallel_tasks", names1)
+        self.assertNotIn("verification_submit", names1)
+        # Pinned SKILL.md lands in the stable prefix right after system prompt (not at the uncached tail)
+        self.assertIn("已加载的技能核心规范", str(step1.model_messages[1].get("content")))
+
+        # Hitting 75%/90% watermark must NOT remove parallel_tasks from core_tools prefix
+        run["metrics"]["modelRequests"] = 92
+        step2 = await service.prepare_step(**{**common, "total_tool_rounds": 72})
+        names2 = [t["function"]["name"] for t in step2.tools]
+        self.assertEqual(names2, names1)
+
+        # Unlocking visibility_check tool appends strictly at the tail without shifting core_tools
+        run["visualTargets"] = {"t1": {"id": "t1"}}
+        step3 = await service.prepare_step(**{**common, "total_tool_rounds": 73})
+        names3 = [t["function"]["name"] for t in step3.tools]
+        self.assertEqual(names3[:-1], names1)
+        self.assertEqual(names3[-1], "verification_submit")
+
+    def test_implicit_reasoning_model_steps_down_and_parses_reasoning_tokens(self):
+        from dv_agent.execution import ExecutionLedger
+        from dv_agent.model import parse_usage, resolve_step_model_config
+
+        # Implicit reasoning model (effort=None, like deepseek-flash)
+        base = {"model": "deepseek-flash", "baseURL": "https://api.deepseek.com"}
+        # Before observing reasoning, stays untouched
+        self.assertIsNone(resolve_step_model_config(base, graph_node="craft_node", node_rounds=2, observed_reasoning=False).get("reasoningEffort"))
+        # Once reasoning_content is observed, round 0 stays untouched, routine rounds step down to low
+        self.assertIsNone(resolve_step_model_config(base, graph_node="craft_node", node_rounds=0, observed_reasoning=True).get("reasoningEffort"))
+        self.assertEqual(
+            resolve_step_model_config(base, graph_node="craft_node", node_rounds=1, observed_reasoning=True).get("reasoningEffort"),
+            "low",
+        )
+        # adaptiveReasoning=False disables implicit step-down
+        disabled = {**base, "adaptiveReasoning": False}
+        self.assertIsNone(resolve_step_model_config(disabled, graph_node="craft_node", node_rounds=2, observed_reasoning=True).get("reasoningEffort"))
+
+        # Usage parser extracts reasoning_tokens and ledger accumulates it
+        parsed = parse_usage({
+            "prompt_tokens": 1000,
+            "completion_tokens": 500,
+            "prompt_tokens_details": {"cached_tokens": 800},
+            "completion_tokens_details": {"reasoning_tokens": 350},
+        })
+        self.assertEqual(parsed["reasoningTokens"], 350)
+        run = {"runId": "r-use", "mode": "craft"}
+        ledger = ExecutionLedger(run, {})
+        rec = ledger.model_record([], [])
+        ledger.record_usage(rec, parsed)
+        self.assertEqual(rec["reasoningTokens"], 350)
+        self.assertEqual(run["metrics"]["reasoningTokens"], 350)
+
+    def test_visual_budget_packs_small_icons_and_defers_overflow_new_images_in_reverse_order(self):
+        import base64, io
+        from PIL import Image
+        from dv_agent.media import RunMediaBuffer
+
+        def _make_png_b64(w: int, h: int, color: tuple[int, int, int]) -> str:
+            img = Image.new("RGB", (w, h), color)
+            out = io.BytesIO()
+            img.save(out, format="PNG")
+            return base64.b64encode(out.getvalue()).decode("ascii")
+
+        # 1. 10 tiny 32x32 icons (~255 tok each = 2550 tok total) all fit inside 8000 vision token budget with zero eviction!
+        buf_small = RunMediaBuffer()
+        for i in range(1, 11):
+            b64 = _make_png_b64(32, 32, (i * 20 % 255, 100, 150))
+            buf_small.ingest_tool_result_details(
+                "readImage",
+                f"c_s_{i}",
+                {"meta": {"id": f"icon-{i}", "name": f"icon-{i}.png", "width": 32, "height": 32}, "content": [{"type": "image", "data": b64, "mimeType": "image/png"}]},
+                round_idx=1,
+            )
+        removed_small = buf_small.prune_stale_images(current_round=1, visual_token_budget=8000)
+        self.assertEqual(removed_small, 0)
+        self.assertEqual(len(buf_small.transient_images), 10)
+
+        # 2. Batch of 6 large 1920x1080 new images (~2125 tok each) under 5000 budget:
+        #    packs newest 2 in reverse order (big-6, big-5), defers big-1..big-4 while keeping them in image_store,
+        #    and emits a concise deferred manifest in build_visual_context_message().
+        buf_big = RunMediaBuffer()
+        for i in range(1, 7):
+            b64 = _make_png_b64(1920, 1080, (i * 30, 50, 200))
+            buf_big.ingest_tool_result_details(
+                "readImage",
+                f"c_b_{i}",
+                {"meta": {"id": f"big-{i}", "name": f"big-{i}.png", "width": 1920, "height": 1080}, "content": [{"type": "image", "data": b64, "mimeType": "image/png"}]},
+                round_idx=2,
+            )
+        removed_big = buf_big.prune_stale_images(current_round=2, visual_token_budget=5000)
+        self.assertEqual(removed_big, 4)
+        self.assertEqual(set(buf_big.transient_images.keys()), {"big-5", "big-6"})
+        # Deferred images remain fully resolvable in image_store
+        for i in range(1, 5):
+            self.assertIn(f"big-{i}", buf_big.image_store)
+        msg = buf_big.build_visual_context_message()
+        joined_text = "\n".join(p.get("text", "") for p in msg["content"] if p.get("type") == "text")
+        self.assertIn("本轮视觉预算已达上限", joined_text)
+        self.assertIn("big-4", joined_text)
+        self.assertIn("big-1", joined_text)
+        self.assertNotIn("big-6 (big-6.png)", joined_text.split("本轮视觉预算已达上限")[-1])
+
+        # 3. Single oversized image still packs at-least-one (no deadlock)
+        buf_one = RunMediaBuffer()
+        b64_huge = _make_png_b64(1920, 1080, (10, 20, 30))
+        buf_one.ingest_tool_result_details(
+            "readImage",
+            "c_huge",
+            {"meta": {"id": "huge-1", "name": "huge.png", "width": 1920, "height": 1080}, "content": [{"type": "image", "data": b64_huge, "mimeType": "image/png"}]},
+            round_idx=3,
+        )
+        self.assertEqual(buf_one.prune_stale_images(current_round=3, visual_token_budget=1000), 0)
+        self.assertIn("huge-1", buf_one.transient_images)
+
+    def test_visual_lifecycle_expires_seen_assets_after_2_rounds_and_page_crops_on_mutation(self):
+        from dv_agent.media import RunMediaBuffer
+
+        buf = RunMediaBuffer()
+        part = lambda tag: [{"type": "image", "data": tag * 32, "mimeType": "image/png"}]
+        buf.ingest_tool_result_details("readImage", "c_asset", {"meta": {"id": "asset-1", "name": "medal.png"}, "content": part("A")}, round_idx=1)
+        buf.ingest_tool_result_details("image_crop", "c_crop_page", {"imageKind": "browser_screenshot", "purpose": "observation", "meta": {"id": "crop-page"}, "content": part("B")}, round_idx=1)
+        buf.ingest_tool_result_details("image_crop", "c_crop_ref", {"imageKind": "design_crop", "purpose": "reference", "isReference": True, "meta": {"id": "crop-ref"}, "content": part("C")}, round_idx=1)
+        # Model views all 3 in round 1
+        buf.build_visual_context_message()
+
+        # Page mutation drops non-reference page crop while preserving reference crop and image_store
+        buf.invalidate_latest_screenshot(round_idx=2, demote_to_history=True)
+        self.assertNotIn("crop-page", buf.transient_images)
+        self.assertIn("crop-page", buf.image_store)
+        self.assertTrue(any(v.get("is_active_reference") for v in buf.transient_images.values()))
+
+        # Round 2 (age=1): seen asset still retained
+        buf.prune_stale_images(current_round=2)
+        self.assertIn("asset-1", buf.transient_images)
+        # Round 3 (age=2): seen asset expires from transient context, stays intact in image_store
+        buf.prune_stale_images(current_round=3)
+        self.assertNotIn("asset-1", buf.transient_images)
+        self.assertIn("asset-1", buf.image_store)
+
+    async def test_post_mutation_convergence_guardrail_injects_once(self):
+        from dv_agent.execution import ExecutionLedger
+        from dv_agent.react_context import ContextService
+
+        reg = ToolRegistry()
+        service = ContextService(max_tool_rounds=80)
+        run = {"runId": "r-conv", "mode": "craft", "graphNode": "craft_node", "metrics": {"modelRequests": 25}}
+        chat = {"id": "c-conv", "messages": [{"role": "user", "content": "build"}], "traces": []}
+        ledger = ExecutionLedger(run, {"maxModelRequests": 100, "maxActiveMs": 0})
+        for _ in range(16):
+            ledger.record_batch_progress(progress_kind="new_evidence", mutated_state=True)
+        self.assertEqual(ledger.post_mutation_rounds, 16)
+        rt = SimpleNamespace(config=SimpleNamespace(settings={}), checkpoint=AsyncMock())
+        ctx = RunContext(run, chat, {"contextWindow": 131072}, "", reg, rt)
+        media = SimpleNamespace(prune_stale_images=lambda *_, **__: 0, build_visual_context_message=lambda: None, prune_for_compaction=lambda: None)
+        step = await service.prepare_step(
+            context=ctx, rt=rt, run=run, chat=chat, ledger=ledger, summary_model=None, media=media,
+            system={"role": "system", "content": "sys"}, workflow=None, final_reply=False, soft_land_reason=None,
+            total_tool_rounds=25, tool_counts={}, node_prompt="", tool_filter=None, pending_feedback=None,
+        )
+        self.assertTrue(any("写后收敛" in str(m.get("content")) for m in step.model_messages))
+        self.assertTrue(ledger.post_mutation_convergence_notified)
+
 
 if __name__ == "__main__":
     unittest.main()

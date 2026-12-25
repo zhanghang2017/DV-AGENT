@@ -100,6 +100,8 @@ class ModelRequestService:
 
         async def on_reasoning(text: str) -> None:
             nonlocal reasoning_anchor
+            if text:
+                run["_observedReasoning"] = True
             if reasoning_anchor is None:
                 reasoning_anchor = time.monotonic()
             assistant["reasoning"] = assistant.get("reasoning", "") + text
@@ -140,6 +142,7 @@ class ModelRequestService:
                 last_failed=last_failed,
                 has_repeat_warning=has_repeat_warning,
                 needs_replan=needs_replan,
+                observed_reasoning=bool(run.get("_observedReasoning")),
             )
             tools_sig = json.dumps(
                 [
@@ -209,6 +212,7 @@ class ModelRequestService:
         finish_reasoning()
         assistant.update(response)
         if assistant.get("reasoning"):
+            run["_observedReasoning"] = True
             assistant["reasoningStatus"] = "completed"
         if not response.get("tool_calls"):
             _pop_empty_assistant(chat)

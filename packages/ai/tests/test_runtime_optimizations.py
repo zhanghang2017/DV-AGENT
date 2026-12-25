@@ -593,7 +593,7 @@ class RuntimeOptimizationsTest(unittest.IsolatedAsyncioTestCase):
 
         registry = ToolRegistry()
         service = ContextService(max_tool_rounds=80)
-        run = {"runId": "r-wm-80", "mode": "craft", "metrics": {"modelRequests": 79}}
+        run = {"runId": "r-wm-80", "mode": "craft", "metrics": {"modelRequests": 74}}
         chat = {"id": "c-wm", "messages": [{"role": "user", "content": "任务"}], "traces": []}
         ledger = ExecutionLedger(run, {"maxModelRequests": 0, "maxActiveMs": 0})
         rt = SimpleNamespace(config=SimpleNamespace(settings={}), checkpoint=lambda: asyncio.sleep(0))
@@ -601,26 +601,32 @@ class RuntimeOptimizationsTest(unittest.IsolatedAsyncioTestCase):
         media = SimpleNamespace(prune_stale_images=lambda *_, **__: None, build_visual_context_message=lambda: None, prune_for_compaction=lambda: None)
         common = dict(context=ctx, rt=rt, run=run, chat=chat, ledger=ledger, summary_model=None, media=media, system={"role": "system", "content": "sys"}, workflow=None, final_reply=False, soft_land_reason=None, total_tool_rounds=1, tool_counts={}, node_prompt="", tool_filter=None, pending_feedback=None)
 
-        step79 = await service.prepare_step(**common)
-        self.assertFalse(any("[执行预算水位" in str(m.get("content")) for m in step79.model_messages))
+        step74 = await service.prepare_step(**common)
+        self.assertFalse(any("[执行预算水位" in str(m.get("content")) for m in step74.model_messages))
 
-        # Reaching 80% enters unified wrap-up stage once
-        run["metrics"]["modelRequests"] = 80
-        step80 = await service.prepare_step(**common)
-        self.assertTrue(any("[执行预算水位 80%]" in str(m.get("content")) for m in step80.model_messages))
+        # Reaching 75% enters stage-1 wrap-up once
+        run["metrics"]["modelRequests"] = 75
+        step75 = await service.prepare_step(**common)
+        self.assertTrue(any("[执行预算水位 75%]" in str(m.get("content")) for m in step75.model_messages))
         self.assertTrue(ledger.watermark_notified)
 
-        # Does not duplicate on subsequent steps
+        # Does not duplicate on subsequent steps below 90%
         run["metrics"]["modelRequests"] = 81
         step81 = await service.prepare_step(**common)
         self.assertFalse(any("[执行预算水位" in str(m.get("content")) for m in step81.model_messages))
 
-        # Tool rounds dimension independently triggers unified 80% wrap-up even when modelRequests is low
+        # Reaching 90% enters stage-2 strong wrap-up once
+        run["metrics"]["modelRequests"] = 90
+        step90 = await service.prepare_step(**common)
+        self.assertTrue(any("[执行预算水位 90%]" in str(m.get("content")) for m in step90.model_messages))
+        self.assertTrue(ledger.watermark_90_notified)
+
+        # Tool rounds dimension independently triggers 75% wrap-up even when modelRequests is low
         run2 = {"runId": "r-wm-rounds", "mode": "craft", "metrics": {"modelRequests": 10}}
         ledger2 = ExecutionLedger(run2, {"maxModelRequests": 100, "maxActiveMs": 0})
         ctx2 = RunContext(run2, chat, {}, "", registry, rt)
-        step_rounds = await service.prepare_step(**{**common, "context": ctx2, "run": run2, "ledger": ledger2, "total_tool_rounds": 64})
-        self.assertTrue(any("[执行预算水位 80%]" in str(m.get("content")) for m in step_rounds.model_messages))
+        step_rounds = await service.prepare_step(**{**common, "context": ctx2, "run": run2, "ledger": ledger2, "total_tool_rounds": 60})
+        self.assertTrue(any("[执行预算水位 75%]" in str(m.get("content")) for m in step_rounds.model_messages))
         self.assertTrue(ledger2.watermark_notified)
 
         # final_reply never injects a late budget watermark
@@ -1708,7 +1714,8 @@ class RuntimeOptimizationsTest(unittest.IsolatedAsyncioTestCase):
             {"purpose": "reference", "isReference": True, "content": [_img_part("A")]},
             round_idx=1,
         )
-        # Five readImage calls across different rounds -> cap at 4 non-reference images
+        # Five readImage calls across different rounds -> no arbitrary hardcoded count cap in ingest;
+        # visual token budget & lifecycle decay govern retention in prune_stale_images.
         for i, tag in enumerate(("B", "C", "D", "F", "G"), start=2):
             buf.ingest_tool_result_details(
                 "readImage",
@@ -1720,7 +1727,7 @@ class RuntimeOptimizationsTest(unittest.IsolatedAsyncioTestCase):
             k for k, v in buf.transient_images.items()
             if not v.get("is_active_reference") and k != "browser_screenshot:latest"
         ]
-        self.assertEqual(len(non_ref), 4)
+        self.assertEqual(len(non_ref), 5)
 
         # browser_screenshot marks visualContextLoaded=True
         res = buf.ingest_tool_result_details(
@@ -1732,6 +1739,8 @@ class RuntimeOptimizationsTest(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(res.cleaned_result.get("visualContextLoaded"))
         self.assertIn("browser_screenshot:latest", buf.transient_images)
 
+        # Mark seen before explicit slot cap test
+        buf.build_visual_context_message()
         # prune_stale_images with max_non_ref_slots=1 keeps active reference and latest screenshot, drops oldest non-ref slot
         removed = buf.prune_stale_images(max_non_ref_slots=1)
         self.assertGreaterEqual(removed, 1)

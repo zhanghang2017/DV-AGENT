@@ -343,22 +343,24 @@ class TestMediaPipeline(unittest.IsolatedAsyncioTestCase):
         for idx in range(1, 9):
             buf.transient_images[f"img-{idx}"] = {
                 "round": idx,
+                "seq": idx,
                 "is_active_reference": False,
                 "is_new": False,
                 "mimeType": "image/png",
                 "b64": "AQ==",
             }
-        # Only excess beyond max_non_ref_slots=6 is evicted oldest-first, regardless of round age
+        # Default visual_token_budget=8000 fits 5 unknown-size images (5 * 1600 = 8000), evicting 3 oldest-first.
         removed = buf.prune_stale_images()
-        self.assertEqual(removed, 2)
+        self.assertEqual(removed, 3)
         self.assertNotIn("img-1", buf.transient_images)
         self.assertNotIn("img-2", buf.transient_images)
-        for idx in range(3, 9):
+        self.assertNotIn("img-3", buf.transient_images)
+        for idx in range(4, 9):
             self.assertIn(f"img-{idx}", buf.transient_images)
 
-        # Calling again at round 100 with <= 6 non-ref slots keeps all 6 intact
+        # Calling again with remaining images within visual_token_budget keeps all 5 intact regardless of round age.
         self.assertEqual(buf.prune_stale_images(), 0)
-        self.assertEqual(len(buf.transient_images), 6)
+        self.assertEqual(len(buf.transient_images), 5)
 
 
 if __name__ == "__main__":

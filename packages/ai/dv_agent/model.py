@@ -69,6 +69,12 @@ def parse_usage(usage):
         cached = usage["prompt_cache_hit_tokens"]
     elif type(usage.get("cached_tokens")) is int:
         cached = usage["cached_tokens"]
+    comp_details = usage.get("completion_tokens_details")
+    reasoning = None
+    if isinstance(comp_details, dict) and type(comp_details.get("reasoning_tokens")) is int:
+        reasoning = comp_details["reasoning_tokens"]
+    elif type(usage.get("reasoning_tokens")) is int:
+        reasoning = usage["reasoning_tokens"]
     out = {}
     if type(prompt) is int and prompt >= 0:
         out["promptTokens"] = prompt
@@ -76,6 +82,8 @@ def parse_usage(usage):
         out["completionTokens"] = completion
     if type(cached) is int and cached >= 0:
         out["cachedTokens"] = cached
+    if type(reasoning) is int and reasoning >= 0:
+        out["reasoningTokens"] = reasoning
     return out or None
 
 
@@ -313,17 +321,20 @@ def resolve_step_model_config(
     last_failed: bool = False,
     has_repeat_warning: bool = False,
     needs_replan: bool = False,
+    observed_reasoning: bool = False,
 ) -> dict:
     """Phase-stable, hysteresis-guarded reasoning effort step-down for routine execution turns.
 
     Keeps configured reasoningEffort on planning/initial turns (node_rounds == 0) and escalates back only
     on repeat failure warnings or stagnation replanning (ignoring single transient tool errors to avoid
-    cross-provider config flapping).
+    cross-provider config flapping). Also steps down implicit reasoning models (no configured reasoningEffort
+    but observed emitting reasoning_content in this run) to 'low', relying on ModelClient._no_reasoning_effort
+    for safe fallback if an endpoint rejects the parameter.
     """
     if not isinstance(model_config, dict) or model_config.get("adaptiveReasoning") is False:
         return model_config
     effort = str(model_config.get("reasoningEffort") or "").strip().lower()
-    if effort not in ("medium", "high", "xhigh"):
+    if effort not in ("medium", "high", "xhigh") and not (not effort and observed_reasoning):
         return model_config
     if graph_node not in ("craft_node", "executor_node"):
         return model_config
