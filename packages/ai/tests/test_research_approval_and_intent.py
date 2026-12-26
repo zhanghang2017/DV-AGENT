@@ -9,10 +9,8 @@ from dv_agent.execution import ExecutionLedger
 from dv_agent.react_context import ContextService
 from dv_agent.research_intent import (
     browser_environment,
-    classify_conversation_intent,
-    draft_research_plan,
+    extract_fenced_json,
     normalize_public_origin,
-    should_classify_intent,
 )
 from dv_agent.runtime import RunSession
 from dv_agent.tool_registry import ToolRegistry
@@ -60,12 +58,7 @@ class ResearchApprovalAndIntentTests(unittest.IsolatedAsyncioTestCase):
             await session.confirm_plan(False, "changed mind", revision=2)
         self.assertEqual(conflict_ctx.exception.code, "PLAN_CONFLICT")
 
-    async def test_intent_routing_and_toolless_research_plan_generation(self):
-        self.assertTrue(should_classify_intent("查一下 MDN，GET 和 HEAD 有什么区别？给我一张对比表，附上来源。"))
-        self.assertTrue(should_classify_intent("总结 React 19 与 18 的变化并附官方出处"))
-        self.assertFalse(should_classify_intent(""))
-        self.assertFalse(should_classify_intent("/plan 整理笔记"))
-        self.assertFalse(should_classify_intent("你好"))
+    async def test_origin_normalization_and_browser_environment_helpers(self):
         self.assertEqual(normalize_public_origin("https://developer.mozilla.org/en-US/docs/Web/HTTP"), "https://developer.mozilla.org")
         self.assertIsNone(normalize_public_origin("http://127.0.0.1/test"))
         self.assertIsNone(normalize_public_origin("http://localhost.local/test"))
@@ -77,42 +70,7 @@ class ResearchApprovalAndIntentTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(browser_environment("打开 https://example.com"), "open")
         self.assertEqual(browser_environment("查一下 https://developer.mozilla.org 文档里的缓存头"), "work")
         self.assertEqual(browser_environment("调研一下 React 19 新特性"), "work")
-
-        model_client = _FakeModelClient([
-            json.dumps({"intent": "public_research", "reason": "需要查阅 MDN 并对比输出带来源表格"}),
-            json.dumps({
-                "summary": "查阅 MDN 官方文档对比 HTTP GET 与 HEAD 方法并整理带来源对比表",
-                "steps": ["检索并读取 MDN GET/HEAD 文档", "核对差异并生成带来源引用的对比表"],
-                "researchOrigins": ["https://developer.mozilla.org"],
-                "needsUserSources": False,
-            }),
-        ])
-        intent = await classify_conversation_intent(
-            model_client,
-            {"id": "m1"},
-            "k",
-            "查一下 MDN，GET 和 HEAD 有什么区别？给我一张对比表，附上来源。",
-            "https://www.bing.com/",
-        )
-        self.assertEqual(intent["intent"], "public_research")
-        self.assertEqual(model_client.calls[0]["tools"], [])
-
-        plan = await draft_research_plan(
-            model_client,
-            {"id": "m1"},
-            "k",
-            "查一下 MDN，GET 和 HEAD 有什么区别？给我一张对比表，附上来源。",
-            intent["explicitUrls"],
-        )
-        self.assertEqual(model_client.calls[1]["tools"], [])
-        self.assertFalse(plan["needsUserSources"])
-        self.assertEqual(plan["researchOrigins"], ["https://developer.mozilla.org"])
-        self.assertEqual(len(plan["steps"]), 2)
-
-        empty_client = _FakeModelClient([json.dumps({"needsUserSources": True, "message": "请提供公开来源网址"})])
-        missing = await draft_research_plan(empty_client, {"id": "m1"}, "k", "对比一下内部系统", [])
-        self.assertTrue(missing["needsUserSources"])
-        self.assertIn("公开来源", missing["message"])
+        self.assertEqual(extract_fenced_json('```json\n{"ok": true}\n```'), {"ok": True})
 
     async def test_todo_update_allows_partial_subset_and_rejects_unknown_ids_when_approved(self):
         class _DummyRegistry:
@@ -163,50 +121,6 @@ class ResearchApprovalAndIntentTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(AppError) as err_ctx:
             await update_todos({"todos": [{"id": "new-99", "title": "Extra", "status": "pending"}]})
         self.assertEqual(err_ctx.exception.code, "INVALID_ARGUMENT")
-
-    async def test_research_auto_rejects_unconfirmed_deliverable_replan(self):
-        class _DummyRegistry:
-            def __init__(self):
-                self.handlers = {}
-
-            def register(self, spec, handler, **_kwargs):
-                self.handlers[spec["function"]["name"]] = handler
-
-        class _DummyPolicy:
-            require_plan_confirm = False
-
-        class _DummyContext:
-            chat = {"traces": []}
-            policy = _DummyPolicy()
-
-        class _DummySession:
-            def __init__(self):
-                self.context = _DummyContext()
-                self.running = {
-                    "runId": "r-auto-1",
-                    "researchAuto": True,
-                    "planRevision": 1,
-                    "replanCount": 1,
-                    "todos": [],
-                }
-
-            async def checkpoint(self):
-                return None
-
-        session = _DummySession()
-        registry = _DummyRegistry()
-        register_control_tools(registry, session, session.running)
-        submit_plan = registry.handlers["plan_submit"]
-
-        with self.assertRaises(AppError) as no_src_err:
-            await submit_plan(
-                {
-                    "summary": "转为本地文件",
-                    "steps": [{"id": "1", "title": "写报告"}],
-                    "deliverables": [{"requirement": "report.md", "filename": "report.md", "required": True}],
-                }
-            )
-        self.assertEqual(no_src_err.exception.code, "INVALID_ARGUMENT")
 
     async def test_tool_visibility_and_plan_mode_code_gates(self):
         class _DummyPolicy:

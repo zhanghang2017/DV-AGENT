@@ -65,7 +65,7 @@ class ToolSearchTests(unittest.IsolatedAsyncioTestCase):
             if turn == 1:
                 reply = next(msg for msg in messages if msg.get("tool_call_id") == "activate")
                 self.assertEqual(json.loads(reply["content"])["unavailable"], {"workspace_exec": "Modal unavailable"})
-                return fixtures.tool_call("c_done", "completion_submit", {"status": "completed", "summary": "Use public data without a script."})
+                return {"content": "Use public data without a script."}
             return {"content": "Use public data without a script."}
 
         runtime.host = host
@@ -76,7 +76,7 @@ class ToolSearchTests(unittest.IsolatedAsyncioTestCase):
 
     def test_deferral_classification_metadata(self):
         self.assertEqual(builtin_classification("tool_search"), "readonly")
-        self.assertTrue(is_deferred_tool("doc_write"))
+        self.assertFalse(is_deferred_tool("doc_write"))
         self.assertTrue(is_deferred_tool("browser_drag"))
         self.assertTrue(is_deferred_tool("any_mcp_tool", protocol="mcp"))
         self.assertFalse(is_deferred_tool("doc_read"))
@@ -86,9 +86,7 @@ class ToolSearchTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_explicit_document_request_activates_write_schema_without_search(self):
         async def handler(turn, _messages, tools):
-            self.assertIn("doc_write", [t["function"]["name"] for t in tools])
-            if turn == 0:
-                return fixtures.tool_call("c_done", "completion_submit", {"status": "completed", "summary": "ok"})
+            self.assertIn("workspace_exec", [t["function"]["name"] for t in tools])
             return {"content": "ok", "tool_calls": []}
 
         runtime = fixtures.ModeTests()._make_runtime(fixtures.FakeModel(handler))
@@ -101,7 +99,7 @@ class ToolSearchTests(unittest.IsolatedAsyncioTestCase):
         session = runtime.runs["doc"]
         await session.task
         self.assertEqual(session.running["executionOutcome"], "completed")
-        self.assertIn("doc_write", session.running["activatedTools"])
+        self.assertIn("workspace_exec", session.running["activatedTools"])
 
     async def test_first_turn_defers_schemas_and_activates_append_only(self):
         seen_tools: list[list[str]] = []
@@ -259,7 +257,7 @@ class ToolSearchTests(unittest.IsolatedAsyncioTestCase):
         })
         await rt.runs["r-ts-pass"].task
 
-        self.assertIn("doc_write", seen_tools[0])
+        self.assertIn("workspace_exec", seen_tools[0])
         self.assertIn("notion_search", seen_tools[0])
 
     async def test_unactivated_deferred_tool_returns_self_heal_guidance_and_recovers(self):
@@ -334,8 +332,6 @@ class ToolSearchTests(unittest.IsolatedAsyncioTestCase):
                     self.assertIn("SKILL.md", batch_msg["files"])
                     self.assertIn("补充指南", batch_msg["files"]["guide.md"])
                     return fixtures.tool_call("ns1", "notion_search", {"input": "hello"})
-                if turn == 2:
-                    return fixtures.tool_call("c_done", "completion_submit", {"status": "completed", "summary": "完成", "references": ["ns1"]})
                 return {"content": "完成", "tool_calls": []}
 
             async def host(method, params=None, timeout=None):

@@ -923,29 +923,7 @@ export function registerMainIpcHandlers(ctx: MainIpcContext): void {
           if (plan.revision !== undefined && args.revision !== plan.revision) {
             throw new Error('计划已变化，请重新确认');
           }
-          const isResearch = Array.isArray(plan.researchOrigins) && plan.researchOrigins.length > 0;
-          try {
-            const outcome = await service.request(method, { ...args, runId, revision: args.revision ?? plan.revision }, 30000);
-            if (args.approved === true && isResearch) {
-              host.setResearchLock(runId, false);
-              host.setResearchScope(runId, plan.researchOrigins, plan.researchUrls);
-            } else if (args.approved === false) {
-              host.setResearchScope(runId, undefined);
-              if (isResearch) host.setResearchLock(runId, true);
-            }
-            return outcome;
-          } catch (error) {
-            const code = (error as { code?: string } | null)?.code;
-            if (code !== 'PLAN_CONFLICT' && code !== 'STALE_PLAN_REVISION' && code !== 'INVALID_STATE') {
-              host.setResearchScope(runId, undefined);
-              if (isResearch) {
-                host.setResearchLock(runId, true);
-                host.cancel(runId);
-                void service.request('chat.stop', { runId }).catch(() => {});
-              }
-            }
-            throw error;
-          }
+          return service.request(method, { ...args, runId, revision: args.revision ?? plan.revision }, 30000);
         })
         .finally(() => {
           if (planConfirmQueues.get(lockKey) === current) planConfirmQueues.delete(lockKey);

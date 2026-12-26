@@ -148,6 +148,8 @@ export async function executeWebAndNavigationTool(
     const res = await fetchWeb(args, authorize, signal, undefined, {
       assertTarget: context.assertWebTarget,
       recordResponse: context.recordWebResponse,
+      recordNetworkError: context.recordWebNetworkError,
+      recordSuccess: context.recordWebSuccess,
       renderPage(page, limit, offset) {
         const result = renderQueue.then(() => renderPage(page, limit, offset));
         renderQueue = result.then(() => {}, () => {});

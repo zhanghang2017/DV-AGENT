@@ -11,21 +11,13 @@ from typing import Any
 
 from jsonschema import Draft202012Validator, SchemaError as JsonSchemaError
 
-from .browser_state import PAGE_MUTATING_TOOLS, wrap_untrusted_content
+from .browser_state import PAGE_MUTATING_TOOLS
 from .context import now
 from .errors import AppError
 from .execution import BudgetExceeded, ExecutionLedger, SummaryModel, empty_notes, within_budget
 from .media import RunMediaBuffer, ensure_media_buffer
 from .research_intent import extract_fenced_json
 from .skills import read_skill
-
-WORKER_ISOLATED_BROWSER_TOOLS = frozenset({
-    "browser_navigate",
-    "browser_snapshot",
-    "browser_find",
-    "browser_wait_for",
-    "browser_take_screenshot",
-})
 
 WORKER_EXCLUDED_TOOLS = PAGE_MUTATING_TOOLS | {
     "browser_navigate",
@@ -102,35 +94,22 @@ def build_worker_registry(
     source_registry: Any,
     registry_cls: type | None = None,
     excluded_tools: set[str] | frozenset[str] | None = None,
-    *,
-    allow_isolated_browser: bool = False,
 ) -> Any:
-    """Create a read-only/isolated ToolRegistry for parallel worker tasks."""
+    """Create a read-only ToolRegistry for parallel worker tasks."""
     cls = registry_cls or type(source_registry)
     excluded = WORKER_EXCLUDED_TOOLS if excluded_tools is None else excluded_tools
     worker_registry = cls()
     for name, (definition, handler, limit_key, legacy_name) in source_registry.entries.items():
         desc = source_registry.descriptor(name) if hasattr(source_registry, "descriptor") else None
         caps = desc.capabilities if desc and isinstance(desc.capabilities, dict) else {}
-        worker_browser_ok = (
-            bool(caps["workerAllowed"]) and name.startswith("browser_")
-            if "workerAllowed" in caps
-            else name in WORKER_ISOLATED_BROWSER_TOOLS
-        )
-        if allow_isolated_browser and not worker_browser_ok:
-            continue
-        if not allow_isolated_browser and (
+        if (
             name in excluded
             or (excluded_tools is None and name.startswith("browser_"))
             or caps.get("mutatesPage") is True
         ):
             continue
         cls_name = source_registry.classifications.get(name)
-        if allow_isolated_browser and worker_browser_ok:
-            target_cls = "navigation" if (caps.get("access") == "navigation" or name == "browser_navigate") else "readonly"
-        elif cls_name == "readonly":
-            target_cls = "readonly"
-        else:
+        if cls_name != "readonly":
             continue
         protocol = source_registry.protocols.get(name, "builtin")
         source = source_registry.sources.get(name)
@@ -140,7 +119,7 @@ def build_worker_registry(
             limit_key,
             legacy_name,
             protocol=protocol,
-            classification=target_cls,
+            classification="readonly",
             source=source,
             capabilities=caps or None,
         )
@@ -272,8 +251,6 @@ async def run_parallel_tasks(
     """Execute independent read-only/planning subtasks concurrently with bounded concurrency."""
     if not isinstance(args, dict) or not isinstance(args.get("tasks"), list) or not (1 <= len(args["tasks"]) <= 20):
         raise AppError("tasks 必须为包含 1 到 20 个子任务的数组", "INVALID_ARGUMENT")
-    plan = parent_context.run.get("plan") or {}
-    research = plan.get("status") == "approved" and bool(plan.get("researchOrigins"))
     tasks = []
     for item in args["tasks"]:
         if (
@@ -284,10 +261,6 @@ async def run_parallel_tasks(
             or not item["prompt"].strip()
         ):
             raise AppError("每个子任务必须包含非空的 id 和 prompt 字符串", "INVALID_ARGUMENT")
-        if item.get("tabIsolation", False) and not research:
-            raise AppError("后台网页调研需要先确认包含来源的网站计划", "RESEARCH_SCOPE_REQUIRED")
-        if research and item.get("modelId") not in (None, "", parent_context.model.get("id")):
-            raise AppError("公开调研使用启动本任务时选择的模型", "INVALID_ARGUMENT")
         raw_skills = item.get("skillRefs")
         skill_refs: list[str] | None = None
         if raw_skills is not None:
@@ -308,7 +281,6 @@ async def run_parallel_tasks(
             "prompt": item["prompt"].strip(),
             "role": str(item.get("role") or "").strip(),
             "modelId": str(item.get("modelId") or "").strip(),
-            "tabIsolation": research,
             "skillRefs": skill_refs,
             "imageRefs": image_refs,
             "resultSchema": copy.deepcopy(result_schema) if isinstance(result_schema, dict) else None,
@@ -376,7 +348,6 @@ async def run_parallel_tasks(
         {
             "id": item["id"],
             "role": item["role"],
-            "tabIsolation": item["tabIsolation"],
             "prompt": item["prompt"],
             "model": parent_context.model.get("model", ""),
             "status": "queued",
@@ -480,7 +451,6 @@ async def run_parallel_tasks(
                 "mode": "ask",
                 "status": "running",
                 "taskState": empty_notes(),
-                **({"researchEvidence": {}} if research else {}),
             }
 
             request_phase = ("", "")
@@ -538,10 +508,6 @@ async def run_parallel_tasks(
                 return changed
 
             async def worker_checkpoint() -> None:
-                if research:
-                    entry["sourceSites"] = list(dict.fromkeys(
-                        item["origin"] for item in worker_run["researchEvidence"].values()
-                    ))
                 await sync_parent(force=update_worker_activity())
 
             async def worker_event(event_name: str, **payload: Any) -> None:
@@ -602,20 +568,15 @@ async def run_parallel_tasks(
                 image_store=worker_media.image_store,
                 allowed_skills=worker_allowed_skills,
             )
-            allow_isolated = bool(item.get("tabIsolation"))
             if callable(make_tools_fn):
                 worker_registry = build_worker_registry(
                     make_tools_fn(worker_run, worker_session),
                     registry_cls=registry_cls,
-                    allow_isolated_browser=allow_isolated,
                 )
             else:
-                if allow_isolated:
-                    raise AppError("调研子任务需要独立工具上下文", "WORKER_TOOLS_UNAVAILABLE")
                 worker_registry = build_worker_registry(
                     parent_context.tools,
                     registry_cls=registry_cls,
-                    allow_isolated_browser=allow_isolated,
                 )
             worker_ctx = context_cls(
                 worker_run,
@@ -629,16 +590,9 @@ async def run_parallel_tasks(
             )
             worker_session.context = worker_ctx
             worker_ctx.runtime = SimpleNamespace(**vars(worker_rt), execution=worker_ledger)
-            isolated_tab_id = ""
             try:
                 if model_error:
                     raise model_error
-                if allow_isolated:
-                    created = await parent_rt.host("tab.createIsolated", {"runId": worker_run["runId"]})
-                    isolated_tab_id = created.get("tabId") if isinstance(created, dict) else None
-                    if not isinstance(isolated_tab_id, str) or not isolated_tab_id:
-                        raise AppError("无法创建子任务的隔离标签页", "WORKER_TAB_UNAVAILABLE")
-                    worker_run["tabId"] = isolated_tab_id
                 await within_budget(executor_cls().execute(worker_ctx), worker_ctx.runtime.execution)
                 update_worker_activity()
                 last = next(
@@ -761,18 +715,6 @@ async def run_parallel_tasks(
                 await sync_parent(force=True)
                 return {"id": item["id"], "ok": False, "error": msg}
             finally:
-                if research and worker_run["researchEvidence"]:
-                    evidence = worker_run["researchEvidence"]
-                    parent_evidence = parent_context.run.setdefault("researchEvidence", {})
-                    for key, item in evidence.items():
-                        if len(parent_evidence) >= 60:
-                            break
-                        parent_evidence[key] = item
-                if isolated_tab_id and callable(getattr(parent_rt, "host", None)):
-                    try:
-                        await asyncio.shield(parent_rt.host("tab.closeIsolated", {"runId": worker_run["runId"]}))
-                    except Exception:
-                        pass
                 # This finally runs once per started worker. Never charge descendants
                 # to the parent's own request limits or convergence counters.
                 totals = parent_context.run.setdefault("descendantMetrics", {})
@@ -801,16 +743,6 @@ async def run_parallel_tasks(
         raise
     finally:
         await sync_parent(force=True)
-    if research:
-        evidence = parent_context.run.get("researchEvidence") or {}
-        return {
-            "results": [
-                {**item, "output": wrap_untrusted_content(item["output"])}
-                if isinstance(item.get("output"), str) else item
-                for item in results
-            ],
-            "sources": [{**item, "excerpt": wrap_untrusted_content(item["excerpt"])} for item in evidence.values()],
-        }
     return {"results": results}
 
 
@@ -842,10 +774,9 @@ def register_parallel_tool(registry, session, runner) -> None:
                         "prompt": {"type": "string", "description": "独立子任务指令与所需上下文"},
                         "role": {"type": "string", "description": "可选，子任务角色标识"},
                         "modelId": {"type": "string", "description": "可选，指定轻量或专用模型 ID"},
-                        "tabIsolation": {"type": "boolean", "description": "仅用于已批准来源范围的公开调研；该计划下每个子任务自动获得独立后台标签页"},
                         "skillRefs": {"type": "array", "maxItems": 5, "items": {"type": "string"}, "description": "可选，传递父任务已启用的技能 ID 列表供子任务只读参考"},
                         "imageRefs": {"type": "array", "maxItems": 8, "items": {"type": "string"}, "description": "可选，传递父任务已加载的图片/裁剪图 ID 列表供子任务视觉分析"},
-                        "resultSchema": {"type": "object", "description": "可选，子任务结构化 JSON 输出契约（JSON Schema）；不满足时标记子任务失败"},
+                        "resultSchema": {"type": "object", "description": "可选，仅在确需机器字段校验时提供简短扁平 JSON Schema；普通调研摘要留空即可"},
                     },
                     "required": ["id", "prompt"],
                     "additionalProperties": False,

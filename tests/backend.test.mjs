@@ -95,32 +95,32 @@ async function configure(bridge,base,key='fixture-key'){
   const chatId=await bridge.request('chat.new');return {modelId,chatId};
 }
 
-test('a cold RPC backend generates and reads a scoped workbook',async t=>{
+test('a cold RPC backend activates sandbox for workbook requests and reads a scoped artifact',async t=>{
   const f=await fixture(t);
+  let sawWorkspaceExec=false;
   const base=await kernelHttp(t,async(req,res)=>{
     let raw='';
     for await(const chunk of req)raw+=chunk;
     const data=JSON.parse(raw);
     const replies=data.messages.filter(message=>message.role==='tool');
-    if(!data.tools?.length||replies.some(message=>message.tool_call_id==='read-sheet')){
+    if(data.tools?.some(tool=>tool.function.name==='workspace_exec'))sawWorkspaceExec=true;
+    if(!data.tools?.length||replies.some(message=>message.tool_call_id==='read-script')){
       return sse(res,{content:'已完成核验。'});
     }
-    if(replies.some(message=>message.tool_call_id==='write-sheet')){
-      return sse(res,toolCall('read-sheet','doc_read',{artifactName:'report.xlsx',sheet:'KPI',maxRows:20}));
+    if(replies.some(message=>message.tool_call_id==='write-script')){
+      return sse(res,toolCall('read-script','artifact_read',{name:'.scratch/report.py'}));
     }
-    if(!data.tools.some(tool=>tool.function.name==='doc_write')){
-      return sse(res,toolCall('locate','tool_search',{names:['doc_write']}));
-    }
-    return sse(res,toolCall('write-sheet','doc_write',{name:'report.xlsx',content:{sheets:[{name:'KPI',rows:[['indicator','value'],['total',42]]}]}}));
+    return sse(res,toolCall('write-script','artifact_write',{name:'.scratch/report.py',content:'print("KPI", 42)\n',append:true}));
   });
   const ids=await configure(f.bridge,base);
   await f.bridge.request('chat.send',{...ids,text:'生成 report.xlsx 并核验 KPI 工作表。',tabId:'first'});
   await wait(()=>!f.bridge.busy,'Cold workbook round trip');
+  assert.equal(sawWorkspaceExec,true);
   const chat=await f.repository.chat(ids.chatId);
-  const trace=chat.traces.find(entry=>entry.id==='read-sheet');
+  const trace=chat.traces.find(entry=>entry.id==='read-script');
   assert.ok(trace,JSON.stringify(chat.traces.map(({name,detail})=>[name,detail.slice(0,160)])));
   assert.equal(trace.invocationStatus,'succeeded',trace.detail);
-  assert.deepEqual(JSON.parse(trace.detail).rows,[['indicator','value'],['total','42']]);
+  assert.match(trace.detail,/KPI/);
 });
 
 test('Python invokes bundled Filesystem only after permission and saves a browser report',async t=>{

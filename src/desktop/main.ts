@@ -502,13 +502,12 @@ app
       { name: 'skill_read', description: '按需读取已启用技能的 SKILL.md 或目录内文本资源', sourceType: 'builtin', sourceLabel: '内置 · 技能' },
       { name: 'tool_result_read', description: '按句柄分段读取或按关键词检索已外存的大型工具返回结果', sourceType: 'builtin', sourceLabel: '内置 · 任务' },
       { name: 'task_state_update', description: '完整替换本轮模型任务笔记，结论仍需工具验证', sourceType: 'builtin', sourceLabel: '内置 · 任务' },
-      { name: 'artifact_write', description: '将 HTML、CSS、Markdown、JSON 等交付产物写入受控会话产物目录并返回 artifact:// 预览地址', sourceType: 'builtin', sourceLabel: '内置 · 产物' },
+      { name: 'artifact_write', description: '将 HTML、CSS、Markdown、JSON 或脚本写入受控会话产物目录（支持 append 分段追加）并返回 artifact:// 预览地址', sourceType: 'builtin', sourceLabel: '内置 · 产物' },
       { name: 'artifact_edit', description: '对当前会话产物目录中已有的文本产物执行局部精确替换（避免全量重写或脚本修补）', sourceType: 'builtin', sourceLabel: '内置 · 产物' },
       { name: 'artifact_read', description: '分段读取当前会话产物目录中的文本产物内容', sourceType: 'builtin', sourceLabel: '内置 · 产物' },
       { name: 'artifact_list', description: '列出当前会话产物目录中已生成的所有交付文件', sourceType: 'builtin', sourceLabel: '内置 · 产物' },
       { name: 'doc_read', description: '结构化读取 PDF、Word(.docx)、Excel(.xlsx) 或 PPT(.pptx) 文档内容', sourceType: 'builtin', sourceLabel: '内置 · 文档' },
-      { name: 'doc_write', description: '生成结构化 Word(.docx)、Excel(.xlsx)、PPT(.pptx) 或 PDF(.pdf) 文档并写入受控产物目录', sourceType: 'builtin', sourceLabel: '内置 · 文档' },
-      { name: 'workspace_exec', description: '在 Modal 沙箱运行 Python 分析。用户确认后发送本次代码和选中的输入文件，并返回声明的产物。', sourceType: 'builtin', sourceLabel: '内置 · 执行' },
+      { name: 'workspace_exec', description: '在 Modal 沙箱运行 Python（支持直接传入 code 或执行工作区 entryScript），生成图表、Office/PDF 或数据驱动 HTML 并导出产物。', sourceType: 'builtin', sourceLabel: '内置 · 执行' },
     ];
 
     const snapshot = async () => {

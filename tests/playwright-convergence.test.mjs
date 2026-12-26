@@ -310,7 +310,7 @@ test('Phase 4: browser_tabs(close) updates active target cleanly and reports NO_
   host.finish('r-tabs');
 });
 
-test('Phase 5: BuiltinMcpRegistry routes main & worker calls via callTool and tracks sync confirmation/failure', async () => {
+test('Phase 5: BuiltinMcpRegistry routes main calls via callTool, guards worker browser tools, and tracks sync confirmation/failure', async () => {
   const fakeTabs = createFakeTabs([{ id: 'tab-1', url: 'https://one.example/', title: 'One' }]);
   const host = new DesktopHost(fakeTabs, () => {}, () => {}, () => false, undefined, undefined, () => true);
 
@@ -335,17 +335,16 @@ test('Phase 5: BuiltinMcpRegistry routes main & worker calls via callTool and tr
   });
 
   host.register({ runId: 'r-mcp', chatId: 'c-mcp', tabId: 'tab-1' });
+  await host.execute('browser.run', { runId: 'r-mcp', name: 'browser_navigate', args: { url: 'https://one.example/doc' } });
   await host.execute('browser.run', { runId: 'r-mcp', name: 'browser_snapshot', args: {} });
-
-  host.setResearchScope('r-mcp', ['https://one.example']);
-  await host.execute('tab.createIsolated', { runId: 'r-mcp:worker:w1' });
-  await host.execute('browser.run', { runId: 'r-mcp:worker:w1', name: 'browser_navigate', args: { url: 'https://one.example/doc' } });
-  await host.execute('browser.run', { runId: 'r-mcp:worker:w1', name: 'browser_snapshot', args: {} });
+  await assert.rejects(
+    host.execute('browser.run', { runId: 'r-mcp:worker:w1', name: 'browser_navigate', args: { url: 'https://one.example/doc' } }),
+    /并发只读子任务仅允许使用/,
+  );
 
   assert.deepEqual(callToolInvocations, [
+    { id: 'playwright', runId: 'r-mcp', name: 'browser_navigate' },
     { id: 'playwright', runId: 'r-mcp', name: 'browser_snapshot' },
-    { id: 'playwright', runId: 'r-mcp:worker:w1', name: 'browser_navigate' },
-    { id: 'playwright', runId: 'r-mcp:worker:w1', name: 'browser_snapshot' },
   ]);
 
   // Verify BuiltinMcpRegistry sync status tracking & listener error capture on reconnect

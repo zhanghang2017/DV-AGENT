@@ -86,6 +86,7 @@
     "@modelcontextprotocol/sdk": "1.32.2",
     "@mozilla/readability": "^0.6.0",
     "@playwright/mcp": "0.0.88",
+    "defuddle": "^0.19.13",
     "dompurify": "^3.5.0",
     "linkedom": "^0.18.15",
     "marked": "^18.3.0",

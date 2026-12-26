@@ -399,7 +399,6 @@ class Phase4AInteractionsTest(unittest.IsolatedAsyncioTestCase):
             ("read", "browser_snapshot", {}),
             ("resolve", "browser_task_resolve", {"summary": "Current account bio", "references": ["read"]}),
             ("done", "todo_update", {"todos": [{"id": "profile", "status": "done", "result": "Current account bio", "references": ["read"]}]}),
-            ("comp", "completion_submit", {"status": "completed", "summary": "Current account bio", "references": ["read"]}),
         ])
 
         async def complete(_config, _key, _messages, tools, _delta):
@@ -466,7 +465,6 @@ class Phase4AInteractionsTest(unittest.IsolatedAsyncioTestCase):
                     _tool_response("ho", "browser_handoff", {"reason": "请完成登录或扫码"}),
                     _tool_response("rd", "browser_snapshot", {}),
                     _tool_response("res", "browser_task_resolve", {"summary": "Profile content", "references": ["rd"]}),
-                    _tool_response("comp", "completion_submit", {"status": "completed", "summary": "Profile content", "references": ["rd"]}),
                 ])
 
                 async def complete(*_args):

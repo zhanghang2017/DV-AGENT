@@ -139,16 +139,15 @@ class ExecutionTests(unittest.IsolatedAsyncioTestCase):
         batch = [{'id': str(i), 'function': {'name': 'browser_snapshot', 'arguments': json.dumps({'query': i})}} for i in range(2)]
         final, calls = await self.runtime([
             {'role': 'assistant', 'content': '', 'tool_calls': batch},
-            {'role': 'assistant', 'content': '', 'tool_calls': [{'id': 'comp_1', 'function': {'name': 'completion_submit', 'arguments': json.dumps({'status': 'completed', 'summary': 'done', 'references': ['0', '1']})}}]},
             {'role': 'assistant', 'content': 'done'},
         ], requests=requests)
         self.assertEqual(final['run']['status'], 'succeeded')
         self.assertEqual([call['args']['query'] for call in calls], [0, 1])
-        self.assertEqual(final['run']['metrics']['toolCalls'], 3)
+        self.assertEqual(final['run']['metrics']['toolCalls'], 2)
         records = final['run']['modelRequests']
         self.assertEqual(records[0]['outputToolNames'], ['browser_snapshot', 'browser_snapshot'])
         self.assertEqual(records[0]['outputToolCount'], 2)
-        self.assertEqual(records[1]['outputToolNames'], ['completion_submit'])
+        self.assertEqual(records[1]['outputToolNames'], [])
         self.assertNotIn('没有可接续的历史任务笔记', requests[0][0]['content'])
         self.assertEqual(final['run']['taskState'], empty_notes())
 

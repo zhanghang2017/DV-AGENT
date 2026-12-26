@@ -16,7 +16,7 @@ from .execution import ExecutionLedger, BudgetExceeded, within_budget, empty_not
 from .execution_context import ExecutionContext
 from .mcp_service import McpInvocationService
 from .visual_compare import resume_visual_states
-from .reliability import completion_record, source_key, source_index
+from .reliability import completion_record
 from .state_machine import PlanExecuteStateMachine
 from .dsml import fill_missing_tool_responses
 from .skill_workflow import SkillDefinition, SkillWorkflowService
@@ -24,7 +24,7 @@ from .media import RunMediaBuffer
 from .react_loop import ReactLoopRunner
 from .model_service import _pop_empty_assistant
 from .parallel import RunParallelTracker, register_parallel_tool, run_parallel_tasks
-from .research_intent import browser_environment, classify_conversation_intent, draft_research_plan, should_classify_intent
+from .research_intent import browser_environment
 from .tool_registry import ToolRegistry, activate_skill_tools, activate_tools, register_tool_result_read, register_tool_search
 from .control_tools import register_control_tools
 from .artifact_receipts import artifact_host
@@ -128,36 +128,11 @@ class AgentExecutor:
                 run['outcomeReason'] = '工作流未产生有效回答'
             return
         user_text = str(getattr(context, "text", None) or current_user.get("content") or "")
-        tab_url = getattr(context, "tab_url", None) or run.get("tabUrl") or ""
         run["browserEnvironment"] = browser_environment(user_text)
-        if not workflow and not context.skill and not run.get("parentRunId") and run.get("mode") == "craft" and should_classify_intent(user_text):
-            intent_info = await classify_conversation_intent(rt.model, context.model, context.key, user_text, tab_url)
-            run["intent"] = intent_info["intent"]
-            environments = {"public_research": "work", "external_lookup": "work", "open_site": "open", "current_page": "user"}
-            run["browserEnvironment"] = environments.get(intent_info["intent"], run["browserEnvironment"])
-            if intent_info["intent"] == "public_research":
-                run["researchAuto"] = True
-                run["explicitResearchUrls"] = intent_info["explicitUrls"]
-                if hasattr(rt, "host"):
-                    try:
-                        await rt.host("research.lock", {"runId": run["runId"], "locked": True})
-                    except AppError:
-                        pass
-
-        async def _draft_research(feedback: str = "") -> dict:
-            return await draft_research_plan(
-                rt.model,
-                context.model,
-                context.key,
-                user_text,
-                run.get("explicitResearchUrls") or [],
-                feedback=feedback,
-            )
 
         await PlanExecuteStateMachine(
             context,
             runner.run,
-            research_planner=_draft_research,
         ).run()
         summary = deliverables.summary(run)
         if summary and summary["missing"]:
@@ -181,38 +156,6 @@ class AgentExecutor:
             _append_terminal_assistant_notice(chat, run["runId"], "已提交文件，可在成果区查看。")
         if reason := browser_block_reason(run):
             run.update(executionOutcome="incomplete", outcomeReason=reason)
-        plan = run.get("plan") or {}
-        if plan.get("status") == "approved" and plan.get("researchOrigins"):
-            answer = next((
-                msg for msg in reversed(chat["messages"])
-                if msg.get("runId") == run["runId"] and msg.get("role") == "assistant"
-                and msg.get("content") and not msg.get("tool_calls")
-            ), None)
-            evidence = run.get("researchEvidence") or {}
-            canonical = {source_key(item): item["id"] for item in source_index(evidence)}
-            used = {}
-            invalid = False
-
-            def render_reference(match):
-                nonlocal invalid
-                source = evidence.get(match[1])
-                if not source:
-                    invalid = True
-                    return "（来源待核实）"
-                return f"〔{used.setdefault(canonical[source_key(source)], len(used) + 1)}〕"
-
-            if answer:
-                answer["content"] = re.sub(r"\[来源:([^\]\s]+)\]", render_reference, answer["content"])
-                if used:
-                    links = []
-                    for evidence_id, index in used.items():
-                        item = evidence[evidence_id]
-                        title = re.sub(r"[\[\]<>\r\n]", " ", item["title"]).strip() or item["origin"]
-                        links.append(f"- 〔{index}〕[{title}](<{item['url']}>)")
-                    answer["content"] += "\n\n### 已引用来源\n" + "\n".join(links)
-            run["citationCheck"] = {"used": list(used), "invalid": invalid, "available": len(canonical)}
-            if not used or invalid:
-                run.update(executionOutcome="incomplete", outcomeReason="研究结论仍有来源待核实")
 
 
 MAX_CONCURRENT_RUNS = 5
@@ -541,8 +484,9 @@ class TaskRuntime:
             tools = ToolRegistry() if skill and (skill.workflow or skill.error) else self.make_tools(run, session)
             if skill and not skill.error:
                 activate_skill_tools(run, tools, skill.text)
-            if _requested_document_targets(text):
-                activate_tools(run, tools, ["doc_write"])
+            file_targets = _requested_document_targets(text)
+            if any(t.get("format") in {"docx", "xlsx", "pptx", "pdf"} for t in file_targets):
+                activate_tools(run, tools, ["workspace_exec"])
             tab_context = args.get("tabContext") if isinstance(args.get("tabContext"), list) else None
             session.context = RunContext(run, chat, model.copy(), key, tools, session, skill, text, tab_url, tab_context)
             run["status"] = "running"

@@ -293,3 +293,56 @@ export function htmlToReadableMarkdown(html: string, url?: string): { title: str
 export function htmlToReadableText(html: string, url?: string): { title: string; text: string } {
   return extractReadable(html, url, (content) => stripHtmlFallback(content).text);
 }
+
+let defuddleLoader: Promise<typeof import('defuddle/node')> | null = null;
+function loadDefuddleNode(): Promise<typeof import('defuddle/node')> {
+  if (!defuddleLoader) {
+    defuddleLoader = import('defuddle/node');
+  }
+  return defuddleLoader;
+}
+
+/**
+ * Modern HTML-to-Markdown extractor powered by Defuddle + linkedom,
+ * falling back to directory-link extraction and Readability/Turndown.
+ */
+export async function extractWebPageMarkdown(html: string, url?: string): Promise<{ title: string; text: string }> {
+  try {
+    const { document } = parseHTML(html);
+    if (url) {
+      try {
+        Object.defineProperty(document, 'documentURI', { value: url, configurable: true });
+      } catch {
+        /* Ignore read-only documentURI. */
+      }
+    }
+    const pageTitle = (document.title || '').trim();
+    pruneHiddenElements(document as unknown as Document);
+    const { Defuddle } = await loadDefuddleNode();
+    const res = await Defuddle(document as unknown as Document, url, { markdown: true });
+    const rawContent = typeof res?.content === 'string' ? res.content.trim() : '';
+    const cleaned = rawContent
+      ? deduplicateRepeatedSections(rawContent)
+          .replace(/(?<=\w)\\_(?=\w)/g, '_')
+          .replace(/\n{3,}/g, '\n\n')
+          .trim()
+      : '';
+    if (cleaned) {
+      if (cleaned.length < 220) {
+        const dirLinks = extractDirectoryLinks(document as unknown as Document, url);
+        if (dirLinks) return { title: (res?.title || pageTitle).trim(), text: dirLinks };
+      }
+      return {
+        title: (res?.title || pageTitle).trim(),
+        text: cleaned,
+      };
+    }
+    const dirLinks = extractDirectoryLinks(document as unknown as Document, url);
+    if (dirLinks) {
+      return { title: pageTitle, text: dirLinks };
+    }
+  } catch {
+    /* Fall back to Readability/Turndown pipeline on unexpected DOM errors. */
+  }
+  return htmlToReadableMarkdown(html, url);
+}

@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from typing import Awaitable, Callable, Literal
 
 from . import deliverables
+from .browser_state import browser_block_reason
 from .errors import AppError
 from .visual_compare import iter_visual_states
 
@@ -12,6 +13,33 @@ ReplanPolicy = Literal["off", "on_error", "active"]
 
 MAX_REPLANS = 3
 MAX_VERIFY_ROUNDS = 2
+DEFAULT_STEP_BUDGET_ROUNDS = 15
+
+
+def sync_task_state_from_todos(run: dict) -> None:
+    """Synchronize run['taskState'] progress fields from run['todos'] when taskState exists."""
+    task_state = run.get("taskState")
+    todos = run.get("todos")
+    if not isinstance(task_state, dict) or not isinstance(todos, list) or not todos:
+        return
+    task_state["completed"] = [
+        str(t.get("title") or "").strip()
+        for t in todos
+        if isinstance(t, dict) and t.get("status") == "done" and str(t.get("title") or "").strip()
+    ]
+    task_state["pending"] = [
+        str(t.get("title") or "").strip()
+        for t in todos
+        if isinstance(t, dict) and t.get("status") == "pending" and str(t.get("title") or "").strip()
+    ]
+    task_state["currentStep"] = next(
+        (
+            str(t.get("title") or "").strip()
+            for t in todos
+            if isinstance(t, dict) and t.get("status") == "in_progress" and str(t.get("title") or "").strip()
+        ),
+        "",
+    )
 
 
 @dataclass(frozen=True)
@@ -247,12 +275,9 @@ class PlanExecuteStateMachine:
         self,
         context,
         run_react_loop: Callable[..., Awaitable[dict]],
-        *,
-        research_planner: Callable[[str], Awaitable[dict]] | None = None,
     ):
         self.context = context
         self.run_react_loop = run_react_loop
-        self.research_planner = research_planner
         self.policy = resolve_mode_policy(context.run.get("mode"))
 
     async def _set_node(self, node: str):
@@ -404,19 +429,8 @@ class PlanExecuteStateMachine:
         elif unfulfilled_reqs:
             desc = "、".join(str(r.get("description") or r.get("kind") or r.get("id")) for r in unfulfilled_reqs[:3])
             reason = f"尚未满足必需的任务结果要求：{desc}"
-        elif run.get("_requireCompletionSubmit") and not submission and not (
-            run.get("deliverables") and not deliverable_missing and run.get("deliveryReceipts")
-        ):
-            reason = "未通过 completion_submit 显式提交任务结果"
-        elif require_answer and not (self._has_answer() or run.get("deliveryReceipts") or (submission and submission.get("summary"))):
+        elif require_answer and not (self._has_answer() or run.get("deliveryReceipts")):
             reason = "任务尚未完成"
-
-        if submission and submission.get("summary") and not self._has_answer():
-            self.context.chat.setdefault("messages", []).append({
-                "role": "assistant",
-                "content": submission["summary"],
-                "runId": run.get("runId"),
-            })
 
         if reason is not None:
             run["executionOutcome"] = "incomplete"
@@ -442,18 +456,7 @@ class PlanExecuteStateMachine:
             await self._set_node("end")
             return
 
-        if run.get("researchAuto") and self.research_planner is not None:
-            plan_result = await self._auto_research_planner_node()
-            if run.get("researchNeedsUserSources"):
-                self._apply_completion_decision(allow_unverified_visual=True)
-                await self._set_node("end")
-                return
-            plan = run.get("plan") or {}
-            if plan.get("status") != "approved":
-                run["outcomeReason"] = "执行计划未获批准或未有效提交"
-                await self._set_node("end")
-                return
-        elif self.policy.entry == "craft_node":
+        if self.policy.entry == "craft_node":
             craft_result = await self._craft_node()
             plan = run.get("plan") or {}
             if plan.get("status") != "approved":
@@ -570,9 +573,28 @@ class PlanExecuteStateMachine:
 
     @staticmethod
     def _craft_completion_gate(run: dict, response: dict) -> tuple[bool, str | None]:
-        submission = run.get("completionSubmission") if isinstance(run.get("completionSubmission"), dict) else None
-        if submission and submission.get("status") == "incomplete":
+        # Allow immediate user-facing reporting when an active blocker/handoff exists.
+        facts = run.get("executionFacts") if isinstance(run.get("executionFacts"), dict) else {}
+        active_blockers = [
+            b for b in (facts.get("blockers") or [])
+            if isinstance(b, dict) and b.get("active", True)
+        ]
+        if run.get("browserBlock") or active_blockers:
             return True, None
+        fact_uncertain = [u for u in (facts.get("uncertainCalls") or []) if isinstance(u, dict)]
+        if (run.get("unresolvedUncertainActions") or fact_uncertain) and not run.get("_uncertainNudgeSent"):
+            run["_uncertainNudgeSent"] = True
+            return (
+                False,
+                "存在尚未核实的未知副作用操作，请先通过只读/截图核实或调用 uncertain_action_resolve 处理后再结束。",
+            )
+        delivery = deliverables.summary(run)
+        if delivery and delivery.get("missing") and not run.get("_deliverableNudgeSent"):
+            run["_deliverableNudgeSent"] = True
+            return (
+                False,
+                "存在尚未提交的必需交付物（" + "、".join(delivery["missing"]) + "），请补充生成并调用 artifact_submit 提交后再回复。",
+            )
         unfulfilled = PlanExecuteStateMachine._unfulfilled_requirements(run)
         if unfulfilled:
             desc = "、".join(str(r.get("description") or r.get("kind") or r.get("id")) for r in unfulfilled[:3])
@@ -590,15 +612,37 @@ class PlanExecuteStateMachine:
         ok, reason = PlanExecuteStateMachine._todo_completion_gate(run, response)
         if not ok:
             return False, reason
-        if run.get("_requireCompletionSubmit") and not submission:
-            if not run.get("_completionNudgeSent"):
-                run["_completionNudgeSent"] = True
-                return (
-                    False,
-                    "请先调用 completion_submit 显式提交任务结果（status 为 completed 或 incomplete，并附 summary 与证据引用）。",
-                )
-            return True, None
         return True, None
+
+    @staticmethod
+    def _has_hard_step_blocker(run: dict, step: dict) -> str | None:
+        """Layer 2 objective post-conditions: return blocker reason if step cannot be auto-settled as done."""
+        block = browser_block_reason(run)
+        if block:
+            return block
+        facts = run.get("executionFacts") if isinstance(run.get("executionFacts"), dict) else {}
+        active_blockers = [
+            b for b in (facts.get("blockers") or [])
+            if isinstance(b, dict) and b.get("active", True)
+        ]
+        if active_blockers:
+            top = active_blockers[0]
+            return str(top.get("message") or top.get("code") or "存在未解除的运行阻塞")
+        if run.get("unresolvedUncertainActions"):
+            return "存在尚未核实的不确定操作"
+        if step.get("verification") == "visual" and step.get("verificationStatus") != "verified":
+            return "视觉验收步骤尚未通过视觉核验"
+        todos_by_id = {
+            t["id"]: t for t in (run.get("todos") or [])
+            if isinstance(t, dict) and t.get("id")
+        }
+        for dep in step.get("dependsOn") or []:
+            dep_item = todos_by_id.get(dep)
+            if not dep_item or dep_item.get("status") != "done":
+                return f"前置依赖步骤 {dep} 尚未完成"
+            if dep_item.get("verification") == "visual" and dep_item.get("verificationStatus") != "verified":
+                return f"前置视觉依赖步骤 {dep} 尚未通过验收"
+        return None
 
     @staticmethod
     def _todo_completion_gate(run: dict, response: dict) -> tuple[bool, str | None]:
@@ -612,24 +656,13 @@ class PlanExecuteStateMachine:
             and incomplete[0].get("status") == "in_progress"
             and incomplete[0].get("verification") != "visual"
             and len(content) >= 80
+            and not PlanExecuteStateMachine._has_hard_step_blocker(run, incomplete[0])
         ):
             final_step = incomplete[0]
             final_step["status"] = "done"
             if not final_step.get("result"):
                 final_step["result"] = "已在最终回复中交付结果"
-            task_state = run.get("taskState")
-            if isinstance(task_state, dict):
-                title = str(final_step.get("title") or "").strip()
-                completed = list(task_state.get("completed") or [])
-                if title and title not in completed:
-                    completed.append(title)
-                task_state["completed"] = completed
-                task_state["currentStep"] = ""
-                task_state["pending"] = [
-                    str(t.get("title") or "").strip()
-                    for t in todos
-                    if t.get("status") in ("pending", "in_progress") and str(t.get("title") or "").strip()
-                ]
+            sync_task_state_from_todos(run)
             run["_autoClosedFinalTodo"] = True
             return True, None
         titles = "、".join(str(t.get("title") or t.get("id") or "") for t in incomplete[:4])
@@ -652,60 +685,23 @@ class PlanExecuteStateMachine:
 
     async def _craft_node(self) -> dict:
         await self._set_node("craft_node")
-        run = self.context.run
-        if "completion_submit" in (getattr(self.context.tools, "entries", None) or {}):
-            run["_requireCompletionSubmit"] = True
         prompt = (
             "\n[当前节点：Craft 模式] 读写与核实工具均已开放；"
             "若对网页或工作区进行了实际修改，回复前通过只读或截图工具核实结果。"
-            "结束前请调用 completion_submit 显式提交结果（completed 或 incomplete）与证据引用。"
         )
-        result = await self.run_react_loop(
+        return await self.run_react_loop(
             self.context,
             node_prompt=prompt,
             tool_filter=lambda name, orig: True,
-            stop_on_tools={"plan_submit", "completion_submit"},
+            stop_on_tools={"plan_submit"},
             stop_gate=self._craft_completion_gate,
         )
-        if (run.get("plan") or {}).get("status") == "approved":
-            run.pop("_requireCompletionSubmit", None)
-        return result
 
     def _planning_tool_allowed(self, name: str, _original_name: str) -> bool:
         return (
             self._is_non_mutating_tool(name)
             and name not in ("todo_update", "verification_submit")
         )
-
-    async def _auto_research_planner_node(self) -> dict:
-        run = self.context.run
-        submit_entry = self.context.tools.entries.get("plan_submit")
-        if not submit_entry:
-            return await self._planner_node()
-        submit_fn = submit_entry[1]
-        for _ in range(6):
-            await self._set_node("planner_node")
-            plan = run.get("plan") or {}
-            feedback = str(plan.get("feedback") or "").strip() if plan.get("status") == "rejected" else ""
-            draft = await self.research_planner(feedback)
-            if draft.get("needsUserSources"):
-                run["researchNeedsUserSources"] = True
-                self.context.chat["messages"].append({
-                    "role": "assistant",
-                    "content": str(draft.get("message") or "请补充要查阅的公开网站或页面链接。"),
-                    "runId": run["runId"],
-                })
-                await self.context.runtime.checkpoint()
-                return {}
-            await submit_fn({
-                "summary": draft["summary"],
-                "steps": draft["steps"],
-                "researchOrigins": draft["researchOrigins"],
-            })
-            plan = run.get("plan") or {}
-            if plan.get("status") != "rejected" or not str(plan.get("feedback") or "").strip() or run.get("settled"):
-                break
-        return {}
 
     async def _planner_node(self) -> dict:
         await self._set_node("planner_node")
@@ -748,18 +744,33 @@ class PlanExecuteStateMachine:
             if step.get("status") == "done":
                 continue
             step["status"] = "in_progress"
+            sync_task_state_from_todos(run)
             await self.context.runtime.checkpoint()
 
             attempts = 0
             last_error = ""
             succeeded = False
+            step_id = original_step["id"]
+
+            def _step_completion_gate(run_state: dict, _response: dict, *, _sid: str = step_id) -> tuple[bool, str | None]:
+                cur_step = next((t for t in (run_state.get("todos") or []) if t.get("id") == _sid), None)
+                if cur_step is None or cur_step.get("status") == "failed":
+                    return True, None
+                if cur_step.get("status") == "done" and not browser_block_reason(run_state):
+                    return True, None
+                title = str(cur_step.get("title") or _sid)
+                return (
+                    False,
+                    f"当前步骤「{title}」尚未结算，请调用 todo_update 将其明确标记为 done（附 result 与 references）或 failed（说明阻塞原因）。",
+                )
+
             while attempts <= self.policy.max_step_retries and not run.get("settled"):
                 attempts += 1
                 step_prompt = (
                     f"\n[当前节点：Executor 执行步骤 {idx + 1}/{len(todos)}] "
                     f"当前目标：{step.get('title', '')}。"
                     f"请专注完成此步骤，若修改了页面或工作区请自行核实结果后再调用 todo_update 将该步骤标记为 done，提供 result 与 references 工具证据；"
-                    f"若遇到阻塞无法继续，请明确说明失败原因。"
+                    f"若遇到阻塞无法继续，请调用 todo_update 将该步骤标记为 failed 并说明原因。"
                 )
                 if attempts > 1:
                     step_prompt += f"（第 {attempts} 次局部重试，上次原因：{last_error}）"
@@ -769,15 +780,45 @@ class PlanExecuteStateMachine:
                         node_prompt=step_prompt,
                         tool_filter=lambda name, orig: name != "plan_submit",
                         stop_when_step_done=step.get("id"),
+                        stop_gate=_step_completion_gate,
+                        max_stop_gate_retries=1,
+                        step_budget_rounds=DEFAULT_STEP_BUDGET_ROUNDS,
                     )
                     mutated_page = mutated_page or bool(outcome.get("mutated_page"))
+                    step = next((t for t in run.get("todos", []) if t["id"] == step_id), None)
+                    # Layer 1: explicit failed exits retries immediately to trigger replanning.
+                    if outcome.get("step_marked_failed") or (step and step.get("status") == "failed"):
+                        last_error = str((step or {}).get("result") or outcome.get("error") or "步骤已标记为失败")
+                        break
+                    # Layer 1: explicit done with clean terminal state.
+                    if step and step.get("status") == "done" and not browser_block_reason(run):
+                        if outcome.get("circuit_broken") or outcome.get("failed"):
+                            last_error = outcome.get("error") or "工具连续失败或触发局部熔断"
+                            continue
+                        succeeded = True
+                        break
+                    # Layer 2 & 3: after 1-shot stop_gate confirmation, auto-settle only when all objective post-conditions pass.
+                    if outcome.get("stop_reason") == "gate_unmet" and step is not None:
+                        content = str(outcome.get("content") or "").strip()
+                        blocker = self._has_hard_step_blocker(run, step)
+                        if (
+                            not outcome.get("last_tool_failed")
+                            and not outcome.get("circuit_broken")
+                            and not outcome.get("step_budget_exceeded")
+                            and not blocker
+                            and len(content) >= 20
+                        ):
+                            step["status"] = "done"
+                            if not step.get("result"):
+                                step["result"] = content[:300]
+                            sync_task_state_from_todos(run)
+                            succeeded = True
+                            break
+                        last_error = blocker or outcome.get("error") or "执行已结束，但当前步骤没有通过 todo_update 明确完成"
+                        continue
                     if outcome.get("circuit_broken") or outcome.get("failed"):
                         last_error = outcome.get("error") or "工具连续失败或触发局部熔断"
                         continue
-                    step = next((t for t in run.get("todos", []) if t["id"] == original_step["id"]), None)
-                    if step and step.get("status") == "done" and not run.get("browserBlock"):
-                        succeeded = True
-                        break
                     last_error = "执行已结束，但当前步骤没有通过 todo_update 明确完成"
                 except AppError as err:
                     if err.code in ("CONTEXT_LIMIT", "BUDGET_EXCEEDED", "STATE_INTEGRITY_ERROR"):
@@ -790,10 +831,11 @@ class PlanExecuteStateMachine:
 
             if run.get("settled"):
                 return {"mutated_page": mutated_page, "needs_replan": False, "error": last_error}
-            step = next((t for t in run.get("todos", []) if t["id"] == original_step["id"]), original_step)
+            step = next((t for t in run.get("todos", []) if t["id"] == step_id), original_step)
             step["status"] = "failed"
+            sync_task_state_from_todos(run)
             await self.context.runtime.checkpoint()
-            if not run.get("researchAuto") and self.policy.replan_policy != "off" and run.get("replanCount", 0) < MAX_REPLANS:
+            if self.policy.replan_policy != "off" and run.get("replanCount", 0) < MAX_REPLANS:
                 return {"mutated_page": mutated_page, "needs_replan": True, "error": last_error}
             return {"mutated_page": mutated_page, "needs_replan": False, "error": last_error}
 

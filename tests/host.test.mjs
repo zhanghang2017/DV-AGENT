@@ -8,7 +8,7 @@ import {ToolResults} from '../dist/desktop/tool-results.js';
 import {ResourceService} from '../dist/desktop/resource-service.js';
 import {address} from '../dist/desktop/tabs.js';
 import {bounded} from '../dist/desktop/control.js';
-import {parseUpstreamProxy,startResearchNetwork} from '../dist/desktop/research-scope.js';
+import {researchOrigin,researchUrl,sameSiteNavigation} from '../dist/desktop/research-scope.js';
 import {evalPage} from './helpers/eval-page.mjs';
 
 const tabs=()=>({get:id=>{if(id!=='t')throw new Error('closed');return {id,revision:1,view:{webContents:{getURL:()=> 'https://example.test',executeJavaScriptInIsolatedWorld:async()=>({done:true})}}};}});
@@ -409,189 +409,69 @@ test('host permissionFor isolates pending prompts per tab and chat and opens sea
   host.finish('run-1');
 });
 
-test('host tab.createIsolated isolates worker browser.run and cleans up via tab.closeIsolated',async()=>{
-  const items=[{id:'tab-main',hidden:false,url:'https://main.test/',revision:1,view:{webContents:{getURL:()=>'https://main.test/'}}}];
-  const closed=[];
-  let seq=0;
-  const fakeTabs={
-    items,
-    get:(id)=>{
-      const found=items.find(t=>t.id===id);
-      if(!found)throw new Error('目标标签已关闭');
-      return found;
-    },
-    create:(_url,options)=>{
-      const id=`iso-${++seq}`;
-      items.push({id,hidden:Boolean(options?.hidden),url:'',revision:1,view:{webContents:{getURL:()=>items.find(t=>t.id===id)?.url||''}}});
-      return id;
-    },
-    navigate:async(id,url)=>{const found=items.find(t=>t.id===id);if(found)found.url=url;return {url};},
-    close:(id)=>{closed.push(id);const idx=items.findIndex(t=>t.id===id);if(idx>=0)items.splice(idx,1);},
-    select:()=>{throw new Error('should not switch foreground tab');},
-  };
-  const host=new DesktopHost(fakeTabs,()=>{if(host.permission)host.answer(host.permission.id,'once');},()=>{},()=>false);
-  host.builtinMcp.register({
-    id:'playwright',name:'Playwright MCP',version:'0.0.88',status:'ready',
-    connect:async()=>{},
-    listTools:async()=>[{name:'browser_navigate',inputSchema:{}},{name:'browser_snapshot',inputSchema:{}}],
-    call:async(target,name,callArgs)=>{
-      if(name==='browser_navigate')await fakeTabs.navigate(target.tabId,callArgs.url);
-      return {source:'official_playwright_mcp',tool:name,tabId:target.tabId,content:[{type:'text',text:'ok'}]};
-    },
-    release:async()=>{},dispose:async()=>{},
-  });
-  host.register({runId:'run-iso',chatId:'chat-iso',tabId:'tab-main'});
-
-  await assert.rejects(host.execute('tab.createIsolated',{runId:'run-iso:worker:w1'}),/先确认/);
-  host.setResearchScope('run-iso',['https://one.example','https://two.example']);
-  const iso1=await host.execute('tab.createIsolated',{runId:'run-iso:worker:w1'});
-  const iso2=await host.execute('tab.createIsolated',{runId:'run-iso:worker:w2'});
-  assert.notEqual(iso1.tabId,iso2.tabId);
-  assert.equal(items.find(t=>t.id===iso1.tabId)?.hidden,true);
-
-  for(const extra of [{target:'new'},{showInTabBar:true},{activate:true}]){
-    await assert.rejects(host.execute('browser.run',{runId:'run-iso:worker:w1',name:'browser_navigate',args:{url:'https://one.example/',...extra}}),/自己的后台标签页/);
-    assert.equal(items.length,3);
-    assert.equal(items.find(t=>t.id===iso1.tabId)?.url,'');
-  }
-  const nav1=await host.execute('browser.run',{runId:'run-iso:worker:w1',name:'browser_navigate',args:{url:'https://one.example/'}});
-  const nav2=await host.execute('browser.run',{runId:'run-iso:worker:w2',name:'browser_navigate',args:{url:'https://two.example/'}});
-  assert.equal(nav1.tabId,iso1.tabId);
-  assert.equal(nav2.tabId,iso2.tabId);
-  assert.equal(items.find(t=>t.id==='tab-main')?.url,'https://main.test/');
-  await assert.rejects(host.execute('browser.run',{runId:'run-iso:worker:w1',name:'browser_snapshot',args:{tabId:iso2.tabId}}),/自己的后台标签页/);
-  await assert.rejects(host.execute('browser.run',{runId:'run-iso:worker:w1',name:'browser_snapshot',args:{tabId:'tab-main'}}),/自己的后台标签页/);
-  await assert.rejects(host.execute('browser.run',{runId:'run-iso:worker:w1',name:'browser_navigate',args:{url:'https://outside.example/'}}),/超出已确认/);
-
-  await host.execute('tab.closeIsolated',{runId:'run-iso:worker:w1'});
-  await assert.rejects(host.execute('browser.run',{runId:'run-iso:worker:w1',name:'browser_snapshot',args:{}}),/已分配调研标签页/);
-  assert.deepEqual(closed,[iso1.tabId]);
-  host.finish('run-iso');
-  assert.deepEqual(closed,[iso1.tabId,iso2.tabId]);
-});
-
-test('host research.lock blocks web tools despite existing session permissions and requires 2xx + matching revision for evidence',async()=>{
-  let nextId=1;
-  const makePage=(initialUrl='https://one.example/')=>{
-    let url=initialUrl;
-    return {
-      getURL:()=>url,
-      setURL:u=>{url=u;},
-      getTitle:()=>'Doc Page',
-      isDestroyed:()=>false,
-      executeJavaScriptInIsolatedWorld:async(_w,[{code}])=>{
-        if(code.includes('outerHTML'))return '<article><h1>MDN</h1><p>GET and HEAD comparison body text.</p></article>';
-        return {url,title:'Doc Page',text:'GET and HEAD comparison body text.',elements:[]};
-      },
-      executeJavaScript:async()=>[],
-    };
-  };
-  const items=[{id:'tab-main',revision:1,url:'https://one.example/',view:{webContents:makePage('https://one.example/')},error:''}];
+test('origin network hard errors trip WEB_ORIGIN_UNREACHABLE circuit breaker and reset on success',async()=>{
+  const items=[{id:'tab-main',hidden:false,url:'https://main.test/',revision:1,view:{webContents:{getURL:()=>'https://main.test/',getTitle:()=>'Main'}}}];
   const fakeTabs={
     active:'tab-main',
     items,
     state:()=>items.map(({id,url,title})=>({id,url,title:title||''})),
-    get:id=>{const t=items.find(x=>x.id===id);if(!t)throw new Error('Missing tab');return t;},
-    create:(_url,opts={})=>{
-      const id='iso-'+(nextId++);
-      const wc=makePage('about:blank');
-      items.push({id,revision:1,url:'about:blank',hidden:Boolean(opts.hidden),view:{webContents:wc},error:'',lastMainResponse:undefined});
-      return id;
-    },
-    navigate:async(id,href)=>{
-      const t=items.find(x=>x.id===id);
-      t.revision++;
-      t.url=href;
-      t.view.webContents.setURL(href);
-      t.error='';
-      t.lastMainResponse={url:href,statusCode:href.includes('/404')?404:href.includes('/403')?403:200,revision:t.revision};
-    },
-    close:id=>{const idx=items.findIndex(x=>x.id===id);if(idx>=0)items.splice(idx,1);},
-    select:()=>{throw new Error('should not switch foreground tab');},
+    get:id=>{const found=items.find(t=>t.id===id);if(!found)throw new Error('目标标签已关闭');return found;},
+    close:()=>{},
   };
+  let navCalls=0;
+  let shouldFail=true;
   const host=new DesktopHost(fakeTabs,()=>{if(host.permission)host.answer(host.permission.id,'session');},()=>{},()=>false);
   host.builtinMcp.register({
     id:'playwright',name:'Playwright MCP',version:'0.0.88',status:'ready',
     connect:async()=>{},
-    listTools:async()=>[],
-    call:async(target,name,callArgs)=>{
-      if(name==='browser_navigate')await fakeTabs.navigate(target.tabId,callArgs.url);
-      return {url:fakeTabs.get(target.tabId).url,title:'Doc Page',text:'GET and HEAD comparison body text.'};
+    listTools:async()=>[{name:'browser_navigate',inputSchema:{}}],
+    call:async(target,_name,callArgs)=>{
+      navCalls++;
+      if(shouldFail)throw new Error('page.goto: net::ERR_TUNNEL_CONNECTION_FAILED at '+callArgs.url);
+      const tab=fakeTabs.get(target.tabId);
+      tab.url=callArgs.url;
+      tab.revision++;
+      tab.lastMainResponse={url:callArgs.url,statusCode:200,revision:tab.revision};
+      return {source:'official_playwright_mcp',tool:'browser_navigate',tabId:target.tabId,content:[{type:'text',text:'ok'}]};
     },
     release:async()=>{},dispose:async()=>{},
   });
-  host.register({runId:'run-lock',chatId:'chat-lock',tabId:'tab-main'});
+  host.register({runId:'run-net',chatId:'chat-net',tabId:'tab-main'});
 
-  // Pre-grant session permission on one.example via an initial read before research lock
-  await host.execute('browser.run',{runId:'run-lock',name:'browser_navigate',args:{url:'https://one.example/'}});
-  // Lock research before confirmation -> all web/browser tools + tab.createIsolated must be blocked
-  await host.execute('research.lock',{runId:'run-lock',locked:true});
-  await assert.rejects(host.execute('tab.createIsolated',{runId:'run-lock:worker:w1'}),/先确认/);
-  await assert.rejects(host.execute('browser.run',{runId:'run-lock',name:'browser_snapshot',args:{}}),/确认前已锁定/);
-  await assert.rejects(host.execute('browser.run',{runId:'run-lock',name:'web_search',args:{query:'MDN GET HEAD'}}),/确认前已锁定/);
-
-  // Approve scope -> unlock & allow isolated worker tab
-  host.setResearchScope('run-lock',['https://one.example']);
-  const iso=await host.execute('tab.createIsolated',{runId:'run-lock:worker:w1'});
-  const tab=items.find(t=>t.id===iso.tabId);
-
-  // 2xx response produces researchEvidence with statusCode & revision
-  await host.execute('browser.run',{runId:'run-lock:worker:w1',name:'browser_navigate',args:{url:'https://one.example/ok'}});
-  const okRead=await host.execute('browser.run',{runId:'run-lock:worker:w1',name:'browser_snapshot',args:{}});
-  assert.equal(okRead.result.researchEvidence?.statusCode,200);
-  assert.equal(okRead.result.researchEvidence?.origin,'https://one.example');
-  assert.equal(okRead.result.researchEvidence?.revision,tab.revision);
-
-  // 404 / 403 responses do NOT produce researchEvidence
-  await host.execute('browser.run',{runId:'run-lock:worker:w1',name:'browser_navigate',args:{url:'https://one.example/404'}});
-  const notFoundRead=await host.execute('browser.run',{runId:'run-lock:worker:w1',name:'browser_snapshot',args:{}});
-  assert.equal(notFoundRead.result.researchEvidence,undefined);
-  assert.match(notFoundRead.result.evidenceError,/404/);
-
-  await host.execute('browser.run',{runId:'run-lock:worker:w1',name:'browser_navigate',args:{url:'https://one.example/403'}});
-  const forbiddenRead=await host.execute('browser.run',{runId:'run-lock:worker:w1',name:'browser_snapshot',args:{}});
-  assert.equal(forbiddenRead.result.researchEvidence,undefined);
-  assert.match(forbiddenRead.result.evidenceError,/403/);
-
-  // Stale revision (mismatch between tab.revision and lastMainResponse.revision) does NOT produce researchEvidence
-  await host.execute('browser.run',{runId:'run-lock:worker:w1',name:'browser_navigate',args:{url:'https://one.example/ok2'}});
-  tab.lastMainResponse={url:'https://one.example/ok2',statusCode:200,revision:tab.revision-1};
-  const staleRead=await host.execute('browser.run',{runId:'run-lock:worker:w1',name:'browser_snapshot',args:{}});
-  assert.equal(staleRead.result.researchEvidence,undefined);
-  assert.match(staleRead.result.evidenceError,/有效 HTTP 响应/);
-
-  host.finish('run-lock');
-});
-
-test('parseUpstreamProxy skips DIRECT and selfPort and startResearchNetwork blocks disallowed CONNECT',async()=>{
-  assert.equal(parseUpstreamProxy('DIRECT'),null);
-  assert.deepEqual(parseUpstreamProxy('PROXY 127.0.0.1:7890; DIRECT'),{host:'127.0.0.1',port:7890});
-  assert.deepEqual(parseUpstreamProxy('PROXY 127.0.0.1:12345; PROXY 127.0.0.1:7890',12345),{host:'127.0.0.1',port:7890});
-  assert.equal(parseUpstreamProxy('SOCKS5 127.0.0.1:1080'),null);
-
-  let proxyRule='';
-  const fakeSession={async setProxy(cfg){proxyRule=cfg.proxyRules;}};
-  const netState=startResearchNetwork(
-    fakeSession,
-    {origins:['https://allowed.example']},
-    async()=>'PROXY 127.0.0.1:7890'
+  // First two hard tunnel failures to the same origin are recorded
+  await assert.rejects(
+    host.execute('browser.run',{runId:'run-net',name:'browser_navigate',args:{url:'https://blocked.example/a'}}),
+    /ERR_TUNNEL_CONNECTION_FAILED/,
   );
-  try{
-    await netState.ready;
-    assert.match(proxyRule,/^http:\/\/127\.0\.0\.1:\d+$/);
-    const port=Number(proxyRule.split(':').pop());
-    const netMod=await import('node:net');
-    const status=await new Promise((resolve,reject)=>{
-      const sock=netMod.connect(port,'127.0.0.1',()=>{
-        sock.write('CONNECT blocked.example:443 HTTP/1.1\r\nHost: blocked.example:443\r\n\r\n');
-      });
-      sock.once('data',chunk=>resolve(chunk.toString('utf8').split('\r\n')[0]));
-      sock.once('error',reject);
-    });
-    assert.match(status,/403 Forbidden/);
-  }finally{
-    await netState.close();
-  }
+  await assert.rejects(
+    host.execute('browser.run',{runId:'run-net',name:'browser_navigate',args:{url:'https://blocked.example/b'}}),
+    /ERR_TUNNEL_CONNECTION_FAILED/,
+  );
+  assert.equal(navCalls,2);
+
+  // Third request to the same origin short-circuits before hitting Playwright
+  await assert.rejects(
+    host.execute('browser.run',{runId:'run-net',name:'browser_navigate',args:{url:'https://blocked.example/c'}}),
+    (err)=>err.code==='WEB_ORIGIN_UNREACHABLE',
+  );
+  assert.equal(navCalls,2);
+
+  // Another origin is unaffected and succeeds cleanly
+  shouldFail=false;
+  const okRes=await host.execute('browser.run',{runId:'run-net',name:'browser_navigate',args:{url:'https://healthy.example/ok'}});
+  assert.equal(okRes.result.status,200);
+  assert.equal(navCalls,3);
+
+  // Retired isolated-research RPCs are no longer accepted
+  await assert.rejects(host.execute('tab.createIsolated',{runId:'run-net:worker:w1'}),/不支持/);
+  await assert.rejects(host.execute('research.lock',{runId:'run-net',locked:true}),/不支持/);
+
+  // Pure URL helpers remain intact
+  assert.equal(researchOrigin('https://developer.mozilla.org/en-US/docs/Web/HTTP'),'https://developer.mozilla.org');
+  assert.equal(researchUrl('https://developer.mozilla.org/docs#hash'),'https://developer.mozilla.org/docs');
+  assert.equal(sameSiteNavigation('https://www.example.com','https://example.com/a'),true);
+
+  host.finish('run-net');
 });
 
 test('host routes browser_screenshot(tabId) to explicit target tab and normalizeExecutionLimits preserves explicit keep=4',async()=>{

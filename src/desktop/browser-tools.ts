@@ -13,6 +13,8 @@ export { handoffPageUrl };
 export interface BrowserRunContext {
   assertWebTarget?: (url: string) => void;
   recordWebResponse?: (requested: string, actual: string, status: number, retryAfterMs?: number) => void;
+  recordWebNetworkError?: (url: string, code: string, message: string) => void;
+  recordWebSuccess?: (url: string) => void;
   protectedTabs?: ReadonlySet<string>;
   claimTab?: (id: string) => void;
   evaluateInTab?: (tabId: string, script: string, signal: AbortSignal) => Promise<any>;
@@ -130,7 +132,7 @@ export class BrowserTools implements BrowserToolsHost {
       if ((typeof details === 'string' ? main : details.isMainFrame) === false) return;
       try {
         assertTarget?.(url);
-        if (origin && !sameSiteNavigation(origin, url) && !this.tabs.get(tabId).researchReady) throw new Error();
+        if (origin && !sameSiteNavigation(origin, url)) throw new Error();
       } catch {
         redirectBlocked = true;
         event.preventDefault();

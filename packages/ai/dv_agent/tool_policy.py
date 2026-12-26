@@ -29,10 +29,9 @@ READONLY_INTERNAL = {
     "doc_read",
     "tool_search",
 }
-CONTROL_TOOLS = {"task_state_update", "todo_update", "plan_submit", "verification_submit", "completion_submit", "ask_user", "browser_handoff", "browser_task_resolve", "uncertain_action_resolve"}
-BUILTIN_SIDE_EFFECT = {"artifact_write", "artifact_edit", "doc_write", "workspace_exec", "artifact_submit"}
+CONTROL_TOOLS = {"task_state_update", "todo_update", "plan_submit", "verification_submit", "ask_user", "browser_handoff", "browser_task_resolve", "uncertain_action_resolve"}
+BUILTIN_SIDE_EFFECT = {"artifact_write", "artifact_edit", "workspace_exec", "artifact_submit"}
 DEFERRED_BUILTIN_TOOLS = {
-    "doc_write",
     "browser_drag",
     "browser_drop",
     "browser_resize",

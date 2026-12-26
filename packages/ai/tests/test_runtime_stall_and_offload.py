@@ -144,33 +144,8 @@ class RuntimeStallAndOffloadTests(unittest.IsolatedAsyncioTestCase):
             tool_filter=None,
             pending_feedback=None,
         )
-        self.assertTrue(
-            any("[执行进度状态]" in str(m.get("content") or "") for m in step1.model_messages)
-        )
-        self.assertTrue(ledger.post_mutation_stall_notified)
-
-        # Does not repeat on the very next read-only round until another mutation resets it
-        ledger.record_batch_progress(progress_kind="new_evidence")
-        step2 = await ctx_svc.prepare_step(
-            context=context,
-            rt=rt,
-            run=run,
-            chat=chat,
-            ledger=ledger,
-            summary_model=None,
-            media=RunMediaBuffer(),
-            system={"role": "system", "content": "sys"},
-            workflow=None,
-            final_reply=False,
-            soft_land_reason=None,
-            total_tool_rounds=16,
-            tool_counts={},
-            node_prompt="",
-            tool_filter=None,
-            pending_feedback=None,
-        )
         self.assertFalse(
-            any("[执行进度状态]" in str(m.get("content") or "") for m in step2.model_messages)
+            any("[执行进度状态]" in str(m.get("content") or "") for m in step1.model_messages)
         )
 
     def test_append_only_budget_and_legacy_replay_preserves_skill_read(self):

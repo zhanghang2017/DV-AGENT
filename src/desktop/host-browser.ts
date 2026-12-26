@@ -10,7 +10,7 @@ import type { Tabs } from './tabs.js';
 import type { BuiltinMcpRegistry } from './builtin-mcp.js';
 import { BEARER_TOKEN_RE } from './electron-cdp-bridge.js';
 import { createPageKey } from './page-key.js';
-import { researchOrigin, researchUrl } from './research-scope.js';
+import { researchUrl } from './research-scope.js';
 import { classifyHttpResponse } from './web-tools.js';
 import {
   browserExecutionError,
@@ -28,7 +28,6 @@ import {
   OFFICIAL_READONLY_TOOLS,
   OFFICIAL_TAB_TOOLS,
   OFFICIAL_WRITE_TOOLS,
-  RESEARCH_OFFICIAL_TOOLS,
   type BrowserOperationScope,
 } from './tool-capabilities.js';
 
@@ -61,10 +60,8 @@ export interface BrowserHostContext {
   authorize(runId: string, scope: string, detail: string, options?: { critical?: boolean }): Promise<boolean>;
   authorizeBrowserOperation(runId: string, scope: BrowserOperationScope, detail: string, tabId?: string): Promise<boolean>;
   webPolicy(active: any): Record<string, any>;
-  setResearchLock(runId: string, locked: boolean): void;
   claimTab(runId: string, tabId: string): void;
   releaseOwnerIfMatch(tabId: string, runId: string): void;
-  closeResearchTab(active: any, workerRunId: string): void;
   pruneSharedGrants(active: any): void;
   assertSharedTabAccess(active: any, tabId: string): void;
   isTabAllowed(active: any, tabId: string): boolean;
@@ -75,9 +72,6 @@ export interface BrowserHostContext {
 
 export const BROWSER_HOST_METHODS = new Set([
   'research.preference',
-  'research.lock',
-  'tab.createIsolated',
-  'tab.closeIsolated',
   'tab.state',
   'browser.run',
 ]);
@@ -100,14 +94,26 @@ function validateSafeOutputFilename(raw: unknown): string {
   if (
     trimmed.includes('\0') ||
     trimmed.includes('..') ||
-    trimmed.includes('/') ||
-    trimmed.includes('\\') ||
     trimmed.includes(':') ||
+    trimmed.startsWith('/') ||
+    trimmed.startsWith('\\') ||
     path.isAbsolute(trimmed)
   ) {
-    throw browserExecutionError('INVALID_OUTPUT_FILENAME', '禁止使用绝对路径或路径穿越作为输出文件名', 'not_started');
+    throw browserExecutionError(
+      'INVALID_OUTPUT_FILENAME',
+      '禁止使用绝对路径或路径穿越作为输出文件名（请使用相对文件名，如 screenshot.png）',
+      'not_started',
+    );
   }
-  return trimmed;
+  // Normalize harmless relative prefixes such as ".scratch/shot.png" into a flat safe filename within runOutputDir.
+  const normalized = trimmed
+    .replace(/\\/g, '/')
+    .replace(/^(?:\.\/|\.scratch\/)+/i, '')
+    .replace(/\/+/g, '-');
+  if (!normalized || normalized === '.' || normalized.includes('..') || normalized.includes('/')) {
+    throw browserExecutionError('INVALID_OUTPUT_FILENAME', '输出文件名无效（请使用普通文件名，如 screenshot.png）', 'not_started');
+  }
+  return normalized;
 }
 
 function validateNavigateUrl(raw: unknown): string {
@@ -952,40 +958,6 @@ export async function handleBrowserHostMethod(
     target.sourcePreference = { mode: args.mode, sources: args.sources.map(researchUrl) };
     return true;
   }
-  if (method === 'research.lock') {
-    if (typeof args.runId !== 'string' || args.runId !== active.runId) throw new Error('只能锁定父任务的调研范围');
-    ctx.setResearchLock(active.runId, Boolean(args.locked));
-    return true;
-  }
-  if (method === 'tab.createIsolated') {
-    if (
-      active.researchLocked ||
-      typeof args.runId !== 'string' ||
-      !args.runId.startsWith(active.runId + ':worker:') ||
-      !active.researchOrigins?.size
-    ) {
-      throw new Error('创建调研标签页需要用户先确认来源范围');
-    }
-    const existingTabId = active.workerTabs?.get(args.runId);
-    if (existingTabId && ctx.tabs.items.some((t) => t.id === existingTabId)) return { tabId: existingTabId };
-    if (existingTabId) throw new Error('子任务的调研标签页已关闭');
-    const tabId = ctx.tabs.create('', {
-      hidden: true,
-      activate: false,
-      researchOrigins: active.researchOrigins,
-      researchUrls: active.researchUrls,
-      agentWork: true,
-    });
-    ctx.claimTab(active.runId, tabId);
-    active.agentTabs.add(tabId);
-    (active.workerTabs ??= new Map()).set(args.runId, tabId);
-    ctx.changed();
-    return { tabId };
-  }
-  if (method === 'tab.closeIsolated') {
-    ctx.closeResearchTab(active, args.runId);
-    return true;
-  }
   if (method === 'tab.state') {
     ctx.pruneSharedGrants(active);
     const reqTabId = typeof args?.tabId === 'string' && args.tabId.trim() ? args.tabId.trim() : active.target.tabId;
@@ -1022,127 +994,8 @@ export async function handleBrowserHostMethod(
     throw new Error('无效网页工具参数');
   }
 
-  // ---- Isolated Research Worker Path ----
-  const workerTabId = args.runId !== active.runId ? active.workerTabs?.get(args.runId) : undefined;
-  if (workerTabId) {
-    if (!RESEARCH_OFFICIAL_TOOLS.has(args.name) || ('tabId' in args.args && args.args.tabId !== workerTabId)) {
-      throw new Error('调研子任务只能在自己的后台标签页使用只读网页工具');
-    }
-    const allowed = active.researchOrigins;
-    const guarded = (url: unknown) => {
-      if (!allowed?.has(researchOrigin(url)) || (active.researchUrls && !active.researchUrls.has(researchUrl(url)))) {
-        throw new Error('网站超出已确认的调研来源范围');
-      }
-    };
-    const workerSignal = ctx.signalFor ? ctx.signalFor(active, args.runId) : active.controller.signal;
-    return ctx.withTabLock(workerTabId, async () => {
-      workerSignal.throwIfAborted();
-      ctx.assertBrowserAvailable(active);
-      if (active.workerTabs?.get(args.runId) !== workerTabId) throw new Error('调研标签页已关闭');
-      await ctx.tabs.get(workerTabId).researchReady;
-      workerSignal.throwIfAborted();
-      const tab = ctx.tabs.get(workerTabId);
-      const expectedRevision = tab.revision;
-      if (args.name === 'browser_navigate') {
-        if (args.args.target === 'new' || args.args.activate === true || args.args.showInTabBar === true) {
-          throw new Error('调研子任务只能在自己的后台标签页导航，不能新建或激活前台标签页');
-        }
-        guarded(args.args.url);
-        tab.agentWork = true;
-        tab.agentTargetGuard = guarded;
-      }
-      const liveUrl = tab.view?.webContents?.getURL?.() || tab.url || '';
-      if (/^https?:/.test(liveUrl) && args.name !== 'browser_navigate') guarded(liveUrl);
-
-      const verifyWorkerTarget = () => {
-        workerSignal.throwIfAborted();
-        ctx.assertBrowserAvailable(active);
-        if (active.workerTabs?.get(args.runId) !== workerTabId) {
-          throw browserExecutionError('TAB_CLOSED', '调研标签页已关闭', 'not_started');
-        }
-        const liveTab = ctx.tabs.get(workerTabId);
-        if (liveTab.revision !== expectedRevision) {
-          throw browserExecutionError('STALE_PAGE_REVISION', '调研页面已导航变化', 'not_started');
-        }
-        const currentUrl = liveTab.view?.webContents?.getURL?.() || liveTab.url || '';
-        if (/^https?:/.test(currentUrl) && args.name !== 'browser_navigate') guarded(currentUrl);
-      };
-      verifyWorkerTarget();
-
-      const callArgs = sanitizeOfficialToolArgs(args.name, args.args);
-      const workerTarget: BrowserTarget = {
-        runId: args.runId,
-        profileId: active.profileId || '',
-        tabId: workerTabId,
-        pageRevision: expectedRevision,
-      };
-      const result: any = await callBuiltinPlaywright(ctx, workerTarget, args.name, callArgs, workerSignal, {
-        verifyTarget: verifyWorkerTarget,
-      });
-      if (args.name === 'browser_navigate') {
-        if (result && typeof result === 'object') {
-          const postTab = (ctx.tabs.items as any[])?.find?.((t) => t.id === workerTabId);
-          const postUrl = postTab?.view?.webContents?.getURL?.() || postTab?.url || (typeof callArgs.url === 'string' ? callArgs.url : '');
-          if (postUrl) {
-            result.url = postUrl;
-            result.pageKey = createPageKey(postUrl);
-          }
-          if (postTab) {
-            result.title = postTab.view?.webContents?.getTitle?.() || postTab.title || '';
-            result.pageRevision = postTab.revision;
-            result.revision = postTab.revision;
-          }
-        }
-      }
-
-      workerSignal.throwIfAborted();
-      if (active.workerTabs?.get(args.runId) !== workerTabId) throw new Error('调研标签页已关闭');
-
-      await finalizeOfficialToolResult(ctx, active, args.runId, workerTabId, args.name, callArgs, result, workerSignal);
-      if (args.name === 'browser_snapshot' || args.name === 'browser_find') {
-        const liveTab = ctx.tabs.get(workerTabId);
-        const resp = liveTab.lastMainResponse;
-        const pageUrl = liveTab.view?.webContents?.getURL?.() || liveTab.url || '';
-        const text = extractMcpText(result);
-        if (liveTab.revision !== expectedRevision) {
-          result.evidenceError = '读取期间页面已导航变化，原页面证据已失效';
-        } else if (liveTab.error) {
-          result.evidenceError = `页面加载失败：${liveTab.error}`;
-        } else if (/^https?:/.test(pageUrl)) {
-          guarded(pageUrl);
-          if (!resp || resp.revision !== liveTab.revision) {
-            result.evidenceError = '未记录到当前页面的有效 HTTP 响应';
-          } else if (resp.statusCode < 200 || resp.statusCode >= 300) {
-            result.evidenceError = `页面返回 HTTP ${resp.statusCode}，非 2xx 有效正文响应`;
-          } else if (!text.trim()) {
-            result.evidenceError = '页面未读取到有效正文内容';
-          } else {
-            const url = new URL(pageUrl);
-            url.username = '';
-            url.password = '';
-            url.hash = '';
-            result.researchEvidence = {
-              id: randomUUID(),
-              accessedAt: Date.now(),
-              url: url.href,
-              origin: url.origin,
-              statusCode: resp.statusCode,
-              revision: liveTab.revision,
-              title: String(liveTab.title || url.hostname).slice(0, 200),
-              excerpt: redactSensitiveText(text.trim()).slice(0, 800),
-            };
-          }
-        }
-      }
-      return { result, tabId: workerTabId, executionContext: { kind: 'worker', tabId: workerTabId } };
-    });
-  }
-
-  if (active.researchLocked && args.name !== 'readImage') {
-    throw new Error('调研计划等待用户确认，确认前已锁定网页访问');
-  }
-  if (active.researchOrigins || (args.runId !== active.runId && !['web_search', 'web_fetch', 'readImage'].includes(args.name))) {
-    throw new Error('网页工具只能由已分配调研标签页的子任务使用');
+  if (args.runId !== active.runId && !['web_search', 'web_fetch', 'readImage'].includes(args.name)) {
+    throw new Error('并发只读子任务仅允许使用 web_search、web_fetch 或 readImage');
   }
 
   const runTargetBase = active.target;
@@ -1476,10 +1329,23 @@ export async function handleBrowserHostMethod(
               pageRevision: expectedRevision,
             };
 
-            toolResult = await callBuiltinPlaywright(ctx, browserTarget, args.name, callArgs, active.controller.signal, {
-              authorize: authorizeForTool,
-              verifyTarget,
-            });
+            try {
+              toolResult = await callBuiltinPlaywright(ctx, browserTarget, args.name, callArgs, active.controller.signal, {
+                authorize: authorizeForTool,
+                verifyTarget,
+              });
+            } catch (navErr: any) {
+              if (args.name === 'browser_navigate' && typeof callArgs.url === 'string') {
+                const errMsg = navErr instanceof Error ? navErr.message : String(navErr ?? '');
+                const errCode = String(navErr?.code ?? '');
+                ctx.webPolicy(active).recordWebNetworkError?.(callArgs.url, errCode, errMsg);
+              }
+              throw navErr;
+            }
+            if (args.name === 'browser_navigate' && typeof callArgs.url === 'string' && toolResult?.isError === true) {
+              const errText = extractMcpText(toolResult);
+              ctx.webPolicy(active).recordWebNetworkError?.(callArgs.url, '', errText);
+            }
 
             if (isOfficialNav) {
               if (toolResult && typeof toolResult === 'object') {

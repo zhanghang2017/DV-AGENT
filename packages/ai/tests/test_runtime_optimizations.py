@@ -534,12 +534,12 @@ class RuntimeOptimizationsTest(unittest.IsolatedAsyncioTestCase):
     async def test_final_reply_with_deliverables_disables_tools_and_retries_ignored_tool_calls(self):
         registry = ToolRegistry()
 
-        async def doc_write(_args):
+        async def artifact_submit(_args):
             return {"ok": True}
 
         registry.register(
-            {"type": "function", "function": {"name": "doc_write", "parameters": {"type": "object", "properties": {}}}},
-            doc_write,
+            {"type": "function", "function": {"name": "artifact_submit", "parameters": {"type": "object", "properties": {}}}},
+            artifact_submit,
             classification="side_effect",
         )
 
@@ -555,7 +555,7 @@ class RuntimeOptimizationsTest(unittest.IsolatedAsyncioTestCase):
                 "messages": messages,
             })
             if rounds == 1:
-                return {"role": "assistant", "content": "", "tool_calls": [{"id": "c1", "function": {"name": "doc_write", "arguments": "{}"}}]}
+                return {"role": "assistant", "content": "", "tool_calls": [{"id": "c1", "function": {"name": "artifact_submit", "arguments": "{}"}}]}
             if rounds == 2:
                 return {"role": "assistant", "content": "", "tool_calls": [{"id": "c2", "function": {"name": "workspace_exec", "arguments": "{}"}}]}
             return {"role": "assistant", "content": "## 最终总结\n\n已完成阶段性数据整理，未完成部分为 DOCX 导出。", "tool_calls": []}
@@ -582,7 +582,7 @@ class RuntimeOptimizationsTest(unittest.IsolatedAsyncioTestCase):
             await AgentExecutor().execute(RunContext(run, chat, {}, "", registry, rt))
 
         self.assertEqual(rounds, 3)
-        self.assertIn("doc_write", seen_calls[1]["tools"])
+        self.assertIn("artifact_submit", seen_calls[1]["tools"])
         self.assertEqual(seen_calls[2]["tools"], [])
         self.assertEqual(seen_calls[2]["tool_choice"], "none")
         self.assertIn("已完成阶段性数据整理", chat["messages"][-1]["content"])
@@ -838,21 +838,6 @@ class RuntimeOptimizationsTest(unittest.IsolatedAsyncioTestCase):
                                     }, ensure_ascii=False),
                                 },
                             },
-                        ],
-                    }
-                if idx == 3:
-                    return {
-                        "role": "assistant",
-                        "content": "",
-                        "tool_calls": [
-                            {
-                                "id": "call_comp",
-                                "type": "function",
-                                "function": {
-                                    "name": "completion_submit",
-                                    "arguments": json.dumps({"status": "completed", "summary": "已完成确认与记录"}, ensure_ascii=False),
-                                },
-                            }
                         ],
                     }
                 return {"role": "assistant", "content": "已完成确认与记录", "tool_calls": []}
@@ -1574,12 +1559,12 @@ class RuntimeOptimizationsTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(chat["compact"]["summary"], "")
         self.assertEqual(step_ctx.history_message_count, len(messages) + 1)
 
-    async def test_craft_node_emits_once_read_only_pacing_feedback_after_8_rounds(self):
+    async def test_craft_node_does_not_inject_readonly_write_nudge_prompts(self):
         from dv_agent.execution import ExecutionLedger
         from dv_agent.media import RunMediaBuffer
         from dv_agent.react_context import ContextService
 
-        chat = {"id": "c-pacing", "messages": [{"role": "user", "content": "build page"}]}
+        chat = {"id": "c-pacing", "messages": [{"role": "user", "content": "research topic"}]}
         run = {"runId": "r-pacing", "tabId": "t1", "mode": "craft", "graphNode": "craft_node", "metrics": {"modelRequests": 8}}
 
         async def noop(*_, **__):
@@ -1588,44 +1573,18 @@ class RuntimeOptimizationsTest(unittest.IsolatedAsyncioTestCase):
         rt = SimpleNamespace(config=SimpleNamespace(settings={"skills": [], "executionLimits": {}}), checkpoint=noop, event=noop)
         ctx = RunContext(run, chat, {"model": "m1", "contextWindow": 131072}, "", ToolRegistry(), rt)
         ledger = ExecutionLedger(run, {})
-        for _ in range(8):
+        for _ in range(16):
             ledger.record_batch_progress(progress_kind="new_evidence")
 
         svc = ContextService()
-        step1 = await svc.prepare_step(
+        step = await svc.prepare_step(
             context=ctx, rt=rt, run=run, chat=chat, ledger=ledger,
             summary_model=SimpleNamespace(), media=RunMediaBuffer(),
             system={"role": "system", "content": "sys"}, workflow=None,
-            final_reply=False, soft_land_reason=None, total_tool_rounds=8,
+            final_reply=False, soft_land_reason=None, total_tool_rounds=16,
             tool_counts={}, node_prompt="", tool_filter=None, pending_feedback=None,
         )
-        self.assertTrue(any("[执行状态对齐]" in str(m.get("content", "")) for m in step1.model_messages))
-        self.assertEqual(ledger.read_only_pacing_level, 1)
-
-        # One-shot per level: subsequent turn at round 9 does not repeat level 1
-        step2 = await svc.prepare_step(
-            context=ctx, rt=rt, run=run, chat=chat, ledger=ledger,
-            summary_model=SimpleNamespace(), media=RunMediaBuffer(),
-            system={"role": "system", "content": "sys"}, workflow=None,
-            final_reply=False, soft_land_reason=None, total_tool_rounds=9,
-            tool_counts={}, node_prompt="", tool_filter=None, pending_feedback=None,
-        )
-        self.assertFalse(any("[执行状态对齐]" in str(m.get("content", "")) for m in step2.model_messages))
-
-        # No repeated escalation prompt is emitted at 12 read-only rounds
-        ledger.reset_token_anchor()
-        for _ in range(4):
-            ledger.record_batch_progress(progress_kind="new_evidence")
-        self.assertEqual(ledger.read_only_rounds, 12)
-        step3 = await svc.prepare_step(
-            context=ctx, rt=rt, run=run, chat=chat, ledger=ledger,
-            summary_model=SimpleNamespace(), media=RunMediaBuffer(),
-            system={"role": "system", "content": "sys"}, workflow=None,
-            final_reply=False, soft_land_reason=None, total_tool_rounds=12,
-            tool_counts={}, node_prompt="", tool_filter=None, pending_feedback=None,
-        )
-        self.assertFalse(any("[执行状态对齐]" in str(m.get("content", "")) for m in step3.model_messages))
-        self.assertEqual(ledger.read_only_pacing_level, 1)
+        self.assertFalse(any("[执行状态对齐" in str(m.get("content", "")) for m in step.model_messages))
 
     def test_unknown_mcp_tool_does_not_produce_applied_mutation_effect(self):
         from dv_agent.tool_executor import derive_tool_effect
@@ -2255,7 +2214,7 @@ class RuntimeOptimizationsTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(snap["todosSummary"]["done"], 1)
         self.assertEqual(snap["todosSummary"]["inProgress"], 1)
 
-    def test_completion_submit_gate_and_single_nudge_incomplete_fallback(self):
+    def test_completion_submit_removed_and_craft_gate_is_lean_and_bounded(self):
         from dv_agent.execution import empty_notes, record_execution_fact
         from dv_agent.plan_control_tools import register_plan_control_tools
         from dv_agent.state_machine import PlanExecuteStateMachine
@@ -2269,52 +2228,67 @@ class RuntimeOptimizationsTest(unittest.IsolatedAsyncioTestCase):
             async def checkpoint(self):
                 pass
 
-        run = {
-            "runId": "r-comp",
+        # 1. completion_submit is no longer registered
+        reg = ToolRegistry()
+        run0 = {"runId": "r-lean", "mode": "craft", "taskState": empty_notes(), "todos": []}
+        ctx0 = type("Ctx", (), {"run": run0, "chat": {"messages": [], "traces": []}, "tools": reg, "runtime": DummySession(None)})()
+        register_plan_control_tools(reg, DummySession(ctx0), run0)
+        self.assertNotIn("completion_submit", reg.entries)
+
+        # 2. Pure read-only Q&A exits directly without any nudge
+        allow_ro, reason_ro = PlanExecuteStateMachine._craft_completion_gate(run0, {"content": "完整 MDN 对比表"})
+        self.assertTrue(allow_ro)
+        self.assertIsNone(reason_ro)
+
+        # 3. Missing required deliverables nudges at most once, then allows exit (finalizer marks incomplete)
+        run_deliv = {
+            "runId": "r-deliv",
             "mode": "craft",
             "taskState": empty_notes(),
             "todos": [],
-            "taskRequirements": [{"id": "req1", "kind": "mutation", "description": "修改", "required": True, "status": "pending", "evidenceRefs": []}],
-            "_requireCompletionSubmit": True,
+            "deliverables": [{"id": "d1", "requirement": "提交 report.docx", "required": True, "extension": ".docx"}],
         }
-        chat = {"messages": [], "traces": [{"id": "c1", "runId": "r-comp", "invocationStatus": "succeeded"}]}
-        reg = ToolRegistry()
-        ctx = type("Ctx", (), {"run": run, "chat": chat, "tools": reg, "runtime": DummySession(None)})()
-        session = DummySession(ctx)
-        register_plan_control_tools(reg, session, run)
-        submit_fn = reg.entries["completion_submit"][1]
+        a1, r1 = PlanExecuteStateMachine._craft_completion_gate(run_deliv, {"content": "先答复"})
+        self.assertFalse(a1)
+        self.assertIn("artifact_submit", r1)
+        a2, _ = PlanExecuteStateMachine._craft_completion_gate(run_deliv, {"content": "无法产出"})
+        self.assertTrue(a2)
 
-        # Cannot submit completed when requirement is unfulfilled
-        with self.assertRaises(AppError):
-            asyncio.run(submit_fn({"status": "completed", "summary": "done", "references": ["c1"]}))
+        # 4. Unresolved uncertain actions nudges at most once, then allows exit
+        run_unc = {
+            "runId": "r-unc",
+            "mode": "craft",
+            "taskState": empty_notes(),
+            "todos": [],
+            "unresolvedUncertainActions": [{"callId": "c1", "tool": "browser_click"}],
+        }
+        u1, ur1 = PlanExecuteStateMachine._craft_completion_gate(run_unc, {"content": "结束"})
+        self.assertFalse(u1)
+        self.assertIn("未知副作用", ur1)
+        u2, _ = PlanExecuteStateMachine._craft_completion_gate(run_unc, {"content": "已说明"})
+        self.assertTrue(u2)
 
-        # Submitting incomplete is always allowed and preserves state
-        res = asyncio.run(submit_fn({"status": "incomplete", "summary": "等待确认", "remaining": ["req1"]}))
-        self.assertEqual(res["status"], "incomplete")
-        self.assertEqual(run["completionSubmission"]["status"], "incomplete")
+        # 5. Active browserBlock / blocker passes gate immediately so model can report to user
+        run_blk = {
+            "runId": "r-blk",
+            "mode": "craft",
+            "taskState": empty_notes(),
+            "todos": [],
+            "browserBlock": {"state": "blocked", "reason": "需要登录"},
+        }
+        b1, _ = PlanExecuteStateMachine._craft_completion_gate(run_blk, {"content": "页面需要登录，请接管"})
+        self.assertTrue(b1)
 
-        # Missing completion_submit nudges at most once, then allows exit as incomplete
-        run2 = {"runId": "r-comp2", "mode": "craft", "taskState": empty_notes(), "todos": [], "_requireCompletionSubmit": True}
-        allow1, reason1 = PlanExecuteStateMachine._craft_completion_gate(run2, {"content": "直接回答"})
-        self.assertFalse(allow1)
-        self.assertIn("completion_submit", reason1)
-        allow2, _ = PlanExecuteStateMachine._craft_completion_gate(run2, {"content": "仍未提交"})
-        self.assertTrue(allow2)
-
-        # Recovered historical blocker does not permanently block completion
-        run3 = {"runId": "r-comp3", "mode": "craft", "taskState": empty_notes(), "todos": []}
-        reg3 = ToolRegistry()
-        ctx3 = type("Ctx", (), {"run": run3, "chat": chat, "tools": reg3, "runtime": DummySession(None)})()
-        register_plan_control_tools(reg3, DummySession(ctx3), run3)
-        submit_fn3 = reg3.entries["completion_submit"][1]
+        # 6. Recovered historical blocker does not block completion
+        run_rec = {"runId": "r-rec", "mode": "craft", "taskState": empty_notes(), "todos": []}
         record_execution_fact(
-            run3, call_id="c-err", tool_name="browser_take_screenshot",
+            run_rec, call_id="c-err", tool_name="browser_take_screenshot",
             failed=True, error_code="TAB_QUARANTINED", error_message="err",
             scope_key="browser_take_screenshot|p1|tab-1|0",
         )
-        run3["executionFacts"]["blockers"][0]["active"] = False
-        res3 = asyncio.run(submit_fn3({"status": "completed", "summary": "纯分析完成"}))
-        self.assertEqual(res3["status"], "completed")
+        run_rec["executionFacts"]["blockers"][0]["active"] = False
+        rec_ok, _ = PlanExecuteStateMachine._craft_completion_gate(run_rec, {"content": "纯分析完成"})
+        self.assertTrue(rec_ok)
 
     def test_blocker_recovery_attempts_once_then_lands_incomplete_without_infinite_spin(self):
         from dv_agent.runtime import TaskRuntime
@@ -2397,12 +2371,6 @@ class RuntimeOptimizationsTest(unittest.IsolatedAsyncioTestCase):
                         "role": "assistant",
                         "content": "",
                         "tool_calls": [{"id": f"rd_{turn_idx}", "type": "function", "function": {"name": "browser_snapshot", "arguments": json.dumps({"q": turn_idx})}}],
-                    }
-                if turn_idx == 4:
-                    return {
-                        "role": "assistant",
-                        "content": "",
-                        "tool_calls": [{"id": "comp_ro", "type": "function", "function": {"name": "completion_submit", "arguments": json.dumps({"status": "completed", "summary": "纯研究分析完成"})}}],
                     }
                 return {"role": "assistant", "content": "纯研究分析完成", "tool_calls": []}
 
@@ -2847,14 +2815,14 @@ class RuntimeOptimizationsTest(unittest.IsolatedAsyncioTestCase):
             self.assertIsInstance(second, dict)
             self.assertTrue(second.get("deduplicated"))
 
-    def test_read_only_pacing_escalates_three_levels(self):
+    def test_long_read_only_runs_do_not_inject_forced_write_prompts(self):
         from dv_agent.execution import ExecutionLedger
         from dv_agent.media import RunMediaBuffer
         from dv_agent.react_context import ContextService
 
         async def run_check():
-            chat = {"id": "c-p3", "messages": [{"role": "user", "content": "build"}]}
-            run = {"runId": "r-p3", "tabId": "t1", "mode": "craft", "graphNode": "craft_node", "metrics": {"modelRequests": 16}}
+            chat = {"id": "c-p3", "messages": [{"role": "user", "content": "deep research"}]}
+            run = {"runId": "r-p3", "tabId": "t1", "mode": "craft", "graphNode": "craft_node", "metrics": {"modelRequests": 28}}
 
             async def noop(*_, **__):
                 pass
@@ -2862,32 +2830,18 @@ class RuntimeOptimizationsTest(unittest.IsolatedAsyncioTestCase):
             rt = SimpleNamespace(config=SimpleNamespace(settings={"skills": [], "executionLimits": {}}), checkpoint=noop, event=noop)
             ctx = RunContext(run, chat, {"model": "m1", "contextWindow": 131072}, "", ToolRegistry(), rt)
             ledger = ExecutionLedger(run, {})
-            for _ in range(16):
+            for _ in range(28):
                 ledger.record_batch_progress(progress_kind="new_evidence")
-            ledger.read_only_pacing_level = 1
 
             svc = ContextService()
-            step16 = await svc.prepare_step(
-                context=ctx, rt=rt, run=run, chat=chat, ledger=ledger,
-                summary_model=SimpleNamespace(), media=RunMediaBuffer(),
-                system={"role": "system", "content": "sys"}, workflow=None,
-                final_reply=False, soft_land_reason=None, total_tool_rounds=16,
-                tool_counts={"readImage": 9, "skill_read": 6}, node_prompt="", tool_filter=None, pending_feedback=None,
-            )
-            self.assertEqual(ledger.read_only_pacing_level, 2)
-            self.assertTrue(any("readImage×9" in str(m.get("content", "")) for m in step16.model_messages))
-
-            for _ in range(12):
-                ledger.record_batch_progress(progress_kind="new_evidence")
             step28 = await svc.prepare_step(
                 context=ctx, rt=rt, run=run, chat=chat, ledger=ledger,
                 summary_model=SimpleNamespace(), media=RunMediaBuffer(),
                 system={"role": "system", "content": "sys"}, workflow=None,
                 final_reply=False, soft_land_reason=None, total_tool_rounds=28,
-                tool_counts={"readImage": 14}, node_prompt="", tool_filter=None, pending_feedback=None,
+                tool_counts={"web_search": 14}, node_prompt="", tool_filter=None, pending_feedback=None,
             )
-            self.assertEqual(ledger.read_only_pacing_level, 3)
-            self.assertTrue(any("高优先级" in str(m.get("content", "")) for m in step28.model_messages))
+            self.assertFalse(any("[执行状态对齐" in str(m.get("content", "")) for m in step28.model_messages))
 
         asyncio.run(run_check())
 

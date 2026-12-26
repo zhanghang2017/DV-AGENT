@@ -305,8 +305,6 @@ class HarnessSafetyTests(unittest.IsolatedAsyncioTestCase):
                     ),
                     "tool_calls": [],
                 }
-            if turn == 1:
-                return fixtures.tool_call("c_done", "completion_submit", {"status": "completed", "summary": "已完成分析"})
             return {"content": "已完成分析", "tool_calls": []}
 
         class RescueModel:

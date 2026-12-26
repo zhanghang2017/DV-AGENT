@@ -4,13 +4,13 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import json
 
 from . import deliverables
 from .browser_state import browser_block_reason
 from .errors import AppError
 from .execution import NOTE_FIELDS, OPTIONAL_NOTE_FIELDS, build_task_snapshot, empty_notes, ensure_execution_facts, validate_notes
-from .research_intent import normalize_public_origin
-from .state_machine import resolve_mode_policy
+from .state_machine import resolve_mode_policy, sync_task_state_from_todos
 from .visual_compare import validate_visual_evidence
 
 
@@ -112,12 +112,28 @@ def _normalize_todos_payload(
     for idx, item in enumerate(raw_todos):
         if not isinstance(item, dict):
             raise AppError("每个 todo 必须为对象", "INVALID_ARGUMENT")
-        tid = str(item.get("id") or (idx + 1))
+        raw_id = item.get("id")
         raw_title = item.get("title")
+        raw_title_stripped = raw_title.strip() if isinstance(raw_title, str) else ""
+        if raw_id is not None and str(raw_id).strip():
+            tid = str(raw_id).strip()
+        elif not existing:
+            tid = str(idx + 1)
+        else:
+            matched_ids = [
+                str(t["id"])
+                for t in existing
+                if isinstance(t, dict) and t.get("id") and raw_title_stripped and t.get("title") == raw_title_stripped
+            ]
+            if len(matched_ids) == 1:
+                tid = matched_ids[0]
+            else:
+                raise AppError("更新已有步骤时必须提供明确的 id", "INVALID_ARGUMENT")
+        prev_item = existing_by_id.get(tid, {})
         title = (
-            raw_title.strip()
-            if isinstance(raw_title, str) and raw_title.strip()
-            else (existing_by_id.get(tid, {}).get("title") or "")
+            raw_title_stripped
+            if raw_title_stripped
+            else (prev_item.get("title") or "")
         )
         if not title:
             raise AppError("每个 todo 必须包含非空 title", "INVALID_ARGUMENT")
@@ -125,23 +141,22 @@ def _normalize_todos_payload(
         status = (
             raw_status
             if raw_status in ("pending", "in_progress", "done", "failed")
-            else existing_by_id.get(tid, {}).get("status", "pending")
+            else prev_item.get("status", "pending")
         )
-        result = item.get("result", "")
-        refs = item.get("references", [])
+        result = item["result"] if "result" in item else prev_item.get("result", "")
+        refs = item["references"] if "references" in item else list(prev_item.get("references") or [])
         if (
             not isinstance(result, str)
             or not isinstance(refs, list)
-            or not all(isinstance(ref, str) and ref in valid_refs for ref in refs)
+            or ("references" in item and not all(isinstance(ref, str) and ref in valid_refs for ref in refs))
         ):
             raise AppError("步骤结果或证据引用无效", "INVALID_ARGUMENT")
         if status == "done":
             block = run.get("browserBlock")
-            if block and existing_by_id.get(tid, {}).get("status") != "done" and block["stepId"] in (None, tid):
+            if block and prev_item.get("status") != "done" and block["stepId"] in (None, tid):
                 raise AppError(browser_block_reason(run), "BROWSER_RECHECK_REQUIRED")
             if not result.strip():
                 raise AppError("完成步骤时必须提供非空 result；有工具证据时请附 references", "INVALID_ARGUMENT")
-        prev_item = existing_by_id.get(tid, {})
         raw_deps = item.get("dependsOn") if "dependsOn" in item else prev_item.get("dependsOn")
         depends_on: list[str] | None = None
         if raw_deps is not None:
@@ -379,14 +394,6 @@ _PLAN_SCHEMA = {
         "summary": {"type": "string", "description": "计划总览与目标说明"},
         "deliverables": deliverables.SCHEMA,
         "requirements": _REQUIREMENTS_SCHEMA,
-        "researchOrigins": {
-            "type": "array", "minItems": 1, "maxItems": 12, "items": {"type": "string"},
-            "description": "公开网页调研的来源网站，用户确认后才能启动后台调研",
-        },
-        "researchUrls": {
-            "type": "array", "minItems": 1, "maxItems": 12, "items": {"type": "string"},
-            "description": "仅允许具体页面时列出完整 URL",
-        },
         "steps": {
             "type": "array",
             "minItems": 1,
@@ -454,11 +461,7 @@ def register_plan_control_tools(registry, session, run: dict) -> None:
         )
         run["todos"] = normalized
         run["_lastTodoUpdateToolCalls"] = int((run.get("metrics") or {}).get("toolCalls") or 0)
-        task_state = run.get("taskState")
-        if isinstance(task_state, dict) and normalized:
-            task_state["completed"] = [t["title"] for t in normalized if t["status"] == "done"]
-            task_state["pending"] = [t["title"] for t in normalized if t["status"] == "pending"]
-            task_state["currentStep"] = next((t["title"] for t in normalized if t["status"] == "in_progress"), "")
+        sync_task_state_from_todos(run)
         await session.checkpoint()
         return {"ok": True, "count": len(normalized)}
 
@@ -468,29 +471,7 @@ def register_plan_control_tools(registry, session, run: dict) -> None:
         steps = _parse_plan_steps(args.get("steps"))
         is_replanning = (run.get("plan") or {}).get("status") == "replanning"
         policy = resolve_mode_policy(run.get("mode"))
-        sources = args.get("researchOrigins")
-        exact_urls = args.get("researchUrls")
-        if exact_urls is not None:
-            if (sources is None or not isinstance(exact_urls, list) or not 1 <= len(exact_urls) <= 12
-                    or not all(normalize_public_origin(url) for url in exact_urls)):
-                raise AppError("指定网页范围需要 1–12 个公开 URL 和对应来源网站", "INVALID_ARGUMENT")
-        origins = []
-        if sources is not None:
-            if not isinstance(sources, list) or not 1 <= len(sources) <= 12:
-                raise AppError("公开调研需要在确认计划中指定 1–12 个来源网站", "INVALID_ARGUMENT")
-            for source in sources:
-                origin = normalize_public_origin(source)
-                if not origin:
-                    raise AppError("调研来源需使用公开网站的 HTTP(S) 地址", "INVALID_ARGUMENT")
-                if origin not in origins:
-                    origins.append(origin)
-        if exact_urls and any(normalize_public_origin(url) not in origins for url in exact_urls):
-            raise AppError("指定网页不在拟批准来源内", "INVALID_ARGUMENT")
         proposed = deliverables.validate(args["deliverables"]) if "deliverables" in args else run.get("deliverables")
-        if run.get("researchAuto") and (proposed or sources is None):
-            raise AppError("公开调研阶段不允许未经确认转为文件交付计划，请保留研究来源或直接基于已核实证据总结", "INVALID_ARGUMENT")
-        if sources is not None and proposed:
-            raise AppError("公开调研首版在对话中提交带引用的报告", "INVALID_ARGUMENT")
         summary = args["summary"].strip()
         if proposed:
             summary += "\n交付要求：" + "、".join(
@@ -502,10 +483,6 @@ def register_plan_control_tools(registry, session, run: dict) -> None:
         revision = int(run.get("planRevision", 0)) + 1
         run["planRevision"] = revision
         plan_details = {"summary": summary, "steps": steps, "revision": revision}
-        if sources is not None:
-            plan_details["researchOrigins"] = origins
-        if exact_urls:
-            plan_details["researchUrls"] = list(dict.fromkeys(exact_urls))
         if proposed is not None:
             plan_details["deliverables"] = copy.deepcopy(proposed)
         if is_replanning:
@@ -514,8 +491,8 @@ def register_plan_control_tools(registry, session, run: dict) -> None:
             run["todos"] = [*done_todos, *new_todos]
         else:
             run["todos"] = [{"id": s["id"], "title": s["title"], "status": "pending"} for s in steps]
-        must_confirm = policy.require_plan_confirm or bool(run.get("researchAuto")) or sources is not None
-        if not must_confirm:
+        sync_task_state_from_todos(run)
+        if not policy.require_plan_confirm:
             run["plan"] = {"status": "approved", "approvalSource": "auto", **plan_details}
             if proposed is not None:
                 deliverables.apply(run, proposed)
@@ -524,11 +501,6 @@ def register_plan_control_tools(registry, session, run: dict) -> None:
                 register_task_requirements(run, args["requirements"])
             await session.checkpoint()
             return {"approved": True, "message": "计划已自动确认，进入分步执行阶段。"}
-        if sources is not None and hasattr(session, "host"):
-            try:
-                await session.host("research.lock", {"runId": run["runId"], "locked": True})
-            except AppError:
-                pass
         run["graphNode"] = "await_confirm"
         run["plan"] = {"status": "pending", **plan_details}
         session.plan_event = asyncio.Event()
@@ -548,16 +520,6 @@ def register_plan_control_tools(registry, session, run: dict) -> None:
         run["plan"]["status"] = "approved" if approved else "rejected"
         if approved:
             run["plan"]["approvalSource"] = "user"
-        if not approved and sources is not None and hasattr(session, "host"):
-            try:
-                await session.host("research.lock", {"runId": run["runId"], "locked": True})
-            except AppError:
-                pass
-        if approved and sources is not None:
-            run["researchEvidence"] = {
-                key: item for key, item in (run.get("researchEvidence") or {}).items()
-                if item.get("origin") in origins
-            }
         if approved and proposed is not None:
             deliverables.apply(run, proposed)
         if approved and "requirements" in args:
@@ -570,80 +532,9 @@ def register_plan_control_tools(registry, session, run: dict) -> None:
             return {"approved": True, "feedback": feedback, "message": "用户已确认执行计划。请按步骤执行，并调用 todo_update 实时更新进度。"}
         return {"approved": False, "feedback": feedback, "message": "用户未批准当前计划，请根据反馈调整计划或停止。"}
 
-    async def submit_completion(args):
-        if not isinstance(args, dict):
-            raise AppError("completion_submit 参数必须为对象", "INVALID_ARGUMENT")
-        status = args.get("status")
-        summary = args.get("summary")
-        if status not in ("completed", "incomplete") or not isinstance(summary, str) or not summary.strip():
-            raise AppError("completion_submit 需要有效的 status（completed / incomplete）和非空 summary", "INVALID_ARGUMENT")
-        refs = args.get("references", [])
-        if not isinstance(refs, list) or not all(isinstance(r, str) and r.strip() for r in refs):
-            raise AppError("references 必须为非空字符串数组", "INVALID_ARGUMENT")
-        remaining = args.get("remaining", [])
-        if not isinstance(remaining, list) or not all(isinstance(r, str) and r.strip() for r in remaining):
-            raise AppError("remaining 必须为非空字符串数组", "INVALID_ARGUMENT")
-
-        traces = session.context.chat.get("traces", [])
-        valid_ids = {
-            t["id"]
-            for t in traces
-            if isinstance(t, dict) and t.get("runId") == run.get("runId") and t.get("invocationStatus") == "succeeded"
-        }
-        invalid_refs = [r for r in refs if r not in valid_ids]
-        if invalid_refs:
-            raise AppError(f"completion_submit 引用了无效或未成功的工具调用 ID：{', '.join(invalid_refs)}", "INVALID_ARGUMENT")
-
-        if status == "completed":
-            facts = ensure_execution_facts(run)
-            active_blockers = [b for b in facts["blockers"] if isinstance(b, dict) and b.get("active", True)]
-            if run.get("unresolvedUncertainActions") or facts["uncertainCalls"]:
-                raise AppError("存在尚未核实的未知副作用操作，不能提交 completed；请先核实或以 incomplete 提交", "INVALID_STATE")
-            if run.get("browserBlock") or active_blockers:
-                msg = browser_block_reason(run) or str(active_blockers[0].get("message") or "存在未解决阻塞项")
-                raise AppError(f"存在未解决阻塞项（{msg}），不能提交 completed；请先恢复或以 incomplete 提交", "INVALID_STATE")
-            delivery = deliverables.summary(run)
-            if delivery and delivery.get("missing"):
-                raise AppError("存在尚未提交的交付物：" + "、".join(delivery["missing"]), "INVALID_STATE")
-            todos = [t for t in (run.get("todos") or []) if isinstance(t, dict)]
-            unfinished = [t for t in todos if t.get("status") != "done"]
-            if unfinished:
-                titles = "、".join(str(t.get("title") or t.get("id")) for t in unfinished[:3])
-                raise AppError(f"仍有未完成的 todo 步骤（{titles}），不能提交 completed", "INVALID_STATE")
-            reqs = [r for r in (run.get("taskRequirements") or []) if isinstance(r, dict) and r.get("required", True)]
-            unfulfilled = [r for r in reqs if r.get("status") != "fulfilled"]
-            if unfulfilled:
-                descs = "、".join(str(r.get("description") or r.get("id")) for r in unfulfilled[:3])
-                raise AppError(f"仍有未满足的 taskRequirements（{descs}），不能提交 completed", "INVALID_STATE")
-            if facts["appliedMutations"] and not (refs or facts["verifiedRefs"]):
-                raise AppError("本轮执行了外部写操作，提交 completed 必须提供或已完成适用的核验证据引用", "INVALID_STATE")
-
-        submission = {
-            "status": status,
-            "summary": summary.strip(),
-            "references": list(dict.fromkeys(r.strip() for r in refs)),
-            "remaining": [r.strip() for r in remaining],
-        }
-        run["completionSubmission"] = submission
-        await session.checkpoint()
-        return {"ok": True, **submission, "snapshot": build_task_snapshot(run)}
-
-    _COMPLETION_SCHEMA = {
-        "type": "object",
-        "properties": {
-            "status": {"type": "string", "enum": ["completed", "incomplete"]},
-            "summary": {"type": "string", "description": "本次任务的最终结果或阶段进展摘要"},
-            "references": {"type": "array", "items": {"type": "string"}, "description": "关键工具调用或核验证据 ID（纯分析可为空）"},
-            "remaining": {"type": "array", "items": {"type": "string"}, "description": "status 为 incomplete 时说明遗留或阻塞项"},
-        },
-        "required": ["status", "summary"],
-        "additionalProperties": False,
-    }
-
     for name, handler, description, parameters in (
         ("task_state_update", update_notes, "更新本轮任务笔记（含可选方案决策 decisions 与未决问题 openQuestions）、交付要求 requirements 或登记用户明确要求的必须文件 deliverables", {"type": "object", "properties": {"state": _NOTE_SCHEMA, "deliverables": deliverables.SCHEMA, "requirements": _REQUIREMENTS_SCHEMA}, "additionalProperties": False}),
         ("todo_update", update_todos, "创建或实时更新当前任务的 Todo 步骤清单与进度；按已有 id 更新状态时可省略 title", _TODO_SCHEMA),
         ("plan_submit", submit_plan, "在 Plan 或 Craft 模式下使用：提交结构化执行计划（Plan 模式等待用户确认，Craft 模式自动批准并进入分步执行与重规划验收）", _PLAN_SCHEMA),
-        ("completion_submit", submit_completion, "在 Craft 模式结束前显式提交任务最终结构化结果（completed 或 incomplete）及证据引用", _COMPLETION_SCHEMA),
     ):
         registry.register({"type": "function", "function": {"name": name, "description": description, "parameters": parameters}}, handler)

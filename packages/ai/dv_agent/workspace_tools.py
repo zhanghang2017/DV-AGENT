@@ -10,7 +10,6 @@ import re
 
 from . import deliverables
 from .artifact_receipts import restore_image_reference
-from .doc_tools import _iter_section_images
 from .errors import AppError
 from .compact import has_active_skill_read
 from .skills import read_skill
@@ -18,20 +17,22 @@ from .tool_registry import ExecutionPolicy, activate_skill_tools, default_worksp
 
 logger = logging.getLogger(__name__)
 
-_DOC_FORMATS = {
+_FILE_FORMATS = {
     "docx": r"(?<![a-z0-9_-])(?:docx|word)(?![a-z0-9_-])",
     "xlsx": r"(?<![a-z0-9_-])(?:xlsx|excel)(?![a-z0-9_-])|电子表格",
     "pptx": r"(?<![a-z0-9_-])(?:pptx|powerpoint|ppt)(?![a-z0-9_-])|演示文稿",
     "pdf": r"(?<![a-z0-9_-])pdf(?![a-z0-9_-])",
+    "html": r"(?<![a-z0-9_-])(?:html?|网页)(?![a-z0-9_-])",
 }
+_DOC_FORMATS = _FILE_FORMATS
 _WRITE_VERB = re.compile(r"生成|导出|输出|制作|创建|写入|撰写|写一份|写一个|写成|做一份|做一个|做一张|做个|做成|整理成|给我一份|给我一个|另存为|保存为|保存成|修改|编辑|更新|转换为|转成|\b(?:generate|export|create|write|save(?:\s+as)?|edit|modify|update|produce|convert\s+to)\b", re.I)
 _NEGATION = re.compile(r"不要|不用|无需|不必|禁止|不需要|不想|\b(?:don't|do not|never|without|no need to)\b", re.I)
 _READ_VERB = re.compile(r"(?:并|再|然后|同时)(?:读取|阅读|分析|查看|打开|总结|提取)|\b(?:and|then)\s+(?:read|analyze|analyse|inspect|open|summarize|extract)\b", re.I)
-_FILE = re.compile(r"[\w.()（）-]+(?: [\w.()（）-]+)*\.(?:docx|xlsx|pptx|pdf)(?![\w.])", re.I)
+_FILE = re.compile(r"[\w.()（）-]+(?: [\w.()（）-]+)*\.(?:docx|xlsx|pptx|pdf|html?)(?![\w.])", re.I)
 _NAMING = re.compile(r"命名为|文件名为|文件名[：:]|名为|\b(?:named|called)\b", re.I)
 
 
-def _requested_document_targets(text: str) -> list[dict]:
+def _requested_file_targets(text: str) -> list[dict]:
     """Recognize explicit output targets conservatively; ambiguous requests require confirmation."""
     targets = []
     writing = False
@@ -50,7 +51,7 @@ def _requested_document_targets(text: str) -> list[dict]:
         tail = clause[spec.end():].strip()
         tail = _READ_VERB.split(tail, maxsplit=1)[0]
         # Destination specifiers separate the output from source document mentions.
-        tail = re.split(r"(?:转换为|转成|另存为|保存为|导出为|输出为|(?:为|成)(?=\s*(?:PDF|Word|Excel|PPT|docx|xlsx|pptx|电子表格|演示文稿))|\b(?:into|as|to)\b)", tail, flags=re.I)[-1].strip()
+        tail = re.split(r"(?:转换为|转成|另存为|保存为|导出为|输出为|(?:为|成)(?=\s*(?:PDF|Word|Excel|PPT|HTML|HTM|docx|xlsx|pptx|html?|电子表格|演示文稿|网页))|\b(?:into|as|to)\b)", tail, flags=re.I)[-1].strip()
         # Input/source qualifiers can mention a format without requesting that output.
         tail = re.sub(r"(?:基于|根据|关于|使用|来自|参考|\bbased on\b|\busing\b|\babout\b|\bfrom\b|\bshowing\b)\s*[^，。；,;]*?(?:的|\b(?:in|as)\b|$)", "", tail, flags=re.I)
         filename_clause = _NAMING.split(tail)[-1]
@@ -62,16 +63,19 @@ def _requested_document_targets(text: str) -> list[dict]:
                 targets = [target for target in targets if target["format"] != fmt or target.get("filename")]
             files.append(filename)
             targets.append({"format": fmt, "filename": filename})
-        for fmt, pattern in _DOC_FORMATS.items():
+        for fmt, pattern in _FILE_FORMATS.items():
             direct_format = re.search(
                 rf"^(?:(?:为|成|一个|一份|一张|a |an |the |new )\s*)*(?:{pattern})"
-                rf"|(?:{pattern})\s*(?:格式|文件|文档|表格|报告|演示文稿|format|file|document|spreadsheet|report|presentation)"
+                rf"|(?:{pattern})\s*(?:格式|文件|文档|表格|报告|页面|网页|演示文稿|format|file|document|spreadsheet|report|page|presentation)"
                 rf"|(?:[（(]|格式为|\bin\s+|和\s*|及\s*|\band\s+)(?:{pattern})",
                 tail, re.I,
             )
             if direct_format and not any(f.casefold().endswith(f".{fmt}") for f in files):
                 targets.append({"format": fmt})
     return targets
+
+
+_requested_document_targets = _requested_file_targets
 
 
 async def refresh_artifacts_index(run: dict, host) -> dict | None:
@@ -98,34 +102,6 @@ async def refresh_artifacts_index(run: dict, host) -> dict | None:
     except Exception as err:
         logger.warning("artifact.list index refresh failed: %s", err)
         return run.get("_artifactsIndex")
-
-
-def _authorize_doc_write(run: dict, session, name: str, fmt: str) -> None:
-    if fmt not in _DOC_FORMATS:
-        return  # Let write_document_bytes raise its normal format error
-    norm_name = name.strip().replace("\\", "/").casefold()
-    plan = run.get("plan") or {}
-    # A structured confirmation explicitly grants its displayed target, including automatic naming.
-    for target in run.get("confirmedDocumentTargets") or []:
-        filename = target.get("filename")
-        if target.get("format") == fmt and (not filename or filename.casefold() == norm_name):
-            return
-    targets = []
-    if plan.get("status") == "approved" and plan.get("approvalSource") == "user":
-        for item in plan.get("deliverables") or []:
-            filename = item.get("filename")
-            extension = item.get("extension") or (filename.rsplit(".", 1)[-1] if filename else "")
-            targets.append({"format": extension.lstrip(".").casefold(), "filename": filename})
-    text = getattr(getattr(session, "context", None), "user_text", "") or ""
-    targets.extend(_requested_document_targets(text))
-    matching = [target for target in targets if target.get("format") == fmt]
-    filenames = {target["filename"].casefold() for target in matching if target.get("filename")}
-    if matching and (not filenames or norm_name in filenames):
-        return
-    raise AppError(
-        f"未获得写入 {name} 的授权，请通过 ask_user 的 documentTarget 选项确认文档格式及文件名。",
-        "DOC_WRITE_NOT_AUTHORIZED",
-    )
 
 
 _RESOURCE_REF_SCHEMA = {
@@ -164,7 +140,8 @@ _RESOURCE_LIST_SCHEMA = {
 _WORKSPACE_EXEC_SCHEMA = {
     "type": "object",
     "properties": {
-        "code": {"type": "string", "description": "Python 源码。预装 numpy、pandas、openpyxl、xlrd、tabulate、matplotlib、seaborn、pillow、pymupdf、pdfplumber、python-docx、python-pptx、reportlab、beautifulsoup4、lxml、pyyaml、pydantic、scipy、scikit-learn 及中文字体 fonts-noto-cjk。"},
+        "code": {"type": "string", "description": "Python 源码（与 entryScript 二选一）。预装 numpy、pandas、openpyxl、xlrd、tabulate、matplotlib、seaborn、pillow、pymupdf、pdfplumber、python-docx、python-pptx、reportlab、beautifulsoup4、lxml、pyyaml、pydantic、scipy、scikit-learn 及中文字体 fonts-noto-cjk。"},
+        "entryScript": {"type": "string", "description": "可选：工作区内的 Python 脚本相对路径（如 .scratch/build.py），与 code 二选一；适合用 artifact_write/edit 分段写长脚本后执行。"},
         "packages": {
             "type": "array",
             "maxItems": 8,
@@ -183,14 +160,13 @@ _WORKSPACE_EXEC_SCHEMA = {
                     "attachmentId": {"type": "string", "description": "当前会话附件 ID（与 resourceRef、artifact、skillId+skillFile 四选一）"},
                     "skillId": {"type": "string", "description": "已启用技能的 ID 或唯一名称（需与 skillFile 同时提供，用于将技能包内的 scripts/*.py 等文件只读挂载到 /inputs）"},
                     "skillFile": {"type": "string", "description": "技能目录内的相对文件路径（如 scripts/visual_diff.py），需与 skillId 同时提供"},
-                    "name": {"type": "string", "description": "复制到只读 /inputs 下的相对文件名"},
+                    "name": {"type": "string", "description": "挂载到只读 /inputs/<name> 的相对文件名（脚本中请通过 /inputs/<name> 读取）"},
                 },
             },
         },
-        "outputs": {"type": "array", "maxItems": 8, "items": {"type": "string", "description": "成功后从 /work 导出的相对文件名"}},
+        "outputs": {"type": "array", "maxItems": 8, "items": {"type": "string", "description": "脚本在当前工作目录（/work，即相对路径 ./<name>）生成并需导出的文件名"}},
         "timeoutMs": {"type": "integer", "minimum": 1000, "maximum": 120000},
     },
-    "required": ["code"],
     "additionalProperties": False,
 }
 
@@ -208,25 +184,13 @@ _DOC_READ_SCHEMA = {
     "additionalProperties": False,
 }
 
-_DOC_WRITE_SCHEMA = {
-    "type": "object",
-    "properties": {
-        "name": {"type": "string", "description": "输出文件名，后缀须为 .docx、.xlsx、.pptx 或 .pdf"},
-        "content": {
-            "type": "object",
-            "description": "结构化文档内容：docx/pdf 支持 {title, sections:[{heading, paragraphs, images:[{artifact, caption, widthInches}], table}], paragraphs, images}；xlsx 支持 {sheets:[{name, rows}]}；pptx 支持 {slides:[{title, bullets, notes}]}",
-        },
-    },
-    "required": ["name", "content"],
-    "additionalProperties": False,
-}
-
 _ARTIFACT_WRITE_SCHEMA = {
     "type": "object",
     "properties": {
-        "name": {"type": "string", "description": "工作区内的相对文件路径（如 subdir/file.txt）"},
+        "name": {"type": "string", "description": "工作区内的相对文件路径（如 subdir/file.txt 或 .scratch/build.py）"},
         "content": {"type": "string", "description": "文件内容（utf8 文本或 base64）"},
         "encoding": {"type": "string", "enum": ["utf8", "base64"], "description": "内容编码，默认 utf8"},
+        "append": {"type": "boolean", "description": "是否追加到已有文件末尾（适合分段写入长 HTML 或长脚本，默认 false 覆盖写入）"},
     },
     "required": ["name", "content"],
     "additionalProperties": False,
@@ -321,7 +285,6 @@ def register_workspace_tools(registry, session, run: dict, host, config) -> None
     """Register artifact, document, workspace execution, and skill reading tools."""
 
     read_policy = ExecutionPolicy("isolated", 30, "document.read")
-    write_policy = ExecutionPolicy("isolated", 60, "document.render")
 
     def artifact_payload(**fields):
         return {"runId": run["runId"], "scoped": "deliverables" in run, **fields}
@@ -394,7 +357,15 @@ def register_workspace_tools(registry, session, run: dict, host, config) -> None
         encoding = args.get("encoding", "utf8")
         if encoding not in ("utf8", "base64"):
             raise AppError("encoding 仅支持 utf8 或 base64", "INVALID_ARGUMENT")
-        meta = await host("artifact.write", artifact_payload(name=args["name"], content=args["content"], encoding=encoding))
+        meta = await host(
+            "artifact.write",
+            artifact_payload(
+                name=args["name"],
+                content=args["content"],
+                encoding=encoding,
+                append=bool(args.get("append", False)),
+            ),
+        )
         recorded = await record_artifact(meta)
         await refresh_artifacts_index(run, host)
         if isinstance(recorded, dict):
@@ -452,37 +423,6 @@ def register_workspace_tools(registry, session, run: dict, host, config) -> None
             "max_rows": args.get("maxRows", 200),
         }
 
-    async def write_doc(args):
-        if not isinstance(args, dict) or not isinstance(args.get("name"), str) or not isinstance(args.get("content"), dict):
-            raise AppError("doc_write 需要 name 字符串与结构化 content 对象", "INVALID_ARGUMENT")
-        name = args["name"].strip()
-        fmt = name.rsplit(".", 1)[-1].lower() if "." in name else ""
-        _authorize_doc_write(run, session, name, fmt)
-        image_cache: dict[str, str] = {}
-        content = args["content"]
-        containers = [content, *(s for s in (content.get("sections") or []) if isinstance(s, dict))]
-        for container in containers:
-            for img in _iter_section_images(container):
-                art = img["artifact"]
-                if art in image_cache:
-                    continue
-                resolved = await host("doc.resolve", {**artifact_payload(), "artifactName": art})
-                file_path = resolved["path"] if isinstance(resolved, dict) else None
-                if not isinstance(file_path, str) or not file_path:
-                    raise AppError(f"无法读取工作区图片 {art}", "FILE_NOT_FOUND")
-                image_cache[art] = file_path
-        return {"fmt": fmt, "content": content, "images": image_cache}
-
-    async def commit_document(args, encoded):
-        name = args["name"].strip()
-        meta = await host(
-            "artifact.write",
-            {**artifact_payload(), "name": name, "content": encoded, "encoding": "base64"},
-        )
-        recorded = await record_artifact(meta)
-        await refresh_artifacts_index(run, host)
-        return recorded
-
     def _resolve_enabled_skill(skill_ref: str) -> dict:
         enabled_skills = [item for item in config.settings["skills"] if item.get("enabled")]
         allowed_skill_ids = getattr(session, "allowed_skills", None)
@@ -511,10 +451,14 @@ def register_workspace_tools(registry, session, run: dict, host, config) -> None
 
     async def exec_workspace(args):
         if isinstance(args, dict) and ("command" in args or "cwd" in args):
-            raise AppError("workspace_exec 已改用 code、inputs 和 outputs 在离线 Python 沙箱中运行", "WORKSPACE_CONTRACT_CHANGED")
-        if not isinstance(args, dict) or not isinstance(args.get("code"), str) or not args["code"].strip():
-            raise AppError("workspace_exec 需要非空 Python code", "INVALID_ARGUMENT")
-        payload = artifact_payload(**{k: args[k] for k in ("code", "inputs", "outputs", "packages", "timeoutMs") if k in args})
+            raise AppError("workspace_exec 已改用 code/entryScript、inputs 和 outputs 在离线 Python 沙箱中运行", "WORKSPACE_CONTRACT_CHANGED")
+        has_code = isinstance(args, dict) and isinstance(args.get("code"), str) and bool(args["code"].strip())
+        has_entry = isinstance(args, dict) and isinstance(args.get("entryScript"), str) and bool(args["entryScript"].strip())
+        if not has_code and not has_entry:
+            raise AppError("workspace_exec 需要非空 Python code 或 entryScript", "INVALID_ARGUMENT")
+        if has_code and has_entry:
+            raise AppError("workspace_exec 的 code 与 entryScript 只能二选一", "INVALID_ARGUMENT")
+        payload = artifact_payload(**{k: args[k] for k in ("code", "entryScript", "inputs", "outputs", "packages", "timeoutMs") if k in args})
         if isinstance(payload.get("inputs"), list):
             resolved_inputs = []
             for item in payload["inputs"]:
@@ -685,23 +629,20 @@ def register_workspace_tools(registry, session, run: dict, host, config) -> None
     for name, handler, description, parameters in (
         ("resource_read", read_resource, "按统一资源引用（resourceId + 可选 version）分页或按关键词检索读取资源内容", _RESOURCE_READ_SCHEMA),
         ("resource_list", list_resources, "列出当前会话与身份作用域内可访问的统一资源清单", _RESOURCE_LIST_SCHEMA),
-        ("artifact_write", write_artifact, "向当前会话受控工作区写入文本文件（支持 utf8/base64）并返回已核实的写入回执（含 sizeBytes、lineCount、headPreview），写入后无需再调用 artifact_read 自证；临时脚本请放 .scratch/ 子目录", _ARTIFACT_WRITE_SCHEMA),
+        ("artifact_write", write_artifact, "向当前会话受控工作区写入文本/Web 文件（支持 utf8/base64 与 append 分段追加，返回 artifact:// 预览地址与 sizeBytes、lineCount、headPreview 回执）；临时脚本请放 .scratch/ 子目录", _ARTIFACT_WRITE_SCHEMA),
         ("artifact_edit", edit_artifact, "对已有文本文件执行精确局部字符串替换，无需全量重写", _ARTIFACT_EDIT_SCHEMA),
         ("artifact_submit", submit_artifact, "将本轮产物目录中的文件或统一资源引用提交给已登记的交付项，返回宿主核验回执。", {"type": "object", "required": ["id"], "additionalProperties": False, "properties": {"id": {"type": "string"}, "name": {"type": "string"}, "resourceRef": _RESOURCE_REF_SCHEMA}}),
         ("artifact_read", read_artifact, "分段读取当前会话工作区中的文本文件", _ARTIFACT_READ_SCHEMA),
         ("artifact_list", list_artifacts, "列出当前会话工作区中已写入的文件", {"type": "object", "properties": {}, "additionalProperties": False}),
         ("doc_read", read_doc, "结构化读取 PDF、Word(.docx)、Excel(.xlsx) 或 PPT(.pptx) 文档内容", _DOC_READ_SCHEMA),
-        ("doc_write", write_doc, "生成结构化 Word(.docx)、Excel(.xlsx)、PPT(.pptx) 或 PDF(.pdf) 文档并写入受控产物目录", _DOC_WRITE_SCHEMA),
-        ("workspace_exec", exec_workspace, "在按需启用的隔离离线 Python 沙箱运行代码（无外网访问能力，无法直接访问宿主机本地路径，所需文件请通过 inputs 的 resourceRef/artifact/attachmentId 挂载到 /inputs 或内联数据传入）。适用于清洗已取得的数据、计算指标及生成图表或文件。返回 stdout、stderr 和声明的输出产物。", _WORKSPACE_EXEC_SCHEMA),
+        ("workspace_exec", exec_workspace, "在隔离离线 Python 沙箱运行代码（支持 code 或工作区 entryScript；无外网，每次执行新建工作目录 /work，前序产物若需复用请通过 inputs 挂载并从 /inputs/<name> 读取，本轮输出文件请写到当前目录 ./<name> 并声明 outputs）。适用于数据分析、画图以及生成 Word/PPT/Excel/PDF/数据驱动 HTML。", _WORKSPACE_EXEC_SCHEMA),
         ("skill_read", skill, "按需读取已启用技能的 SKILL.md 或目录内文本资源", _SKILL_READ_SCHEMA),
         ("skill_image_read", read_skill_image, "读取已启用技能目录内的图片样例资源并注册为可引用图片 ID", _SKILL_IMAGE_READ_SCHEMA),
         ("image_crop", crop_image_tool, "按像素或归一化坐标裁剪已加载的参考图/截图局部区域，返回带原图版本与坐标溯源的新 imageId", _IMAGE_CROP_SCHEMA),
     ):
         extra = {"execution": ExecutionPolicy("host")}
-        if name in ("doc_read", "doc_write"):
-            extra["execution"] = read_policy if name == "doc_read" else write_policy
-        if name == "doc_write":
-            extra["commit"] = commit_document
+        if name == "doc_read":
+            extra["execution"] = read_policy
         if name in {"skill_read", "skill_image_read", "image_crop"}:
             extra["execution"] = ExecutionPolicy()
         if name == "workspace_exec":

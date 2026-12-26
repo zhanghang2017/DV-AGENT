@@ -112,7 +112,7 @@ _NON_DELIVERABLE_STATE_TOOLS = frozenset({
     "browser_wait",
     "browser_wait_for",
 })
-_BUILTIN_ARTIFACT_TOOLS = frozenset({"artifact_write", "artifact_edit", "artifact_submit", "doc_write"})
+_BUILTIN_ARTIFACT_TOOLS = frozenset({"artifact_write", "artifact_edit", "artifact_submit"})
 
 
 def _extract_result_dict_candidates(result: Any) -> list[dict]:

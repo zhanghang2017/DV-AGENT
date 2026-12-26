@@ -570,11 +570,6 @@ def register_browser_tools(registry, session, run: dict, host, browser_tools: li
                             **({"origin": origin_info["origin"]} if isinstance(origin_info.get("origin"), dict) else {}),
                             **({"transform": origin_info["transform"]} if isinstance(origin_info.get("transform"), dict) else {}),
                         }
-            evidence = result.get("researchEvidence") if isinstance(result, dict) else None
-            if isinstance(evidence, dict) and isinstance(evidence.get("id"), str) and "researchEvidence" in run:
-                records = run["researchEvidence"]
-                if len(records) < 12:
-                    records[evidence["id"]] = evidence
             return result
 
         mcp_source = definition.get("mcpSource")

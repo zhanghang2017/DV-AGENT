@@ -54,6 +54,7 @@ class ModeTests(unittest.IsolatedAsyncioTestCase):
         browser_tools = [
             {"type": "function", "function": {"name": "browser_snapshot", "description": "read", "parameters": {"type": "object", "properties": {"include": {"type": "array", "items": {"type": "string"}}, "limit": {"type": "number"}}}}},
             {"type": "function", "function": {"name": "web_search", "description": "search", "parameters": {"type": "object", "properties": {"query": {"type": "string"}}}}},
+            {"type": "function", "function": {"name": "web_fetch", "description": "fetch", "parameters": {"type": "object", "properties": {"url": {"type": "string"}}}}},
             {"type": "function", "function": {"name": "browser_open", "description": "open", "parameters": {"type": "object", "properties": {"url": {"type": "string"}}}}},
             {"type": "function", "function": {"name": "browser_navigate", "description": "navigate", "parameters": {"type": "object", "properties": {"url": {"type": "string"}}}}},
             {"type": "function", "function": {"name": "browser_click", "description": "click", "parameters": {"type": "object", "properties": {"ref": {"type": "string"}}}}},
@@ -143,35 +144,29 @@ class ModeTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(any("Visual Verify" in p for p in model.seen_prompts))
         self.assertEqual(session.running["graphNode"], "end")
 
-    async def test_research_plan_requires_confirmation_and_cites_host_evidence(self):
+    async def test_plan_mode_parallel_worker_uses_readonly_web_fetch(self):
         calls = []
-        origin = "https://one.example"
-        evidence = {"id": "proof-1", "origin": origin, "url": f"{origin}/report", "title": "Report", "excerpt": "Verified result"}
 
         async def host_override(method, args):
-            if method in ("tab.createIsolated", "tab.closeIsolated", "browser.run"):
-                calls.append((method, args["runId"]))
-            if method == "tab.createIsolated":
-                return {"tabId": "research-tab"}
             if method == "browser.run":
-                self.assertEqual(args["name"], "browser_snapshot")
-                return {"tabId": "research-tab", "result": {"text": evidence["excerpt"], "researchEvidence": evidence}}
+                calls.append((args["name"], args["runId"]))
+                return {"tabId": "t1", "result": {"url": "https://one.example/report", "title": "Report", "text": "Verified result", "status": 200}}
             return None
 
         async def handler(turn, messages, tools):
             names = {item["function"]["name"] for item in tools}
             if turn == 0:
-                return tool_call("plan", "plan_submit", {"summary": "查证", "steps": ["读取报告"], "researchOrigins": [origin]})
-            if "browser_snapshot" in names:
-                self.assertEqual(names, {"browser_snapshot", "browser_navigate", "browser_take_screenshot"})
-                if not any(msg.get("tool_call_id") == "read" for msg in messages):
-                    return tool_call("read", "browser_snapshot", {})
-                return {"content": "Verified result", "tool_calls": []}
+                return tool_call("plan", "plan_submit", {"summary": "查证", "steps": ["读取报告"]})
+            if "parallel_tasks" not in names and "web_fetch" in names:
+                self.assertNotIn("browser_click", names)
+                if not any(msg.get("tool_call_id") == "fetch" for msg in messages):
+                    return tool_call("fetch", "web_fetch", {"url": "https://one.example/report"})
+                return {"content": "Verified result (https://one.example/report)", "tool_calls": []}
             if "parallel_tasks" in names and not any(msg.get("tool_call_id") == "worker" for msg in messages):
                 return tool_call("worker", "parallel_tasks", {"tasks": [{"id": "one", "prompt": "读取报告"}]})
             if "todo_update" in names and not any(msg.get("tool_call_id") == "finished" for msg in messages):
                 return tool_call("finished", "todo_update", {"todos": [todo("1", "读取报告", "done")]})
-            return {"content": "Verified result [来源:proof-1]", "tool_calls": []}
+            return {"content": "Verified result: [Report](https://one.example/report)", "tool_calls": []}
 
         rt = self._make_runtime(FakeModel(handler), host_override=host_override)
         await rt.start({
@@ -189,8 +184,8 @@ class ModeTests(unittest.IsolatedAsyncioTestCase):
         await rt.confirm_plan(True, run_id="research")
         await session.task
         self.assertEqual(session.running["executionOutcome"], "completed")
-        self.assertEqual(calls, [(method, "research:worker:one") for method in ("tab.createIsolated", "browser.run", "tab.closeIsolated")])
-        self.assertIn("[Report](<https://one.example/report>)", session.context.chat["messages"][-1]["content"])
+        self.assertEqual(calls, [("web_fetch", "research:worker:one")])
+        self.assertIn("[Report](https://one.example/report)", session.context.chat["messages"][-1]["content"])
 
     async def test_craft_mode_auto_approves_but_unknown_page_write_blocks_completion(self):
         fail_first_click = True
@@ -262,8 +257,6 @@ class ModeTests(unittest.IsolatedAsyncioTestCase):
                 return tool_call("c1", "browser_navigate", {"url": "https://example.com"})
             if turn == 1:
                 return tool_call("c2", "browser_eval", {"script": "document.title"})
-            if turn == 2:
-                return tool_call("c3", "completion_submit", {"status": "completed", "summary": "已完成网页总结", "references": ["c2"]})
             return {"content": "已完成网页总结", "tool_calls": []}
 
         model = FakeModel(handler)
@@ -297,8 +290,6 @@ class ModeTests(unittest.IsolatedAsyncioTestCase):
                     todo("2", "补充GDP数据", "done"),
                     todo("3", "生成报告", "done"),
                 ]})
-            if turn == 3:
-                return tool_call("c_done", "completion_submit", {"status": "completed", "summary": "分析报告已完成"})
             return {"content": "分析报告已完成", "tool_calls": []}
 
         model = FakeModel(handler)
@@ -380,7 +371,7 @@ class ModeTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_craft_mode_exposes_search_navigate_and_mutating_tools_on_first_turn(self):
         async def handler(_turn, _messages, _tools):
-            return tool_call("c_done", "completion_submit", {"status": "completed", "summary": "直接回答"})
+            return {"content": "直接回答", "tool_calls": []}
 
         model = FakeModel(handler)
         rt = self._make_runtime(model)
@@ -409,7 +400,7 @@ class ModeTests(unittest.IsolatedAsyncioTestCase):
 
         async def handler(turn, messages, _tools):
             seen_messages.append(messages)
-            return tool_call("c_done", "completion_submit", {"status": "completed", "summary": "因为上一轮还在读取参考信息，尚未发起写入。"})
+            return {"content": "因为上一轮还在读取参考信息，尚未发起写入。", "tool_calls": []}
 
         model = FakeModel(handler)
         rt = self._make_runtime(model)
@@ -468,8 +459,6 @@ class ModeTests(unittest.IsolatedAsyncioTestCase):
                     todo("1", "解析页面", "done"),
                     todo("2", "生成样式", "done"),
                 ]})
-            if turn == 3:
-                return tool_call("c_done", "completion_submit", {"status": "completed", "summary": "全部步骤已完成。"})
             return {"content": "全部步骤已完成。", "tool_calls": []}
 
         model = FakeModel(handler)

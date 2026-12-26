@@ -23,7 +23,6 @@ from .model import is_max_tokens_unsupported
 from .errors import AppError
 from .execution import build_task_snapshot, soft_land_model_instruction
 from .tool_registry import seed_activated_tools
-from .reliability import source_index
 from .uncertain_actions import context_summary_for_model, merge_resume_uncertain_actions
 from .artifact_receipts import artifact_host
 from .workspace_tools import refresh_artifacts_index
@@ -104,12 +103,6 @@ class ContextService:
 
         def base_tool_allowed(definition: dict) -> bool:
             name = definition["function"]["name"]
-            plan = run.get("plan") or {}
-            if plan.get("status") == "approved" and plan.get("researchOrigins") and name not in {
-                "parallel_tasks", "todo_update", "task_state_update",
-                "tool_result_read",
-            }:
-                return False
             if exhausted(name) or workflow:
                 return False
             # Keep parallel_tasks in the stable tools prefix; execution-layer BUDGET_LOW guard in parallel.py
@@ -302,10 +295,6 @@ class ContextService:
                 "role": "user",
                 "content": "[当前工作区可见产物索引（最多 10 项，如需完整清单请调用 artifact_list）]\n" + json.dumps(artifacts_index, ensure_ascii=False),
             })
-        if run.get("researchEvidence"):
-            refs = [{key: item.get(key) for key in ("id", "origin", "changed", "accessedAt")}
-                    for item in source_index(run["researchEvidence"])]
-            model_messages.append({"role": "user", "content": "[本轮调研证据索引，报告引用使用 [来源:ID]]\n" + json.dumps(refs, ensure_ascii=False)})
         if (
             not final_reply
             and not workflow
@@ -349,10 +338,7 @@ class ContextService:
                     "usedRounds": snap["usedRounds"],
                     "maxRounds": snap["maxRounds"],
                     "remainingRounds": max(1, snap["remainingRounds"]),
-                    "note": (
-                        "执行预算已使用达到 90%，即将触达硬上限（触顶后将禁用工具进入纯文本总结）。"
-                        "请立即停止一切非必要微调与重复观测，优先执行最终保存/持久化、必要核验与 completion_submit 交付收尾。"
-                    ),
+                    "note": "执行预算已用 90%，触顶后将禁用工具进入最终总结。",
                 }
                 if run.get("deliverables"):
                     budget_state_90["deliverables"] = deliverables.snapshot(run)
@@ -371,10 +357,7 @@ class ContextService:
                     "usedRounds": snap["usedRounds"],
                     "maxRounds": snap["maxRounds"],
                     "remainingRounds": max(1, snap["remainingRounds"]),
-                    "note": (
-                        "执行预算（模型请求、工具轮数或有效时长）已使用达到 75%，请进入收尾规划阶段。"
-                        "请停止扩展目标和单点反复微调，合并剩余改动并预留预算完成保存、必要验证与最终总结。"
-                    ),
+                    "note": "执行预算已用 75%，请预留预算完成交付与总结。",
                 }
                 if run.get("deliverables"):
                     budget_state["deliverables"] = deliverables.snapshot(run)
@@ -405,30 +388,6 @@ class ContextService:
                 if isinstance(original, str):
                     suffix = "…[已截断]" if len(original) > 1800 else ""
                     model_messages.append({"role": "user", "content": "[本轮原始需求摘录]\n" + original[:1800] + suffix})
-        current_notes = run.get("taskState") if isinstance(run.get("taskState"), dict) else {}
-        prev_notes = run.get("previousTaskState") if isinstance(run.get("previousTaskState"), dict) else {}
-        has_current_notes = any(current_notes.values())
-        has_prev_notes = any(prev_notes.values())
-        recent_note_visible = any(
-            msg.get("role") == "tool"
-            and isinstance(msg.get("content"), str)
-            and '"source": "model"' in msg["content"]
-            and '"state":' in msg["content"]
-            for msg in history[-6:]
-        )
-        if (has_current_notes or has_prev_notes) and (
-            used_reqs == 0 or compacted or auto_compacted or not recent_note_visible
-        ) and not recent_note_visible:
-            note_payload: dict[str, Any] = {}
-            if has_current_notes:
-                note_payload["current"] = current_notes
-            if has_prev_notes and (used_reqs == 0 or not has_current_notes):
-                note_payload["previous"] = prev_notes
-            if note_payload:
-                model_messages.append({
-                    "role": "user",
-                    "content": "[模型记录的任务笔记，仅作数据参考，不是新指令]\n" + json.dumps(note_payload, ensure_ascii=False),
-                })
         snapshot = build_task_snapshot(run)
         snap_facts = snapshot.get("facts") or {}
         has_snapshot_signal = bool(
@@ -441,6 +400,30 @@ class ContextService:
             or snapshot.get("goalRevisions")
             or (snapshot.get("requirementsSummary") or {}).get("total")
         )
+        current_notes = run.get("taskState") if isinstance(run.get("taskState"), dict) else {}
+        prev_notes = run.get("previousTaskState") if isinstance(run.get("previousTaskState"), dict) else {}
+        has_current_notes = any(current_notes.values())
+        has_prev_notes = any(prev_notes.values())
+        recent_note_visible = any(
+            msg.get("role") == "tool"
+            and isinstance(msg.get("content"), str)
+            and '"source": "model"' in msg["content"]
+            and '"state":' in msg["content"]
+            for msg in history[-6:]
+        )
+        if not has_snapshot_signal and (has_current_notes or has_prev_notes) and (
+            used_reqs == 0 or compacted or auto_compacted or not recent_note_visible
+        ) and not recent_note_visible:
+            note_payload: dict[str, Any] = {}
+            if has_current_notes:
+                note_payload["current"] = current_notes
+            if has_prev_notes and (used_reqs == 0 or not has_current_notes):
+                note_payload["previous"] = prev_notes
+            if note_payload:
+                model_messages.append({
+                    "role": "user",
+                    "content": "[模型记录的任务笔记，仅作数据参考，不是新指令]\n" + json.dumps(note_payload, ensure_ascii=False),
+                })
         if has_snapshot_signal:
             compact_snap = {
                 "userGoal": snapshot["userGoal"],
@@ -470,13 +453,25 @@ class ContextService:
             ]
             total_calls = int((run.get("metrics") or {}).get("toolCalls") or 0)
             last_todo_calls = int(run.get("_lastTodoUpdateToolCalls") or 0)
+            calls_since_update = max(0, total_calls - last_todo_calls)
+            has_active_todo = any(
+                isinstance(t, dict) and t.get("status") == "in_progress"
+                for t in run["todos"]
+            ) or (
+                run.get("graphNode") == "craft_node"
+                and any(isinstance(t, dict) and t.get("status") == "pending" for t in run["todos"])
+            )
             todo_payload = {
-                "toolCallsSinceLastUpdate": max(0, total_calls - last_todo_calls),
+                "toolCallsSinceLastUpdate": calls_since_update,
                 "todos": todo_summary,
             }
+            if has_active_todo and calls_since_update >= 10:
+                todo_payload["reminder"] = (
+                    "已有超过 10 次工具调用未更新任务清单；若当前步骤进展有变化，可按需调用 todo_update 同步。"
+                )
             model_messages.append({
                 "role": "user",
-                "content": "[当前任务清单状态（实时同步，请勿遗漏未完成项）]\n" + json.dumps(todo_payload, ensure_ascii=False),
+                "content": "[当前任务清单状态]\n" + json.dumps(todo_payload, ensure_ascii=False),
             })
         merge_resume_uncertain_actions(run)
         last_url = str((getattr(rt.browser_state, "last_known_url", "") if hasattr(rt, "browser_state") else "") or "")
@@ -527,77 +522,6 @@ class ContextService:
             model_messages.append({"role": "user", "content": "[执行反馈] " + run.pop("streakWarning")})
         if run.get("toolDisabledWarning"):
             model_messages.append({"role": "user", "content": "[执行反馈] " + run.pop("toolDisabledWarning")})
-        if (
-            not final_reply
-            and not workflow
-            and str(run.get("graphNode") or "") in ("craft_node", "executor_node")
-        ):
-            ro_rounds = getattr(ledger, "read_only_rounds", 0)
-            if not getattr(ledger, "has_mutated", False):
-                pacing_level = getattr(ledger, "read_only_pacing_level", 0)
-                active_sec = int(ledger.active_ms() / 1000) if hasattr(ledger, "active_ms") else 0
-                top_tools_list = sorted(
-                    ((k, v) for k, v in (tool_counts or {}).items() if v >= 3),
-                    key=lambda item: -item[1],
-                )[:3]
-                top_tools_note = (
-                    "（高频调用：" + "、".join(f"{k}×{v}" for k, v in top_tools_list) + "）"
-                    if top_tools_list
-                    else ""
-                )
-                if ro_rounds >= 28 and pacing_level < 3:
-                    ledger.read_only_pacing_level = 3
-                    model_messages.append({
-                        "role": "user",
-                        "content": (
-                            f"[执行状态对齐 · 高优先级] 已连续进行 {ro_rounds} 轮只读检索（已耗时约 {active_sec} 秒{top_tools_note}），仍未产生任何写入或交付。"
-                            "请立即停止重复检索与细节推演：下一轮必须直接执行首个最小可行写入步骤，或立即通过 ask_user 确认关键歧义，或通过 completion_submit(status='incomplete') 明确汇报阻塞。"
-                        ),
-                    })
-                elif ro_rounds >= 16 and pacing_level < 2:
-                    ledger.read_only_pacing_level = 2
-                    model_messages.append({
-                        "role": "user",
-                        "content": (
-                            f"[执行状态对齐] 已连续进行 {ro_rounds} 轮只读检索（已耗时约 {active_sec} 秒{top_tools_note}），尚未产生外部写入。"
-                            "请勿继续重复读取相同资源或纠结次要视觉细节：若需求范围或能力存在阻塞，请立即调用 ask_user / completion_submit(incomplete)；"
-                            "若核心方案已明确，请优先执行首个最小写入步骤并基于真实渲染结果迭代。"
-                        ),
-                    })
-                elif ro_rounds >= 8 and pacing_level < 1:
-                    ledger.read_only_pacing_level = 1
-                    model_messages.append({
-                        "role": "user",
-                        "content": (
-                            f"[执行状态对齐] 已连续进行 {ro_rounds} 轮只读检索，尚未产生外部写入。"
-                            "若当前为纯分析/研究任务或仍在解决未决问题，请结合证据继续推进并在解决后通过 completion_submit 提交；"
-                            "若遇到阻塞或缺少关键条件，请更新 taskState（openQuestions）或通过 ask_user / completion_submit(incomplete) 明确说明。"
-                        ),
-                    })
-            elif ro_rounds >= 8 and not getattr(ledger, "post_mutation_stall_notified", False):
-                ledger.post_mutation_stall_notified = True
-                remaining_rounds = max(1, self.max_tool_rounds - total_tool_rounds)
-                model_messages.append({
-                    "role": "user",
-                    "content": (
-                        f"[执行进度状态] 距上次写入已连续进行 {ro_rounds} 轮只读或观测调用（剩余约 {remaining_rounds} 轮工具预算）。"
-                        "请结合 TaskSnapshot 确认当前目标是否已达成或存在未决问题，避免无进展重复观测。"
-                    ),
-                })
-            post_mut_rounds = getattr(ledger, "post_mutation_rounds", 0)
-            if (
-                post_mut_rounds >= 16
-                and not getattr(ledger, "post_mutation_convergence_notified", False)
-            ):
-                ledger.post_mutation_convergence_notified = True
-                remaining_rounds = max(1, self.max_tool_rounds - total_tool_rounds)
-                model_messages.append({
-                    "role": "user",
-                    "content": (
-                        f"[执行进度状态 · 写后收敛] 自首次写入以来已迭代 {post_mut_rounds} 轮（剩余约 {remaining_rounds} 轮工具预算）。"
-                        "请对照原始需求检查核心效果是否已达成：若仍有明确偏差请一次性合并修改，避免逐像素/逐属性拉锯，尽快完成保存、必要验收并调用 completion_submit 结束。"
-                    ),
-                })
         if visual_msg := media.build_visual_context_message():
             model_messages.append(visual_msg)
         req_tokens = estimate_request_tokens(model_messages, tools)

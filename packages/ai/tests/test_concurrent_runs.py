@@ -105,14 +105,8 @@ class ConcurrentRunsTests(unittest.IsolatedAsyncioTestCase):
                 if params["id"] == "m-lite":
                     return "sk-lite"
                 raise RuntimeError("credential unavailable")
-            if method == "tab.createIsolated":
-                created_tabs.append(params["runId"])
-                return {"tabId": f"iso-{len(created_tabs)}"}
-            if method == "tab.closeIsolated":
-                closed_tabs.append(params["runId"])
-                return True
             if method == "browser.run":
-                return {"ok": True, "url": params["args"]["url"], "tabId": "iso-1"}
+                return {"ok": True, "url": params["args"]["url"], "tabId": "t-main"}
             return {"ok": True}
 
         cfg = ExecutionConfig(

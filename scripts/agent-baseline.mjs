@@ -16,7 +16,7 @@ const cases={
   'browser-tools-phase1':['browser_read aggregates','browser_wait supports','browser_scroll supports'],
   'phase4a-confirmation-and-recovery':['critical authorization','same-page form field','handoff drains','hidden worker tab'],
   'artifact-actions-and-preview':['artifact revisions','file publication','ArtifactsStore.edit','renderCsvPreviewHTML and'],
-  'host':['cross-origin redirect during browser_navigate','host research.lock','host permissionFor','host offloads','host tab.createIsolated'],
+  'host':['cross-origin redirect during browser_navigate','host permissionFor','host offloads','origin network hard errors'],
   'web-and-tab-isolation':['web batches','web_search and web_fetch','fetchWithAuthorizedRedirects','DesktopHost reuses'],
 };
 const names=Object.values(cases).flat();
@@ -30,7 +30,7 @@ for(const name of ['test_concurrent_runs','test_reliability','test_research_appr
   const {ok,output}=execute(path.resolve('.venv/Scripts/python.exe'),['-B','-m','unittest','packages.ai.tests.'+name]);
   results.push({name,passed:ok&&/Ran [1-9]\d* tests?/.test(output)&&!output.includes('skipped=')});
 }
-for(const name of ['eval','research','ask-user']){
+for(const name of ['eval','ask-user']){
   results.push({name,passed:execute(process.execPath,['scripts/run-smoke.mjs','--'+name]).ok});
 }
 const passed=results.filter(r=>r.passed).length;

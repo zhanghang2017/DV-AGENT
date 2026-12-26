@@ -63,6 +63,7 @@ class ReactLoopRunner:
         stop_on_tools: Any = None,
         stop_when_step_done: Any = None,
         max_rounds: int | None = None,
+        step_budget_rounds: int | None = None,
         stop_gate: Any = None,
         max_stop_gate_retries: int = 2,
     ) -> dict:
@@ -162,15 +163,22 @@ class ReactLoopRunner:
                 if code == "MODEL_CONTRACT_CHANGED":
                     ledger.reset_token_anchor()
                     continue
-                if code == "MODEL_OUTPUT_TRUNCATED" and not self.workflow and not final_reply:
+                if code == "MODEL_OUTPUT_TRUNCATED" and not self.workflow:
                     max_requests = ledger.limits["maxModelRequests"]
                     can_retry_trunc = not max_requests or run["metrics"]["modelRequests"] < max_requests
-                    if truncation_retries < 2 and can_retry_trunc:
+                    limit_retries = 1 if final_reply else 2
+                    if truncation_retries < limit_retries and can_retry_trunc:
                         truncation_retries += 1
-                        pending_feedback = (
-                            "[执行反馈] 上一次回复因达到单次模型输出长度上限而被截断。"
-                            "请将待输出内容或工具参数拆分为更小的增量步骤分步执行，避免在单次调用中生成过长内容。"
-                        )
+                        if final_reply:
+                            pending_feedback = (
+                                "[执行反馈] 上一次最终总结因达到单次模型输出长度上限而被截断。"
+                                "请精简篇幅，以清晰的结构化要点直接输出核心结论与已交付产物索引，避免冗长重复。"
+                            )
+                        else:
+                            pending_feedback = (
+                                "[执行反馈] 上一次回复因达到单次模型输出长度上限而被截断。"
+                                "请拆分为更小的增量步骤分步执行；若需写入长文本、HTML 或长脚本，请使用 artifact_write(append=True) 分段写入并通过 workspace_exec(entryScript=...) 执行。"
+                            )
                         continue
                 raise
             truncation_retries = 0
@@ -236,6 +244,8 @@ class ReactLoopRunner:
                                 "mutated_page": mutated_page,
                                 "failed": True,
                                 "circuit_broken": circuit_broken,
+                                "last_tool_failed": last_failed,
+                                "content": str(response.get("content") or "").strip(),
                                 "error": nudge_reason or last_error,
                                 "stop_reason": "gate_unmet",
                             }
@@ -281,7 +291,7 @@ class ReactLoopRunner:
             last_failed = batch_res.last_failed
             last_error = batch_res.last_error
             policy_blocked = batch_res.policy_blocked
-            circuit_broken = circuit_broken or batch_res.circuit_broken
+            circuit_broken = batch_res.circuit_broken
             self.last_known_url = batch_res.last_known_url
             self.last_action_sig = batch_res.last_action_sig
             self.same_action_streak = batch_res.same_action_streak
@@ -303,8 +313,26 @@ class ReactLoopRunner:
                 return {"mutated_page": mutated_page, "failed": last_failed, "circuit_broken": circuit_broken, "error": last_error}
             if stop_when_step_done is not None:
                 matched_step = next((s for s in (run.get("todos") or []) if s.get("id") == stop_when_step_done), None)
-                if matched_step and matched_step.get("status") == "done" and not browser_block_reason(run):
-                    return {"mutated_page": mutated_page, "failed": last_failed, "circuit_broken": circuit_broken, "error": last_error}
+                if matched_step:
+                    step_status = matched_step.get("status")
+                    if step_status == "done" and not browser_block_reason(run):
+                        return {"mutated_page": mutated_page, "failed": last_failed, "circuit_broken": circuit_broken, "error": last_error}
+                    if step_status == "failed":
+                        return {
+                            "mutated_page": mutated_page,
+                            "failed": True,
+                            "circuit_broken": circuit_broken,
+                            "error": str(matched_step.get("result") or last_error or "步骤已标记为失败"),
+                            "step_marked_failed": True,
+                        }
+            if step_budget_rounds is not None and node_rounds >= step_budget_rounds:
+                return {
+                    "mutated_page": mutated_page,
+                    "failed": True,
+                    "circuit_broken": circuit_broken,
+                    "step_budget_exceeded": True,
+                    "error": f"单步执行已达轮数上限（{step_budget_rounds} 轮），尚未通过 todo_update 更新状态",
+                }
 
             if batch_res.circuit_broken and not batch_res.mutated_page and (all_called_exhausted or not has_other_available):
                 consecutive_circuit_broken_rounds += 1
@@ -347,7 +375,7 @@ class ReactLoopRunner:
                         pending_feedback = (
                             f"[阻塞恢复引导] 检测到作用域阻塞（{top_b.get('code')}: {top_b.get('message')}）。"
                             "请先结合 TaskSnapshot 定位未决问题，仅执行一次适用的最小只读验证或可信恢复入口（如 uncertain_action_resolve / browser_handoff / 切换可用标签页）；"
-                            "若仍无法恢复，请调用 completion_submit(status='incomplete') 或 ask_user 明确说明阻塞。"
+                            "若仍无法恢复，请通过 ask_user 或直接向用户清晰说明阻塞原因。"
                         )
                 elif batch_res.circuit_broken or (
                     batch_res.last_failed

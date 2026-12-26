@@ -249,14 +249,16 @@ class OfficialPlaywrightMcpUpgradeTests(unittest.IsolatedAsyncioTestCase):
         # Phase 2.2: browser_tabs is NOT unconditionally readonly
         self.assertNotEqual(registry.classifications["browser_tabs"], "readonly")
 
-        # Phase 4.1: research worker gets official readonly + navigate tools and never mutating tools
-        worker_reg = build_worker_registry(registry, allow_isolated_browser=True)
-        self.assertIn("browser_snapshot", worker_reg.entries)
-        self.assertIn("browser_find", worker_reg.entries)
-        self.assertIn("browser_wait_for", worker_reg.entries)
-        self.assertIn("browser_take_screenshot", worker_reg.entries)
-        self.assertIn("browser_navigate", worker_reg.entries)
+        # Parallel workers expose readonly web tools (e.g. web_fetch) and never mutating/browser page tools
+        registry.register(
+            _tool_def("web_fetch"),
+            lambda _a: None,
+            classification="readonly",
+        )
+        worker_reg = build_worker_registry(registry)
+        self.assertIn("web_fetch", worker_reg.entries)
         self.assertNotIn("browser_click", worker_reg.entries)
+        self.assertNotIn("browser_navigate", worker_reg.entries)
 
         # Phase 4.1: official read tools qualify as uncertain-action recovery evidence
         for name in ("browser_snapshot", "browser_find", "browser_take_screenshot"):

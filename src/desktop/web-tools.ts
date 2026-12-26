@@ -2,6 +2,7 @@ import { bounded } from './control.js';
 import { currentSearchEngine, searchURL, type SearchEngineId } from './search-url.js';
 import {
   decodeHtmlEntities,
+  extractWebPageMarkdown,
   htmlToReadableMarkdown,
   htmlToReadableText,
   looksLikeSpaShell,
@@ -250,7 +251,7 @@ export function classifyNetworkError(error: unknown): WebClassification {
   const message = error instanceof Error ? error.message : String(error ?? '');
   const code = String((error as { code?: unknown; cause?: { code?: unknown } } | null)?.code
     ?? (error as { cause?: { code?: unknown } } | null)?.cause?.code ?? '');
-  if (code === 'WEB_AUTH_DENIED' || code === 'BROWSER_OP_AUTH_DENIED' || code === 'WEB_TARGET_BLOCKED' || code === 'WEB_SOURCE_OUT_OF_SCOPE' || code === 'WEB_INVALID_URL') {
+  if (code === 'WEB_AUTH_DENIED' || code === 'BROWSER_OP_AUTH_DENIED' || code === 'WEB_TARGET_BLOCKED' || code === 'WEB_ORIGIN_UNREACHABLE' || code === 'WEB_SOURCE_OUT_OF_SCOPE' || code === 'WEB_INVALID_URL') {
     return {
       requestStatus: 'blocked_by_policy',
       contentStatus: 'blocked',
@@ -328,6 +329,8 @@ interface FetchPolicy {
   renderPage?: (page: WebFetchResponse, limit: number, offset: number) => Promise<WebFetchResponse>;
   assertTarget?: (url: string) => void;
   recordResponse?: (requested: string, actual: string, status: number, retryAfterMs?: number, headers?: Headers) => void;
+  recordNetworkError?: (url: string, code: string, message: string) => void;
+  recordSuccess?: (url: string) => void;
 }
 
 export interface WebFetchResponse {
@@ -879,8 +882,65 @@ export async function runWebSearch(
   };
 }
 
+interface WebFetchCacheEntry {
+  finalUrl: string;
+  status: number;
+  responseState: ReturnType<typeof classifyHttpResponse>;
+  contentType: string;
+  title: string;
+  text: string;
+  needsBrowserRender: boolean;
+  fetchedAt: number;
+}
+
+const WEB_FETCH_CACHE_TTL_MS = 5 * 60 * 1000;
+const WEB_FETCH_CACHE_MAX_ENTRIES = 32;
+const WEB_FETCH_CACHE_MAX_CHARS = 1_500_000;
+const webFetchCaches = new WeakMap<FetchImpl, Map<string, WebFetchCacheEntry>>();
+
+function getWebFetchCache(fetchImpl: FetchImpl): Map<string, WebFetchCacheEntry> {
+  let cache = webFetchCaches.get(fetchImpl);
+  if (!cache) {
+    cache = new Map();
+    webFetchCaches.set(fetchImpl, cache);
+  }
+  return cache;
+}
+
+function buildWebFetchResult(entry: WebFetchCacheEntry, offset: number, maxChars: number): WebFetchResponse {
+  const totalChars = entry.text.length;
+  const start = Math.min(offset, totalChars);
+  const end = Math.min(start + maxChars, totalChars);
+  const truncated = end < totalChars;
+  const slice = entry.text.slice(start, end);
+  const contentStatus: WebContentStatus = entry.needsBrowserRender
+    ? 'needs_render'
+    : slice.trim()
+      ? 'usable'
+      : 'empty';
+  const recovery: WebRecoveryState = contentStatus === 'empty'
+    ? { retryable: false, nextAction: 'adjust_query', reason: '页面返回空内容', executed: true }
+    : truncated
+      ? { retryable: false, nextAction: 'paginate', reason: '内容已截断，可通过 offset 分段读取剩余内容', executed: true }
+      : { retryable: false, nextAction: 'none', reason: '内容可用', executed: true };
+  return {
+    url: entry.finalUrl,
+    status: entry.status,
+    ...entry.responseState,
+    contentStatus,
+    recovery,
+    contentType: entry.contentType,
+    title: entry.title,
+    text: slice,
+    truncated,
+    totalChars,
+    offset: start,
+    ...(entry.needsBrowserRender ? { needsBrowserRender: true } : {}),
+  };
+}
+
 export async function runWebFetch(
-  args: { url?: unknown; maxChars?: unknown; offset?: unknown; jsonFields?: unknown },
+  args: { url?: unknown; maxChars?: unknown; offset?: unknown; jsonFields?: unknown; refresh?: unknown },
   authorize: AuthorizeFn,
   signal: AbortSignal,
   fetchImpl: FetchImpl = fetch,
@@ -907,27 +967,60 @@ export async function runWebFetch(
     typeof args.offset === 'number' && Number.isFinite(args.offset) && args.offset > 0
       ? Math.floor(args.offset)
       : 0;
+  const refresh = args.refresh === true;
+  const fieldsKey = Array.isArray(args.jsonFields) ? JSON.stringify(args.jsonFields) : '';
+  const cacheKey = `${parsed.href}\0${fieldsKey}`;
+  const cache = getWebFetchCache(fetchImpl);
+  if (!refresh) {
+    const cached = cache.get(cacheKey);
+    if (cached) {
+      if (Date.now() - cached.fetchedAt <= WEB_FETCH_CACHE_TTL_MS) {
+        if (policy?.assertTarget) await policy.assertTarget(parsed.href);
+        // Refresh LRU recency
+        cache.delete(cacheKey);
+        cache.set(cacheKey, cached);
+        return buildWebFetchResult(cached, offset, maxChars);
+      }
+      cache.delete(cacheKey);
+    }
+  }
 
-  const { response, finalUrl, reqSignal, cleanup } = await fetchWithAuthorizedRedirects(
-    parsed.href,
-    {
-      'User-Agent': USER_AGENT,
-      Accept: 'text/html,application/xhtml+xml,application/json,text/plain;q=0.9,*/*;q=0.8',
-      'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8',
-    },
-    authorize,
-    signal,
-    `后台读取网页\n${parsed.href}`,
-    fetchImpl,
-    MAX_REDIRECTS,
-    policy?.assertTarget,
-  );
+  let fetched: { response: Response; finalUrl: string; reqSignal: AbortSignal; cleanup: () => void };
+  try {
+    fetched = await fetchWithAuthorizedRedirects(
+      parsed.href,
+      {
+        'User-Agent': USER_AGENT,
+        Accept: 'text/html,application/xhtml+xml,application/json,text/plain;q=0.9,*/*;q=0.8',
+        'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8',
+      },
+      authorize,
+      signal,
+      `后台读取网页\n${parsed.href}`,
+      fetchImpl,
+      MAX_REDIRECTS,
+      policy?.assertTarget,
+    );
+  } catch (err) {
+    const errCode = String((err as { code?: unknown; cause?: { code?: unknown } } | null)?.code
+      ?? (err as { cause?: { code?: unknown } } | null)?.cause?.code ?? '');
+    const errMsg = err instanceof Error ? err.message : String(err ?? '');
+    if (errCode !== 'WEB_ORIGIN_UNREACHABLE' && errCode !== 'WEB_AUTH_DENIED' && errCode !== 'WEB_SOURCE_OUT_OF_SCOPE') {
+      policy?.recordNetworkError?.(parsed.href, errCode, errMsg);
+    }
+    throw err;
+  }
+  const { response, finalUrl, reqSignal, cleanup } = fetched;
   try {
     signal.throwIfAborted();
 
     const contentType = (response.headers.get('content-type') || 'text/plain').split(';')[0].trim().toLowerCase();
     const responseState = classifyHttpResponse(response.status, response.headers);
     policy?.recordResponse?.(parsed.href, finalUrl, response.status, responseState.retryAfterMs, response.headers);
+    if (response.ok) {
+      policy?.recordSuccess?.(parsed.href);
+      policy?.recordSuccess?.(finalUrl);
+    }
     if (!response.ok) {
       await response.body?.cancel().catch(() => {});
       return {url: finalUrl, status: response.status, ...responseState, contentType, title: '', text: '', truncated: false};
@@ -948,7 +1041,7 @@ export async function runWebFetch(
     let text = raw;
     let needsBrowserRender = false;
     if (contentType.includes('html')) {
-      const extracted = htmlToReadableText(raw, finalUrl);
+      const extracted = await extractWebPageMarkdown(raw, finalUrl);
       title = extracted.title;
       text = extracted.text;
       if (response.ok && looksLikeSpaShell(raw, text.length)) {
@@ -977,35 +1070,26 @@ export async function runWebFetch(
       }
     }
 
-    const totalChars = text.length;
-    const start = Math.min(offset, totalChars);
-    const end = Math.min(start + maxChars, totalChars);
-    const truncated = end < totalChars;
-    const slice = text.slice(start, end);
-    const contentStatus: WebContentStatus = needsBrowserRender
-      ? 'needs_render'
-      : slice.trim()
-        ? 'usable'
-        : 'empty';
-    const recovery: WebRecoveryState = contentStatus === 'empty'
-      ? { retryable: false, nextAction: 'adjust_query', reason: '页面返回空内容', executed: true }
-      : truncated
-        ? { retryable: false, nextAction: 'paginate', reason: '内容已截断，可通过 offset 分段读取剩余内容', executed: true }
-        : { retryable: false, nextAction: 'none', reason: '内容可用', executed: true };
-    return {
-      url: finalUrl,
+    const entry: WebFetchCacheEntry = {
+      finalUrl,
       status: response.status,
-      ...responseState,
-      contentStatus,
-      recovery,
+      responseState,
       contentType,
       title,
-      text: slice,
-      truncated,
-      totalChars,
-      offset: start,
-      ...(needsBrowserRender ? { needsBrowserRender: true } : {}),
+      text,
+      needsBrowserRender,
+      fetchedAt: Date.now(),
     };
+    if (response.status === 200 && text.length > 0 && text.length <= WEB_FETCH_CACHE_MAX_CHARS) {
+      cache.delete(cacheKey);
+      cache.set(cacheKey, entry);
+      while (cache.size > WEB_FETCH_CACHE_MAX_ENTRIES) {
+        const oldestKey = cache.keys().next().value;
+        if (oldestKey === undefined) break;
+        cache.delete(oldestKey);
+      }
+    }
+    return buildWebFetchResult(entry, offset, maxChars);
   } finally {
     cleanup();
   }

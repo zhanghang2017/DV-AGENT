@@ -10,7 +10,7 @@ import type {ToolResults} from './tool-results.js';
 import {type ArtifactsStore} from './artifacts.js';
 import {ResourceService} from './resource-service.js';
 import {WorkspaceSandbox} from './workspace-exec.js';
-import {researchOrigin,researchUrl,matchesResearchSource} from './research-scope.js';
+import {matchesResearchSource} from './research-scope.js';
 import {handleWorkspaceHostMethod,WORKSPACE_HOST_METHODS} from './host-workspace.js';
 import {BROWSER_HOST_METHODS,handleBrowserHostMethod} from './host-browser.js';
 import {browserExecutionError,type BrowserExecutionProvider} from './browser-mcp-host.js';
@@ -48,12 +48,9 @@ interface ActiveRun {
   agentTabs:Set<string>;
   browserOpGrants:Map<string,BrowserOpGrant>;
   webResponses:Map<string,{status:number;retryAt?:number;requestStatus?:string;contentStatus?:string;retryable?:boolean;retryAfterMs?:number;attempts?:number;blockedReason?:string}>;
+  originNetworkErrors:Map<string,{count:number;code:string;lastError:string}>;
   sourcePreference?:{mode:'prefer'|'only';sources:string[]};
-  researchUrls?:ReadonlySet<string>;
-  workerTabs?:Map<string,string>;
   workerControllers?:Map<string,AbortController>;
-  researchOrigins?:ReadonlySet<string>;
-  researchLocked?:boolean;
   sharedTabGrants:Map<string,string>;
   revokedSharedTabs:Set<string>;
   handoffPending?:boolean;
@@ -156,7 +153,7 @@ export class DesktopHost {
       agentTabs:new Set(),
       browserOpGrants:new Map(),
       webResponses:new Map(),
-      workerTabs:new Map(),
+      originNetworkErrors:new Map(),
       workerControllers:new Map(),
       sharedTabGrants,
       revokedSharedTabs:new Set(),
@@ -167,8 +164,15 @@ export class DesktopHost {
     const url=new URL(raw);
     return ['http:','https:'].includes(url.protocol)?`${profileId}|${url.host}${url.pathname}${url.search}`:undefined;
   }
+  private webOriginKey(raw:string,profileId=''){
+    try{
+      const url=new URL(raw);
+      return ['http:','https:'].includes(url.protocol)?`${profileId}|${url.origin}`:undefined;
+    }catch{return undefined;}
+  }
   private webPolicy(active:ActiveRun){
     const profileId=active.profileId||'';
+    const HARD_NET_ERR_RE=/ERR_TUNNEL_CONNECTION_FAILED|ERR_PROXY_CONNECTION_FAILED|ERR_NAME_NOT_RESOLVED|ERR_CONNECTION_REFUSED|ERR_CONNECTION_TIMED_OUT|ERR_ADDRESS_UNREACHABLE|ENOTFOUND|ECONNREFUSED|EAI_AGAIN/i;
     return {
       assertWebTarget:(raw:string)=>{
         const key=this.webTargetKey(raw,profileId);
@@ -176,6 +180,15 @@ export class DesktopHost {
         const preference=active.sourcePreference;
         if(preference?.mode==='only'&&!matchesResearchSource(raw,preference.sources)){
           throw Object.assign(new Error('网页超出用户确认的来源范围'),{code:'WEB_SOURCE_OUT_OF_SCOPE',executed:false});
+        }
+        const originKey=this.webOriginKey(raw,profileId);
+        const netErr=originKey?active.originNetworkErrors.get(originKey):undefined;
+        if(netErr&&netErr.count>=2){
+          const origin=new URL(raw).origin;
+          throw Object.assign(
+            new Error(`目标站点 ${origin} 在当前网络环境下已连续 ${netErr.count} 次连接失败（${netErr.code}），已停止重复尝试`),
+            {code:'WEB_ORIGIN_UNREACHABLE',executed:false},
+          );
         }
         const state=active.webResponses.get(key);
         if(state?.status===401||state?.status===403){
@@ -189,9 +202,31 @@ export class DesktopHost {
           throw Object.assign(new Error(`目标地址已连续失败 ${state.attempts} 次（HTTP ${state.status}），已停止重试`),{code:'WEB_TARGET_RETRY_EXHAUSTED',executed:false});
         }
       },
+      recordWebSuccess:(raw:string)=>{
+        const originKey=this.webOriginKey(raw,profileId);
+        if(originKey)active.originNetworkErrors.delete(originKey);
+      },
+      recordWebNetworkError:(raw:string,code:string,message:string)=>{
+        const match=HARD_NET_ERR_RE.exec(code)||HARD_NET_ERR_RE.exec(message);
+        if(!match)return;
+        const originKey=this.webOriginKey(raw,profileId);
+        if(!originKey)return;
+        const prev=active.originNetworkErrors.get(originKey);
+        active.originNetworkErrors.set(originKey,{
+          count:(prev?.count??0)+1,
+          code:match[0].toUpperCase(),
+          lastError:message.slice(0,200),
+        });
+      },
       recordWebResponse:(requested:string,actual:string,status:number,retryAfterMs?:number,headers?:Headers)=>{
         const classified=classifyHttpResponse(status,headers);
-        if(status<400)return;
+        if(status<400){
+          for(const raw of [requested,actual]){
+            const originKey=this.webOriginKey(raw,profileId);
+            if(originKey)active.originNetworkErrors.delete(originKey);
+          }
+          return;
+        }
         const effectiveRetryAfter=retryAfterMs??classified.retryAfterMs;
         for(const raw of [requested,actual]){
           const key=this.webTargetKey(raw,profileId);
@@ -301,7 +336,7 @@ export class DesktopHost {
     if(runId!==active.runId&&runId.startsWith(active.runId+':worker:')){
       const wc=active.workerControllers?.get(runId);
       if(wc&&!wc.signal.aborted)wc.abort();
-      this.closeResearchTab(active,runId);
+      this.closeWorkerWorkTab(active,runId);
       for(const p of [...this.permissions])if(p.runId===runId)p.resolve('deny');
       return true;
     }
@@ -309,9 +344,10 @@ export class DesktopHost {
     active.controller.abort();
     active.browserOpGrants.clear();
     active.webResponses.clear();
+    active.originNetworkErrors.clear();
     for(const wc of active.workerControllers?.values()??[])if(!wc.signal.aborted)wc.abort();
     if(active.agentTabs.has(active.target.tabId))active.target.tabId=active.initialTabId;
-    for(const workerId of active.workerTabs?.keys()??[])this.closeResearchTab(active,workerId);
+    for(const workerId of active.workerWorkTabs?.keys()??[])this.closeWorkerWorkTab(active,workerId);
     for(const tabId of active.agentTabs){
       const tab=this.tabs.items?.find(item=>item.id===tabId);
       if(tab?.hidden||(tab?.transient&&!active.handedOffTabs?.has(tabId)&&tab.agentWork!==false))this.tabs.close(tabId);
@@ -320,28 +356,7 @@ export class DesktopHost {
     for(const p of [...this.permissions])if(p.runId===runId||p.runId.startsWith(prefix))p.resolve('deny');
     return true;
   }
-  setResearchLock(runId:string,locked:boolean){
-    const active=this.actives.get(runId);
-    if(!active)return;
-    active.researchLocked=locked;
-    if(locked){
-      for(const workerId of active.workerTabs?.keys()??[])this.closeResearchTab(active,workerId);
-      active.researchOrigins=undefined;
-      active.researchUrls=undefined;
-    }
-  }
-  setResearchScope(runId:string,origins:unknown,urls?:unknown){
-    const active=this.get(runId);
-    if(active.runId!==runId)throw new Error('只能为父任务确认调研范围');
-    const next=Array.isArray(origins)?new Set(origins.map(researchOrigin)):undefined;
-    for(const workerId of active.workerTabs?.keys()??[])this.closeResearchTab(active,workerId);
-    const exact=Array.isArray(urls)&&urls.length?new Set(urls.map(researchUrl)):undefined;
-    if(exact&&[...exact].some(url=>!next?.has(researchOrigin(url))))throw new Error('调研网址超出批准的来源');
-    active.researchUrls=exact;
-    active.researchOrigins=next?.size?next:undefined;
-    if(active.researchOrigins)active.researchLocked=false;
-  }
-  private closeResearchTab(active:ActiveRun,workerId:string){
+  private closeWorkerWorkTab(active:ActiveRun,workerId:string){
     const wc=active.workerControllers?.get(workerId);
     if(wc&&!wc.signal.aborted)wc.abort();
     active.workerControllers?.delete(workerId);
@@ -357,15 +372,6 @@ export class DesktopHost {
       }
       void this.releaseRunResources(workerId);
     }
-    const tabId=active.workerTabs?.get(workerId);
-    if(!tabId)return;
-    active.workerTabs?.delete(workerId);
-    active.agentTabs.delete(tabId);
-    this.browserProvider?.invalidateTab?.(tabId,{clearQuarantine:true});
-    void this.releaseRunResources(workerId);
-    if(this.owners.get(tabId)===active.runId)this.owners.delete(tabId);
-    if(this.tabs.items.some(t=>t.id===tabId))this.tabs.close(tabId);
-    this.changed();
   }
   private releaseRunResources(runId:string):Promise<void>{
     return Promise.all([
@@ -377,10 +383,10 @@ export class DesktopHost {
     const active=this.actives.get(runId);
     if(!active&&runId.includes(':worker:')){
       const parent=this.actives.get(this.resolveRootRunId(runId));
-      if(parent)this.closeResearchTab(parent,runId);
+      if(parent)this.closeWorkerWorkTab(parent,runId);
     }
     if(active){
-      const workerIds=new Set([...(active.workerTabs?.keys()??[]),...(active.workerWorkTabs?.keys()??[])]);
+      const workerIds=new Set([...(active.workerWorkTabs?.keys()??[])]);
       this.cancel(runId);
       this.actives.delete(runId);
       for(const [tabId,owner] of this.owners)if(owner===runId)this.owners.delete(tabId);
@@ -565,7 +571,7 @@ export class DesktopHost {
           throw Object.assign(new Error('接管标签页已关闭或已不属于当前任务'),{code:'HANDOFF_TAB_UNAVAILABLE'});
         }
         if(!resume&&!active.handoffTab){
-          if(tab.hidden&&!tab.researchReady){
+          if(tab.hidden){
             tab.chatId=active.chatId;
             tab.sideOpen=this.tabs.items.find(item=>item.id===active.initialTabId)?.sideOpen;
             this.tabs.publishBackground(tab.id);
@@ -669,10 +675,8 @@ export class DesktopHost {
           authorize:(runId,scope,detail,options)=>this.authorize(runId,scope,detail,options),
           authorizeBrowserOperation:(runId,scope,detail,tabId)=>this.authorizeBrowserOperation(runId,scope,detail,tabId),
           webPolicy:runActive=>this.webPolicy(runActive),
-          setResearchLock:(runId,locked)=>this.setResearchLock(runId,locked),
           claimTab:(runId,tabId)=>this.claimTab(runId,tabId),
           releaseOwnerIfMatch:(tabId,runId)=>{if(this.owners.get(tabId)===runId)this.owners.delete(tabId);},
-          closeResearchTab:(runActive,workerRunId)=>this.closeResearchTab(runActive,workerRunId),
           pruneSharedGrants:runActive=>this.pruneSharedGrants(runActive),
           assertSharedTabAccess:(runActive,tabId)=>this.assertSharedTabAccess(runActive,tabId),
           isTabAllowed:(runActive,tabId)=>this.isTabAllowed(runActive,tabId),

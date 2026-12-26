@@ -293,7 +293,7 @@ class RuntimeV2FixesTests(unittest.IsolatedAsyncioTestCase):
         # artifact_list is non-deferred; heavy tools remain deferred
         self.assertFalse(is_deferred_tool("artifact_list"))
         self.assertTrue(is_deferred_tool("workspace_exec"))
-        self.assertTrue(is_deferred_tool("doc_write"))
+        self.assertTrue(is_deferred_tool("browser_drag"))
 
         # Request config fingerprint is deterministic and never includes API keys
         cfg = {"model": "m1", "baseURL": "https://ark.example/v3", "reasoningEffort": "medium"}
@@ -897,7 +897,7 @@ class RuntimeV2FixesTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("asset-1", buf.transient_images)
         self.assertIn("asset-1", buf.image_store)
 
-    async def test_post_mutation_convergence_guardrail_injects_once(self):
+    async def test_post_mutation_rounds_do_not_inject_pixel_nudge_prompts(self):
         from dv_agent.execution import ExecutionLedger
         from dv_agent.react_context import ContextService
 
@@ -917,8 +917,7 @@ class RuntimeV2FixesTests(unittest.IsolatedAsyncioTestCase):
             system={"role": "system", "content": "sys"}, workflow=None, final_reply=False, soft_land_reason=None,
             total_tool_rounds=25, tool_counts={}, node_prompt="", tool_filter=None, pending_feedback=None,
         )
-        self.assertTrue(any("写后收敛" in str(m.get("content")) for m in step.model_messages))
-        self.assertTrue(ledger.post_mutation_convergence_notified)
+        self.assertFalse(any("写后收敛" in str(m.get("content")) for m in step.model_messages))
 
 
 if __name__ == "__main__":

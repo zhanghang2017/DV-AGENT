@@ -160,10 +160,10 @@ export class ArtifactsStore{
     return realTarget;
   }
 
-  async write(chatId:string,filename:unknown,content:unknown,encoding:'utf8'|'base64'='utf8',runId?:string):Promise<ArtifactMeta>{
+  async write(chatId:string,filename:unknown,content:unknown,encoding:'utf8'|'base64'='utf8',runId?:string,append=false):Promise<ArtifactMeta>{
     if(typeof content!=='string')throw new Error('产物内容必须为字符串');
-    const buf=encoding==='base64'?Buffer.from(content,'base64'):Buffer.from(content,'utf8');
-    if(buf.byteLength>MAX_ARTIFACT_BYTES)throw new Error('产物文件超过 10 MiB 大小上限');
+    const chunk=encoding==='base64'?Buffer.from(content,'base64'):Buffer.from(content,'utf8');
+    if(chunk.byteLength>MAX_ARTIFACT_BYTES)throw new Error('产物文件超过 10 MiB 大小上限');
     const relative=normalizeArtifactName(filename);
     if(isRunDirectory(relative.split('/')[0]))throw new Error('内部产物目录不可写');
     const {name,dir,target}=this.resolvePath(chatId,runId?this.draftName(runId,relative):relative);
@@ -183,6 +183,19 @@ export class ArtifactsStore{
       }catch(error:any){
         if(error?.code==='ENOENT')break;
         throw error;
+      }
+    }
+    let buf=chunk;
+    if(append){
+      try{
+        const existingTarget=await this.assertExistingWithin(dir,target);
+        const existingBuf=await readFile(existingTarget);
+        if(existingBuf.byteLength+chunk.byteLength>MAX_ARTIFACT_BYTES){
+          throw new Error('产物文件超过 10 MiB 大小上限');
+        }
+        buf=Buffer.concat([existingBuf,chunk]);
+      }catch(error:any){
+        if(error?.code!=='ENOENT'&&error?.message!=='产物文件不存在')throw error;
       }
     }
     await mkdir(path.dirname(target),{recursive:true});

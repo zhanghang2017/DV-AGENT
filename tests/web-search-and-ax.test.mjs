@@ -294,3 +294,57 @@ test('htmlToReadableText prunes hidden mobile containers and deduplicates repeat
   const extractedDup = htmlToReadableMarkdown(htmlWithUnstyledDup, 'https://www.stats.gov.cn/sj/zxfb/demo2.html');
   assert.equal((extractedDup.text.match(/全国规模以上工业增加值同比实际增长4\.6%/g) || []).length, 1);
 });
+
+test('runWebFetch caches 200 responses for pagination and bypasses cache on refresh', async () => {
+  let fetchCalls = 0;
+  const longText = 'A'.repeat(1200) + 'B'.repeat(1200);
+  const fakeFetch = async () => {
+    fetchCalls += 1;
+    return new Response(longText, { status: 200, headers: { 'content-type': 'text/plain; charset=utf-8' } });
+  };
+  const authorize = async () => {};
+  const controller = new AbortController();
+
+  const p1 = await runWebFetch({ url: 'https://arxiv.org/html/cache-demo', maxChars: 1000, offset: 0 }, authorize, controller.signal, fakeFetch);
+  assert.equal(fetchCalls, 1);
+  assert.equal(p1.truncated, true);
+  assert.equal(p1.text.length, 1000);
+
+  const p2 = await runWebFetch({ url: 'https://arxiv.org/html/cache-demo', maxChars: 1000, offset: 1200 }, authorize, controller.signal, fakeFetch);
+  assert.equal(fetchCalls, 1);
+  assert.equal(p2.offset, 1200);
+  assert.ok(p2.text.startsWith('BBB'));
+
+  await runWebFetch({ url: 'https://arxiv.org/html/cache-demo', maxChars: 1000, offset: 0, refresh: true }, authorize, controller.signal, fakeFetch);
+  assert.equal(fetchCalls, 2);
+});
+
+test('extractWebPageMarkdown uses Defuddle to preserve MDN intro, properties table, and code blocks', async () => {
+  const { extractWebPageMarkdown } = await import('../dist/desktop/web-extract.js');
+  const mdnHtml = `<!doctype html><html><head><title>GET request method - HTTP | MDN</title></head><body>
+    <header><nav>References &gt; HTTP &gt; Request methods</nav></header>
+    <main><article class="main-page-content">
+      <h1>GET</h1>
+      <section class="content-section">
+        <p>The HTTP <strong>GET</strong> method requests a representation of the specified resource. Requests using GET should only be used to request data.</p>
+        <table class="properties"><tbody>
+          <tr><th>Request has body</th><td>No</td></tr>
+          <tr><th>Successful response has body</th><td>Yes</td></tr>
+          <tr><th>Safe</th><td>Yes</td></tr>
+          <tr><th>Idempotent</th><td>Yes</td></tr>
+          <tr><th>Cacheable</th><td>Yes</td></tr>
+        </tbody></table>
+      </section>
+      <section>
+        <h2>Syntax</h2>
+        <pre><code>GET /contact HTTP/1.1</code></pre>
+      </section>
+    </article></main>
+  </body></html>`;
+  const extracted = await extractWebPageMarkdown(mdnHtml, 'https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Methods/GET');
+  assert.match(extracted.text, /requests a representation of the specified resource/);
+  assert.match(extracted.text, /Safe\s*\|\s*Yes/);
+  assert.match(extracted.text, /Idempotent\s*\|\s*Yes/);
+  assert.match(extracted.text, /Cacheable\s*\|\s*Yes/);
+  assert.match(extracted.text, /GET \/contact HTTP\/1\.1/);
+});

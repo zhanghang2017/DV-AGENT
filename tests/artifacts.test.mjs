@@ -88,3 +88,12 @@ test('scoped writes preserve identity across revisions and isolate identical nam
   assert.equal(await readFile(updated.path,'utf8'),'updated');
   assert.equal(await readFile(other.path,'utf8'),'other');
 });
+
+test('ArtifactsStore.write supports append mode atomically for chunked scripts and HTML',async t=>{
+  const dir=await mkdtemp(path.join(os.tmpdir(),'dv-art-append-'));
+  t.after(()=>rm(dir,{recursive:true,force:true}));
+  const store=new ArtifactsStore(dir);
+  await store.write('chat','.scratch/build.py','line1\n','utf8','run1',true);
+  const appended=await store.write('chat','.scratch/build.py','line2\n','utf8','run1',true);
+  assert.equal(await readFile(appended.path,'utf8'),'line1\nline2\n');
+});

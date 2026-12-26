@@ -178,7 +178,7 @@ export async function handleWorkspaceHostMethod(
   }
   if(method==='artifact.write'){
     if(!ctx.artifacts)throw new Error('产物工作区未配置');
-    const written=await ctx.artifacts.write(active.chatId,args.name,args.content,args.encoding==='base64'?'base64':'utf8',args.scoped===true?active.runId:undefined);
+    const written=await ctx.artifacts.write(active.chatId,args.name,args.content,args.encoding==='base64'?'base64':'utf8',args.scoped===true?active.runId:undefined,args.append===true);
     if(ctx.resources&&written?.name){
       await ctx.resources.register(resCtx,{
         provider:'workspace',
@@ -238,8 +238,19 @@ export async function handleWorkspaceHostMethod(
     const artifacts=ctx.artifacts;
     if(!artifacts)throw new Error('产物工作区未配置');
     const runId=args.scoped===true?active.runId:undefined;
+    let execArgs=args;
+    if((typeof args.code!=='string'||!args.code.trim())&&typeof args.entryScript==='string'&&args.entryScript.trim()){
+      const scriptPath=await artifacts.resolveAnalysisInput(active.chatId,args.entryScript.trim(),runId);
+      const scriptHandle=await open(scriptPath,'r');
+      try{
+        const st=await scriptHandle.stat();
+        if(!st.isFile()||st.size>64*1024)throw new Error('入口脚本必须是 64 KiB 以内的普通文件');
+        const scriptBytes=await readHandleBytes(scriptHandle,st.size+1,null);
+        execArgs={...args,code:scriptBytes.toString('utf8')};
+      }finally{await scriptHandle.close();}
+    }
     return ctx.sandbox.execute({
-      args,
+      args:execArgs,
       readInput:async input=>{
         if(input.resourceRef?.resourceId&&ctx.resources){
           const mat=await ctx.resources.materialize(resCtx,input.resourceRef);

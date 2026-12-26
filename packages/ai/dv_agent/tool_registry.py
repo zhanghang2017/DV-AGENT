@@ -275,7 +275,7 @@ class ToolRegistry:
                 else bool(allow_offload)
             ),
             allow_in_final_reply_with_deliverables=(
-                name in {"artifact_write", "artifact_edit", "artifact_submit", "artifact_read", "artifact_list", "doc_write", "doc_read", "tool_result_read", "resource_read", "resource_list", "todo_update"}
+                name in {"artifact_write", "artifact_edit", "artifact_submit", "artifact_read", "artifact_list", "doc_read", "tool_result_read", "resource_read", "resource_list", "todo_update"}
                 if allow_in_final_reply_with_deliverables is None
                 else bool(allow_in_final_reply_with_deliverables)
             ),
@@ -466,7 +466,13 @@ def register_tool_search(registry: ToolRegistry, session, run: dict, host) -> No
         activate_tools(run, registry, matched_names)
         return {
             "activated": matched_names,
-            "tools": matched,
+            "summaries": [
+                {
+                    "name": d["function"]["name"],
+                    "description": str(d["function"].get("description") or "")[:160],
+                }
+                for d in matched
+            ],
             "totalMatched": len(matched),
             **({"unavailable": unavailable} if unavailable else {}),
         }
@@ -476,7 +482,7 @@ def register_tool_search(registry: ToolRegistry, session, run: dict, host) -> No
             "type": "function",
             "function": {
                 "name": "tool_search",
-                "description": "按工具名或关键词检索并激活延迟加载的扩展工具，返回完整参数定义供后续轮次调用",
+                "description": "按工具名或关键词检索并激活延迟加载的扩展工具，激活后下一轮即可直接调用",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -608,7 +614,7 @@ def seed_activated_tools(run: dict, chat: dict, registry: ToolRegistry) -> list[
         target = str(item.get("filename") or item.get("path") or item.get("name") or "").strip().lower()
         fmt = str(item.get("extension") or item.get("format") or "").strip().lower().lstrip(".")
         if any(target.endswith(ext) for ext in _DOC_DELIVERABLE_EXTS) or fmt in {"docx", "xlsx", "pptx", "pdf"}:
-            names.append("doc_write")
+            names.append("workspace_exec")
     if run.get("confirmedDocumentTargets"):
-        names.append("doc_write")
+        names.append("workspace_exec")
     return activate_tools(run, registry, names)
