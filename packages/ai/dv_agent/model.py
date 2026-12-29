@@ -143,10 +143,19 @@ class ModelClient:
         if no_response_format is None:
             no_response_format = self._no_response_format = set()
 
+        strict = config.get("_strictExplore") is True and isinstance(config.get("_exploreTrace"), list)
+        telemetry = config.get("_exploreTrace")
+
         async def emit_usage(raw_usage):
+            usage = parse_usage(raw_usage) or {}
+            if isinstance(telemetry, list) and telemetry:
+                telemetry[-1]["reasoningTokens"] = usage.get("reasoningTokens")
+                telemetry[-1]["cachedTokens"] = usage.get("cachedTokens")
+            if strict and usage.get("reasoningTokens", 0) > 0:
+                raise AppError("Unexpected reasoning usage", "EXPLORE_REASONING")
             if not on_usage:
                 return
-            parsed = parse_usage(raw_usage)
+            parsed = usage
             if parsed:
                 res = on_usage(parsed)
                 if inspect.isawaitable(res):
@@ -164,6 +173,10 @@ class ModelClient:
             if not isinstance(reasoning, str) or not reasoning:
                 reasoning = part.get("reasoning")
             if isinstance(reasoning, str) and reasoning:
+                if strict:
+                    if telemetry:
+                        telemetry[-1]["reasoningObserved"] = True
+                    raise AppError("Unexpected reasoning content", "EXPLORE_REASONING")
                 await notify_phase("thinking")
                 reasoning_text += reasoning
                 if on_reasoning:
@@ -202,7 +215,7 @@ class ModelClient:
         payload = {"model": config["model"], "messages": messages, "stream": True}
         disable_thinking = config.get("_disableThinking") is True
         reasoning_effort = config.get("reasoningEffort")
-        if disable_thinking and model_key not in no_thinking:
+        if strict or (disable_thinking and model_key not in no_thinking):
             payload["thinking"] = {"type": "disabled"}
         elif isinstance(reasoning_effort, str) and reasoning_effort.strip() and model_key not in no_reasoning_effort:
             payload["reasoning_effort"] = reasoning_effort.strip()
@@ -220,16 +233,22 @@ class ModelClient:
         try:
             async with asyncio.timeout(600):
                 for attempt in range(4):
+                    if strict and (payload.get("thinking") != {"type": "disabled"} or "reasoning_effort" in payload):
+                        raise AppError("Invalid exploration request", "EXPLORE_POLICY")
+                    if isinstance(telemetry, list):
+                        telemetry.append({"thinking": payload.get("thinking"), "effort": payload.get("reasoning_effort"), "attempt": attempt})
                     async with self.client.stream("POST", url, json=payload, headers=headers) as response:
                         if response.is_error or 300 <= getattr(response, "status_code", 200) < 400:
                             raw = await response.aread()
+                            if strict and response.status_code in (400, 422) and b"thinking" in raw.lower():
+                                raise AppError("Thinking control rejected", "EXPLORE_POLICY")
                             if attempt < 3 and response.status_code in (400, 422):
                                 retried = False
                                 if "stream_options" in payload and b"stream_options" in raw:
                                     no_stream_opts.add(url)
                                     payload.pop("stream_options", None)
                                     retried = True
-                                if "thinking" in payload and (b"thinking" in raw or not retried):
+                                if not strict and "thinking" in payload and (b"thinking" in raw or not retried):
                                     no_thinking.add(model_key)
                                     payload.pop("thinking", None)
                                     if isinstance(reasoning_effort, str) and reasoning_effort.strip() and model_key not in no_reasoning_effort:
@@ -364,7 +383,7 @@ def compaction_model_config(model_config: dict) -> dict:
         return model_config
     updated = dict(model_config)
     raw_max = updated.get("maxTokens")
-    updated["maxTokens"] = min(raw_max, 8192) if isinstance(raw_max, int) and raw_max > 0 else 8192
+    updated["maxTokens"] = min(raw_max, 2500) if isinstance(raw_max, int) and raw_max > 0 else 2500
     updated["_disableThinking"] = True
     if updated.get("adaptiveReasoning") is False:
         return updated

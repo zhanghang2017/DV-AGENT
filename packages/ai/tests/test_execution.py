@@ -293,8 +293,9 @@ class ExecutionTests(unittest.IsolatedAsyncioTestCase):
         tool_msgs = [m for m in chat['messages'] if m.get('role') == 'tool']
         self.assertEqual(json.loads(tool_msgs[0]['content'])['data'], 'm' * 9000)
         spilled = json.loads(tool_msgs[1]['content'])
-        self.assertEqual(spilled['previewChars'], 4000)
-        self.assertEqual(len(spilled['preview']), 4000)
+        self.assertEqual(spilled['topLevelType'], 'object')
+        self.assertIn('data', spilled['structure'])
+        self.assertNotIn('preview', spilled)
 
     def test_budget_watermark_uses_default_safety_max_requests(self):
         run = {'runId': 'r-wm'}

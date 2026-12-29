@@ -303,12 +303,13 @@ class TestKernelCapabilities(unittest.IsolatedAsyncioTestCase):
         compare_fn = reg.entries["browser_visual_compare"][1]
         verify_fn = reg.entries["verification_submit"][1]
 
-        # Explicit skill_sample must be rejected
-        with self.assertRaises(AppError):
-            await compare_fn({"referenceId": "skill_img:sk:bar.png", "zoneId": "__full_page__"})
+        sample = await compare_fn({"referenceId": "skill_img:sk:bar.png"})
+        self.assertEqual(sample["status"], "compared")
+        self.assertNotIn("visualTargets", run)
+        run["verificationPolicy"] = {"mode": "visual", "requiredTargetIds": ["page"]}
 
         # Default selection picks uploaded design image, NOT skill_sample, and requests fullPage=True
-        res = await compare_fn({"zoneId": "__full_page__"})
+        res = await compare_fn({"zoneId": "__full_page__", "targetId": "page"})
         self.assertEqual(res["referenceId"], "att_design_1")
         self.assertTrue(shot_calls[-1]["args"].get("fullPage"))
         # P1-2: Host returned captureScope="viewport" -> full-page verification_submit must reject!
@@ -353,7 +354,7 @@ class TestKernelCapabilities(unittest.IsolatedAsyncioTestCase):
         from dv_agent.browser_tools import register_browser_tools
         from dv_agent.plan_control_tools import _normalize_todos_payload
         from dv_agent.uncertain_action_tools import register_uncertain_action_tools
-        from dv_agent.visual_compare import reopen_stale_visual_todos
+        from dv_agent.visual_verification import reopen_stale_visual_todos
 
         # 1. Cropping a skill_sample MUST preserve purpose='sample' and cannot be used as visual reference
         media = RunMediaBuffer()
@@ -445,9 +446,9 @@ class TestKernelCapabilities(unittest.IsolatedAsyncioTestCase):
         compare_fn = reg.entries["browser_visual_compare"][1]
         verify_fn = reg.entries["verification_submit"][1]
 
-        # Cropped skill sample MUST be rejected as reference
-        with self.assertRaises(AppError):
-            await compare_fn({"referenceId": sample_crop["cropId"], "zoneId": "zone-a", "targetKind": "region"})
+        sample = await compare_fn({"referenceId": sample_crop["cropId"]})
+        self.assertEqual(sample["status"], "compared")
+        run["todos"] = [{"id": "step-a", "title": "Zone A", "verification": "visual", "zoneId": "zone-a"}]
 
         # Compare zone-a bound to step-a
         cmp_a = await compare_fn({
@@ -527,7 +528,7 @@ class TestKernelCapabilities(unittest.IsolatedAsyncioTestCase):
         from dv_agent.browser_tools import register_browser_tools
         from dv_agent.plan_control_tools import _normalize_todos_payload
         from dv_agent.uncertain_action_tools import register_uncertain_action_tools
-        from dv_agent.visual_compare import mark_visual_evidence_stale, reopen_stale_visual_todos
+        from dv_agent.visual_verification import mark_visual_evidence_stale, reopen_stale_visual_todos
 
         media = RunMediaBuffer()
         full_b64 = _png_b64(200, 120, color=(20, 40, 80))
@@ -599,6 +600,11 @@ class TestKernelCapabilities(unittest.IsolatedAsyncioTestCase):
         compare_fn = reg.entries["browser_visual_compare"][1]
         verify_fn = reg.entries["verification_submit"][1]
 
+        run["verificationPolicy"] = {"mode": "visual", "requiredTargetIds": ["tgt-canvas", "tgt-a", "tgt-b"]}
+        run["todos"] = [
+            {"id": "step-a", "title": "A", "status": "in_progress", "verification": "visual", "targetId": "tgt-a", "zoneId": "zone-a"},
+            {"id": "step-b", "title": "B", "status": "in_progress", "verification": "visual", "targetId": "tgt-b", "zoneId": "zone-b"},
+        ]
         # 1. Bind canvas target, then child region targets A & B
         await compare_fn({
             "referenceId": "design_full",
@@ -937,7 +943,8 @@ class TestKernelCapabilities(unittest.IsolatedAsyncioTestCase):
         )
         from dv_agent.uncertain_action_tools import register_uncertain_action_tools
         from dv_agent.tool_registry import ToolRegistry
-        from dv_agent.visual_compare import get_visual_state, record_visual_evidence
+        from dv_agent.visual_state import get_visual_state
+        from dv_agent.visual_verification import record_visual_evidence
 
         run = {
             "runId": "run-craft-vis",

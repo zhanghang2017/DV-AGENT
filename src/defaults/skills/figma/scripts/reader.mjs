@@ -212,7 +212,7 @@ export function createFigmaReader({token,fetcher=fetch}){
     return hit;
   };
   async function get(path,params){
-    if(!token)throw new FigmaError('请先在 DV-AGENT 设置中填写 Figma 个人访问令牌');
+    if(!token)throw new FigmaError('请填写 Figma 个人访问令牌（FIGMA_ACCESS_TOKEN）');
     const url=new URL(path,API_ORIGIN);
     url.search=new URLSearchParams(params).toString();
     let response;
@@ -228,30 +228,90 @@ export function createFigmaReader({token,fetcher=fetch}){
   }
 
   async function listFrames({url}){
-    const {fileKey,fileUrl}=parseLink(url);
+    const {fileKey,fileUrl,selection}=parseLink(url);
     const data=await get('/v1/files/'+fileKey,{depth:'4'});
     if(!Array.isArray(data?.document?.children))throw new FigmaError('Figma 未返回有效的页面列表');
     const frames=[];
+    const topLevelNodes=[];
     let bytes=Buffer.byteLength(JSON.stringify({file:short(data.name),frames,truncated:true}));
     let truncated=false;
     function visit(parent,page){
       if(!Array.isArray(parent.children))return;
       for(const node of parent.children){
         if(node.visible===false)continue;
-        if(frames.length>=MAX_LAYERS||bytes>PAGE_BYTES){truncated=true;break;}
         if(node.type==='SECTION')visit(node,page);
         if(node.type==='FRAME'||node.type==='COMPONENT'||node.type==='COMPONENT_SET'){
+          topLevelNodes.push(node);
+          if(frames.length>=MAX_LAYERS||bytes>PAGE_BYTES){truncated=true;continue;}
           const size=bounds(node);
           const frame={id:node.id,name:short(node.name),page,width:size?.width,height:size?.height,
             url:fileUrl+'?'+new URLSearchParams({'node-id':node.id})};
           bytes+=Buffer.byteLength(JSON.stringify(frame))+1;
-          if(bytes>PAGE_BYTES){truncated=true;break;}
+          if(bytes>PAGE_BYTES){truncated=true;continue;}
           frames.push(frame);
         }
       }
     }
     for(const page of data.document.children)visit(page,short(page.name));
-    return {file:short(data.name),frames,truncated};
+    if(!selection){
+      return {file:short(data.name),frames,truncated};
+    }
+    const id=normalizeNodeId(selection);
+    const topFrame=frames.find(f=>f.id===id);
+    const topCanvas=topFrame?null:data.document.children.find(p=>p.id===id);
+    if(topFrame||topCanvas){
+      const targetNode=topFrame??{
+        id:topCanvas.id,
+        name:short(topCanvas.name),
+        type:'CANVAS',
+        url:fileUrl+'?'+new URLSearchParams({'node-id':topCanvas.id}),
+      };
+      return {file:short(data.name),scope:'top_level_frame',targetNode,frames,truncated};
+    }
+    const nodeData=await get('/v1/files/'+fileKey+'/nodes',{ids:id,depth:'1'});
+    const node=nodeData?.nodes?.[id]?.document;
+    if(!node)throw new FigmaError('未找到指定的 Figma 节点，请检查画板链接或节点 ID');
+    const box=node.absoluteBoundingBox;
+    const findInSubtree=(root,targetId)=>{
+      if(!root||typeof root!=='object')return false;
+      if(root.id===targetId)return true;
+      return Array.isArray(root.children)&&root.children.some(c=>findInSubtree(c,targetId));
+    };
+    let parentNode=topLevelNodes.find(top=>findInSubtree(top,id))??null;
+    if(!parentNode&&box){
+      const cx=box.x+box.width/2,cy=box.y+box.height/2;
+      parentNode=topLevelNodes.find(top=>{
+        const pb=top.absoluteBoundingBox;
+        return pb&&cx>=pb.x&&cx<=pb.x+pb.width&&cy>=pb.y&&cy<=pb.y+pb.height;
+      })??null;
+    }
+    const pBox=parentNode?.absoluteBoundingBox;
+    let positionHint,boundsInParent;
+    if(pBox&&box&&pBox.width>0&&pBox.height>0){
+      const relX=(box.x+box.width/2-pBox.x)/pBox.width;
+      const relY=(box.y+box.height/2-pBox.y)/pBox.height;
+      const v=relY<0.35?'top':relY>0.65?'bottom':'middle';
+      const h=relX<0.35?'left':relX>0.65?'right':'center';
+      positionHint=v==='middle'&&h==='center'?'center':`${v}-${h}`;
+      boundsInParent={x:round(box.x-pBox.x),y:round(box.y-pBox.y),width:round(box.width),height:round(box.height)};
+    }
+    const parentFrame=parentNode?compact({
+      id:parentNode.id,
+      name:short(parentNode.name),
+      width:pBox?round(pBox.width):undefined,
+      height:pBox?round(pBox.height):undefined,
+    }):undefined;
+    const targetNode=compact({
+      id:node.id,
+      name:short(node.name),
+      type:node.type,
+      bounds:bounds(node),
+      absoluteBounds:box?{x:round(box.x),y:round(box.y),width:round(box.width),height:round(box.height)}:undefined,
+      boundsInParent,
+      positionHint,
+      url:fileUrl+'?'+new URLSearchParams({'node-id':node.id}),
+    });
+    return {file:short(data.name),scope:'partial_node',targetNode,...(parentFrame?{parentFrame}:{}),frames:[],truncated:false};
   }
 
   async function readOutline({url,nodeId,depth,query,region,cursor}={}){
@@ -307,7 +367,8 @@ export function createFigmaReader({token,fetcher=fetch}){
     }
     const {key,file,node}=snap;
     const origin=node.absoluteBoundingBox;
-    const frame=compact({id:node.id,name:short(node.name),type:node.type,bounds:bounds(node,origin)});
+    const absoluteBounds=origin?{x:round(origin.x),y:round(origin.y),width:round(origin.width),height:round(origin.height)}:undefined;
+    const frame=compact({id:node.id,name:short(node.name),type:node.type,bounds:bounds(node,origin),absoluteBounds});
     const hasFilter=!!(normalizedQuery||parsedRegion);
     const keepIds=hasFilter?new Set():null;
     if(hasFilter){
@@ -402,7 +463,8 @@ export function createFigmaReader({token,fetcher=fetch}){
     }
     const {key,file,node}=snap;
     const origin=node.absoluteBoundingBox;
-    const frame=summarize(node,origin);
+    const absoluteBounds=origin?{x:round(origin.x),y:round(origin.y),width:round(origin.width),height:round(origin.height)}:undefined;
+    const frame=compact({...summarize(node,origin),absoluteBounds});
     const layers=[];
     let bytes=Buffer.byteLength(JSON.stringify({file,frame,layers,truncated:true,nextCursor:key+':00000000'}));
     let index=0;

@@ -116,7 +116,7 @@ def _purpose_from_kind(image_kind: str, tool_name: str = "") -> str:
         return "reference"
     if kind in ("skill_sample", "sample") or tool_name == "skill_image_read":
         return "sample"
-    if kind in ("browser_screenshot", "screenshot", "observation") or tool_name in ("browser_screenshot", "browser_take_screenshot", "browser_visual_compare"):
+    if kind in ("browser_screenshot", "screenshot", "observation") or tool_name in ("browser_screenshot", "browser_take_screenshot", "browser_visual_compare", "image_compare"):
         return "observation"
     return "asset"
 
@@ -321,6 +321,7 @@ class RunMediaBuffer:
         self.image_aliases: dict[str, tuple[str, str]] = {}
         self._slot_seq: int = 0
         self._deferred_new_images: list[dict[str, str]] = []
+        self._read_counts: dict[str, int] = {}
 
     def register_image_alias(self, alias_id: str, canonical_id: str, version: str = "") -> None:
         """Bind a resourceId/attachmentId alias to a specific canonical image resource and version."""
@@ -565,6 +566,7 @@ class RunMediaBuffer:
             meta["path"] = entry["path"]
         return {
             "imageId": resolved_id,
+            **({"requestedId": key} if resolved_id != key else {}),
             "version": str(entry.get("version") or f"{resolved_id}:r0"),
             "kind": kind,
             "imageKind": image_kind,
@@ -663,7 +665,7 @@ class RunMediaBuffer:
             (declared_purpose == "reference" or declared_reference is True)
             and declared_reference is not False
             and not is_screenshot_tool
-            and tool_name != "browser_visual_compare"
+            and tool_name not in ("browser_visual_compare", "image_compare")
         )
         meta = cleaned.get("meta") if isinstance(cleaned, dict) else None
         shot_tab_id = ""
@@ -897,6 +899,19 @@ class RunMediaBuffer:
         replaced_ref_ids = list(updated_resource_ids)
 
         stored_entry = self.image_store.get(image_id) if isinstance(image_id, str) else None
+        if (
+            tool_name in ("readImage", "readimage")
+            and isinstance(image_id, str)
+            and image_id
+            and isinstance(stored_entry, dict)
+            and stored_entry.get("kind") == "original"
+            and stored_entry.get("imageKind") not in ("browser_screenshot", "screenshot")
+        ):
+            resolved_read_id = self.resolve_alias(image_id)
+            next_cnt = self._read_counts.get(resolved_read_id, 0) + 1
+            self._read_counts[resolved_read_id] = next_cnt
+            if next_cnt >= 2:
+                self.pin_resource(resolved_read_id)
         slot_w = int(stored_entry.get("width") or 0) if isinstance(stored_entry, dict) else 0
         slot_h = int(stored_entry.get("height") or 0) if isinstance(stored_entry, dict) else 0
         est_tokens = estimate_image_tokens(slot_w, slot_h) * max(1, len(new_images))
@@ -1081,9 +1096,9 @@ class RunMediaBuffer:
             for slot, entry in list(self.transient_images.items()):
                 if not isinstance(entry, dict) or entry.get("is_active_reference") or _is_any_screenshot_slot(slot):
                     continue
-                if entry.get("purpose") == "reference":
+                if entry.get("purpose") == "reference" or entry.get("tool") in ("readImage", "readimage"):
                     continue
-                if entry.get("tool") in ("image_crop", "browser_visual_compare") or entry.get("image_kind") == "browser_screenshot":
+                if entry.get("tool") in ("image_crop", "image_compare", "browser_visual_compare") or entry.get("image_kind") == "browser_screenshot":
                     if round_idx is not None and entry.get("round") == round_idx and entry.get("is_new") is True:
                         entry["stale_after_capture"] = True
                     else:
@@ -1156,10 +1171,20 @@ class RunMediaBuffer:
 
         new_candidates: list[tuple[int, int, str, dict[str, Any]]] = []
         seen_candidates: list[tuple[int, int, str, dict[str, Any]]] = []
+        has_new_unpinned = any(
+            isinstance(e, dict)
+            and e.get("is_new")
+            and not e.get("is_active_reference")
+            and not _is_live_screenshot_slot(k)
+            and not self.is_resource_pinned(str(e.get("resource_id") or k))
+            for k, e in self.transient_images.items()
+        )
 
         for key in list(self.transient_images.keys()):
             entry = self.transient_images[key]
-            if entry.get("is_active_reference") or _is_live_screenshot_slot(key):
+            res_id = str(entry.get("resource_id") or key)
+            is_pinned_res = self.is_resource_pinned(res_id)
+            if entry.get("is_active_reference") or _is_live_screenshot_slot(key) or is_pinned_res:
                 used_tokens += self._entry_estimated_tokens(entry)
                 used_images += max(1, len(entry.get("parts") or ()))
                 continue
@@ -1169,15 +1194,17 @@ class RunMediaBuffer:
                 continue
             entry_round = entry.get("round") if isinstance(entry.get("round"), int) else -1
             entry_seq = entry.get("seq") if isinstance(entry.get("seq"), int) else -1
-            res_id = str(entry.get("resource_id") or key)
-            # Semantic decay: one-off asset inspections leave the active visual context after ASSET_EXPIRY_ROUNDS.
+            # Semantic decay: one-off asset inspections and seen non-reference readImage recalls
+            # leave the active visual context after ASSET_EXPIRY_ROUNDS (or immediately when a new
+            # unpinned batch arrives) while keeping backing image_store intact for on-demand recall.
             if (
                 not entry.get("is_new")
-                and entry.get("purpose") == "asset"
-                and not self.is_resource_pinned(res_id)
-                and current_round is not None
-                and entry_round >= 0
-                and (current_round - entry_round) >= ASSET_EXPIRY_ROUNDS
+                and (entry.get("purpose") == "asset" or entry.get("tool") in ("readImage", "readimage"))
+                and entry.get("purpose") != "reference"
+                and (
+                    has_new_unpinned
+                    or (current_round is not None and entry_round >= 0 and (current_round - entry_round) >= ASSET_EXPIRY_ROUNDS)
+                )
             ):
                 self.drop_slot(key, drop_store=False)
                 removed += 1
@@ -1229,10 +1256,15 @@ class RunMediaBuffer:
         return removed
 
     def prune_for_compaction(self) -> None:
-        """Drop stale non-reference transient images on compaction to avoid carrying old images across summaries."""
-        for key in list(self.transient_images.keys()):
+        """Drop stale non-reference transient images on compaction while retaining recent reference and pinned slots."""
+        kept_ref_slots = 0
+        for key in reversed(list(self.transient_images.keys())):
             entry = self.transient_images[key]
-            if entry.get("is_active_reference") or _is_live_screenshot_slot(key):
+            res_id = str(entry.get("resource_id") or key)
+            if entry.get("is_active_reference") or _is_live_screenshot_slot(key) or self.is_resource_pinned(res_id):
+                continue
+            if entry.get("purpose") == "reference" and kept_ref_slots < 2:
+                kept_ref_slots += 1
                 continue
             self.drop_slot(key)
 

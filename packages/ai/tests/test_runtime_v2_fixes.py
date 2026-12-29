@@ -341,7 +341,8 @@ class RuntimeV2FixesTests(unittest.IsolatedAsyncioTestCase):
         # Stayed inline! No toolResult.save call!
         self.assertEqual(len(saved_calls), 0)
         tool_msg = next(m for m in chat["messages"] if m.get("role") == "tool")
-        self.assertEqual(tool_msg["content"], inner_json)
+        self.assertEqual(json.loads(tool_msg["content"]), json.loads(inner_json))
+        self.assertLessEqual(len(tool_msg["content"]), len(inner_json))
         # Attribution fingerprints present on modelRequests and never leak key
         self.assertGreaterEqual(len(run["modelRequests"]), 2)
         for req in run["modelRequests"]:

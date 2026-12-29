@@ -22,7 +22,7 @@ from .compact import (
 from .model import is_max_tokens_unsupported
 from .errors import AppError
 from .execution import build_task_snapshot, soft_land_model_instruction
-from .tool_registry import seed_activated_tools
+from .tool_registry import archived_discovered_tool_schemas, seed_activated_tools
 from .uncertain_actions import context_summary_for_model, merge_resume_uncertain_actions
 from .artifact_receipts import artifact_host
 from .workspace_tools import refresh_artifacts_index
@@ -125,24 +125,32 @@ class ContextService:
             return True
 
         is_deferred_fn = getattr(context.tools, "is_deferred", None)
-        activated_order = list(seed_activated_tools(run, chat, context.tools)) if callable(is_deferred_fn) else []
+        exploring = bool(run.get("exploration"))
+        activated_order = list(seed_activated_tools(run, chat, context.tools)) if callable(is_deferred_fn) and not exploring else []
         activated_rank = {name: idx for idx, name in enumerate(activated_order)}
         activated_set = set(activated_order)
         unactivated_deferred = []
         core_tools: list[dict] = []
         activated_deferred_tools: list[tuple[int, dict]] = []
         tool_search_def = None
+        tool_invoke_def = None
         if not workflow:
             raw_search = tool_entries.get("tool_search")
             if raw_search and not final_reply and base_tool_allowed(raw_search[0]):
                 tool_search_def = raw_search[0]
+            raw_invoke = tool_entries.get("tool_invoke")
+            if raw_invoke and not final_reply and base_tool_allowed(raw_invoke[0]):
+                tool_invoke_def = raw_invoke[0]
             for definition in tool_defs:
                 name = definition["function"]["name"]
-                if name == "tool_search":
+                if name in ("tool_search", "tool_invoke"):
                     continue
                 if not base_tool_allowed(definition):
                     continue
                 desc = context.tools.descriptor(name) if hasattr(context.tools, "descriptor") else None
+                if exploring and is_deferred_fn(name):
+                    unactivated_deferred.append(definition)
+                    continue
                 if desc and desc.visibility_check and not final_reply:
                     # Monotonic tail-append for dynamically visible tools so unlocking them mid-run
                     # never shifts core_tools or invalidates the KV prefix cache.
@@ -166,20 +174,29 @@ class ContextService:
             # Keep tool_search in the stable core prefix so newly activated deferred tools strictly append at the tail.
             tools: list[dict] = [
                 *core_tools,
-                *([tool_search_def] if (tool_search_def is not None and unactivated_deferred) else []),
+                *([tool_search_def] if (tool_search_def is not None and (exploring or unactivated_deferred)) else []),
+                *([tool_invoke_def] if (tool_invoke_def is not None and tool_search_def is not None and (exploring or unactivated_deferred)) else []),
                 *(d for _, d in activated_deferred_tools),
             ]
         else:
             tools = []
+        def tool_allowed_by_name(name: str, _original: str = "") -> bool:
+            return name in tool_entries and base_tool_allowed(tool_entries[name][0])
+
         if final_reply and not tools:
             context.active_tool_filter = lambda *_: False
         else:
-            context.active_tool_filter = lambda name, _: name in tool_entries and base_tool_allowed(tool_entries[name][0])
+            context.active_tool_filter = tool_allowed_by_name
         context.deferred_tool_names = frozenset(
             definition["function"]["name"] for definition in unactivated_deferred
         ) if tool_search_def is not None else frozenset()
 
         prompt = {**system}
+        if run.get("parentRunId") and isinstance(prompt.get("content"), str):
+            from .parallel import _READONLY_WORKER_CONTRACT
+
+            if _READONLY_WORKER_CONTRACT not in prompt["content"]:
+                prompt["content"] = f"{prompt['content'].rstrip()}\n\n{_READONLY_WORKER_CONTRACT}"
         prev_compact_upto = (chat.get("compact") or {}).get("upto", 0) if isinstance(chat.get("compact"), dict) else 0
         history, compacted = await compact_history(chat, prompt, summary_model, context.model, context.key, tools=tools)
         if media is not None and hasattr(media, "prune_stale_images"):
@@ -201,6 +218,11 @@ class ContextService:
         auto_compacted = False
         auto_trigger = int(budget["auto_compact_trigger"])
         if auto_trigger > 0 and current_tokens >= auto_trigger:
+            ref_tools = {
+                name
+                for name, d in getattr(context.tools, "descriptors", {}).items()
+                if getattr(d, "content_kind", "observation") == "reference"
+            }
             history, auto_compacted = await compact_history(
                 chat,
                 prompt,
@@ -211,6 +233,9 @@ class ContextService:
                 current_tokens=current_tokens,
                 tools=tools,
                 allow_max_tokens=allow_max,
+                host=getattr(getattr(context, "runtime", None), "host", None),
+                run_id=str(run.get("parentRunId") or run.get("runId") or ""),
+                reference_tools=ref_tools or None,
             )
             if auto_compacted:
                 ledger.reset_token_anchor()
@@ -244,6 +269,18 @@ class ContextService:
                 "role": "user",
                 "content": "[已归档的技能参考索引，按需用 skill_read 读取]\n" + json.dumps(archived, ensure_ascii=False),
             })
+        visible_tool_names = {d["function"]["name"] for d in tools if isinstance(d, dict) and isinstance(d.get("function"), dict)}
+        if not final_reply and (archived_tools := archived_discovered_tool_schemas(
+            chat,
+            run,
+            context.tools,
+            allowed=tool_allowed_by_name,
+            visible_tool_names=visible_tool_names,
+        )):
+            stable_skill_prefix.append({
+                "role": "user",
+                "content": "[已压缩的扩展工具 Schema 快照（跨压缩保留，可直接通过 tool_invoke 调用）]\n" + json.dumps(archived_tools, ensure_ascii=False),
+            })
 
         local_now = datetime.now().astimezone()
         ambient_messages: list[dict[str, Any]] = [{
@@ -259,7 +296,7 @@ class ContextService:
                 "role": "user",
                 "content": "[当前浏览器标签页状态，仅作环境参考]\n" + json.dumps(tab_context, ensure_ascii=False),
             })
-        if unactivated_deferred and not final_reply and not workflow:
+        if unactivated_deferred and not exploring and not final_reply and not workflow:
             deferred_index = [
                 {
                     "name": d["function"]["name"],

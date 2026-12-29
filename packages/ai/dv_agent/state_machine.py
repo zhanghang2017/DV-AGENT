@@ -6,7 +6,6 @@ from typing import Awaitable, Callable, Literal
 from . import deliverables
 from .browser_state import browser_block_reason
 from .errors import AppError
-from .visual_compare import iter_visual_states
 
 ExecutionMode = Literal["ask", "plan", "craft"]
 ReplanPolicy = Literal["off", "on_error", "active"]
@@ -49,8 +48,8 @@ class ModePolicy:
     allow_mutating: bool
     require_plan_confirm: bool
     replan_policy: ReplanPolicy
-    visual_verify: bool
     max_step_retries: int
+    visual_verify: bool = False  # Compatibility for explicitly configured mode policies.
 
 
 MODE_POLICIES: dict[str, ModePolicy] = {
@@ -60,7 +59,6 @@ MODE_POLICIES: dict[str, ModePolicy] = {
         allow_mutating=False,
         require_plan_confirm=False,
         replan_policy="off",
-        visual_verify=False,
         max_step_retries=0,
     ),
     "plan": ModePolicy(
@@ -69,7 +67,6 @@ MODE_POLICIES: dict[str, ModePolicy] = {
         allow_mutating=True,
         require_plan_confirm=True,
         replan_policy="on_error",
-        visual_verify=False,
         max_step_retries=1,
     ),
     "craft": ModePolicy(
@@ -78,7 +75,6 @@ MODE_POLICIES: dict[str, ModePolicy] = {
         allow_mutating=True,
         require_plan_confirm=False,
         replan_policy="active",
-        visual_verify=False,
         max_step_retries=3,
     ),
 }
@@ -228,33 +224,27 @@ def register_task_requirements(run: dict, raw_requirements: object) -> list[dict
 
 
 def get_verification_policy(run: dict) -> dict:
-    """Return dynamic task-level VerificationPolicy, deriving from active visual targets/todos."""
+    """Only explicit requirements and visual todos create completion obligations."""
     policy = run.get("verificationPolicy")
     if not isinstance(policy, dict):
         policy = {"mode": "none", "requiredTargetIds": []}
     mode = str(policy.get("mode") or "none")
     req_targets = list(policy.get("requiredTargetIds") or [])
-    has_visual_todo = any(
-        isinstance(t, dict) and t.get("verification") == "visual"
-        for t in (run.get("todos") or [])
-    )
-    has_visual_target = bool(run.get("visualTargets")) or any(
-        bool(vs.get("active")) for vs in iter_visual_states(run)
-    )
-    if has_visual_todo or has_visual_target:
+    for todo in run.get("todos") or []:
+        if isinstance(todo, dict) and todo.get("verification") == "visual":
+            mode = "visual"
+            target = todo.get("targetId")
+            if target and target not in req_targets:
+                req_targets.append(target)
+    if req_targets:
         mode = "visual"
-        targets = run.get("visualTargets")
-        if isinstance(targets, dict):
-            for tid in targets.keys():
-                if isinstance(tid, str) and tid and tid not in req_targets:
-                    req_targets.append(tid)
     return {"mode": mode, "requiredTargetIds": req_targets}
 
 
 def activate_visual_verification_policy(run: dict, *, target_id: str | None = None) -> dict:
     """Upgrade task VerificationPolicy to visual mode and record required target IDs."""
-    policy = get_verification_policy(run)
-    policy["mode"] = "visual"
+    previous = run.get("verificationPolicy") or {}
+    policy = {"mode": "visual", "requiredTargetIds": list(previous.get("requiredTargetIds") or [])}
     if isinstance(target_id, str) and target_id.strip() and target_id.strip() not in policy["requiredTargetIds"]:
         policy["requiredTargetIds"].append(target_id.strip())
     run["verificationPolicy"] = policy
@@ -315,9 +305,10 @@ class PlanExecuteStateMachine:
                     if target.get("status", "pending") != "verified":
                         return True
                     ev_ref = str(target.get("evidenceRef") or "").strip()
-                    if ev_ref and evidence_store:
+                    if ev_ref:
                         ev_rec = evidence_store.get(ev_ref)
-                        if not isinstance(ev_rec, dict) or ev_rec.get("status") != "verified":
+                        if (not isinstance(ev_rec, dict) or ev_rec.get("status") != "verified"
+                                or ev_rec.get("targetId", req_tid) != req_tid):
                             return True
                 else:
                     has_verified_ev = any(
@@ -328,19 +319,6 @@ class PlanExecuteStateMachine:
                     )
                     if not has_verified_ev:
                         return True
-        if targets_map:
-            for target in targets_map.values():
-                if isinstance(target, dict) and target.get("status", "pending") != "verified":
-                    return True
-            return False
-        for vs in iter_visual_states(run):
-            impl_rev = vs.get("implRevision", 0)
-            full_rev = vs.get("fullPageVerifiedRevision")
-            if full_rev is not None and full_rev == impl_rev:
-                continue
-            zones = vs.get("verifiedZones")
-            if bool(vs.get("active") or (isinstance(zones, dict) and len(zones) > 0)):
-                return True
         return False
 
     def _is_readonly_tool(self, name: str) -> bool:
@@ -471,10 +449,7 @@ class PlanExecuteStateMachine:
                     and not self._unfulfilled_requirements(run)
                 )
                 budget_incomplete = self._is_budget_soft_land(run) and not all_deliverables_fulfilled
-                dynamic_visual_verify = (
-                    self.policy.visual_verify
-                    or (get_verification_policy(run).get("mode") == "visual" and self._has_incomplete_visual_state(run))
-                )
+                dynamic_visual_verify = self.policy.visual_verify or self._has_incomplete_visual_state(run)
                 if mutated_page and dynamic_visual_verify and not craft_result.get("failed") and not requirements_pending and not budget_incomplete:
                     passed, feedback = await self._verify_node()
                     self._apply_completion_decision(
@@ -522,10 +497,7 @@ class PlanExecuteStateMachine:
                     error=str(exec_outcome.get("error") or "仍有未完成步骤"),
                 )
                 break
-            dynamic_visual_verify = (
-                self.policy.visual_verify
-                or (get_verification_policy(run).get("mode") == "visual" and self._has_incomplete_visual_state(run))
-            )
+            dynamic_visual_verify = self.policy.visual_verify or self._has_incomplete_visual_state(run)
             if not dynamic_visual_verify:
                 self._apply_completion_decision()
                 break
@@ -875,7 +847,7 @@ class PlanExecuteStateMachine:
             self.context,
             node_prompt=prompt,
             tool_filter=lambda name, _orig: name == "verification_submit" or (
-                name not in ("browser_evaluate", "browser_eval", "parallel_tasks")
+                name not in ("browser_evaluate", "browser_eval", "parallel_tasks", "explore")
                 and self._is_readonly_tool(name)
                 and self.context.tools.classifications.get(name) == "readonly"
             ),

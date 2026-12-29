@@ -1226,6 +1226,21 @@ export async function handleBrowserHostMethod(
 
       const guard = isOfficialWrite && (!active.agentTabs.has(destination) || tab.agentWork === false);
       if (guard) tab.agentNavigationGuards = (tab.agentNavigationGuards ?? 0) + 1;
+      const openedByWindowOpen: Array<{ tabId: string; url: string }> = [];
+      const blockedByWindowOpen: string[] = [];
+      const prevOnWindowOpened = tab.onWindowOpened;
+      const prevOnWindowBlocked = tab.onWindowBlocked;
+      if (isOfficialWrite) {
+        tab.onWindowOpened = (childId: string, childUrl: string) => {
+          active.agentTabs.add(childId);
+          openedByWindowOpen.push({ tabId: childId, url: childUrl });
+          prevOnWindowOpened?.(childId, childUrl);
+        };
+        tab.onWindowBlocked = (blockedUrl: string) => {
+          blockedByWindowOpen.push(blockedUrl);
+          prevOnWindowBlocked?.(blockedUrl);
+        };
+      }
 
       try {
         let toolResult: any;
@@ -1376,6 +1391,13 @@ export async function handleBrowserHostMethod(
               }
             }
             await finalizeOfficialToolResult(ctx, active, args.runId, destination, args.name, callArgs, toolResult, active.controller.signal);
+            if (isOfficialWrite) {
+              await new Promise<void>((resolve) => setImmediate(resolve));
+              if (toolResult && typeof toolResult === 'object') {
+                if (openedByWindowOpen.length > 0) toolResult.openedTabs = openedByWindowOpen;
+                if (blockedByWindowOpen.length > 0) toolResult.blockedPopups = blockedByWindowOpen;
+              }
+            }
             if (ctx.resources && toolResult && typeof toolResult === 'object' && Array.isArray(toolResult.playwrightOutputs) && typeof toolResult.outputDir === 'string') {
               const resCtx = { profileId: active.profileId || '', chatId: active.chatId, runId: args.runId };
               const imported: Array<Record<string, unknown>> = [];
@@ -1414,6 +1436,10 @@ export async function handleBrowserHostMethod(
         }
         return toolResult;
       } finally {
+        if (isOfficialWrite) {
+          tab.onWindowOpened = prevOnWindowOpened;
+          tab.onWindowBlocked = prevOnWindowBlocked;
+        }
         if (guard) tab.agentNavigationGuards = Math.max(0, (tab.agentNavigationGuards ?? 1) - 1);
       }
     });

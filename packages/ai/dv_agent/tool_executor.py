@@ -4,13 +4,16 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import hashlib
 import json
 import logging
+import re
 from dataclasses import dataclass
 from typing import Any
 
 from .browser_state import StateIntegrityError, wrap_untrusted_content
 from .compact import extract_markdown_headings, has_active_skill_read
+from .distill_agent import distill_oversized_result
 from .errors import AppError
 from .reliability import recovery
 from .execution import (
@@ -63,6 +66,456 @@ _DETERMINISTIC_NO_EFFECT_CODES = _PRE_EXECUTION_ERROR_CODES | frozenset({
     "MODAL_EXEC_FAILED",
     "SANDBOX_UNAVAILABLE",
 })
+
+
+_READ_CACHE_EXACT_TOOLS = frozenset({
+    "readImage",
+    "readimage",
+    "skill_read",
+    "tool_result_read",
+    "resource_read",
+})
+
+_DYNAMIC_BROWSER_READ_TOOLS = frozenset({
+    "browser_snapshot",
+    "browser_take_screenshot",
+    "browser_evaluate",
+    "browser_console_messages",
+    "browser_network_requests",
+    "browser_network_request",
+    "browser_find",
+    "browser_visual_compare",
+})
+
+
+_ENVELOPE_PAYLOAD_KEYS = frozenset({
+    "content",
+    "text",
+    "body",
+    "result",
+    "data",
+    "value",
+    "payload",
+})
+
+_RESULT_SECTION_RE = re.compile(
+    r"(?:^|\n)###\s+Result\s*\n(.*?)(?=\n###\s+|\Z)",
+    re.DOTALL,
+)
+_FENCED_JSON_RE = re.compile(r"```(?:json)?\s*\n([\[{].*?[\]}])\s*\n```", re.DOTALL)
+_HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.DOTALL)
+_TRAILING_WS_RE = re.compile(r"[ \t]+$", re.MULTILINE)
+_EXCESS_BLANK_LINES_RE = re.compile(r"\n{3,}")
+
+
+def _is_lightweight_meta_scalar(val: Any) -> bool:
+    if val is None or isinstance(val, (bool, int, float)):
+        return True
+    if isinstance(val, str):
+        return len(val) <= 160 and "\n" not in val
+    return False
+
+
+def _is_lightweight_meta_value(val: Any) -> bool:
+    if _is_lightweight_meta_scalar(val):
+        return True
+    if isinstance(val, dict) and len(val) <= 16:
+        if all(_is_lightweight_meta_scalar(v) for v in val.values()):
+            try:
+                return len(json.dumps(val, ensure_ascii=False)) <= 512
+            except (TypeError, ValueError):
+                return False
+    return False
+
+
+def _strip_untrusted_page_wrapper(text: str) -> str:
+    stripped = text.strip()
+    if stripped.startswith("<untrusted_page_content"):
+        gt = stripped.find(">")
+        end = stripped.rfind("</untrusted_page_content>")
+        if gt != -1:
+            return (stripped[gt + 1 : end] if end > gt else stripped[gt + 1 :]).strip()
+    return stripped
+
+
+def _try_parse_json_container(text: str) -> Any | None:
+    stripped = _strip_untrusted_page_wrapper(text)
+    if not stripped:
+        return None
+    if stripped[0] in ("{", "[") and stripped[-1] in ("}", "]"):
+        try:
+            parsed = json.loads(stripped)
+            if isinstance(parsed, (dict, list)):
+                return parsed
+        except (ValueError, TypeError):
+            pass
+    sec_match = _RESULT_SECTION_RE.search(stripped)
+    if sec_match:
+        candidate = sec_match.group(1).strip()
+        if candidate and candidate[0] in ("{", "["):
+            try:
+                parsed = json.loads(candidate)
+                if isinstance(parsed, (dict, list)):
+                    return parsed
+            except (ValueError, TypeError):
+                pass
+    fence_match = _FENCED_JSON_RE.search(stripped)
+    if fence_match:
+        try:
+            parsed = json.loads(fence_match.group(1).strip())
+            if isinstance(parsed, (dict, list)):
+                return parsed
+        except (ValueError, TypeError):
+            pass
+    return None
+
+
+def unwrap_tool_payload(value: Any, *, max_depth: int = 3) -> tuple[Any, dict[str, Any]]:
+    """Recursively unwrap generic envelope wrappers (metadata + single payload slot) up to max_depth."""
+    current = value
+    meta: dict[str, Any] = {}
+    if isinstance(current, str):
+        parsed = _try_parse_json_container(current)
+        if parsed is not None:
+            current = parsed
+    for _ in range(max(0, int(max_depth))):
+        if isinstance(current, str):
+            parsed = _try_parse_json_container(current)
+            if parsed is not None:
+                current = parsed
+                continue
+            break
+        if isinstance(current, list) and len(current) == 1 and isinstance(current[0], dict):
+            item = current[0]
+            payload_keys = [k for k in item.keys() if k in _ENVELOPE_PAYLOAD_KEYS]
+            other_keys = [k for k in item.keys() if k not in payload_keys]
+            if len(payload_keys) == 1 and all(_is_lightweight_meta_value(item[k]) for k in other_keys):
+                inner = item[payload_keys[0]]
+                if isinstance(inner, (dict, list)) or (isinstance(inner, str) and (_try_parse_json_container(inner) is not None or len(inner) > 200)):
+                    for k in other_keys:
+                        if k not in meta and len(meta) < 12 and item[k] is not None and _is_lightweight_meta_scalar(item[k]):
+                            meta[str(k)] = item[k]
+                    current = inner
+                    continue
+            break
+        if isinstance(current, dict) and current:
+            heavy_keys: list[str] = []
+            meta_keys: list[str] = []
+            for k, v in current.items():
+                if _is_lightweight_meta_value(v):
+                    meta_keys.append(k)
+                else:
+                    heavy_keys.append(k)
+            if len(heavy_keys) == 1 and heavy_keys[0] in _ENVELOPE_PAYLOAD_KEYS:
+                inner = current[heavy_keys[0]]
+                can_unwrap = isinstance(inner, (dict, list))
+                if isinstance(inner, str):
+                    can_unwrap = _try_parse_json_container(inner) is not None or (len(meta_keys) >= 1 and len(inner) > 200)
+                if can_unwrap:
+                    for k in meta_keys:
+                        if k not in meta and len(meta) < 12 and current[k] is not None and _is_lightweight_meta_scalar(current[k]):
+                            meta[str(k)] = current[k]
+                    current = inner
+                    continue
+            break
+        break
+    if isinstance(current, str):
+        parsed = _try_parse_json_container(current)
+        if parsed is not None:
+            current = parsed
+    return current, meta
+
+
+def _slim_non_json_text(text: str) -> str:
+    """Losslessly compress non-JSON text based on content shape (markup comments/blank lines, trailing spaces)."""
+    if len(text) < 128:
+        return text
+    out = text
+    stripped = out.lstrip()
+    if stripped.startswith("<") and (
+        "<!--" in out
+        or re.search(r"</[a-zA-Z]|<!DOCTYPE|<svg|<html|<\?xml", stripped[:512], re.IGNORECASE)
+    ):
+        out = _HTML_COMMENT_RE.sub("", out)
+        out = re.sub(r">[ \t]*\n[ \t]*<", ">\n<", out)
+    out = _TRAILING_WS_RE.sub("", out)
+    out = _EXCESS_BLANK_LINES_RE.sub("\n\n", out)
+    return out if len(out) < len(text) else text
+
+
+def _slim_json_value(value: Any) -> Any:
+    """Recursively strip empty-noise values (None, '', [], {}) and losslessly compress nested payloads."""
+    if isinstance(value, dict):
+        cleaned: dict[str, Any] = {}
+        for k, v in value.items():
+            slimmed = _slim_json_value(v)
+            if slimmed is None or slimmed == "" or slimmed == [] or slimmed == {}:
+                continue
+            cleaned[k] = slimmed
+        return cleaned
+    if isinstance(value, list):
+        return [_slim_json_value(item) for item in value]
+    if isinstance(value, str) and len(value) >= 256:
+        stripped = value.strip()
+        if stripped and stripped[0] in ("{", "[") and stripped[-1] in ("}", "]"):
+            try:
+                nested = json.loads(stripped)
+            except (ValueError, TypeError):
+                return _slim_non_json_text(value)
+            if isinstance(nested, (dict, list)):
+                nested_slimmed = _slim_json_value(nested)
+                nested_minified = json.dumps(nested_slimmed, ensure_ascii=False, separators=(",", ":"))
+                if len(nested_minified) < len(value):
+                    return nested_minified
+                return value
+        return _slim_non_json_text(value)
+    return value
+
+
+def _slim_json_payload(text: str) -> tuple[str, Any | None]:
+    """Sniff content shape and apply lossless compression (JSON minify/denoise or non-JSON whitespace/comment slimming)."""
+    stripped = text.strip()
+    if stripped and stripped[0] in ("{", "["):
+        try:
+            parsed = json.loads(stripped)
+        except (ValueError, TypeError):
+            parsed = None
+        if isinstance(parsed, (dict, list)):
+            slimmed = _slim_json_value(parsed)
+            minified = json.dumps(slimmed, ensure_ascii=False, separators=(",", ":"))
+            if len(minified) < len(text):
+                return minified, slimmed
+            return text, slimmed
+    slimmed_text = _slim_non_json_text(text)
+    return slimmed_text, None
+
+
+def _describe_json_value(val: Any) -> str:
+    if isinstance(val, list):
+        return f"list[{len(val)}]"
+    if isinstance(val, dict):
+        return f"dict[{len(val)}]"
+    if isinstance(val, str):
+        return f"str[{len(val)}]"
+    if isinstance(val, bool):
+        return f"bool({str(val).lower()})"
+    if isinstance(val, (int, float)):
+        return f"num({val})"
+    if val is None:
+        return "null"
+    return type(val).__name__
+
+
+def _detect_csv_outline(lines: list[str]) -> dict[str, Any] | None:
+    non_empty = [ln for ln in lines if ln.strip()]
+    if len(non_empty) < 4:
+        return None
+    header = non_empty[0]
+    if header.lstrip().startswith(("#", "{", "[", "<")):
+        return None
+    for delim in (",", "\t"):
+        cols = [c.strip() for c in header.split(delim)]
+        if len(cols) < 2 or len(cols) > 60:
+            continue
+        sample = non_empty[1:5]
+        if all(len(row.split(delim)) == len(cols) for row in sample):
+            return {
+                "topLevelType": "csv",
+                "delimiter": "tab" if delim == "\t" else ",",
+                "columns": cols[:40],
+                "totalRows": len(non_empty) - 1,
+                "sampleRows": non_empty[1:4],
+            }
+    return None
+
+
+def _build_markdown_sections(lines: list[str], *, limit: int = 30) -> list[dict[str, Any]]:
+    raw_headings: list[tuple[int, str]] = []
+    for idx, line in enumerate(lines, start=1):
+        m = re.match(r"^(#{1,3})\s+(.+)$", line.strip())
+        if m:
+            raw_headings.append((idx, f"{m.group(1)} {m.group(2).strip()[:80]}"))
+            if len(raw_headings) >= limit:
+                break
+    if not raw_headings:
+        return []
+    total_lines = len(lines)
+    sections: list[dict[str, Any]] = []
+    for i, (start_line, title) in enumerate(raw_headings):
+        end_line = (raw_headings[i + 1][0] - 1) if i + 1 < len(raw_headings) else total_lines
+        sections.append({"heading": title, "lines": f"L{start_line}-L{max(start_line, end_line)}"})
+    return sections
+
+
+def _build_offload_outline(
+    text: str,
+    parsed: Any | None,
+    inline_limit: int,
+    *,
+    ref: str,
+    tool_name: str,
+    total_chars: int,
+    res_meta: dict | None = None,
+) -> dict[str, Any]:
+    """Build a high-density content-aware outline instead of blind truncation."""
+    total_lines = len(text.splitlines()) if isinstance(text, str) else 0
+    is_compact_overflow = total_chars <= 2 * max(1, inline_limit)
+    compact_read_hint = (
+        f"内容规模较紧凑（共 {total_chars} 字符 / {total_lines} 行），"
+        f"建议优先通过 tool_result_read(ref={ref!r}, offset=0, limit=16000) 单次或少量分页读取全量，避免拆分成多次细粒度 expr 往返。"
+    )
+    outline: dict[str, Any] = {
+        "resultRef": ref,
+        **({"resource": res_meta} if res_meta else {}),
+        "tool": tool_name,
+        "totalChars": total_chars,
+        "totalLines": total_lines,
+    }
+    if parsed is None:
+        parsed = _try_parse_json_container(text)
+
+    envelope_meta: dict[str, Any] = {}
+    effective_target: Any = parsed if parsed is not None else text
+    unwrapped, envelope_meta = unwrap_tool_payload(effective_target, max_depth=3)
+    if envelope_meta:
+        outline["meta"] = envelope_meta
+
+    if isinstance(unwrapped, dict):
+        outline["topLevelType"] = "object"
+        structure: dict[str, Any] = {}
+        first_item_keys: dict[str, list[str]] = {}
+        for k, v in list(unwrapped.items())[:40]:
+            if isinstance(v, (int, float, bool)) or (isinstance(v, str) and len(v) <= 80):
+                structure[str(k)] = v
+            else:
+                structure[str(k)] = _describe_json_value(v)
+            if isinstance(v, list) and v and isinstance(v[0], dict):
+                first_item_keys[f"{k}[0]"] = [str(ik) for ik in list(v[0].keys())[:20]]
+        outline["structure"] = structure
+        index_source = unwrapped.get("value") if (isinstance(unwrapped.get("value"), dict) and len(unwrapped) == 1) else unwrapped
+        if isinstance(index_source, dict) and len(index_source) > 1:
+            outline["keyIndex"] = [
+                {
+                    "key": str(k),
+                    "chars": len(v) if isinstance(v, str) else len(json.dumps(v, ensure_ascii=False)),
+                }
+                for k, v in list(index_source.items())[:50]
+            ]
+        if first_item_keys:
+            outline["firstItemKeys"] = first_item_keys
+        outline["queryHint"] = (
+            compact_read_hint
+            if is_compact_overflow
+            else (
+                f"结果超过 {inline_limit} 字符已外存。请调用 tool_result_read(ref={ref!r}, expr=...) "
+                "用安全 Python 表达式做过滤/排序/投影，或用 query=... 精准检索，避免从头盲目按字节翻页。"
+            )
+        )
+        return outline
+
+    if isinstance(unwrapped, list):
+        outline["topLevelType"] = f"array[{len(unwrapped)}]"
+        if unwrapped and isinstance(unwrapped[0], dict):
+            outline["firstItemKeys"] = {"[0]": [str(ik) for ik in list(unwrapped[0].keys())[:20]]}
+        outline["queryHint"] = (
+            compact_read_hint
+            if is_compact_overflow
+            else (
+                f"结果超过 {inline_limit} 字符已外存。请调用 tool_result_read(ref={ref!r}, expr=...) "
+                "用安全 Python 表达式筛选数组元素（如 [x for x in data if ...]），或用 query=... 检索。"
+            )
+        )
+        return outline
+
+    text_body = unwrapped if isinstance(unwrapped, str) else text
+    lines = text_body.splitlines()
+    outline["totalLines"] = len(lines)
+    csv_info = _detect_csv_outline(lines)
+    if csv_info:
+        outline.update(csv_info)
+        outline["queryHint"] = (
+            compact_read_hint
+            if is_compact_overflow
+            else f"表格文本超过 {inline_limit} 字符已外存。请优先调用 tool_result_read(ref={ref!r}, query=...) 按关键词检索行，或用 offset/limit 局部读取。"
+        )
+        return outline
+
+    sections = _build_markdown_sections(lines, limit=30)
+    if sections:
+        outline["topLevelType"] = "markdown"
+        outline["sections"] = sections
+        outline["headings"] = [f"{s['lines'].split('-')[0]}: {s['heading']}" for s in sections]
+        outline["headPreview"] = text_body[:300]
+        if len(text_body) > 300:
+            outline["tailPreview"] = text_body[-300:]
+        outline["queryHint"] = (
+            compact_read_hint
+            if is_compact_overflow
+            else f"文档超过 {inline_limit} 字符已外存。请优先调用 tool_result_read(ref={ref!r}, query=...) 检索目标章节，或用 offset/limit 局部读取。"
+        )
+        return outline
+
+    outline["topLevelType"] = "text"
+    outline["headPreview"] = text_body[:300]
+    if len(text_body) > 300:
+        outline["tailPreview"] = text_body[-300:]
+    outline["queryHint"] = (
+        compact_read_hint
+        if is_compact_overflow
+        else f"文本超过 {inline_limit} 字符已外存。请优先调用 tool_result_read(ref={ref!r}, query=...) 按关键词检索命中上下文，仅必要时用 offset/limit 局部读取。"
+    )
+    return outline
+
+
+def _read_cache_key(canonical_name: str, args: dict | None) -> str:
+    clean_args = {k: v for k, v in (args or {}).items() if k != "force"}
+    raw = json.dumps({"tool": canonical_name, "args": clean_args}, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    return hashlib.sha256(raw.encode("utf-8", errors="replace")).hexdigest()
+
+
+def _is_read_cache_eligible(canonical_name: str, tool_cls: str | None, tool_source: str | None) -> bool:
+    if canonical_name in _READ_CACHE_EXACT_TOOLS:
+        return True
+    if tool_cls == "readonly" and tool_source == "mcp" and canonical_name not in _DYNAMIC_BROWSER_READ_TOOLS:
+        return True
+    return False
+
+
+def _current_page_revision(run: dict, browser_state: Any) -> int:
+    if browser_state is not None and isinstance(getattr(browser_state, "page_revision", None), int):
+        return int(browser_state.page_revision)
+    vs = run.get("visualState")
+    if isinstance(vs, dict) and isinstance(vs.get("pageRevision"), int):
+        return int(vs["pageRevision"])
+    return 0
+
+
+def _extract_read_image_id(args: dict | None) -> str:
+    if not isinstance(args, dict):
+        return ""
+    src = args.get("source")
+    if isinstance(src, dict) and isinstance(src.get("id"), str):
+        return src["id"].strip()
+    if isinstance(args.get("imageId"), str):
+        return args["imageId"].strip()
+    return ""
+
+
+def _read_image_still_active(media: Any, args: dict | None) -> bool:
+    if media is None or not isinstance(args, dict):
+        return False
+    img_id = _extract_read_image_id(args)
+    if not img_id:
+        return False
+    resolved = media.resolve_alias(img_id) if hasattr(media, "resolve_alias") else img_id
+    transient = getattr(media, "transient_images", None) or {}
+    for entry in transient.values():
+        if not isinstance(entry, dict):
+            continue
+        eid = str(entry.get("resource_id") or "").strip()
+        if eid and (eid == img_id or eid == resolved):
+            return not bool(entry.get("stale_after_capture"))
+    return False
 
 
 def _extract_offload_text(result: Any, serialized: str) -> tuple[str, Any]:
@@ -417,17 +870,31 @@ class ToolExecutionService:
         ledger: Any,
         model_messages: list[dict],
         budget: dict,
+        context: Any = None,
+        tool_cls: str | None = None,
     ) -> str:
         """Serialize a tool result, track skill reads, offload oversized payloads, and wrap untrusted output."""
         serialized = json.dumps(result, ensure_ascii=False)
         remaining_tokens = max(2000, budget["input_budget"] - ledger.estimate_with_anchor(model_messages))
         inline_limit = min(12000, max(4000, remaining_tokens * 2))
-        max_chars = min(18000, inline_limit + 6000)
+        is_reference = (
+            getattr(desc, "content_kind", "observation") == "reference"
+            if desc is not None
+            else tool_name in {"skill_read", "doc_read", "artifact_read", "resource_read"}
+        )
+        reference_safety_cap = min(120000, max(12000, int(remaining_tokens * 2.5)))
+        max_chars = reference_safety_cap if is_reference else min(18000, inline_limit + 6000)
         skill_batch = (
             tool_name == "skill_read"
             and isinstance(result, dict)
             and isinstance(result.get("files"), dict)
             and isinstance(result.get("id"), str)
+        )
+        multi_block_ref = (
+            not failed
+            and is_reference
+            and isinstance(result, dict)
+            and isinstance(result.get("files"), dict)
         )
         if skill_batch:
             trace["skillResources"] = [
@@ -438,48 +905,142 @@ class ToolExecutionService:
         elif tool_name == "skill_read" and not failed and isinstance(result, str):
             trace["skillResources"] = [{"id": args.get("id"), "file": args.get("file") or "SKILL.md"}]
 
-        # For successful pure-text MCP envelopes, unwrap first so nested JSON escaping does not falsely trip inline_limit.
+        # Unified content-shape post-processing pipeline (tool-agnostic, extension-agnostic):
+        # Step 1: Unwrap pure-text envelope when applicable, then apply lossless compression by content shape.
         pure_text_mcp = False
         unwrapped_text = serialized
         index_candidate: Any = result
-        if not failed and not skill_batch:
-            unwrapped_text, index_candidate = _extract_offload_text(result, serialized)
-            pure_text_mcp = unwrapped_text is not serialized
+        parsed_slimmed: Any | None = None
+        if not failed:
+            if isinstance(result, str):
+                unwrapped_text = result
+                pure_text_mcp = True
+            elif not multi_block_ref:
+                unwrapped_text, index_candidate = _extract_offload_text(result, serialized)
+                pure_text_mcp = unwrapped_text is not serialized
         effective_payload = unwrapped_text if pure_text_mcp else serialized
+        if not failed and not multi_block_ref:
+            effective_payload, parsed_slimmed = _slim_json_payload(effective_payload)
+            if pure_text_mcp:
+                unwrapped_text = effective_payload
 
-        if len(effective_payload) > max_chars:
-            if skill_batch:
-                message_content = json.dumps({
-                    "id": result["id"],
-                    "fileIndex": [
-                        {
-                            "file": name,
-                            "chars": len(text),
-                            "headings": extract_markdown_headings(text),
-                            "preview": text[:600],
-                        }
-                        if isinstance(text, str)
-                        else {"file": name, "value": text}
-                        for name, text in result["files"].items()
-                    ],
-                    "note": "批读总长超过本轮上限，已提供各文件目录与头部预览；如需完整正文，请按需逐个调用 skill_read(id=..., file=...)",
-                }, ensure_ascii=False)
+        # Step 2a: Reference resources inline in full by default (Claude Code pattern);
+        # only extreme context-window safety cap triggers partial-inline fallback or truncation.
+        if multi_block_ref:
+            raw_files: dict[str, Any] = result["files"]
+            slimmed_files: dict[str, Any] = {}
+            for name, value in raw_files.items():
+                if isinstance(value, str):
+                    slim_text, _ = _slim_json_payload(value)
+                    slimmed_files[name] = slim_text
+                else:
+                    slimmed_files[name] = value
+            base_envelope = {k: v for k, v in result.items() if k != "files"}
+            full_slim_obj = {**base_envelope, "files": slimmed_files}
+            full_slim_text = json.dumps(full_slim_obj, ensure_ascii=False)
+            if len(full_slim_text) <= reference_safety_cap:
+                message_content = full_slim_text
             else:
-                message_content = effective_payload[:max_chars] + f"\n...[内容过长已截断，共 {len(effective_payload)} 字符]"
+                inline_budget = max(4000, reference_safety_cap - 1200)
+                inline_files: dict[str, Any] = {}
+                overflow_files: dict[str, Any] = {}
+                used_chars = len(json.dumps(base_envelope, ensure_ascii=False))
+                for name, value in slimmed_files.items():
+                    block_cost = len(value) if isinstance(value, str) else len(json.dumps(value, ensure_ascii=False))
+                    block_cost += len(str(name)) + 16
+                    if used_chars + block_cost <= inline_budget:
+                        inline_files[name] = value
+                        used_chars += block_cost
+                    else:
+                        overflow_files[name] = value
+                overflow_index = [
+                    {
+                        "file": name,
+                        "inlined": name in inline_files,
+                        "chars": len(val),
+                        "lines": len(val.splitlines()),
+                        **({"headings": hs} if (hs := extract_markdown_headings(val)) else {}),
+                        **({"preview": val[:400]} if name not in inline_files else {}),
+                    }
+                    if isinstance(val, str)
+                    else {"file": name, "inlined": name in inline_files, "value": val}
+                    for name, val in slimmed_files.items()
+                ]
+                saved_ref = None
+                saved_total_chars = None
+                res_meta = None
+                host_fn = getattr(rt, "host", None)
+                if overflow_files and callable(host_fn):
+                    try:
+                        overflow_text = json.dumps({**base_envelope, "files": overflow_files}, ensure_ascii=False)
+                        saved = await host_fn(
+                            "toolResult.save",
+                            {
+                                "runId": run.get("parentRunId") or run["runId"],
+                                "tool": tool_name,
+                                "content": overflow_text,
+                                "callId": str(trace.get("id") or ""),
+                                "outputIndex": 0,
+                                "holderKind": "message",
+                                "holderId": str(trace.get("id") or ""),
+                            },
+                        )
+                        if isinstance(saved, dict) and isinstance(saved.get("ref"), str):
+                            saved_ref = saved["ref"]
+                            saved_total_chars = saved.get("totalChars", len(overflow_text))
+                            res_meta = saved.get("resource") if isinstance(saved.get("resource"), dict) else None
+                            if res_meta:
+                                trace["resourceRef"] = {
+                                    "resourceId": res_meta.get("resourceId"),
+                                    "version": res_meta.get("version"),
+                                }
+                    except Exception as save_err:
+                        logger.warning("toolResult.save failed for multi-block %s: %s", tool_name, save_err)
+                        trace["resultPersistFailed"] = True
+                        trace["resultPersistError"] = str(save_err)
+                partial_payload: dict[str, Any] = {
+                    **base_envelope,
+                    **({"files": inline_files} if inline_files else {}),
+                    **({"resultRef": saved_ref} if saved_ref else {}),
+                    **({"resource": res_meta} if res_meta else {}),
+                    "tool": tool_name,
+                    "totalChars": saved_total_chars if saved_total_chars is not None else len(full_slim_text),
+                    "inlineCount": len(inline_files),
+                    "overflowCount": len(overflow_files),
+                    "fileIndex": overflow_index,
+                    "note": (
+                        f"已按窗口安全上限直接内联 {len(inline_files)} 份完整正文（见 files，无需重读）；"
+                        f"其余 {len(overflow_files)} 份极端超限内容已外存并列出索引（见 fileIndex），按需单读或通过 tool_result_read(ref=...) 读取。"
+                        if inline_files
+                        else "批读内容超过窗口安全上限已外存并列出各块索引（见 fileIndex）；如需完整正文，请按需单读或通过 tool_result_read(ref=...) 读取。"
+                    ),
+                }
+                message_content = json.dumps(partial_payload, ensure_ascii=False)
+            should_offload = False
+        elif is_reference and not failed:
+            if len(effective_payload) > reference_safety_cap:
+                message_content = (
+                    effective_payload[:reference_safety_cap]
+                    + f"\n...[参考文档超过单次上下文安全上限({reference_safety_cap} 字符)已截断，共 {len(effective_payload)} 字符]"
+                )
+            else:
+                message_content = effective_payload
+            should_offload = False
         else:
-            message_content = effective_payload
+            if len(effective_payload) > max_chars:
+                message_content = effective_payload[:max_chars] + f"\n...[内容过长已截断，共 {len(effective_payload)} 字符]"
+            else:
+                message_content = effective_payload
 
-        should_offload = not failed and (
-            ((desc is None or desc.allow_offload) and len(effective_payload) > inline_limit)
-            or (tool_name == "skill_read" and len(serialized) > max_chars)
-        )
+            # Step 2b: Strict 12,000 offload gate exclusively for runtime observation data.
+            should_offload = not failed and (
+                (desc is None or desc.allow_offload) and len(effective_payload) > inline_limit
+            )
         if should_offload:
             host_fn = getattr(rt, "host", None)
             if callable(host_fn):
                 try:
-                    offload_text, offload_index_candidate = (
-                        (serialized, result) if skill_batch else (unwrapped_text, index_candidate)
-                    )
+                    offload_text = effective_payload
                     saved = await host_fn(
                         "toolResult.save",
                         {
@@ -499,49 +1060,31 @@ class ToolExecutionService:
                                 "resourceId": res_meta.get("resourceId"),
                                 "version": res_meta.get("version"),
                             }
-                        if skill_batch:
-                            offload_payload: dict[str, Any] = {
-                                "resultRef": saved["ref"],
-                                "tool": tool_name,
-                                "id": result["id"],
-                                "totalChars": saved.get("totalChars", len(offload_text)),
-                                "fileIndex": [
-                                    {
-                                        "file": name,
-                                        "chars": len(text),
-                                        "headings": extract_markdown_headings(text),
-                                        "preview": text[:600],
-                                    }
-                                    if isinstance(text, str)
-                                    else {"file": name, "value": text}
-                                    for name, text in result["files"].items()
-                                ],
-                                "note": "批读总长超过上限已外存，已保留每个文件的标题目录与头部预览；如需某文件完整正文，请优先逐个调用 skill_read(id=..., file=...) 或使用 tool_result_read(ref=..., query=...)",
-                            }
-                        else:
-                            offload_payload = {
-                                "resultRef": saved["ref"],
-                                **({"resource": res_meta} if res_meta else {}),
-                                "tool": tool_name,
-                                "totalChars": saved.get("totalChars", len(offload_text)),
-                                "previewChars": 4000,
-                                "preview": offload_text[:4000],
-                                "note": f"结果超过 {inline_limit} 字符已外存，如需查看后续片段或按关键词检索请调用 tool_result_read",
-                            }
-                            if isinstance(offload_index_candidate, dict):
-                                index_source = (
-                                    offload_index_candidate.get("value")
-                                    if isinstance(offload_index_candidate.get("value"), dict)
-                                    else offload_index_candidate
-                                )
-                                if isinstance(index_source, dict) and len(index_source) > 1:
-                                    offload_payload["keyIndex"] = [
-                                        {
-                                            "key": str(k),
-                                            "chars": len(v) if isinstance(v, str) else len(json.dumps(v, ensure_ascii=False)),
-                                        }
-                                        for k, v in list(index_source.items())[:50]
-                                    ]
+                        outline_payload = _build_offload_outline(
+                            offload_text,
+                            parsed_slimmed,
+                            inline_limit,
+                            ref=saved["ref"],
+                            tool_name=tool_name,
+                            total_chars=saved.get("totalChars", len(offload_text)),
+                            res_meta=res_meta,
+                        )
+                        distilled_payload = None
+                        if (
+                            not run.get("exploration")
+                            and (tool_cls == "readonly" or tool_name == "tool_result_read")
+                            and len(offload_text) >= 24000
+                        ):
+                            distilled_payload = await distill_oversized_result(
+                                context=context,
+                                rt=rt,
+                                run=run,
+                                tool_name=tool_name,
+                                ref=saved["ref"],
+                                outline=outline_payload,
+                                inline_limit=inline_limit,
+                            )
+                        offload_payload = distilled_payload if distilled_payload is not None else outline_payload
                         message_content = json.dumps(offload_payload, ensure_ascii=False)
                 except Exception as save_err:
                     logger.warning("toolResult.save failed for %s: %s", tool_name, save_err)
@@ -590,6 +1133,9 @@ class ToolExecutionService:
         circuit_broken = False
         stop_tool_hit = False
         batch_confirmed_write = False
+        batch_opaque_eval = False
+        batch_target_observed = False
+        batch_visual_changed = False
         batch_new_evidence = False
         batch_uncertain_side_effect = False
         batch_non_waiting_calls = 0
@@ -670,6 +1216,41 @@ class ToolExecutionService:
                     ) from json_err
                 if not isinstance(args, dict):
                     raise AppError("工具参数必须为对象", "INVALID_TOOL_ARGS")
+                via_proxy = False
+                if tool_name == "tool_invoke":
+                    target_name = args.get("name")
+                    if not isinstance(target_name, str) or not target_name.strip():
+                        raise AppError("tool_invoke 必须提供有效的目标工具名称 name", "INVALID_TOOL_ARGS")
+                    target_args = args.get("arguments")
+                    if target_args is None:
+                        target_args = {}
+                    if not isinstance(target_args, dict):
+                        raise AppError("tool_invoke 的 arguments 必须为对象", "INVALID_TOOL_ARGS")
+                    via_proxy = True
+                    tool_name = target_name.strip()
+                    canonical_name = LEGACY_TOOL_ALIASES.get(tool_name, tool_name)
+                    args = target_args
+                    if batch_tool_names:
+                        batch_tool_names[-1] = canonical_name
+                    desc = context.tools.descriptor(tool_name if tool_name in context.tools.entries else canonical_name) if hasattr(context.tools, "descriptor") else None
+                    if tool_name in LEGACY_TOOL_ALIASES:
+                        tool_cls = context.tools.classifications.get(canonical_name) or builtin_classification(canonical_name)
+                    else:
+                        tool_cls = context.tools.classifications.get(tool_name)
+                    tool_protocol = getattr(context.tools, "protocols", {}).get(tool_name if tool_name in context.tools.entries else canonical_name)
+                    policy = getattr(desc, "execution", ExecutionPolicy())
+                    tool_source = tool_protocol or "builtin"
+                    trace["name"] = tool_name
+                    trace["viaProxy"] = "tool_invoke"
+                    trace["classification"] = tool_cls
+                    trace["tracksUncertainEffects"] = tool_cls in ("side_effect", "unknown") and policy.track_uncertain_effects
+                if run.get("exploration"):
+                    # Use exact child-local names. A legacy alias must never redirect a read.
+                    discovered = getattr(context.tools, "explore_discovered", set())
+                    if (canonical_name != tool_name or tool_name not in context.tools.entries
+                            or (via_proxy and tool_name not in discovered)
+                            or (context.tools.is_deferred(tool_name) and tool_name not in discovered)):
+                        raise AppError("Tool unavailable", "EXPLORE_PERMISSION")
                 trace["arguments"] = copy.deepcopy(args)
                 if tool_name.startswith("artifact_") and isinstance(args.get("name"), str):
                     trace["target"] = f"artifact:{args['name']}"
@@ -677,7 +1258,7 @@ class ToolExecutionService:
                     trace["target"] = f"ref:{args['ref']}"
                 elif tool_name == "skill_read" and isinstance(args.get("id"), str):
                     trace["target"] = f"skill:{args['id']}"
-                elif tool_name.startswith(("task_state_", "todo_", "plan_", "verification_", "workspace_")) or tool_name in {"ask_user", "parallel_tasks", "artifact_list", "doc_read", "doc_write"}:
+                elif tool_name.startswith(("task_state_", "todo_", "plan_", "verification_", "workspace_")) or tool_name in {"ask_user", "parallel_tasks", "explore", "artifact_list", "doc_read", "doc_write"}:
                     trace["target"] = f"internal:{tool_name}"
                 if desc and desc.pre_dispatch:
                     desc.pre_dispatch(run=run, chat=chat, args=args, tool_name=canonical_name, classification=tool_cls)
@@ -744,10 +1325,21 @@ class ToolExecutionService:
                     await rt.checkpoint()
                     continue
 
-                if tool_name not in allowed_names and canonical_name not in allowed_names:
+                discovered_tools = set(run.get("discoveredTools") or [])
+                is_discovered_deferred = (
+                    canonical_name in getattr(context, "deferred_tool_names", ())
+                    and canonical_name in discovered_tools
+                )
+                if is_discovered_deferred:
+                    active_filter = getattr(context, "active_tool_filter", None)
+                    entry = context.tools.entries.get(canonical_name)
+                    orig_name = entry[3] if entry and entry[3] else canonical_name
+                    if active_filter is not None and not bool(active_filter(canonical_name, orig_name)):
+                        raise AppError("当前模式或执行阶段不允许调用此工具", "TOOL_NOT_ALLOWED")
+                elif tool_name not in allowed_names and canonical_name not in allowed_names:
                     if canonical_name in getattr(context, "deferred_tool_names", ()):
                         raise AppError(
-                            f'工具 {canonical_name} 为延迟加载扩展工具，尚未激活；请先调用 tool_search({{"names": ["{canonical_name}"]}}) 激活后再调用',
+                            f'工具 {canonical_name} 为延迟加载扩展工具，尚未检索；请先调用 tool_search({{"names": ["{canonical_name}"]}}) 获取参数 Schema 后通过 tool_invoke 调用',
                             "TOOL_DEFERRED_NOT_ACTIVATED",
                         )
                     raise AppError("当前模式或执行阶段不允许调用此工具", "TOOL_NOT_ALLOWED")
@@ -772,38 +1364,105 @@ class ToolExecutionService:
                     raise AppError(f"工具 {canonical_name} 已达到本轮 {limit} 次调用上限")
                 tool_counts[canonical_name] = tool_counts.get(canonical_name, 0) + 1
                 rt.active_tool_call_id = call["id"]
-                if tool_name == "skill_read" and "files" not in args and has_active_skill_read(chat, str(args.get("id") or ""), str(args.get("file") or "SKILL.md")):
-                    result = {
-                        "id": args.get("id"),
-                        "file": args.get("file") or "SKILL.md",
-                        "deduplicated": True,
-                        "note": "该技能内容已在上文加载且未被清除，请直接参考上文内容，无需重复读取",
-                    }
-                else:
-                    if tracks_uncertain:
-                        trace["uncertainRecord"] = build_uncertain_record(
-                            call["id"],
-                            run,
-                            canonical_name,
-                            args,
-                            source=tool_source,
-                            classification=tool_cls,
-                            last_known_url=last_known_url,
-                        )
-                        trace["effectCertainty"] = "unknown"
-                    run["undispatchedCallIds"] = [item["id"] for item in tool_calls[index + 1:]]
-                    dispatched = True
-                    if tool_name == "task_state_read" and tool_name not in context.tools.entries:
+                force_read = bool(isinstance(args, dict) and args.get("force") is True)
+                if isinstance(args, dict) and "force" in args:
+                    args = {k: v for k, v in args.items() if k != "force"}
+                read_cache_eligible = _is_read_cache_eligible(canonical_name, tool_cls, tool_source)
+                read_cache = run.setdefault("_readCache", {})
+                cache_key = _read_cache_key(canonical_name, args) if read_cache_eligible else ""
+                compact_count = len(run.get("compactEvents") or [])
+                page_rev = _current_page_revision(run, browser_state)
+                cached_entry = read_cache.get(cache_key) if (read_cache_eligible and not force_read) else None
+                cache_hit = False
+                if isinstance(cached_entry, dict) and cached_entry.get("compactCount") == compact_count:
+                    if canonical_name in ("readImage", "readimage", "tool_result_read", "skill_read"):
+                        cache_hit = True
+                    else:
+                        cache_hit = cached_entry.get("pageRevision") == page_rev
+
+                if cache_hit:
+                    if canonical_name in ("readImage", "readimage"):
+                        img_id = _extract_read_image_id(args)
                         result = {
-                            "current": copy.deepcopy(run.get("taskState") or {}),
-                            "previous": copy.deepcopy(run.get("previousTaskState")),
-                            "snapshot": build_task_snapshot(run),
+                            "cached": True,
+                            **({"imageId": img_id} if img_id else {}),
+                            "notice": "当前周期已查看过该图片；若需重新查看像素细节请传 force=true。",
                         }
                     else:
-                        trace["executionLocation"] = policy.location
-                        trace["executionPhase"] = "preparing" if policy.location == "isolated" else "dispatched"
-                        with invocation(trace, ledger):
-                            result = await context.tools.call(tool_name if tool_name in context.tools.entries else canonical_name, args)
+                        result = {
+                            "cached": True,
+                            "notice": "当前会话已读取过完全相同的内容/资源，请直接复用已有上下文信息；如需强制重读请传 force=true。",
+                        }
+                elif tool_name == "skill_read" and not force_read and "files" not in args and has_active_skill_read(chat, str(args.get("id") or ""), str(args.get("file") or "SKILL.md")):
+                    result = {
+                        "cached": True,
+                        "notice": "当前会话已读取过完全相同的内容/资源，请直接复用已有上下文信息；如需强制重读请传 force=true。",
+                    }
+                else:
+                    cached_batch_files: list[str] = []
+                    call_args = args
+                    if tool_name == "skill_read" and not force_read and isinstance(args.get("files"), list) and args["files"]:
+                        skill_id = str(args.get("id") or "")
+                        uncached_files: list[Any] = []
+                        for item in args["files"]:
+                            fname = str(item or "").strip()
+                            if fname and (
+                                has_active_skill_read(chat, skill_id, fname)
+                                or (
+                                    isinstance(read_cache.get(_read_cache_key("skill_read", {"id": skill_id, "file": fname})), dict)
+                                    and read_cache[_read_cache_key("skill_read", {"id": skill_id, "file": fname})].get("compactCount") == compact_count
+                                )
+                            ):
+                                cached_batch_files.append(fname)
+                            else:
+                                uncached_files.append(item)
+                        if cached_batch_files and not uncached_files:
+                            result = {
+                                "cached": True,
+                                "id": skill_id,
+                                "files": cached_batch_files,
+                                "notice": "当前会话已读取过全部请求文件，请直接复用已有上下文信息；如需强制重读请传 force=true。",
+                            }
+                            call_args = None
+                        elif cached_batch_files:
+                            call_args = {**args, "files": uncached_files}
+
+                    if call_args is not None:
+                        if tracks_uncertain:
+                            trace["uncertainRecord"] = build_uncertain_record(
+                                call["id"],
+                                run,
+                                canonical_name,
+                                call_args,
+                                source=tool_source,
+                                classification=tool_cls,
+                                last_known_url=last_known_url,
+                            )
+                            trace["effectCertainty"] = "unknown"
+                        run["undispatchedCallIds"] = [item["id"] for item in tool_calls[index + 1:]]
+                        dispatched = True
+                        if tool_name == "task_state_read" and tool_name not in context.tools.entries:
+                            result = {
+                                "current": copy.deepcopy(run.get("taskState") or {}),
+                                "previous": copy.deepcopy(run.get("previousTaskState")),
+                                "snapshot": build_task_snapshot(run),
+                            }
+                        else:
+                            trace["executionLocation"] = policy.location
+                            trace["executionPhase"] = "preparing" if policy.location == "isolated" else "dispatched"
+                            with invocation(trace, ledger):
+                                result = await context.tools.call(tool_name if tool_name in context.tools.entries else canonical_name, call_args)
+                        if cached_batch_files and isinstance(result, dict) and isinstance(result.get("files"), dict):
+                            for fname in cached_batch_files:
+                                result["files"].setdefault(
+                                    fname,
+                                    {"cached": True, "notice": "当前会话已读取完整正文，请直接复用；如需强制重读请传 force=true。"},
+                                )
+                        if read_cache_eligible and not (isinstance(result, dict) and (result.get("error") or result.get("isError") is True)):
+                            read_cache[cache_key] = {
+                                "compactCount": compact_count,
+                                "pageRevision": page_rev,
+                            }
 
                 outcome_obj = (
                     desc.normalize_result(tool_name, result)
@@ -842,7 +1501,7 @@ class ToolExecutionService:
                         )
                     if result.get("userTab") is True and isinstance(result.get("tabId"), str):
                         trace["openedTabId"] = result["tabId"]
-                if evidence_available and not failed and (desc.evidence_eligible if desc else (tool_cls == "readonly" and tool_name not in {"task_state_read", "tool_result_read", "skill_read", "parallel_tasks"})):
+                if evidence_available and not failed and (desc.evidence_eligible if desc else (tool_cls == "readonly" and tool_name not in {"task_state_read", "tool_result_read", "skill_read", "parallel_tasks", "explore"})):
                     trace["verifiedRead"] = True
 
                 record_uncertain_outcome(
@@ -857,11 +1516,7 @@ class ToolExecutionService:
                 result = media_result.cleaned_result
                 updated_ids = getattr(media_result, "updated_resource_ids", ()) or ()
                 if updated_ids:
-                    from .visual_compare import (
-                        invalidate_visual_states_for_reference,
-                        mark_visual_evidence_stale,
-                        reopen_stale_visual_todos,
-                    )
+                    from .visual_verification import invalidate_visual_states_for_reference, mark_visual_evidence_stale, reopen_stale_visual_todos
                     for updated_ref_id in updated_ids:
                         invalidate_visual_states_for_reference(run, updated_ref_id)
                         mark_visual_evidence_stale(run, reference_id=updated_ref_id)
@@ -1002,7 +1657,7 @@ class ToolExecutionService:
                 trace["recovery"] = advice
                 result["recovery"] = advice
                 if (
-                    tool_name in ("readImage", "readimage", "image_crop", "browser_visual_compare")
+                    tool_name in ("readImage", "readimage", "image_crop", "image_compare", "browser_visual_compare")
                     and err_code_upper in {"IMAGE_REF_NOT_FOUND", "ATTACHMENT_NOT_FOUND", "INVALID_ARGUMENT"}
                     and media is not None
                     and hasattr(media, "list_available_image_ids")
@@ -1124,13 +1779,109 @@ class ToolExecutionService:
                     and bool(result["polling"].get("waiting"))
                 )
             )
+            unchanged_screenshot = False
+            if not failed:
+                if canonical_name == "browser_evaluate" and not is_readonly_eval_call(result):
+                    batch_opaque_eval = True
+                if canonical_name in ("browser_visual_compare", "image_compare"):
+                    run["_visualCompareUsed"] = True
+                elif tool_cls in ("side_effect", "navigation") or batch_confirmed_write:
+                    run["_mutationSeq"] = int(run.get("_mutationSeq") or 0) + 1
+
+                if canonical_name in ("browser_take_screenshot", "browser_visual_compare") and isinstance(result, dict):
+                    cur_tab = str(result.get("tabId") or explicit_tab_id or run.get("tabId") or "")
+                    cur_rev = result.get("pageRevision")
+                    img_hash = str(
+                        result.get("imageContentHash")
+                        or result.get("contentHash")
+                        or result.get("screenshotHash")
+                        or result.get("actualImageHash")
+                        or ""
+                    ).strip()
+                    cur_img_id = str(result.get("attachmentId") or result.get("imageId") or "").strip()
+                    cur_mut_seq = int(run.get("_mutationSeq") or 0)
+                    prev_shot = run.get("_lastScreenshotState")
+                    if isinstance(prev_shot, dict) and prev_shot.get("tabId") == cur_tab:
+                        if img_hash and prev_shot.get("imageHash") and img_hash != prev_shot.get("imageHash"):
+                            batch_visual_changed = True
+                        elif (
+                            isinstance(cur_rev, int)
+                            and isinstance(prev_shot.get("pageRevision"), int)
+                            and cur_rev != prev_shot.get("pageRevision")
+                        ):
+                            batch_visual_changed = True
+                    if (
+                        canonical_name == "browser_take_screenshot"
+                        and img_hash
+                        and isinstance(prev_shot, dict)
+                        and prev_shot.get("imageHash") == img_hash
+                        and prev_shot.get("tabId") == cur_tab
+                        and prev_shot.get("pageRevision") == cur_rev
+                        and prev_shot.get("mutationSeq") == cur_mut_seq
+                    ):
+                        unchanged_screenshot = True
+                        result["unchangedSinceLastScreenshot"] = True
+                        if prev_shot.get("imageId"):
+                            result["previousImageId"] = prev_shot["imageId"]
+                        result["notice"] = (
+                            "当前画面像素与上次截图完全一致，期间未发生可见变更，无需重复截图或重复裁剪；"
+                            "如需修改请直接调整参数或直接收尾交付。"
+                        )
+                    elif img_hash:
+                        run["_lastScreenshotState"] = {
+                            "tabId": cur_tab,
+                            "pageRevision": cur_rev,
+                            "imageHash": img_hash,
+                            "mutationSeq": cur_mut_seq,
+                            "imageId": cur_img_id,
+                        }
+
+                if canonical_name in (
+                    "browser_take_screenshot",
+                    "browser_visual_compare",
+                    "image_compare",
+                    "browser_snapshot",
+                    "browser_read",
+                    "browser_console_messages",
+                    "browser_network_requests",
+                ) and not unchanged_screenshot:
+                    batch_target_observed = True
+
+                if (
+                    canonical_name in ("browser_take_screenshot", "image_crop")
+                    and isinstance(result, dict)
+                    and getattr(ledger, "has_any_mutation", False)
+                    and not run.get("_visualCompareUsed")
+                    and int(run.get("_visualCompareHintCount") or 0) < 2
+                    and media is not None
+                    and hasattr(media, "list_available_image_ids")
+                    and hasattr(media, "effective_purpose")
+                ):
+                    inspect_cnt = int(run.get("_postMutationManualInspectCount") or 0) + 1
+                    run["_postMutationManualInspectCount"] = inspect_cnt
+                    if inspect_cnt >= 2:
+                        ref_ids = [
+                            img_id
+                            for img_id in media.list_available_image_ids(limit=12)
+                            if media.effective_purpose(img_id) == "reference"
+                        ]
+                        if ref_ids:
+                            run["_visualCompareHintCount"] = int(run.get("_visualCompareHintCount") or 0) + 1
+                            result["visualCompareHint"] = {
+                                "referenceIds": ref_ids[:4],
+                                "suggestion": (
+                                    "当前存在参考图且页面已修改，建议优先使用 browser_visual_compare(referenceId=..., region=...) "
+                                    "或 image_compare(leftImageId=..., rightImageId=...) 一步获取量化差异与热力图，替代反复肉眼截图与裁剪。"
+                                ),
+                            }
+
             if is_waiting_call:
                 batch_waiting_calls += 1
             else:
                 batch_non_waiting_calls += 1
                 if effect_unknown:
                     batch_uncertain_side_effect = True
-                if not failed:
+                if not failed and not unchanged_screenshot:
                     if canonical_name not in _NON_DELIVERABLE_STATE_TOOLS:
                         if hasattr(ledger, "evaluate_call_evidence"):
                             if ledger.evaluate_call_evidence(identity, result, failed=False, tool_name=canonical_name):
@@ -1148,6 +1899,8 @@ class ToolExecutionService:
                 ledger=ledger,
                 model_messages=model_messages,
                 budget=budget,
+                context=context,
+                tool_cls=tool_cls,
             )
             chat["messages"].append({"role": "tool", "tool_call_id": call["id"], "content": message_content})
             if canonical_name == "ask_user":
@@ -1171,6 +1924,10 @@ class ToolExecutionService:
                     uncertain_side_effect=batch_uncertain_side_effect,
                     tool_names=batch_tool_names,
                     mutated_state=bool(wrote_state or mutated_page),
+                    confirmed_write=batch_confirmed_write,
+                    opaque_eval=batch_opaque_eval,
+                    target_observed=batch_target_observed,
+                    visual_changed=batch_visual_changed,
                 )
             except TypeError:
                 progress_signal = ledger.record_batch_progress(
@@ -1183,9 +1940,28 @@ class ToolExecutionService:
                     "连续 3 个工具批次均未产生新的有效证据或已确认状态变化。"
                     "请立即重新规划：更换数据源/执行路径、先执行最小验证写入，或通过 ask_user 确认阻塞点。"
                 )
+            elif progress_signal == "pre_mutation_stall":
+                run["streakWarning"] = (
+                    "已连续多轮执行只读探索但尚未产生首次有效写入。"
+                    "若核心结构与目标位置已明确，请优先落盘最小可用的首轮写入并观察真实效果，再按需补充核对，避免过长时间只读不写。"
+                )
+            elif progress_signal == "post_mutation_stall":
+                run["streakWarning"] = (
+                    "已执行变更后连续多轮仅做只读检查或截图，未再产生新的有效修改。"
+                    "请基于已有观测立即执行明确修正，或确认结果达标后直接收尾交付，避免重复截图与原地自旋。"
+                )
+            elif progress_signal == "refinement_limit_warning":
+                run["streakWarning"] = (
+                    "当前目标已进入最后一轮微调预算（修改→复核循环上限）。"
+                    "请基于批量诊断一次性修完剩余实质差异，完成本次客观验证后直接收尾交付，避免继续像素级单点微调。"
+                )
+            elif progress_signal == "refinement_budget_exhausted":
+                run["streakWarning"] = (
+                    "当前目标的微调次数已达上限，即将进入最终总结交付，请汇总当前已验证成果与剩余差异。"
+                )
             elif progress_signal == "stagnation_blocked":
                 run["streakWarning"] = (
-                    "重新规划后连续 3 个工具批次仍无新增证据或状态进展，已触发停滞阻塞保护，请汇总当前已验证成果与未完成原因。"
+                    "重新规划或变更后连续多轮仍无有效状态进展，已触发停滞阻塞保护，请汇总当前已验证成果与未完成原因。"
                 )
 
         run.pop("undispatchedCallIds", None)

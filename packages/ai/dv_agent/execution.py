@@ -166,11 +166,38 @@ class ExecutionLedger:
         self.last_projection_fingerprint = ""
         self.has_mutated = False
         self.has_any_mutation = False
+        self.pre_mutation_read_rounds = 0
+        self.pre_mutation_stall_notified = False
         self.read_only_rounds = 0
         self.read_only_pacing_level = 0
         self.post_mutation_stall_notified = False
         self.post_mutation_rounds = 0
         self.post_mutation_convergence_notified = False
+        raw_refinement_cap = limits.get("maxRefinementCycles", 3)
+        self.max_refinement_cycles = (
+            raw_refinement_cap
+            if (type(raw_refinement_cap) is int and raw_refinement_cap >= 0)
+            else 3
+        )
+        self.observed_since_last_mutation = False
+        self.has_verified_mutation = False
+        self.opaque_eval_pending = False
+        self.refinement_cycles = 0
+        self.refinement_warning_notified = False
+        self.refinement_budget_exhausted = False
+        self._last_completed_todo_count = self._completed_todo_count()
+        self._last_deliverable_count = self._deliverable_count()
+
+    def _completed_todo_count(self) -> int:
+        todos = self.run.get("todos") or []
+        return sum(1 for t in todos if isinstance(t, dict) and t.get("status") in ("done", "completed"))
+
+    def _deliverable_count(self) -> int:
+        summary = deliverables.summary(self.run)
+        if isinstance(summary, dict) and isinstance(summary.get("created"), list):
+            return len(summary["created"])
+        artifacts = self.run.get("artifacts")
+        return len(artifacts) if isinstance(artifacts, list) else 0
 
     def waiting_ms(self):
         inherited = max(0, self.waiting_source() - self.waiting_origin) if self.waiting_source else 0
@@ -441,38 +468,148 @@ class ExecutionLedger:
         uncertain_side_effect: bool = False,
         tool_names: list[str] | None = None,
         mutated_state: bool = False,
+        confirmed_write: bool | None = None,
+        opaque_eval: bool = False,
+        target_observed: bool | None = None,
+        visual_changed: bool = False,
     ) -> str | None:
         """Settle progress & stagnation once per tool batch (applies both before and after writes)."""
         if progress_kind == "waiting":
             return None
-        if progress_kind == "confirmed_write" or mutated_state:
+        # Scope-aware reset: completing a todo step or producing a new deliverable grants a fresh refinement budget.
+        completed_todos = self._completed_todo_count()
+        deliverable_count = self._deliverable_count()
+        if completed_todos > self._last_completed_todo_count or deliverable_count > self._last_deliverable_count:
+            self._last_completed_todo_count = completed_todos
+            self._last_deliverable_count = deliverable_count
+            self.refinement_cycles = 0
+            self.observed_since_last_mutation = False
+            self.opaque_eval_pending = False
+            self.refinement_warning_notified = False
+            self.refinement_budget_exhausted = False
+
+        def _advance_refinement_cycle() -> str | None:
+            self.refinement_cycles += 1
+            self.observed_since_last_mutation = False
+            if self.max_refinement_cycles > 0:
+                if self.refinement_cycles > self.max_refinement_cycles:
+                    self.refinement_budget_exhausted = True
+                    return "refinement_budget_exhausted"
+                if self.refinement_cycles == self.max_refinement_cycles and not self.refinement_warning_notified:
+                    self.refinement_warning_notified = True
+                    return "refinement_limit_warning"
+            return None
+
+        legacy_mode = confirmed_write is None and target_observed is None and not opaque_eval and not visual_changed
+        if legacy_mode:
+            is_confirmed = progress_kind == "confirmed_write" or mutated_state
+            is_target_obs = progress_kind == "new_evidence" and not is_confirmed
+        else:
+            is_confirmed = bool(confirmed_write) or progress_kind == "confirmed_write"
+            is_target_obs = bool(target_observed)
+
+        refinement_signal: str | None = None
+        if is_confirmed:
+            if self.has_verified_mutation and self.observed_since_last_mutation:
+                refinement_signal = _advance_refinement_cycle()
+            self.has_verified_mutation = True
+            self.opaque_eval_pending = False
             self.has_any_mutation = True
+            self.pre_mutation_read_rounds = 0
+            self.read_only_rounds = 0
+            self.post_mutation_stall_notified = False
+            if is_target_obs:
+                self.observed_since_last_mutation = True
+        elif opaque_eval and is_target_obs:
+            if visual_changed:
+                if self.has_verified_mutation and self.observed_since_last_mutation:
+                    refinement_signal = _advance_refinement_cycle()
+                self.has_verified_mutation = True
+                self.has_any_mutation = True
+                self.pre_mutation_read_rounds = 0
+                self.read_only_rounds = 0
+                self.post_mutation_stall_notified = False
+                self.observed_since_last_mutation = True
+            else:
+                self.opaque_eval_pending = False
+                if self.has_verified_mutation:
+                    self.observed_since_last_mutation = True
+        elif opaque_eval:
+            self.opaque_eval_pending = True
+        elif is_target_obs:
+            if self.opaque_eval_pending and visual_changed:
+                if self.has_verified_mutation and self.observed_since_last_mutation:
+                    refinement_signal = _advance_refinement_cycle()
+                self.has_verified_mutation = True
+                self.has_any_mutation = True
+                self.pre_mutation_read_rounds = 0
+                self.read_only_rounds = 0
+                self.post_mutation_stall_notified = False
+                self.opaque_eval_pending = False
+                self.observed_since_last_mutation = True
+            else:
+                self.opaque_eval_pending = False
+                if self.has_verified_mutation:
+                    self.observed_since_last_mutation = True
         if self.has_any_mutation:
             self.post_mutation_rounds += 1
         if progress_kind == "confirmed_write":
             self.has_mutated = True
-            self.read_only_rounds = 0
-            self.post_mutation_stall_notified = False
             self.no_progress_streak = 0
             self.stagnation_replan_notified = False
             self.stagnation_blocked = False
-            return None
+            return refinement_signal
+        if refinement_signal is not None:
+            self.no_progress_streak = 0
+            self.stagnation_replan_notified = False
+            self.stagnation_blocked = False
+            return refinement_signal
         if progress_kind == "new_evidence":
-            self.read_only_rounds += 1
             self.no_progress_streak = 0
             self.stagnation_replan_notified = False
             self.stagnation_blocked = False
+            if self.has_any_mutation and not mutated_state:
+                self.read_only_rounds += 1
+                if self.read_only_rounds == 6 and not self.post_mutation_stall_notified:
+                    self.post_mutation_stall_notified = True
+                    return "post_mutation_stall"
+                if self.read_only_rounds >= 12:
+                    self.stagnation_blocked = True
+                    return "stagnation_blocked"
+            else:
+                self.read_only_rounds += 1
+                if not self.has_any_mutation:
+                    self.pre_mutation_read_rounds += 1
+                    if self.pre_mutation_read_rounds == 15 and not self.pre_mutation_stall_notified:
+                        self.pre_mutation_stall_notified = True
+                        return "pre_mutation_stall"
             return None
 
         # progress_kind == "no_progress"
         self.read_only_rounds += 1
+        if not self.has_any_mutation:
+            self.pre_mutation_read_rounds += 1
         self.no_progress_streak += 1
+        if self.has_any_mutation and not mutated_state and self.read_only_rounds >= 12:
+            self.stagnation_blocked = True
+            return "stagnation_blocked"
         if self.no_progress_streak == 3 and not self.stagnation_replan_notified:
             self.stagnation_replan_notified = True
             return "replan"
         if self.no_progress_streak >= 6:
             self.stagnation_blocked = True
             return "stagnation_blocked"
+        if self.has_any_mutation and not mutated_state and self.read_only_rounds == 6 and not self.post_mutation_stall_notified:
+            self.post_mutation_stall_notified = True
+            return "post_mutation_stall"
+        if (
+            not self.has_any_mutation
+            and not self.stagnation_replan_notified
+            and self.pre_mutation_read_rounds == 15
+            and not self.pre_mutation_stall_notified
+        ):
+            self.pre_mutation_stall_notified = True
+            return "pre_mutation_stall"
         return None
 
     def _has_missing_deliverables(self) -> bool:
@@ -525,6 +662,8 @@ class ExecutionLedger:
                 return "有效执行时间即将到达上限，已自动收尾", "budget_time"
         if self.stagnation_blocked:
             return "连续多轮调用均未产生新的有效结果或任务状态变化，已触发停滞阻塞保护", "stagnation_blocked"
+        if self.refinement_budget_exhausted:
+            return "当前目标的微调次数已达上限，请基于当前已验证状态收尾交付", "refinement_budget_exhausted"
         if (
             self.post_artifact_request_base is not None
             and not self.run.get("parentRunId")

@@ -25,13 +25,8 @@ from dv_agent.tool_executor import derive_tool_effect, derive_tool_effects
 from dv_agent.tool_policy import mcp_classification
 from dv_agent.tool_registry import ToolRegistry
 from dv_agent.uncertain_action_tools import register_uncertain_action_tools
-from dv_agent.visual_compare import (
-    get_visual_state,
-    invalidate_visual_states_for_reference,
-    mark_visual_evidence_stale,
-    record_visual_evidence,
-    reopen_stale_visual_todos,
-)
+from dv_agent.visual_state import get_visual_state
+from dv_agent.visual_verification import invalidate_visual_states_for_reference, mark_visual_evidence_stale, record_visual_evidence, reopen_stale_visual_todos
 from dv_agent.workspace_tools import _IMAGE_CROP_SCHEMA
 
 
@@ -262,10 +257,12 @@ class TestKernelGeneralization(unittest.IsolatedAsyncioTestCase):
         register_browser_tools(reg, sess, run, host, [])
         register_uncertain_action_tools(reg, sess, run, ask_user_handler=AsyncMock())
 
+        run["verificationPolicy"] = {"mode": "visual", "requiredTargetIds": ["viewport"]}
+        media.bind_image_purpose("browser_screenshot:tab:t1", "reference", target_id="viewport")
         # Promoting browser screenshot explicitly as reference for viewport visual regression succeeds
         cmp_res = await reg.call("browser_visual_compare", {
             "referenceId": "browser_screenshot:tab:t1",
-            "useAsReference": True,
+            "targetId": "viewport",
             "targetKind": "viewport",
         })
         self.assertEqual(cmp_res["status"], "compared")
@@ -489,6 +486,9 @@ class TestKernelGeneralization(unittest.IsolatedAsyncioTestCase):
         register_browser_tools(reg, sess, run, host, [])
         register_uncertain_action_tools(reg, sess, run, ask_user_handler=AsyncMock())
 
+        from dv_agent.state_machine import activate_visual_verification_policy
+        for target in ("tgt-el-1", "tgt-el-2"):
+            activate_visual_verification_policy(run, target_id=target)
         # Compare two independent elements on the same page
         await reg.call("browser_visual_compare", {
             "referenceId": "ref_el",
@@ -630,7 +630,7 @@ class TestKernelGeneralization(unittest.IsolatedAsyncioTestCase):
         self.assertIn("browser_screenshot:tab:t1", media.transient_images)
 
     def test_phase3_two_elements_no_collision_and_same_id_cross_tab_rejected(self):
-        from dv_agent.visual_compare import register_or_validate_visual_target
+        from dv_agent.visual_verification import register_or_validate_visual_target
 
         run = {"runId": "r-tgt-scope"}
         # Defect 4: Two elements on same tab without explicit targetId must get distinct IDs and not collide

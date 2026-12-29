@@ -11,7 +11,7 @@ from .browser_state import browser_block_reason
 from .errors import AppError
 from .execution import NOTE_FIELDS, OPTIONAL_NOTE_FIELDS, build_task_snapshot, empty_notes, ensure_execution_facts, validate_notes
 from .state_machine import resolve_mode_policy, sync_task_state_from_todos
-from .visual_compare import validate_visual_evidence
+from .visual_verification import validate_visual_evidence
 
 
 def _validate_visual_todo_evidence(
@@ -19,8 +19,9 @@ def _validate_visual_todo_evidence(
     *,
     step_id: str,
     zone_id: str | None = None,
-    result_ref: str | None,
-    refs: list[str],
+    region: dict | None = None,
+    result_ref: str | None = None,
+    refs: list[str] = (),
     visual_compares: dict | None = None,
     image_store: dict | None = None,
     claimed_evidence: dict[str, str] | None = None,
@@ -76,6 +77,7 @@ def _validate_visual_todo_evidence(
             run,
             ev,
             expected_zone=zone_id or (rec_zone or None),
+            expected_region=region,
             expected_step_id=step_id,
             image_store=image_store,
         )
@@ -186,15 +188,37 @@ def _normalize_todos_payload(
             verification = raw_ver
         raw_zone_id = item.get("zoneId") if "zoneId" in item else prev_item.get("zoneId")
         todo_zone_id = str(raw_zone_id).strip() if isinstance(raw_zone_id, str) and raw_zone_id.strip() else None
+        raw_region = item.get("region") if "region" in item else prev_item.get("region")
+        todo_region = None
+        if raw_region is not None:
+            from .visual_compare import pixel_bounds
+            try:
+                pixel_bounds(raw_region, 2**31, 2**31)
+            except ValueError as err:
+                raise AppError(f"视觉步骤 region 无效：{err}", "INVALID_ARGUMENT") from err
+            todo_region = {k: int(raw_region[k]) for k in ("x", "y", "width", "height")}
         raw_target_id = item.get("targetId") if "targetId" in item else prev_item.get("targetId")
         todo_target_id = str(raw_target_id).strip() if isinstance(raw_target_id, str) and raw_target_id.strip() else None
         raw_ev_id = item.get("evidenceId") if "evidenceId" in item else prev_item.get("evidenceId")
         todo_ev_id = str(raw_ev_id).strip() if isinstance(raw_ev_id, str) and raw_ev_id.strip() else None
+        if verification == "visual":
+            if prev_ver == "visual" and prev_item.get("targetId") and prev_item["targetId"] != todo_target_id:
+                raise AppError("不能切换已声明的验收目标", "INVALID_ARGUMENT")
+            if prev_ver == "visual" and prev_item.get("zoneId") and prev_item["zoneId"] != todo_zone_id:
+                raise AppError("不能修改已声明的视觉区域 zoneId", "INVALID_ARGUMENT")
+            if item.get("requirePreview", prev_item.get("requirePreview")) and not item.get("previewUrl", prev_item.get("previewUrl")):
+                raise AppError("requirePreview 需要预先指定 previewUrl", "INVALID_ARGUMENT")
+            for field in ("region", "ignoreRegions", "requireStable", "requirePreview", "previewUrl"):
+                if field in prev_item and item.get(field, prev_item[field]) != prev_item[field]:
+                    raise AppError("不能修改已有视觉验收条件", "INVALID_ARGUMENT")
+                if prev_ver == "visual" and field in item and field not in prev_item and item[field]:
+                    raise AppError("请在建立视觉步骤时声明验收条件", "INVALID_ARGUMENT")
         if status == "done" and verification == "visual":
             matched_cmp = _validate_visual_todo_evidence(
                 run,
                 step_id=tid,
                 zone_id=todo_zone_id,
+                region=todo_region,
                 result_ref=todo_ev_id or result_ref,
                 refs=refs,
                 visual_compares=visual_compares,
@@ -213,6 +237,12 @@ def _normalize_todos_payload(
             entry["resultRef"] = result_ref
         if verification is not None:
             entry["verification"] = verification
+            if verification == "visual":
+                for field in ("ignoreRegions", "requireStable", "requirePreview", "previewUrl"):
+                    if field in item or field in prev_item:
+                        entry[field] = item.get(field, prev_item.get(field))
+                if todo_region is not None:
+                    entry["region"] = todo_region
         if todo_zone_id is not None:
             entry["zoneId"] = todo_zone_id
         if todo_target_id is not None:
@@ -359,6 +389,13 @@ _TODO_SCHEMA = {
                     "targetId": {"type": "string", "description": "可选：关联的任务级视觉目标 ID"},
                     "evidenceId": {"type": ["string", "null"], "description": "可选：已通过视觉验收的 compareTraceId"},
                     "zoneId": {"type": "string", "description": "可选：视觉验收步骤绑定的区域 ID"},
+                    "region": {"type": "object", "properties": {k: {"type": "integer"} for k in ("x", "y", "width", "height")}, "required": ["x", "y", "width", "height"], "additionalProperties": False, "description": "可选：视觉验收步骤绑定的整页像素坐标区域"},
+                    "requireStable": {"type": "boolean", "description": "视觉验收需要连续稳定帧"},
+                    "previewUrl": {"type": "string", "description": "约定的运行页面 URL，验收时校验宿主页面来源"},
+                    "requirePreview": {"type": "boolean", "description": "视觉验收需要可信运行页来源"},
+                    "ignoreRegions": {"type": "array", "items": {"type": "object",
+                        "properties": {k: {"type": "integer"} for k in ("x", "y", "width", "height")},
+                        "required": ["x", "y", "width", "height"], "additionalProperties": False}},
                     "verification": {"type": "string", "enum": ["none", "readonly", "visual"], "description": "可选：验收级别要求（none / readonly / visual）"},
                 },
                 "required": ["status"],

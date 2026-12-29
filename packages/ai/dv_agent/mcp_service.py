@@ -6,6 +6,29 @@ import asyncio
 import json
 from typing import Any
 
+from .errors import AppError
+
+
+def explore_eligible(entry, config):
+    effect = entry.get("effectType")
+    return (
+        config.get("enabled") is True
+        and entry["original"] not in (config.get("effectTools") or ())
+        and entry.get("classification") == "readonly"
+        and effect in (None, "read")
+        and ((entry.get("builtinTrusted") is True and effect == "read")
+             or entry.get("readOnlyHint") is True)
+    )
+
+
+def require_explore_read(mcp, server, name, expected_fingerprint):
+    # tools() derives classification from current policies and connected definitions.
+    matches = [item for item in mcp.tools() if item["server"] == server and item["original"] == name]
+    if (len(matches) != 1 or not expected_fingerprint
+            or matches[0].get("fingerprint") != expected_fingerprint
+            or not explore_eligible(matches[0], mcp.config(server))):
+        raise AppError("Read permission changed", "EXPLORE_PERMISSION")
+
 
 class McpInvocationService:
     """Executes MCP tool calls with per-session authorization locking and effect-ticket protocol."""
@@ -50,11 +73,16 @@ class McpInvocationService:
         args: Any,
         session: Any,
         authorize: bool = True,
+        explore_fingerprint: str | None = None,
     ) -> Any:
         config = mcp.config(server)
+        if explore_fingerprint is not None:
+            require_explore_read(mcp, server, name, explore_fingerprint)
         if name not in config.get("effectTools", ()):
             if authorize:
                 await self.authorize(host=host, mcp=mcp, run=run, server_id=server, name=name, args=args, session=session)
+            if explore_fingerprint is not None:
+                require_explore_read(mcp, server, name, explore_fingerprint)
             result = await mcp.call(server, name, args)
         else:
             await session.permission(True)
@@ -139,15 +167,18 @@ class McpInvocationService:
     def register_tools(self, registry: Any, *, host: Any, mcp: Any, run: dict, session: Any) -> None:
         for entry in mcp.tools():
 
-            async def external(args, entry=entry):
+            expected = entry.get("fingerprint") or ""
+
+            async def external(args, entry=entry, expected=expected):
                 return await self.invoke(
                     host=host,
                     mcp=mcp,
-                    run=run,
+                    run={**run, "runId": run["parentRunId"]} if run.get("exploration") else run,
                     server=entry["server"],
                     name=entry["original"],
                     args=args,
                     session=session,
+                    explore_fingerprint=expected if run.get("exploration") else None,
                 )
 
             registry.register(
@@ -160,4 +191,9 @@ class McpInvocationService:
                 source=f"mcp:{entry['server']}",
                 effect_type=entry.get("effectType"),
                 builtin_trusted=bool(entry.get("builtinTrusted")),
+                capabilities={
+                    **(entry["definition"].get("capabilities") or {}),
+                    "readOnlyHint": bool(entry.get("readOnlyHint")),
+                    "exploreEligible": explore_eligible(entry, mcp.config(entry["server"])),
+                },
             )

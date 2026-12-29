@@ -13,6 +13,7 @@ from jsonschema import Draft202012Validator, SchemaError as JsonSchemaError
 
 from .browser_state import PAGE_MUTATING_TOOLS
 from .context import now
+from .explore import configure, handoff, guard_reads, skill_scope, skill_summary
 from .errors import AppError
 from .execution import BudgetExceeded, ExecutionLedger, SummaryModel, empty_notes, within_budget
 from .media import RunMediaBuffer, ensure_media_buffer
@@ -31,6 +32,7 @@ WORKER_EXCLUDED_TOOLS = PAGE_MUTATING_TOOLS | {
     "browser_network_request",
     "browser_tabs",
     "parallel_tasks",
+    "explore",
     "task_state_update",
     "task_state_read",
     "plan_submit",
@@ -94,12 +96,15 @@ def build_worker_registry(
     source_registry: Any,
     registry_cls: type | None = None,
     excluded_tools: set[str] | frozenset[str] | None = None,
+    allowed_tools: set[str] | frozenset[str] | None = None,
 ) -> Any:
     """Create a read-only ToolRegistry for parallel worker tasks."""
     cls = registry_cls or type(source_registry)
     excluded = WORKER_EXCLUDED_TOOLS if excluded_tools is None else excluded_tools
     worker_registry = cls()
     for name, (definition, handler, limit_key, legacy_name) in source_registry.entries.items():
+        if allowed_tools is not None and name not in allowed_tools:
+            continue
         desc = source_registry.descriptor(name) if hasattr(source_registry, "descriptor") else None
         caps = desc.capabilities if desc and isinstance(desc.capabilities, dict) else {}
         if (
@@ -240,10 +245,20 @@ def ensure_parallel_tracker(rt: Any) -> RunParallelTracker:
     return tracker
 
 
+_READONLY_WORKER_CONTRACT = (
+    "[子任务通用契约]\n"
+    "1. 工具纪律：先看结构骨架，优先用 tool_result_read(expr/query) 精准筛选，禁止盲目从头分页通读。\n"
+    "2. 原值保真：ID、路径、坐标、数值、枚举值、错误码必须原样保留，禁止概括或润色。\n"
+    "3. 可回溯坐标：关键条目附带 sourceRef（JSON 用 <ref>#<path>，文本/日志用 <ref>#L<start>-L<end>），供主代理按需核验。\n"
+    "4. 输出纪律：有 resultSchema 时严格输出紧凑 JSON；显式声明省略项与不确定项，禁止编造。"
+)
+
+
 async def run_parallel_tasks(
     parent_context: Any,
     args: dict,
     *,
+    explore_mode: str | None = None,
     executor_cls: type,
     registry_cls: type,
     context_cls: type,
@@ -261,6 +276,8 @@ async def run_parallel_tasks(
             or not item["prompt"].strip()
         ):
             raise AppError("每个子任务必须包含非空的 id 和 prompt 字符串", "INVALID_ARGUMENT")
+        if explore_mode and (item.get("skillRefs") is not None or item.get("allowedTools") is not None):
+            raise AppError("Invalid exploration fields", "INVALID_ARGUMENT")
         raw_skills = item.get("skillRefs")
         skill_refs: list[str] | None = None
         if raw_skills is not None:
@@ -282,6 +299,7 @@ async def run_parallel_tasks(
             "role": str(item.get("role") or "").strip(),
             "modelId": str(item.get("modelId") or "").strip(),
             "skillRefs": skill_refs,
+            "exploreSkillIds": item.get("exploreSkillIds", []) if explore_mode else [],
             "imageRefs": image_refs,
             "resultSchema": copy.deepcopy(result_schema) if isinstance(result_schema, dict) else None,
         })
@@ -303,6 +321,18 @@ async def run_parallel_tasks(
         s for s in (parent_settings.get("skills") or [])
         if isinstance(s, dict) and s.get("enabled") and s.get("directory")
     ]
+    if explore_mode:
+        initial_scope = skill_scope(parent_rt, parent_settings)
+
+        def authorized_skills():
+            current = skill_scope(parent_rt, parent_rt.config.settings)
+            return {sid: current[sid] for sid in initial_scope
+                    if sid in current and current[sid]["directory"] == initial_scope[sid]["directory"]}
+
+        for item in tasks:
+            if any(ref not in initial_scope for ref in item["exploreSkillIds"]):
+                raise AppError("Reference unavailable", "EXPLORE_PERMISSION")
+
     parent_media_preflight = ensure_media_buffer(parent_rt)
     for item in tasks:
         if item.get("skillRefs") is not None:
@@ -324,11 +354,14 @@ async def run_parallel_tasks(
     configured_worker_ms = int(limits.get("maxActiveMs") or 0)
     if explicit_parent_ms > 0:
         parent_remaining = int(explicit_parent_ms - parent_ledger.active_ms())
-        if parent_remaining < 60_000:
+        if parent_remaining < (1000 if explore_mode else 60_000):
             raise AppError(f"当前主任务剩余时间预算不足（约 {max(0, parent_remaining) // 1000} 秒），请直接基于现有数据收敛总结。", "BUDGET_LOW")
         limits["maxActiveMs"] = min(configured_worker_ms, parent_remaining) if configured_worker_ms > 0 else parent_remaining
     else:
         limits["maxActiveMs"] = configured_worker_ms if configured_worker_ms > 0 else 0
+    if explore_mode:
+        limits["maxModelRequests"] = min(4, limits["maxModelRequests"], parent_max_reqs - parent_used_reqs if parent_ledger else 4)
+        limits["maxActiveMs"] = min(45000, limits["maxActiveMs"] or 45000)
     parent_settings["executionLimits"] = limits
 
     parent_checkpoint = getattr(parent_rt, "checkpoint", None)
@@ -374,7 +407,14 @@ async def run_parallel_tasks(
     async def run_one(item: dict) -> dict:
         entry = entry_by_id[item["id"]]
         try:
-            return await run_started(item)
+            sources = []
+            result = await run_started(item, sources)
+            if explore_mode:
+                response = await handoff(result, sources, parent_context, entry)
+                entry["exploreStatus"] = response["status"]
+                entry["outputPreview"] = " ".join(response["findings"])[:160]
+                return response
+            return result
         except asyncio.CancelledError:
             cancel_entry(entry)
             raise
@@ -385,9 +425,13 @@ async def run_parallel_tasks(
                 entry.update(status="failed", activity="失败", error=msg, finishedAt=now())
                 entry["durationMs"] = max(0, entry["finishedAt"] - entry["startedAt"]) if entry["startedAt"] is not None else 0
             await sync_parent(force=True)
+            if explore_mode and isinstance(error, AppError) and error.code == "EXPLORE_EMPTY":
+                response = await handoff({"id": item["id"], "error": error.code}, sources, parent_context, entry)
+                entry["exploreStatus"] = response["status"]
+                return response
             return {"id": item["id"], "ok": False, "error": msg}
 
-    async def run_started(item: dict) -> dict:
+    async def run_started(item: dict, sources) -> dict:
         entry = entry_by_id[item["id"]]
         async with semaphore:
             started_mono = time.monotonic()
@@ -550,6 +594,14 @@ async def run_parallel_tasks(
                         model_error = AppError("无法读取子任务模型凭据", "WORKER_CREDENTIAL_UNAVAILABLE")
             if str(worker_model.get("reasoningEffort") or "").strip().lower() in ("medium", "high", "xhigh"):
                 worker_model["reasoningEffort"] = "low"
+            configure(worker_model, explore_mode, entry)
+            if explore_mode:
+                worker_run["exploration"] = True
+                scope = authorized_skills()
+                worker_allowed_skills = set(item["exploreSkillIds"])
+                if not worker_allowed_skills <= scope.keys():
+                    raise AppError("Reference unavailable", "EXPLORE_PERMISSION")
+                worker_settings["skills"] = [dict(skill_summary(scope[ref]), enabled=True) for ref in item["exploreSkillIds"]]
             worker_ledger = ExecutionLedger(
                 worker_run,
                 parent_settings,
@@ -567,17 +619,26 @@ async def run_parallel_tasks(
                 media=worker_media,
                 image_store=worker_media.image_store,
                 allowed_skills=worker_allowed_skills,
+                authorization_lock=getattr(parent_rt, "authorization_lock", asyncio.Lock()),
             )
-            if callable(make_tools_fn):
-                worker_registry = build_worker_registry(
-                    make_tools_fn(worker_run, worker_session),
-                    registry_cls=registry_cls,
-                )
+            if explore_mode:
+                worker_session.explore_catalog = authorized_skills
+            raw_allowed = item.get("allowedTools")
+            worker_allowed = (
+                frozenset(str(t).strip() for t in raw_allowed if isinstance(t, str) and t.strip())
+                if isinstance(raw_allowed, list) and raw_allowed
+                else None
+            )
+            if explore_mode and parent_ledger and explicit_parent_ms > 0:
+                remaining = int(explicit_parent_ms - parent_ledger.active_ms())
+                if remaining <= 0:
+                    raise BudgetExceeded("Parent deadline")
+                worker_ledger.limits["maxActiveMs"] = min(remaining, limits["maxActiveMs"])
+            available = make_tools_fn(worker_run, worker_session) if callable(make_tools_fn) else parent_context.tools
+            if explore_mode:
+                worker_registry = guard_reads(available, sources, session=worker_session, run=worker_run)
             else:
-                worker_registry = build_worker_registry(
-                    parent_context.tools,
-                    registry_cls=registry_cls,
-                )
+                worker_registry = build_worker_registry(available, registry_cls=registry_cls, allowed_tools=worker_allowed)
             worker_ctx = context_cls(
                 worker_run,
                 worker_chat,
@@ -593,7 +654,11 @@ async def run_parallel_tasks(
             try:
                 if model_error:
                     raise model_error
-                await within_budget(executor_cls().execute(worker_ctx), worker_ctx.runtime.execution)
+                if explore_mode:
+                    async with asyncio.timeout(worker_ledger.limits["maxActiveMs"] / 1000):
+                        await within_budget(executor_cls().execute(worker_ctx), worker_ctx.runtime.execution)
+                else:
+                    await within_budget(executor_cls().execute(worker_ctx), worker_ctx.runtime.execution)
                 update_worker_activity()
                 last = next(
                     (m for m in reversed(worker_chat["messages"]) if m.get("role") == "assistant" and m.get("content")),
@@ -603,7 +668,7 @@ async def run_parallel_tasks(
                 entry["durationMs"] = int((time.monotonic() - started_mono) * 1000)
                 if worker_run.get("executionOutcome") != "completed" or not last or not str(last["content"]).strip():
                     err = worker_run.get("outcomeReason") or "子任务未产生有效结果"
-                    if item.get("resultSchema") is not None:
+                    if explore_mode or item.get("resultSchema") is not None:
                         entry["status"] = "failed"
                         entry["activity"] = "结构化输出未完成"
                         entry["error"] = err
@@ -689,6 +754,9 @@ async def run_parallel_tasks(
             except BudgetExceeded as err:
                 update_worker_activity()
                 msg = str(err).strip() or "子任务达到运行预算上限，未能完成总结"
+                if explore_mode:
+                    entry.update(status="failed", error=msg, finishedAt=now())
+                    return {"id": item["id"], "ok": False, "error": msg}
                 return await fallback_incomplete_worker(
                     parent_rt=parent_rt,
                     worker_model=worker_model,
@@ -717,6 +785,9 @@ async def run_parallel_tasks(
             finally:
                 # This finally runs once per started worker. Never charge descendants
                 # to the parent's own request limits or convergence counters.
+                if explore_mode:
+                    entry["metrics"] = dict(worker_run.get("metrics") or {})
+                    entry["durationMs"] = int((time.monotonic() - started_mono) * 1000)
                 totals = parent_context.run.setdefault("descendantMetrics", {})
                 for metrics in (worker_run.get("metrics") or {}, worker_run.get("descendantMetrics") or {}):
                     for key in ("modelRequests", "promptTokens", "completionTokens", "cachedTokens", "modelMs", "toolMs", "toolCalls", "systemPreloads"):

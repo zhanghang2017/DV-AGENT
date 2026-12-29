@@ -191,9 +191,11 @@ class MCPManager:
                     "server": config["id"],
                     "original": tool["name"],
                     "limitKey": tool_limit_key(config["id"], tool["name"]),
+                    "fingerprint": fingerprint(tool),
                     "classification": mcp_classification(config, tool),
                     "effectType": effect_type,
                     "builtinTrusted": config.get("builtinTrusted") is True,
+                    "readOnlyHint": (tool.get("annotations") or {}).get("readOnlyHint") is True,
                     "definition": {"type": "function", "function": {
                         "name": alias, "description": (config["name"] + ": " + tool.get("description", tool["name"]))[:2000], "parameters": tool["inputSchema"]}},
                 })

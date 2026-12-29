@@ -10,12 +10,8 @@ from PIL import Image, ImageDraw
 
 from dv_agent.runtime import TaskRuntime
 from dv_agent.state_machine import PlanExecuteStateMachine, resolve_mode_policy
-from dv_agent.visual_compare import (
-    compare_pngs,
-    default_visual_state,
-    invalidate_visual_state,
-    resume_visual_state,
-)
+from dv_agent.visual_compare import compare_pngs
+from dv_agent.visual_state import default_visual_state, invalidate_visual_state, resume_visual_state
 
 
 def _png_bytes(width: int, height: int, bg=(20, 30, 50), rect=None) -> bytes:
@@ -184,9 +180,10 @@ class TestVisualLoopAndBudget(unittest.IsolatedAsyncioTestCase):
             compare_fn = reg.entries["browser_visual_compare"][1]
             verify_fn = reg.entries["verification_submit"][1]
 
+            run["verificationPolicy"] = {"mode": "visual", "requiredTargetIds": ["zoneA"]}
             # 1. Unverified evidence must be rejected by verification_submit
             sess.active_tool_call_id = "call_unv_1"
-            unv = await compare_fn({"referenceId": "ref_1", "zoneId": "zoneA", "runtimeVerified": False})
+            unv = await compare_fn({"referenceId": "ref_1", "zoneId": "zoneA", "selector": "#a", "targetId": "zoneA", "runtimeVerified": False})
             self.assertEqual(unv["status"], "unverified")
             with self.assertRaises(Exception):
                 await verify_fn({
@@ -199,7 +196,7 @@ class TestVisualLoopAndBudget(unittest.IsolatedAsyncioTestCase):
 
             # 2. Valid compare -> verification_submit succeeds
             sess.active_tool_call_id = "call_cmp_1"
-            cmp_res = await compare_fn({"referenceId": "ref_1", "zoneId": "zoneA"})
+            cmp_res = await compare_fn({"referenceId": "ref_1", "zoneId": "zoneA", "selector": "#a", "targetId": "zoneA"})
             self.assertEqual(cmp_res["status"], "compared")
             ok = await verify_fn({
                 "passed": True,
@@ -342,9 +339,10 @@ class TestVisualLoopAndBudget(unittest.IsolatedAsyncioTestCase):
         verify_fn = reg.entries["verification_submit"][1]
         bs = RunBrowserState()
 
+        run["verificationPolicy"] = {"mode": "visual", "requiredTargetIds": ["zoneA", "zoneB", "whole"]}
         # 1. Compare and verify zoneA on tab-a
         sess.active_tool_call_id = "cmp_a"
-        res_a = await compare_fn({"referenceId": "ref_1", "zoneId": "zoneA", "tabId": "tab-a"})
+        res_a = await compare_fn({"referenceId": "ref_1", "targetId": "zoneA", "selector": "#zoneA", "zoneId": "zoneA", "tabId": "tab-a"})
         self.assertEqual(res_a["tabId"], "tab-a")
         self.assertEqual(hosts[-1][1]["args"].get("tabId"), "tab-a")
         self.assertNotIn("tabId", hosts[-1][1])
@@ -378,7 +376,7 @@ class TestVisualLoopAndBudget(unittest.IsolatedAsyncioTestCase):
 
         # 3. Compare on explicit tab-b sends args.tabId = "tab-b"
         sess.active_tool_call_id = "cmp_b"
-        res_b = await compare_fn({"referenceId": "ref_1", "zoneId": "zoneB", "tabId": "tab-b"})
+        res_b = await compare_fn({"referenceId": "ref_1", "targetId": "zoneB", "selector": "#zoneB", "zoneId": "zoneB", "tabId": "tab-b"})
         self.assertEqual(res_b["tabId"], "tab-b")
         self.assertEqual(hosts[-1][1]["args"].get("tabId"), "tab-b")
 
@@ -394,7 +392,7 @@ class TestVisualLoopAndBudget(unittest.IsolatedAsyncioTestCase):
         )
         self.assertIn("zoneA", run["visualState"]["verifiedZones"])
         sess.active_tool_call_id = "cmp_full"
-        await compare_fn({"referenceId": "ref_1", "zoneId": "__full_page__", "tabId": "tab-a"})
+        await compare_fn({"referenceId": "ref_1", "targetId": "whole", "zoneId": "__full_page__", "tabId": "tab-a"})
         ok_full = await verify_fn({
             "passed": True,
             "summary": "full page ok",
@@ -435,7 +433,7 @@ class TestVisualLoopAndBudget(unittest.IsolatedAsyncioTestCase):
             })
 
     def test_resume_visual_states_uses_real_revisions_and_drops_closed_or_drifted_tabs(self):
-        from dv_agent.visual_compare import resume_visual_states
+        from dv_agent.visual_state import resume_visual_states
 
         prev_states = {
             "tab-a": {
@@ -506,6 +504,7 @@ class TestVisualLoopAndBudget(unittest.IsolatedAsyncioTestCase):
             ("unresolvedUncertainActions", [{"id": "u1"}]),
             ("browserBlock", {"state": "blocked", "tabId": "t1", "targetUrl": "https://a.test"}),
             ("pendingNavigationTarget", {"requestedUrl": "https://a.test", "landedUrl": "https://login.test"}),
+            ("verificationPolicy", {"mode": "visual", "requiredTargetIds": ["pending"]}),
             ("visualStates", {"tab-other": {"active": True, "implRevision": 1, "fullPageVerifiedRevision": None, "verifiedZones": {"z1": {}}}}),
         ):
             run = {"runId": "r_gate", "kind": "agent", "mode": "ask", extra_field: extra_val}
@@ -513,4 +512,5 @@ class TestVisualLoopAndBudget(unittest.IsolatedAsyncioTestCase):
             ctx = type("Ctx", (), {"run": run, "chat": chat, "runtime": _StubRuntime(), "tools": _StubTools()})()
             sm = PlanExecuteStateMachine(ctx, _stub_loop)
             await sm.run()
-            self.assertEqual(run["executionOutcome"], "incomplete", f"Expected incomplete for {extra_field}")
+            expected = "completed" if extra_field == "visualStates" else "incomplete"
+            self.assertEqual(run["executionOutcome"], expected, extra_field)

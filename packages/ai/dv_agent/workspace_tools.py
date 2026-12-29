@@ -117,7 +117,7 @@ _RESOURCE_REF_SCHEMA = {
 _RESOURCE_READ_SCHEMA = {
     "type": "object",
     "properties": {
-        "resourceId": {"type": "string", "description": "统一资源 ID"},
+        "resourceId": {"type": "string", "description": "统一资源 ID（不支持 skill: 前缀；技能文件请使用 skill_read）"},
         "version": {"type": "integer", "minimum": 1, "description": "可选版本号"},
         "offset": {"type": "integer", "minimum": 0, "description": "文本起始字符偏移"},
         "limit": {"type": "integer", "minimum": 200, "maximum": 16000, "description": "单次读取字符数"},
@@ -286,6 +286,9 @@ def register_workspace_tools(registry, session, run: dict, host, config) -> None
 
     read_policy = ExecutionPolicy("isolated", 30, "document.read")
 
+    if run.get("exploration"):
+        run = {**run, "runId": run["parentRunId"]}
+
     def artifact_payload(**fields):
         return {"runId": run["runId"], "scoped": "deliverables" in run, **fields}
 
@@ -424,6 +427,15 @@ def register_workspace_tools(registry, session, run: dict, host, config) -> None
         }
 
     def _resolve_enabled_skill(skill_ref: str) -> dict:
+        if run.get("exploration"):
+            ref = skill_ref.strip()
+            catalog = getattr(session, "explore_catalog", None)
+            if not ref or not callable(catalog) or ref not in (session.allowed_skills or set()):
+                raise AppError("Reference unavailable", "EXPLORE_PERMISSION")
+            selected = catalog().get(ref)
+            if selected is None:
+                raise AppError("Reference unavailable", "EXPLORE_PERMISSION")
+            return selected
         enabled_skills = [item for item in config.settings["skills"] if item.get("enabled")]
         allowed_skill_ids = getattr(session, "allowed_skills", None)
         if allowed_skill_ids is not None:
@@ -604,11 +616,20 @@ def register_workspace_tools(registry, session, run: dict, host, config) -> None
     async def read_resource(args):
         if not isinstance(args, dict) or not isinstance(args.get("resourceId"), str) or not args["resourceId"].strip():
             raise AppError("resource_read 需要非空 resourceId", "INVALID_ARGUMENT")
+        rid = args["resourceId"].strip()
+        if rid.startswith("skill:"):
+            skill_part = rid[len("skill:"):].lstrip("/")
+            skill_id, _, rel_path = skill_part.partition("/")
+            target_file = rel_path or "SKILL.md"
+            raise AppError(
+                f"resource_read 仅用于读取统一资源 ID，不支持 skill: 前缀；请改用 skill_read(id={skill_id!r}, file={target_file!r})",
+                "INVALID_ARGUMENT",
+            )
         return await host(
             "resource.read",
             {
                 **artifact_payload(),
-                "resourceId": args["resourceId"].strip(),
+                "resourceId": rid,
                 **({"version": args["version"]} if "version" in args else {}),
                 **({"offset": args["offset"]} if "offset" in args else {}),
                 **({"limit": args["limit"]} if "limit" in args else {}),
@@ -627,7 +648,7 @@ def register_workspace_tools(registry, session, run: dict, host, config) -> None
         return await host("resource.list", payload)
 
     for name, handler, description, parameters in (
-        ("resource_read", read_resource, "按统一资源引用（resourceId + 可选 version）分页或按关键词检索读取资源内容", _RESOURCE_READ_SCHEMA),
+        ("resource_read", read_resource, "按统一资源引用（resourceId + 可选 version）分页或按关键词检索读取资源内容（不支持 skill: 前缀）", _RESOURCE_READ_SCHEMA),
         ("resource_list", list_resources, "列出当前会话与身份作用域内可访问的统一资源清单", _RESOURCE_LIST_SCHEMA),
         ("artifact_write", write_artifact, "向当前会话受控工作区写入文本/Web 文件（支持 utf8/base64 与 append 分段追加，返回 artifact:// 预览地址与 sizeBytes、lineCount、headPreview 回执）；临时脚本请放 .scratch/ 子目录", _ARTIFACT_WRITE_SCHEMA),
         ("artifact_edit", edit_artifact, "对已有文本文件执行精确局部字符串替换，无需全量重写", _ARTIFACT_EDIT_SCHEMA),
@@ -641,6 +662,8 @@ def register_workspace_tools(registry, session, run: dict, host, config) -> None
         ("image_crop", crop_image_tool, "按像素或归一化坐标裁剪已加载的参考图/截图局部区域，返回带原图版本与坐标溯源的新 imageId", _IMAGE_CROP_SCHEMA),
     ):
         extra = {"execution": ExecutionPolicy("host")}
+        if name in {"skill_read", "resource_read", "resource_list", "artifact_read", "artifact_list", "doc_read"}:
+            extra["capabilities"] = {"exploreEligible": True}
         if name == "doc_read":
             extra["execution"] = read_policy
         if name in {"skill_read", "skill_image_read", "image_crop"}:

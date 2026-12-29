@@ -82,6 +82,18 @@ class ToolConsolidationTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("browser_tabs", seeded)
         self.assertNotIn("artifact_list", seeded)
 
+    def test_discovered_tools_are_not_promoted_into_activated_tools(self):
+        registry = ToolRegistry()
+        registry.register({"type": "function", "function": {"name": "mcp_demo_0"}}, lambda _: None, deferred=True)
+        run = {"runId": "r-disc", "activatedTools": [], "discoveredTools": ["mcp_demo_0"]}
+        chat = {
+            "traces": [
+                {"name": "mcp_demo_0", "invocationStatus": "succeeded", "reportedError": False},
+            ]
+        }
+        seeded = seed_activated_tools(run, chat, registry)
+        self.assertEqual(seeded, [])
+
     async def test_artifact_index_lazy_and_tolerant_of_list_failure(self):
         registry = ToolRegistry()
         list_calls = 0

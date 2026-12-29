@@ -865,9 +865,16 @@ test('previousTaskState persists and restores active visualState across runs',as
     checkpoint:0,timing:{elapsedMs:0,sampledAt:Date.now()},
     visualState:{active:true,profileId:'p1',pageKey:'pk1',pageRevision:2,implRevision:1,fullPageVerifiedRevision:null,verifiedZones:{zoneA:{implRevision:1}},zoneRevisions:{zoneA:1}}
   };
-  await repository.startRun({chatId,modelId,text:'恢复区域',run});
+  const chat=await repository.startRun({chatId,modelId,text:'恢复区域',run});
+  await repository.checkpoint({chat,runId:run.runId,sequence:1,run:{...run,status:'failed',checkpoint:1,
+    verificationPolicy:{mode:'visual',requiredTargetIds:['A']},
+    visualTargets:{A:{status:'verified',evidenceRef:'a'},B:{status:'pending'}},
+    visualEvidence:{a:{status:'verified',targetId:'A'},b:{status:'compared',targetId:'B'}}}});
   const prev=await repository.call('previousTaskState',{chatId});
   assert.ok(prev?.visualState);
+  assert.deepEqual(prev.visualResume.requiredTargetIds,['A']);
+  assert.deepEqual(Object.keys(prev.visualResume.targets),['A']);
+  assert.deepEqual(Object.keys(prev.visualResume.evidence),['a']);
   assert.equal(prev.visualState.pageKey,'pk1');
   assert.equal(prev.visualState.verifiedZones.zoneA.implRevision,1);
 });

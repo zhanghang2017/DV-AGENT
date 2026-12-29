@@ -7,7 +7,12 @@ import path from 'node:path';
 import readline from 'node:readline';
 import electron from 'electron';
 import { DesktopHost } from '../dist/desktop/host.js';
-import { BrowserMcpHost, classifyPlaywrightFailureStage } from '../dist/desktop/browser-mcp-host.js';
+import {
+  BrowserMcpHost,
+  captureScreenshotFallbackViaCdp,
+  classifyPlaywrightFailureStage,
+  createEvaluateReadOnlyProbe,
+} from '../dist/desktop/browser-mcp-host.js';
 
 const PNG_MAGIC = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
 
@@ -666,4 +671,95 @@ test('Phase 1.4: Playwright failure stage classification distinguishes fonts, an
     classifyPlaywrightFailureStage('TimeoutError: page.screenshot: Timeout 15000ms exceeded.'),
     'timeout',
   );
+});
+
+test('Phase 1.4b: captureScreenshotFallbackViaCdp captures frame via CDP and detaches session on timeout', async () => {
+  let detached = false;
+  let capturedParams = null;
+  const fakePage = {
+    isClosed: () => false,
+    context: () => ({
+      newCDPSession: async () => ({
+        send: async (method, params) => {
+          assert.equal(method, 'Page.captureScreenshot');
+          capturedParams = params;
+          return { data: 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=' };
+        },
+        detach: async () => {
+          detached = true;
+        },
+      }),
+    }),
+  };
+  const fallback = await captureScreenshotFallbackViaCdp(fakePage, { fullPage: true }, 'post_fonts_render_timeout');
+  assert.ok(fallback && Array.isArray(fallback.content));
+  assert.deepEqual(capturedParams, { format: 'png', captureBeyondViewport: true });
+  assert.equal(detached, true, 'CDP session must be detached after capture');
+  const img = fallback.content.find((b) => b.type === 'image');
+  assert.equal(img.mimeType, 'image/png');
+  assert.ok(img.data.length > 10);
+});
+
+test('Phase 1.5: createEvaluateReadOnlyProbe uses isolated CDP world and fails closed on mutations or errors', async () => {
+  const sentMethods = [];
+  let detached = false;
+  let postTrusted = true;
+  const makeFakePage = ({ preUnreadable = false, postOk = true, throwPost = false } = {}) => ({
+    isClosed: () => false,
+    context: () => ({
+      newCDPSession: async () => ({
+        send: async (method, params) => {
+          sentMethods.push({ method, params });
+          if (method === 'Page.getFrameTree') {
+            return { frameTree: { frame: { id: 'frame-main' } } };
+          }
+          if (method === 'Page.createIsolatedWorld') {
+            assert.equal(params.frameId, 'frame-main');
+            assert.equal(params.grantUniveralAccess, false);
+            return { executionContextId: 42 };
+          }
+          if (method === 'Runtime.evaluate') {
+            assert.equal(params.contextId, 42);
+            if (!params.awaitPromise) {
+              return { result: { value: { ok: true, unreadable: preUnreadable } } };
+            }
+            if (throwPost) throw new Error('isolated world destroyed');
+            return { result: { value: { ok: postOk, trustedReadOnly: postTrusted } } };
+          }
+          throw new Error(`unexpected CDP method: ${method}`);
+        },
+        detach: async () => {
+          detached = true;
+        },
+      }),
+    }),
+  });
+
+  // 1. Clean read-only evaluation -> returns true and detaches CDP session
+  const probe1 = await createEvaluateReadOnlyProbe(makeFakePage());
+  assert.ok(probe1);
+  assert.equal(await probe1.verifyReadOnly(), true);
+  assert.equal(detached, true);
+
+  // 2. Mutation detected in post-probe -> returns false (fail-closed)
+  detached = false;
+  postTrusted = false;
+  const probe2 = await createEvaluateReadOnlyProbe(makeFakePage());
+  assert.ok(probe2);
+  assert.equal(await probe2.verifyReadOnly(), false);
+  assert.equal(detached, true);
+
+  // 3. Unreadable canvas in pre-probe -> returns null immediately and detaches
+  detached = false;
+  const probe3 = await createEvaluateReadOnlyProbe(makeFakePage({ preUnreadable: true }));
+  assert.equal(probe3, null);
+  assert.equal(detached, true);
+
+  // 4. Error in post-probe -> fails closed (false) and detaches
+  detached = false;
+  postTrusted = true;
+  const probe4 = await createEvaluateReadOnlyProbe(makeFakePage({ throwPost: true }));
+  assert.ok(probe4);
+  assert.equal(await probe4.verifyReadOnly(), false);
+  assert.equal(detached, true);
 });

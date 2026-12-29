@@ -12,7 +12,7 @@ NON_EVIDENCE_READONLY_TOOLS = {
     "task_state_read",
     "tool_result_read",
     "skill_read",
-    "parallel_tasks",
+    "parallel_tasks", "explore",
     "uncertain_action_resolve",
 }
 BROWSER_EVIDENCE_TOOLS = {

@@ -199,7 +199,7 @@ export function buildTabContext(
 }
 
 export interface MainResponseInfo {url:string;statusCode:number;revision:number}
-export interface Tab {id:string;view:WebContentsView;title:string;url:string;favicon:string;revision:number;error:string;certError?:CertErrorInfo|null;insecure?:boolean;chatId?:string;sideOpen?:boolean;hidden?:boolean;agentWork?:boolean;agentWorkOrigin?:string;agentTargetGuard?:(url:string)=>void;transient?:boolean;agentNavigationGuards?:number;lastMainResponse?:MainResponseInfo;cdpTargetId?:string}
+export interface Tab {id:string;view:WebContentsView;title:string;url:string;favicon:string;revision:number;error:string;certError?:CertErrorInfo|null;insecure?:boolean;chatId?:string;sideOpen?:boolean;hidden?:boolean;agentWork?:boolean;agentWorkOrigin?:string;agentTargetGuard?:(url:string)=>void;onWindowOpened?:(tabId:string,url:string)=>void;onWindowBlocked?:(url:string)=>void;transient?:boolean;agentNavigationGuards?:number;lastMainResponse?:MainResponseInfo;cdpTargetId?:string}
 
 /** Resolves the authoritative Chromium CDP targetId for an Electron WebContents via Target.getTargetInfo. */
 export async function resolveWebContentsTargetId(wc: Electron.WebContents): Promise<string> {
@@ -329,7 +329,25 @@ export class Tabs {
         if(main!==false&&t.agentWork)t.agentTargetGuard?.(url);
       }catch{event.preventDefault();}
     });
-    wc.setWindowOpenHandler(({url})=>{if(!t.agentWork&&!t.agentNavigationGuards){try{const href=httpOnly(url);setImmediate(()=>this.create(href));}catch{}}return {action:'deny'};});
+    wc.setWindowOpenHandler(({url})=>{
+      try{
+        const href=httpOnly(url);
+        const baseOrigin=t.agentWorkOrigin||t.url||'';
+        const allow=(!t.agentWork&&!t.agentNavigationGuards)||(Boolean(baseOrigin)&&sameSiteNavigation(baseOrigin,href));
+        if(allow){
+          const createOpts=t.agentWork
+            ? {afterId:t.id,activate:false,hidden:t.hidden,agentWork:true,agentWorkOrigin:baseOrigin||undefined,agentTargetGuard:t.agentTargetGuard}
+            : {afterId:t.id};
+          setImmediate(()=>{
+            const childId=this.create(href,createOpts);
+            t.onWindowOpened?.(childId,href);
+          });
+        }else{
+          t.onWindowBlocked?.(href);
+        }
+      }catch{}
+      return {action:'deny'};
+    });
     wc.on('before-input-event',(event,input)=>{if(this.shortcut(input)){event.preventDefault();}});
     if(!t.hidden&&options?.activate!==false)this.select(t.id);
     else if(t.hidden){this.layout();}

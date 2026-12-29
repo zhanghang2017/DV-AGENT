@@ -57,8 +57,7 @@
   flex: 1;
   flex-direction: column;
   min-height: 0;
-  overflow: auto;
-  scrollbar-width: thin;
+  overflow: hidden;
 }
 
 .ai-panel.artifact-workspace-open>.chat-content,
@@ -78,12 +77,17 @@
 
 .messages {
   flex: 1;
-  min-height: min(96px, 100%);
-  overflow: auto;
+  min-height: 0;
+  overflow-x: hidden;
+  overflow-y: auto;
   overflow-anchor: none;
+  overscroll-behavior: contain;
   scrollbar-gutter: stable;
   padding: 8px 18px;
   scrollbar-width: thin;
+  contain: layout paint;
+  will-change: scroll-position;
+  transform: translateZ(0);
 }
 
 .welcome {
@@ -195,6 +199,9 @@
 .message table {
   border-collapse: collapse;
   font-size: 12px;
+  max-width: 100%;
+  display: block;
+  overflow-x: auto;
 }
 
 .message th,.message td {

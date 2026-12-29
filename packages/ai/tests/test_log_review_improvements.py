@@ -102,3 +102,25 @@ class LogReviewImprovementsTests(unittest.IsolatedAsyncioTestCase):
 
         art_trace = next(t for t in chat["traces"] if t.get("name") == "artifact_write")
         self.assertEqual(art_trace["target"], "artifact:report.md")
+
+    def test_read_image_echoes_requested_id_and_survives_invalidation(self):
+        from dv_agent.media import ensure_media_buffer
+
+        media = ensure_media_buffer(SimpleNamespace())
+        b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+        media.ingest_tool_result("readImage", "c_read", {
+            "kind": "screenshot",
+            "imageKind": "browser_screenshot",
+            "content": [{"type": "image", "mimeType": "image/png", "data": b64}],
+        }, round_idx=1)
+        media.register_image_alias("alias-shot", "c_read")
+
+        resolved = media.resolve_image_for_read("alias-shot")
+        self.assertIsNotNone(resolved)
+        self.assertEqual(resolved["imageId"], "c_read")
+        self.assertEqual(resolved["requestedId"], "alias-shot")
+        self.assertTrue(resolved["deduplicatedInContext"])
+
+        # Explicit readImage recall should not be immediately dropped by invalidate_latest_screenshot
+        media.invalidate_latest_screenshot(round_idx=2, tab_id="tab-1")
+        self.assertIn("c_read", media.transient_images)

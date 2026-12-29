@@ -112,7 +112,11 @@ class ToolSearchTests(unittest.IsolatedAsyncioTestCase):
             if turn == 0:
                 return fixtures.tool_call("ts1", "tool_search", {"names": ["notion_search"]})
             if turn == 1:
-                return fixtures.tool_call("mc1", "notion_search", {"input": "Q4"})
+                ts_msg = next(m for m in messages if m.get("tool_call_id") == "ts1")
+                ts_payload = json.loads(ts_msg["content"])
+                self.assertEqual([item["name"] for item in ts_payload["found"]], ["notion_search"])
+                self.assertIn("parameters", ts_payload["found"][0])
+                return fixtures.tool_call("mc1", "tool_invoke", {"name": "notion_search", "arguments": {"input": "Q4"}})
             return {"content": "检索完成", "tool_calls": []}
 
         async def host(method, params=None, timeout=None):
@@ -149,14 +153,16 @@ class ToolSearchTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("notion_search", seen_tools[0])
         self.assertNotIn("notion_write", seen_tools[0])
         self.assertIn("tool_search", seen_tools[0])
+        self.assertIn("tool_invoke", seen_tools[0])
 
         index_msgs = [m["content"] for m in seen_messages[0] if isinstance(m.get("content"), str) and "[可用扩展工具索引" in m["content"]]
         self.assertEqual(len(index_msgs), 1)
         self.assertIn("notion_search", index_msgs[0])
         self.assertIn("mcp:notion", index_msgs[0])
 
-        self.assertIn("notion_search", seen_tools[1])
-        self.assertIn("notion_search", seen_tools[2])
+        # Pure-history tool_search + tool_invoke keeps top-level tools[] immutable across turns (preserving KV cache).
+        self.assertEqual(seen_tools[1], seen_tools[0])
+        self.assertEqual(seen_tools[2], seen_tools[0])
         self.assertEqual(len(mcp_calls), 1)
         self.assertEqual(mcp_calls[0]["tool"], "notion_search")
 
@@ -202,9 +208,9 @@ class ToolSearchTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(len(search_results), 1)
         self.assertEqual(search_results[0]["activated"], ["notion_search"])
+        self.assertEqual(seen_tools[1], seen_tools[0])
         self.assertNotIn("doc_write", seen_tools[1])
         self.assertNotIn("notion_write", seen_tools[1])
-        self.assertIn("notion_search", seen_tools[1])
 
     async def test_first_turn_passthrough_for_deliverables_and_history(self):
         seen_tools: list[list[str]] = []
@@ -277,7 +283,7 @@ class ToolSearchTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(json.loads(tool_msg["content"])["code"], "TOOL_DEFERRED_NOT_ACTIVATED")
                 return fixtures.tool_call("ts_fix", "tool_search", {"names": ["notion_search"]})
             if turn == 3:
-                return fixtures.tool_call("call_ok", "notion_search", {"input": "Q4"})
+                return fixtures.tool_call("call_ok", "tool_invoke", {"name": "notion_search", "arguments": {"input": "Q4"}})
             return {"content": "自愈检索成功", "tool_calls": []}
 
         async def host(method, params=None, timeout=None):
@@ -308,7 +314,7 @@ class ToolSearchTests(unittest.IsolatedAsyncioTestCase):
         await session.task
 
         self.assertNotIn("notion_search", seen_tools[0])
-        self.assertIn("notion_search", seen_tools[3])
+        self.assertEqual(seen_tools[3], seen_tools[0])
         self.assertEqual(session.context.run["executionOutcome"], "completed")
 
     async def test_skill_read_batch_files_and_preactivates_declared_tools(self):

@@ -15,7 +15,7 @@ from .timing import ResponseClock
 from .execution import ExecutionLedger, BudgetExceeded, within_budget, empty_notes
 from .execution_context import ExecutionContext
 from .mcp_service import McpInvocationService
-from .visual_compare import resume_visual_states
+from .visual_state import restore_declared_checks, resume_visual_states
 from .reliability import completion_record
 from .state_machine import PlanExecuteStateMachine
 from .dsml import fill_missing_tool_responses
@@ -23,6 +23,7 @@ from .skill_workflow import SkillDefinition, SkillWorkflowService
 from .media import RunMediaBuffer
 from .react_loop import ReactLoopRunner
 from .model_service import _pop_empty_assistant
+from .explore import register_explore
 from .parallel import RunParallelTracker, register_parallel_tool, run_parallel_tasks
 from .research_intent import browser_environment
 from .tool_registry import ToolRegistry, activate_skill_tools, activate_tools, register_tool_result_read, register_tool_search
@@ -80,10 +81,11 @@ class Executor(Protocol):
 _VALID_MODES = {"ask", "plan", "craft"}
 
 
-async def _run_parallel_tasks(parent_context: RunContext, args: dict) -> dict:
+async def _run_parallel_tasks(parent_context: RunContext, args: dict, *, explore_mode=None) -> dict:
     return await run_parallel_tasks(
         parent_context,
         args,
+        explore_mode=explore_mode,
         executor_cls=AgentExecutor,
         registry_cls=ToolRegistry,
         context_cls=RunContext,
@@ -192,6 +194,7 @@ class RunSession:
         self.media = RunMediaBuffer()
         self.image_store: dict[str, dict] = self.media.image_store
         self.parallel_tracker = RunParallelTracker()
+        self.executor_cls = AgentExecutor
         self.visual_compares: dict[str, dict] = {}
         self.active_tool_call_id: str = ""
         self.cancelled = False
@@ -472,6 +475,7 @@ class TaskRuntime:
             live_tabs=tab_context_arg,
             url_key_fn=browser_url_key,
         )
+        restore_declared_checks(run, prev_ts, str(args.get("profileId") or ""))
         session = RunSession(self, run, run_config=args.get("config"))
         self.runs[run["runId"]] = session
         try:
@@ -540,6 +544,8 @@ class TaskRuntime:
         register_tool_result_read(registry, run, host)
         register_control_tools(registry, session, run)
         register_parallel_tool(registry, session, _run_parallel_tasks)
+        if not run.get("parentRunId"):
+            register_explore(registry, session, _run_parallel_tasks)
         register_browser_tools(registry, session, run, host, self.browser_tools)
         register_tool_search(registry, session, run, host)
         self.mcp_service.register_tools(registry, host=host, mcp=self.mcp, run=run, session=session)

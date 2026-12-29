@@ -391,3 +391,86 @@ test('Figma readFrame compacts 8-row module below 11KB inline budget while prese
   assert.equal(text0.style.font.letterSpacing,undefined,'zero letterSpacing omitted');
   assert.equal(text0.style.font.lineHeight,20.12);
 });
+
+test('Figma listFrames distinguishes top_level_frame from partial_node and readFrame/readOutline include absoluteBounds',async()=>{
+  const card={
+    id:'25:29',name:'RISE品牌竞争力',type:'FRAME',
+    absoluteBoundingBox:box(20,577,460,170),
+    children:[{id:'1:159',name:'title',type:'TEXT',characters:'RISE品牌竞争力',absoluteBoundingBox:box(20,577,460,26)}],
+  };
+  const topFrame={
+    id:'1:2',name:'首页',type:'FRAME',
+    absoluteBoundingBox:box(0,0,1920,1080),
+    children:[card],
+  };
+  const reader=createFigmaReader({token:'test-token',fetcher:async(url)=>{
+    if(url.pathname==='/v1/files/ABC123'){
+      return Response.json({name:'首页',document:{children:[{id:'0:1',name:'Page 1',type:'CANVAS',children:[topFrame]}]}});
+    }
+    return Response.json({name:'首页',nodes:{'25:29':{document:card}}});
+  }});
+
+  const topListed=await reader.listFrames({url:file+'?node-id=1-2&m=dev'});
+  assert.equal(topListed.scope,'top_level_frame');
+  assert.equal(topListed.targetNode.id,'1:2');
+  assert.equal(topListed.frames.length,1);
+
+  const partialListed=await reader.listFrames({url:file+'?node-id=25-29&m=dev'});
+  assert.equal(partialListed.scope,'partial_node');
+  assert.deepEqual(partialListed.frames,[]);
+  assert.equal(partialListed.parentFrame.id,'1:2');
+  assert.equal(partialListed.parentFrame.width,1920);
+  assert.equal(partialListed.targetNode.positionHint,'middle-left');
+  assert.deepEqual(partialListed.targetNode.boundsInParent,{x:20,y:577,width:460,height:170});
+  assert.equal(partialListed.targetNode.id,'25:29');
+  assert.deepEqual(partialListed.targetNode.absoluteBounds,{x:20,y:577,width:460,height:170});
+
+  const outlined=await reader.readOutline({url:file+'?node-id=25-29'});
+  assert.deepEqual(outlined.frame.absoluteBounds,{x:20,y:577,width:460,height:170});
+  const framed=await reader.readFrame({url:file+'?node-id=25-29'});
+  assert.deepEqual(framed.frame.absoluteBounds,{x:20,y:577,width:460,height:170});
+});
+
+test('portable Figma bundle works from an isolated MCP client', async t => {
+  const {Client}=await import('@modelcontextprotocol/sdk/client/index.js');
+  const {StdioClientTransport}=await import('@modelcontextprotocol/sdk/client/stdio.js');
+  const {mkdtemp,copyFile,readFile,writeFile,rm}=await import('node:fs/promises');
+  const {tmpdir}=await import('node:os');
+  const {join}=await import('node:path');
+  const root=await mkdtemp(join(tmpdir(),'figma-mcp-'));
+
+  const bundle=new URL('../dist/mcp/figma/',import.meta.url);
+  const instructions=await readFile(new URL('SKILL.md',bundle),'utf8');
+  assert.doesNotMatch(instructions,/dv-agent|builtin-figma|browser_visual_compare|todo_update|verification_submit|__full_page__|resourceId|workflow:|command:|triggers:/i);
+  await copyFile(new URL('server.mjs',bundle),join(root,'server.mjs'));
+  const fixture={frame};
+  await writeFile(join(root,'fixture.mjs'),`
+    const {frame}=${JSON.stringify(fixture)};
+    globalThis.fetch=async url=>{
+      if(url.origin==='https://assets.example.test')
+        return new Response(Buffer.from('89504e470d0a1a0a0000000d4948445200000001000000010804000000b51c0c020000000b4944415478da6364f80f00010501012718e3660000000049454e44ae426082','hex'),{headers:{'content-type':'image/png'}});
+      if(url.origin!=='https://api.figma.com')throw new Error('Unexpected origin');
+      if(url.pathname.startsWith('/v1/images/'))return Response.json({images:{'12:34':'https://assets.example.test/node.png'}});
+      if(url.pathname.endsWith('/nodes'))return Response.json({name:'Design',nodes:{'12:34':{document:frame}}});
+      return Response.json({name:'Design',document:{children:[{name:'Page',children:[frame]}]}});
+    };
+  `);
+  const client=new Client({name:'portable-client',version:'1.0.0'});
+  const transport=new StdioClientTransport({command:process.execPath,cwd:root,
+    args:['--import','./fixture.mjs','server.mjs'],env:{FIGMA_ACCESS_TOKEN:'fixture'}});
+  t.after(async()=>{await client.close();await rm(root,{recursive:true,force:true});});
+  await client.connect(transport);
+  const {tools}=await client.listTools();
+  assert.equal(tools.length,5);
+  assert.doesNotMatch(JSON.stringify(tools),/dv-agent|builtin-figma|verification_submit|resourceId|saveTo/i);
+  for(const {name} of tools){
+    const result=await client.callTool({name,arguments:{url:name==='figma_list_frames'?file:frameURL}});
+    assert.ok(!result.isError,JSON.stringify(result.content));
+    assert.doesNotMatch(JSON.stringify(result),/dv-agent|builtin-figma|verification_submit|resourceId|isReference|saveTo/i);
+    if(name==='figma_render_preview')assert.ok(result.content.some(p=>p.type==='image'&&p.data));
+    if(name==='figma_download_image'){
+      assert.equal(JSON.parse(result.content[0].text)[0].downloadUrl,'https://assets.example.test/node.png');
+      assert.equal(result.structuredContent.downloadUrl,'https://assets.example.test/node.png');
+    }
+  }
+});

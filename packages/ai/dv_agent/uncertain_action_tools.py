@@ -5,11 +5,7 @@ from __future__ import annotations
 from .context import now
 from .errors import AppError
 from .uncertain_actions import find_candidate_evidence_calls, verify_evidence_for_action
-from .visual_compare import (
-    record_visual_evidence,
-    update_visual_target_status,
-    validate_visual_evidence,
-)
+from .visual_verification import record_visual_evidence, update_visual_target_status, validate_visual_evidence
 
 _VERIFICATION_SCHEMA = {
     "type": "object",
@@ -81,7 +77,7 @@ def register_uncertain_action_tools(registry, session, run: dict, *, ask_user_ha
             and t.get("runId") == run["runId"]
             and t.get("invocationStatus") == "succeeded"
             and registry.classifications.get(t.get("name")) == "readonly"
-            and t.get("name") != "parallel_tasks"
+            and t.get("name") not in ("parallel_tasks", "explore")
         ]
         valid = set(valid_list)
         if args["passed"] and not valid:
@@ -99,6 +95,7 @@ def register_uncertain_action_tools(registry, session, run: dict, *, ask_user_ha
             raise AppError("验收通过必须提供工具证据引用", "INVALID_ARGUMENT")
         step_id = str(args.get("stepId") or "").strip()
         req_target_kind = str(args.get("targetKind") or "").strip() or None
+        ev = None
         if is_zone_verify or compare_trace_id is not None:
             if not isinstance(compare_trace_id, str) or not compare_trace_id.strip():
                 raise AppError("区域视觉验收必须提供有效的 compareTraceId", "INVALID_ARGUMENT")
@@ -159,6 +156,7 @@ def register_uncertain_action_tools(registry, session, run: dict, *, ask_user_ha
             if req_target_id and ev_target_id and req_target_id != ev_target_id:
                 raise AppError(f"视觉对比证据所属目标（{ev_target_id}）与验收目标（{req_target_id}）不一致", "INVALID_ARGUMENT")
             ev_ref_ver = ev.get("referenceVersion")
+            eff_step_id = step_id or str(ev.get("stepId") or "").strip()
             record_visual_evidence(run, ev, status="verified" if args["passed"] else "failed")
             if ev_target_id:
                 update_visual_target_status(
@@ -166,6 +164,7 @@ def register_uncertain_action_tools(registry, session, run: dict, *, ask_user_ha
                     ev_target_id,
                     status="verified" if args["passed"] else "failed",
                     evidence_ref=compare_trace_id,
+                    step_id=eff_step_id or None,
                 )
             if args["passed"] and isinstance(vs, dict):
                 vs["active"] = True
@@ -202,11 +201,13 @@ def register_uncertain_action_tools(registry, session, run: dict, *, ask_user_ha
                             evidence_ref=compare_trace_id,
                             resource_id=ev_target_id or target_tab_id or None,
                         )
+        ev_region = ev.get("region") if isinstance(ev, dict) and ev.get("region") is not None else None
         verification_record = {
             "passed": args["passed"],
             "summary": args["summary"].strip(),
             "references": refs,
             **({"zoneId": zone_id.strip()} if is_zone_verify else {}),
+            **({"region": ev_region} if ev_region is not None else {}),
             **({"targetKind": req_target_kind} if req_target_kind else {}),
             **({"stepId": step_id} if step_id else {}),
             **({"compareTraceId": compare_trace_id} if compare_trace_id else {}),
@@ -334,12 +335,8 @@ def register_uncertain_action_tools(registry, session, run: dict, *, ask_user_ha
     def _verification_visible(r: dict) -> bool:
         if r.get("graphNode") == "verify_node":
             return True
-        if r.get("visualTargets") or r.get("visualEvidence"):
-            return True
-        pol = r.get("verificationPolicy")
-        if isinstance(pol, dict) and pol.get("mode") == "visual":
-            return True
-        return any(isinstance(t, dict) and t.get("verification") == "visual" for t in (r.get("todos") or []))
+        from .state_machine import get_verification_policy
+        return get_verification_policy(r)["mode"] == "visual"
 
     registry.register(
         {

@@ -259,8 +259,8 @@ class CompactProjectionTests(unittest.IsolatedAsyncioTestCase):
             final_reply=False, soft_land_reason=None, total_tool_rounds=1, tool_counts={},
             node_prompt="", tool_filter=None, pending_feedback=None,
         )
-        # No resource.list IPC for LRU; single-pass compaction runs directly
+        # No resource.list IPC for LRU; Stage-1 Micro-Compact folds oversized resultRef bodies and skips LLM summary
         self.assertFalse(any(m == "resource.list" for m, _ in host_calls))
-        self.assertEqual(summary_model.complete.await_count, 1)
-        self.assertGreater(chat["compact"]["upto"], 0)
-        self.assertNotIn("evicted", chat["compact"])
+        self.assertEqual(summary_model.complete.await_count, 0)
+        self.assertTrue(chat["compact"].get("evicted"))
+        self.assertEqual(run["compactEvents"][-1]["mode"], "micro")

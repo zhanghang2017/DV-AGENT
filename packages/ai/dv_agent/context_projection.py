@@ -90,6 +90,11 @@ def replay_evicted_tool_bodies(
         for item in (evicted_items or [])
         if isinstance(item, dict) and item.get("callId")
     }
+    evicted_placeholders = {
+        str(item.get("callId") or ""): str(item.get("placeholder"))
+        for item in (evicted_items or [])
+        if isinstance(item, dict) and item.get("callId") and isinstance(item.get("placeholder"), str) and item.get("placeholder")
+    }
     if not evicted_call_ids and raw_upto <= 0:
         return messages, set()
 
@@ -116,7 +121,12 @@ def replay_evicted_tool_bodies(
         should_replay = (cid and cid in evicted_call_ids) or (raw_upto > 0 and idx < raw_upto)
         if not should_replay:
             continue
-        if msg["content"].startswith("[工具结果已清除]"):
+        if msg["content"].startswith("[工具结果已清除]") or msg["content"].startswith("[已折叠工具结果"):
+            replayed_indices.add(idx)
+            continue
+        custom_placeholder = evicted_placeholders.get(cid)
+        if custom_placeholder:
+            msg["content"] = custom_placeholder
             replayed_indices.add(idx)
             continue
         if not is_reliably_rereadable(msg["content"]):

@@ -185,6 +185,302 @@ export const DEFAULT_BLOCKED_OFFICIAL_TOOLS = new Set<string>([
   'browser_run_code_unsafe',
 ]);
 
+const SCREENSHOT_FALLBACK_STAGES = new Set([
+  'post_fonts_render_timeout',
+  'waiting_for_animations',
+  'waiting_for_fonts',
+  'timeout',
+]);
+
+/**
+ * Falls back to CDP Page.captureScreenshot when Playwright's page.screenshot hangs on
+ * font/animation/paint stability checks (e.g. post_fonts_render_timeout on animated canvases).
+ */
+export async function captureScreenshotFallbackViaCdp(
+  page: Page,
+  args: Record<string, unknown>,
+  diagStage: string,
+): Promise<{ content: Array<Record<string, unknown>> } | null> {
+  if (page.isClosed()) return null;
+  const format = args.type === 'jpeg' ? 'jpeg' : 'png';
+  const mimeType = format === 'jpeg' ? 'image/jpeg' : 'image/png';
+  const cdp = await page.context().newCDPSession(page);
+  try {
+    const params: Record<string, unknown> = { format };
+    if (args.fullPage === true) {
+      params.captureBeyondViewport = true;
+    }
+    const res = (await cdp.send('Page.captureScreenshot' as any, params)) as { data?: string };
+    if (!res || typeof res.data !== 'string' || !res.data) return null;
+    return {
+      content: [
+        {
+          type: 'text',
+          text: JSON.stringify({
+            fallback: 'cdp_captureScreenshot',
+            reason: diagStage,
+          }),
+        },
+        {
+          type: 'image',
+          data: res.data,
+          mimeType,
+        },
+      ],
+    };
+  } finally {
+    await cdp.detach().catch(() => {});
+  }
+}
+
+export interface EvaluateReadOnlyProbe {
+  verifyReadOnly: () => Promise<boolean>;
+  dispose: () => Promise<void>;
+}
+
+const EVAL_RO_PRE_PROBE_EXPR = `(() => {
+  try {
+    const MAX_FORMS = 500;
+    const MAX_CANVASES = 32;
+    const fnv1a = (bytes) => {
+      let h = 2166136261 >>> 0;
+      for (let i = 0; i < bytes.length; i++) {
+        h ^= bytes[i];
+        h = Math.imul(h, 16777619) >>> 0;
+      }
+      return h.toString(16);
+    };
+    let offCanvas = null;
+    let offCtx = null;
+    const snapDoc = (doc) => {
+      let unreadable = false;
+      const forms = doc.querySelectorAll('input,textarea,select');
+      if (forms.length > MAX_FORMS) return { unreadable: true };
+      const formParts = [];
+      for (let i = 0; i < forms.length; i++) {
+        const el = forms[i];
+        formParts.push(
+          el.tagName + ':' + (el.type || '') + ':' + String(el.value || '') + ':' +
+          (el.checked ? '1' : '0') + ':' + (typeof el.selectedIndex === 'number' ? el.selectedIndex : -1)
+        );
+      }
+      let styleSig = String(doc.styleSheets ? doc.styleSheets.length : 0);
+      if (doc.styleSheets) {
+        for (let i = 0; i < doc.styleSheets.length; i++) {
+          try { styleSig += ',' + doc.styleSheets[i].cssRules.length; } catch { styleSig += ',x'; }
+        }
+      }
+      styleSig += '|a:' + (doc.adoptedStyleSheets ? doc.adoptedStyleSheets.length : 0);
+      const canvases = doc.querySelectorAll('canvas');
+      if (canvases.length > MAX_CANVASES) return { unreadable: true };
+      const canvasParts = [];
+      for (let i = 0; i < canvases.length; i++) {
+        const c = canvases[i];
+        const w = c.width | 0, h = c.height | 0;
+        if (w <= 0 || h <= 0) {
+          canvasParts.push(w + 'x' + h + ':0');
+          continue;
+        }
+        try {
+          if (!offCanvas) {
+            offCanvas = doc.createElement('canvas');
+            offCanvas.width = 32;
+            offCanvas.height = 32;
+            offCtx = offCanvas.getContext('2d', { willReadFrequently: true });
+          }
+          if (!offCtx) { unreadable = true; break; }
+          offCtx.clearRect(0, 0, 32, 32);
+          offCtx.drawImage(c, 0, 0, 32, 32);
+          const data = offCtx.getImageData(0, 0, 32, 32).data;
+          canvasParts.push(w + 'x' + h + ':' + fnv1a(data));
+        } catch {
+          unreadable = true;
+          break;
+        }
+      }
+      return {
+        unreadable,
+        sig: JSON.stringify({
+          href: String(doc.location ? doc.location.href : ''),
+          title: String(doc.title || ''),
+          forms: formParts,
+          styles: styleSig,
+          canvases: canvasParts,
+        }),
+      };
+    };
+    const storageSig = (store) => {
+      try {
+        const parts = [];
+        for (let i = 0; i < store.length; i++) {
+          const k = store.key(i);
+          const v = k !== null ? store.getItem(k) : '';
+          parts.push(String(k) + '=' + String(v || '').length + ':' + fnv1a(new TextEncoder().encode(String(v || ''))));
+        }
+        parts.sort();
+        return parts.join('|');
+      } catch {
+        return 'denied';
+      }
+    };
+    const collectDocs = () => {
+      const docs = [document];
+      const frames = document.querySelectorAll('iframe');
+      for (let i = 0; i < frames.length; i++) {
+        try {
+          if (frames[i].contentDocument) docs.push(frames[i].contentDocument);
+        } catch {}
+      }
+      return docs;
+    };
+    const takeSnapshot = () => {
+      const docs = collectDocs();
+      const docSigs = [];
+      for (let i = 0; i < docs.length; i++) {
+        const s = snapDoc(docs[i]);
+        if (s.unreadable) return { unreadable: true, sig: '' };
+        docSigs.push(s.sig);
+      }
+      return {
+        unreadable: false,
+        sig: JSON.stringify({
+          scroll: (window.scrollX | 0) + ',' + (window.scrollY | 0),
+          ls: storageSig(window.localStorage),
+          ss: storageSig(window.sessionStorage),
+          docs: docSigs,
+        }),
+      };
+    };
+    const state = { mutations: 0, observers: [], takeSnapshot, before: null, unreadable: false };
+    const before = takeSnapshot();
+    state.before = before.sig;
+    state.unreadable = before.unreadable;
+    if (!state.unreadable) {
+      const docs = collectDocs();
+      for (let i = 0; i < docs.length; i++) {
+        const obs = new MutationObserver((records) => { state.mutations += records.length; });
+        obs.observe(docs[i], { subtree: true, childList: true, attributes: true, characterData: true });
+        state.observers.push(obs);
+      }
+    }
+    globalThis.__dvRoProbe = state;
+    return { ok: true, unreadable: state.unreadable };
+  } catch {
+    return { ok: false, unreadable: true };
+  }
+})()`;
+
+const EVAL_RO_POST_PROBE_EXPR = `(async () => {
+  const state = globalThis.__dvRoProbe;
+  delete globalThis.__dvRoProbe;
+  if (!state) return { ok: false, trustedReadOnly: false };
+  try {
+    await new Promise((resolve) => {
+      let done = false;
+      const finish = () => { if (!done) { done = true; resolve(); } };
+      setTimeout(finish, 60);
+      if (typeof requestAnimationFrame === 'function') {
+        requestAnimationFrame(() => setTimeout(finish, 0));
+      } else {
+        setTimeout(finish, 0);
+      }
+    });
+    for (let i = 0; i < state.observers.length; i++) {
+      const obs = state.observers[i];
+      try {
+        const pending = obs.takeRecords();
+        state.mutations += pending.length;
+      } catch {}
+      try { obs.disconnect(); } catch {}
+    }
+    if (state.unreadable || state.mutations > 0) {
+      return { ok: true, trustedReadOnly: false };
+    }
+    const after = state.takeSnapshot();
+    if (after.unreadable) {
+      return { ok: true, trustedReadOnly: false };
+    }
+    return { ok: true, trustedReadOnly: after.sig === state.before };
+  } catch {
+    for (let i = 0; i < (state.observers || []).length; i++) {
+      try { state.observers[i].disconnect(); } catch {}
+    }
+    return { ok: false, trustedReadOnly: false };
+  }
+})()`;
+
+/**
+ * Installs a fail-closed, tamper-resistant CDP Isolated World probe around browser_evaluate.
+ * Only when the probe confirms zero DOM mutations, identical form/style/storage/canvas/URL
+ * snapshots, and no unreadable canvases will verifyReadOnly() resolve to true.
+ */
+export async function createEvaluateReadOnlyProbe(page: Page): Promise<EvaluateReadOnlyProbe | null> {
+  if (page.isClosed()) return null;
+  const ctx = typeof page.context === 'function' ? page.context() : null;
+  if (!ctx || typeof ctx.newCDPSession !== 'function') return null;
+  let cdp: Awaited<ReturnType<typeof ctx.newCDPSession>> | null = null;
+  try {
+    cdp = await ctx.newCDPSession(page);
+    const tree = (await cdp.send('Page.getFrameTree' as any)) as { frameTree?: { frame?: { id?: string } } };
+    const frameId = tree?.frameTree?.frame?.id;
+    if (!frameId) {
+      await cdp.detach().catch(() => {});
+      return null;
+    }
+    const world = (await cdp.send('Page.createIsolatedWorld' as any, {
+      frameId,
+      worldName: '__dv_agent_ro_probe__',
+      grantUniveralAccess: false,
+    })) as { executionContextId?: number };
+    const contextId = world?.executionContextId;
+    if (typeof contextId !== 'number') {
+      await cdp.detach().catch(() => {});
+      return null;
+    }
+    const pre = (await cdp.send('Runtime.evaluate' as any, {
+      contextId,
+      expression: EVAL_RO_PRE_PROBE_EXPR,
+      returnByValue: true,
+    })) as { result?: { value?: { ok?: boolean; unreadable?: boolean } } };
+    if (!pre?.result?.value?.ok || pre.result.value.unreadable) {
+      await cdp.detach().catch(() => {});
+      return null;
+    }
+    let disposed = false;
+    const dispose = async () => {
+      if (disposed) return;
+      disposed = true;
+      await cdp?.detach().catch(() => {});
+    };
+    const verifyReadOnly = async (): Promise<boolean> => {
+      if (disposed || page.isClosed() || !cdp) return false;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        const evalPromise = cdp.send('Runtime.evaluate' as any, {
+          contextId,
+          expression: EVAL_RO_POST_PROBE_EXPR,
+          awaitPromise: true,
+          returnByValue: true,
+        }) as Promise<{ result?: { value?: { ok?: boolean; trustedReadOnly?: boolean } } }>;
+        const timeoutPromise = new Promise<null>((resolve) => {
+          timer = setTimeout(() => resolve(null), 250);
+        });
+        const post = await Promise.race([evalPromise, timeoutPromise]);
+        return Boolean(post?.result?.value?.ok && post.result.value.trustedReadOnly === true);
+      } catch {
+        return false;
+      } finally {
+        if (timer) clearTimeout(timer);
+        await dispose();
+      }
+    };
+    return { verifyReadOnly, dispose };
+  } catch {
+    await cdp?.detach().catch(() => {});
+    return null;
+  }
+}
+
 export function classifyPlaywrightFailureStage(
   message: string,
   options: { aborted?: boolean; pageClosed?: boolean; disconnected?: boolean } = {},
@@ -337,6 +633,7 @@ export class BrowserMcpHost implements BrowserExecutionProvider, BuiltinMcpServi
   private browser: Browser | null = null;
   private connecting: Promise<Browser> | null = null;
   private pageBindings = new Map<string, CachedPageBinding>();
+  private cdpScreenshotCache = new Map<string, { revision: number; expiresAt: number }>();
   private sessions = new Map<string, ScopedMcpSession>();
   private runSessions = new Map<string, Set<string>>();
   private quarantinedTabs = new Map<string, TabQuarantineLease>();
@@ -622,6 +919,11 @@ export class BrowserMcpHost implements BrowserExecutionProvider, BuiltinMcpServi
 
   invalidateTab(tabId: string, options?: { clearQuarantine?: boolean }): void {
     this.pageBindings.delete(tabId);
+    for (const key of [...this.cdpScreenshotCache.keys()]) {
+      if (key.startsWith(`${tabId}::`)) {
+        this.cdpScreenshotCache.delete(key);
+      }
+    }
     this.cdpBridge?.detachTab(tabId);
     if (options?.clearQuarantine) {
       this.quarantinedTabs.delete(tabId);
@@ -936,11 +1238,94 @@ export class BrowserMcpHost implements BrowserExecutionProvider, BuiltinMcpServi
           }
         : rawArgs;
 
-    const callPromise = session.client.callTool(
-      { name, arguments: forwardedArgs },
-      undefined,
-      { signal },
-    );
+    let liveRevisionBefore = target.pageRevision;
+    try {
+      liveRevisionBefore = this.options.tabs.get(target.tabId).revision;
+    } catch {
+      // Tab may not be in options.tabs in minimal unit tests.
+    }
+
+    let cdpCacheKey: string | null = null;
+    if (
+      name === 'browser_take_screenshot' &&
+      !rawArgs.element &&
+      !rawArgs.ref &&
+      (rawArgs.type === undefined || rawArgs.type === 'png' || rawArgs.type === 'jpeg')
+    ) {
+      let scaleCompatible = rawArgs.scale !== 'css';
+      if (!scaleCompatible && typeof page.evaluate === 'function') {
+        const dpr = await page.evaluate(() => window.devicePixelRatio || 1).catch(() => 1);
+        scaleCompatible = dpr === 1;
+      }
+      if (scaleCompatible) {
+        const scopeKey = rawArgs.fullPage === true ? 'full' : 'viewport';
+        const scaleKey = rawArgs.scale === 'css' ? 'css' : 'device';
+        const fmtKey = rawArgs.type === 'jpeg' ? 'jpeg' : 'png';
+        cdpCacheKey = `${target.tabId}::${scopeKey}::${scaleKey}::${fmtKey}`;
+      }
+    }
+
+    const probeController = new AbortController();
+    const onParentAbortForProbe = () => probeController.abort();
+    signal.addEventListener('abort', onParentAbortForProbe, { once: true });
+
+    const evalReadOnlyProbe =
+      name === 'browser_evaluate' && !signal.aborted && !page.isClosed()
+        ? await createEvaluateReadOnlyProbe(page).catch(() => null)
+        : null;
+
+    const callPromise = (async () => {
+      if (cdpCacheKey) {
+        const cachedCdp = this.cdpScreenshotCache.get(cdpCacheKey);
+        if (cachedCdp && cachedCdp.revision === liveRevisionBefore && cachedCdp.expiresAt > Date.now()) {
+          const fast = await captureScreenshotFallbackViaCdp(page, forwardedArgs, 'cached_cdp_fallback').catch(() => null);
+          if (fast) return fast;
+          this.cdpScreenshotCache.delete(cdpCacheKey);
+        } else if (cachedCdp) {
+          this.cdpScreenshotCache.delete(cdpCacheKey);
+        }
+      }
+
+      const mcpCall = session.client.callTool(
+        { name, arguments: forwardedArgs },
+        undefined,
+        { signal: probeController.signal },
+      );
+
+      if (!cdpCacheKey) {
+        return mcpCall;
+      }
+
+      let probeTimer: ReturnType<typeof setTimeout> | undefined;
+      const probeTimeout = new Promise<'__PROBE_TIMEOUT__'>((resolve) => {
+        probeTimer = setTimeout(() => {
+          resolve('__PROBE_TIMEOUT__');
+        }, 3_000);
+      });
+
+      const outcome = await Promise.race([mcpCall, probeTimeout]);
+      if (probeTimer) clearTimeout(probeTimer);
+      if (outcome !== '__PROBE_TIMEOUT__') {
+        return outcome;
+      }
+      // Probe timed out after 3s on font/animation stability: abort stalled MCP call, reset session, and capture via CDP.
+      probeController.abort();
+      void mcpCall.catch(() => {});
+      this.sessions.delete(session.key);
+      void this.closeSession(session);
+      if (signal.aborted || page.isClosed()) {
+        throw browserExecutionError('ABORTED', '截图已取消或页面已关闭', 'failed', 'cancelled');
+      }
+      const fallback = await captureScreenshotFallbackViaCdp(page, forwardedArgs, 'probe_timeout_3000ms').catch(() => null);
+      if (fallback) {
+        this.cdpScreenshotCache.set(cdpCacheKey, {
+          revision: liveRevisionBefore,
+          expiresAt: Date.now() + 60_000,
+        });
+        return fallback;
+      }
+      throw browserExecutionError('PLAYWRIGHT_MCP_TOOL_ERROR', 'Timeout 3000ms exceeded during screenshot probe', 'failed', 'timeout');
+    })();
 
     const isReadonlyObs = isReadonlyBrowserObservationCall(name, args);
 
@@ -1002,7 +1387,7 @@ export class BrowserMcpHost implements BrowserExecutionProvider, BuiltinMcpServi
     });
 
     try {
-      const rawResult = await Promise.race([callPromise, raceFailure]);
+      let rawResult: unknown = await Promise.race([callPromise, raceFailure]);
       settled = true;
 
       if ((rawResult as { isError?: boolean })?.isError) {
@@ -1030,7 +1415,27 @@ export class BrowserMcpHost implements BrowserExecutionProvider, BuiltinMcpServi
         }
         this.setTabState(target.tabId, 'idle');
         const diagStage = classifyPlaywrightFailureStage(message);
-        throw browserExecutionError('PLAYWRIGHT_MCP_TOOL_ERROR', message, 'failed', diagStage);
+        if (
+          name === 'browser_take_screenshot' &&
+          !signal.aborted &&
+          !page.isClosed() &&
+          SCREENSHOT_FALLBACK_STAGES.has(diagStage)
+        ) {
+          const fallback = await captureScreenshotFallbackViaCdp(page, args, diagStage).catch(() => null);
+          if (fallback) {
+            if (cdpCacheKey) {
+              this.cdpScreenshotCache.set(cdpCacheKey, {
+                revision: liveRevisionBefore,
+                expiresAt: Date.now() + 60_000,
+              });
+            }
+            rawResult = fallback;
+          } else {
+            throw browserExecutionError('PLAYWRIGHT_MCP_TOOL_ERROR', message, 'failed', diagStage);
+          }
+        } else {
+          throw browserExecutionError('PLAYWRIGHT_MCP_TOOL_ERROR', message, 'failed', diagStage);
+        }
       }
 
       this.setTabState(target.tabId, 'idle');
@@ -1047,6 +1452,11 @@ export class BrowserMcpHost implements BrowserExecutionProvider, BuiltinMcpServi
       const structuredContent = (rawResult as { structuredContent?: unknown }).structuredContent;
       const normalized = normalizePlaywrightMcpOutput(name, rawContent, structuredContent);
 
+      const trustedReadOnly =
+        evalReadOnlyProbe && liveRevision === liveRevisionBefore && !signal.aborted && !page.isClosed()
+          ? await evalReadOnlyProbe.verifyReadOnly().catch(() => false)
+          : false;
+
       return {
         source: 'official_playwright_mcp',
         tool: name,
@@ -1057,6 +1467,7 @@ export class BrowserMcpHost implements BrowserExecutionProvider, BuiltinMcpServi
         executionState: 'completed',
         content: normalized.content,
         contentHash: normalized.contentHash,
+        ...(trustedReadOnly ? { trustedReadOnly: true } : {}),
         ...(normalized.playwrightOutputs.length ? { playwrightOutputs: normalized.playwrightOutputs } : {}),
         ...(this.options.outputDir ? { outputDir: this.options.outputDir } : {}),
         ...(structuredContent !== undefined ? { structuredContent } : {}),
@@ -1119,6 +1530,8 @@ export class BrowserMcpHost implements BrowserExecutionProvider, BuiltinMcpServi
       );
     } finally {
       this.activeLeases.delete(leaseKey);
+      void evalReadOnlyProbe?.dispose();
+      signal.removeEventListener('abort', onParentAbortForProbe);
       if (onAbort) signal.removeEventListener('abort', onAbort);
       if (onPageClose) page.off('close', onPageClose);
       if (onBrowserDisconnect && browserRef) browserRef.off('disconnected', onBrowserDisconnect);

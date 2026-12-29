@@ -7,7 +7,8 @@ from typing import Any
 from urllib.parse import urlsplit
 from uuid import uuid4
 
-from .visual_compare import get_visual_state, invalidate_visual_state, iter_visual_states, mark_visual_evidence_stale, reopen_stale_visual_todos, sync_visual_target
+from .visual_state import get_visual_state, invalidate_visual_state, iter_visual_states, sync_visual_target
+from .visual_verification import mark_visual_evidence_stale, reopen_stale_visual_todos
 from .errors import AppError
 
 
@@ -263,7 +264,7 @@ class RunBrowserState:
                 run.pop("pendingNavigationTarget", None)
 
             if run.get("browserBlock") and (is_navigation or is_page_read):
-                trace["browserTabId"] = run["tabId"]
+                trace["browserTabId"] = target_tab_id or run["tabId"]
                 has_read_body = bool(
                     str(result.get("text") or "").strip()
                     or result.get("tables")
@@ -274,17 +275,55 @@ class RunBrowserState:
                     ))
                 )
                 if is_page_read and result.get("url") and has_read_body:
+                    ev_tab = target_tab_id or run["tabId"]
                     trace["browserEvidence"] = {
-                        "tabId": run["tabId"],
+                        "tabId": ev_tab,
                         "url": safe_browser_url(result["url"]),
                         "pageKey": read_page_key or browser_url_key(result["url"]),
+                        "source": "page_read",
+                        "toolName": tool_name,
                     }
+                    block = run.get("browserBlock")
+                    if isinstance(block, dict) and block.get("state") == "skipped" and ev_tab == block.get("tabId"):
+                        block["recheckedAfterSkip"] = True
             if tool_name == "browser_handoff" and result.get("resumed"):
                 reset_streak = True
             if result.get("navigated") is True:
                 reset_streak = True
 
         return {"mutated_page": mutated_page, "reset_streak": reset_streak, "last_url": last_url}
+
+
+def is_browser_block_rechecked(run: dict, traces: list[dict] | None = None) -> bool:
+    """Return True if there is no active browserBlock, or a skipped block has valid post-skip page-read evidence."""
+    block = run.get("browserBlock") if isinstance(run, dict) else None
+    if not isinstance(block, dict):
+        return True
+    if block.get("state") != "skipped":
+        return False
+    if block.get("recheckedAfterSkip") is True:
+        return True
+    if not isinstance(traces, list):
+        return False
+    after_idx = int(block.get("afterTrace") or 0)
+    run_id = run.get("runId")
+    block_tab = block.get("tabId")
+    for trace in traces[after_idx:]:
+        if not isinstance(trace, dict):
+            continue
+        if trace.get("runId") != run_id or trace.get("invocationStatus") != "succeeded":
+            continue
+        if trace.get("browserTabId") != block_tab:
+            continue
+        ev = trace.get("browserEvidence")
+        if not isinstance(ev, dict) or ev.get("tabId") != block_tab or not ev.get("pageKey"):
+            continue
+        source = ev.get("source")
+        if source and source != "page_read":
+            continue
+        if source == "page_read" or trace.get("toolName") in ("browser_read", "browser_snapshot", "browser_find"):
+            return True
+    return False
 
 
 def ensure_browser_state(rt: Any) -> RunBrowserState:

@@ -1632,7 +1632,7 @@ class RuntimeOptimizationsTest(unittest.IsolatedAsyncioTestCase):
                 trace=trace,
                 ledger=ledger,
                 model_messages=[],
-                budget={"input_budget": 100000},
+                budget={"input_budget": 10000},
             )
         )
         payload = json.loads(serialized)
@@ -1770,7 +1770,8 @@ class RuntimeOptimizationsTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(out["status"], "compared")
         self.assertEqual(out["referenceId"], "ref-main")
         self.assertTrue(out["ratioMismatch"])
-        self.assertIn("hint", out)
+        self.assertTrue(out["ratioMismatch"])
+        self.assertNotIn("hint", out)
 
     def test_workspace_exec_mounts_enabled_skill_script_as_base64_input(self):
         import base64

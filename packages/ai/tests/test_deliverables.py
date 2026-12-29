@@ -47,8 +47,8 @@ class DeliverablesTest(unittest.IsolatedAsyncioTestCase):
             [tool("question", "ask_user", {"question": "Choose output", "options": [{"id": "a", "label": "Proceed"}, {"id": "b", "label": "Other"}]})],
             [tool("scope", "task_state_update", {"deliverables": [item, *([{"id": "extra", "requirement": "Missing file", "required": True}] if partial else [])]})],
             [tool("activate", "tool_search", {"names": ["workspace_exec"]})],
-            [tool("time", "workspace_exec", {"code": "slow"})],
-            [tool("alternate", "workspace_exec", {"code": "alternative"})],
+            [tool("time", "tool_invoke", {"name": "workspace_exec", "arguments": {"code": "slow"}})],
+            [tool("alternate", "tool_invoke", {"name": "workspace_exec", "arguments": {"code": "alternative"}})],
             [tool("write", "artifact_write", {"name": name, "content": content}), tool("submit", "artifact_submit", {"id": "main", "name": name})],
         ]
 

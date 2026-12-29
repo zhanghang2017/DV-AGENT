@@ -1,4 +1,5 @@
 """Observe receipts at the trusted desktop workspace boundary."""
+from pathlib import Path
 import asyncio
 import hashlib
 import re
@@ -57,6 +58,27 @@ def artifact_host(host_call, session):
     return host
 
 
+def _has_usable_image(media, key_id: str) -> bool:
+    entry = media.image_store.get(key_id)
+    if not isinstance(entry, dict):
+        return False
+    b64 = entry.get("b64")
+    if isinstance(b64, str) and b64.strip():
+        return True
+    disk_path = entry.get("path")
+    if isinstance(disk_path, str) and disk_path.strip() and Path(disk_path).is_file():
+        if hasattr(media, "_resolve_source_entry"):
+            try:
+                _, resolved_ent = media._resolve_source_entry(key_id)
+                return isinstance(resolved_ent, dict) and bool(resolved_ent.get("b64"))
+            except AppError as err:
+                if err.code in ("PERMISSION_DENIED", "FORBIDDEN"):
+                    raise
+                return False
+        return True
+    return False
+
+
 async def restore_image_reference(session, run, host, key):
     """Rehydrate a host artifact or unified image resource after cache eviction or restart."""
     media = ensure_media_buffer(session)
@@ -64,15 +86,17 @@ async def restore_image_reference(session, run, host, key):
     if not raw_key:
         return
     resolved = media.resolve_alias(raw_key) if hasattr(media, "resolve_alias") else raw_key
-    if resolved in media.image_store or raw_key in media.image_store:
+    if _has_usable_image(media, resolved) or _has_usable_image(media, raw_key):
         return
-    if re.fullmatch(r"[0-9a-f]{16}", raw_key):
+    if re.fullmatch(r"[0-9a-f]{16}", raw_key) and callable(host):
         listing = await host("artifact.list", {"runId": run["runId"], "scoped": "deliverables" in run})
         items = listing.get("items", []) if isinstance(listing, dict) else listing
         for receipt in items or ():
             if isinstance(receipt, dict) and receipt.get("id") == raw_key:
                 media.register_artifact(receipt, from_index=True)
-                return
+                if _has_usable_image(media, resolved) or _has_usable_image(media, raw_key):
+                    return
+                break
     if not callable(host):
         return
     context = getattr(session, "context", None)

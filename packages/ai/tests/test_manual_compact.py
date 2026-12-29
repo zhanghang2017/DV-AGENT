@@ -265,11 +265,11 @@ class ManualCompactTests(unittest.IsolatedAsyncioTestCase):
 
         cfg1 = compaction_model_config({'model': 'm', 'reasoningEffort': 'high', 'maxTokens': 16000})
         self.assertEqual(cfg1['reasoningEffort'], 'low')
-        self.assertEqual(cfg1['maxTokens'], 8192)
+        self.assertEqual(cfg1['maxTokens'], 2500)
         self.assertTrue(cfg1.get('_disableThinking'))
 
         cfg2 = compaction_model_config({'model': 'm', 'adaptiveReasoning': False})
-        self.assertEqual(cfg2['maxTokens'], 8192)
+        self.assertEqual(cfg2['maxTokens'], 2500)
         self.assertTrue(cfg2.get('_disableThinking'))
 
         cfg3 = compaction_model_config({'model': 'm', 'maxTokens': 1200})
