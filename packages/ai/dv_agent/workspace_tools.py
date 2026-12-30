@@ -242,6 +242,9 @@ _SKILL_READ_SCHEMA = {
             "maxItems": 10,
             "description": "批量读取技能目录内的多个文本资源路径（最多 10 个），减少轮次",
         },
+        "offset": {"type": "integer", "minimum": 0, "description": "可选：定向分段读取的起始字符偏移"},
+        "limit": {"type": "integer", "minimum": 1, "maximum": 16000, "description": "可选：定向分段读取的最大字符数"},
+        "query": {"type": "string", "description": "可选：按关键词定向检索技能文档中的匹配片段"},
     },
     "required": ["id"],
     "additionalProperties": False,
@@ -526,38 +529,309 @@ def register_workspace_tools(registry, session, run: dict, host, config) -> None
         return result
 
     async def skill(args):
+        import hashlib
+        from .capability_contracts import ensure_v3_metrics, extract_skill_capability_contracts, register_active_capability_contracts
+        from .context_resources import register_context_resource, touch_resource_access
+        from .reference_router import (
+            HARD_BUDGET_CHARS,
+            PER_CALL_INLINE_LIMIT,
+            SOFT_BUDGET_CHARS,
+            TARGETED_SINGLE_LIMIT,
+            get_reference_budget_state,
+            is_genuine_targeted_read,
+            maybe_auto_explore_references,
+            release_inline_budget,
+            remaining_inline_budget,
+            reserve_inline_budget,
+            reserve_targeted_extra_budget,
+            settle_inline_budget,
+        )
+
         skill_ref = str(args.get("id") or "").strip()
         selected = _resolve_enabled_skill(skill_ref)
         context = getattr(session, "context", None)
         allowed = getattr(context, "active_tool_filter", None)
+        is_main_agent = not bool(run.get("parentRunId")) and not bool(run.get("exploration"))
+        round_idx = int((run.get("metrics") or {}).get("toolCalls") or 0)
+
+        def _content_hash(text: str) -> str:
+            return hashlib.sha256(text.encode("utf-8", errors="replace")).hexdigest()[:16]
+
         if "files" in args:
             files_arg = args["files"]
             if "file" in args or not isinstance(files_arg, list) or not 1 <= len(files_arg) <= 10:
                 raise AppError("files 需要 1–10 个文件，且不能与 file 同时传入", "INVALID_TOOL_ARGS")
             if not all(isinstance(f, str) and f.strip() for f in files_arg):
                 raise AppError("files 每项都需要非空文件路径", "INVALID_TOOL_ARGS")
-            results = {}
-            for rel_path in dict.fromkeys(f.strip() for f in files_arg):
+            results: dict[str, Any] = {}
+            deferred_files: list[str] = []
+            deferred_versions: dict[str, str] = {}
+            deferred_chars = 0
+            unique_files = list(dict.fromkeys(f.strip() for f in files_arg))
+            tracker = get_reference_budget_state(run)
+            inlined_chars = 0
+            over_soft_cross_doc = is_main_agent and len(unique_files) >= 2 and int(tracker.get("totalChars") or 0) >= SOFT_BUDGET_CHARS
+            for rel_path in unique_files:
                 if context and any(has_active_skill_read(context.chat, ref, rel_path) for ref in {skill_ref, selected["id"]}):
                     results[rel_path] = {"deduplicated": True}
                     continue
                 try:
-                    results[rel_path] = await asyncio.to_thread(read_skill, selected["directory"], rel_path)
+                    file_text = await asyncio.to_thread(read_skill, selected["directory"], rel_path)
                 except AppError as err:
                     results[rel_path] = {"error": str(err)}
+                    continue
+                ver = _content_hash(file_text)
+                if rel_path == "SKILL.md":
+                    # Entry SKILL.md is accounted in stable prefix, never charged against reference inline budget.
+                    results[rel_path] = file_text
+                    continue
+                if is_main_agent:
+                    if over_soft_cross_doc:
+                        deferred_files.append(rel_path)
+                        deferred_versions[rel_path] = ver
+                        deferred_chars += len(file_text)
+                        continue
+                    batch_remaining = max(0, PER_CALL_INLINE_LIMIT - inlined_chars)
+                    ok_res, tok, _rem = reserve_inline_budget(run, len(file_text), per_call_limit=batch_remaining)
+                    if not ok_res:
+                        deferred_files.append(rel_path)
+                        deferred_versions[rel_path] = ver
+                        deferred_chars += len(file_text)
+                        continue
+                    try:
+                        results[rel_path] = file_text
+                        inlined_chars += len(file_text)
+                        settle_inline_budget(run, tok, len(file_text))
+                    except Exception:
+                        release_inline_budget(run, tok)
+                        raise
+                else:
+                    results[rel_path] = file_text
+                    inlined_chars += len(file_text)
+                ref_key = f"skill:{selected['id']}:{rel_path}"
+                register_context_resource(
+                    run,
+                    ref=ref_key,
+                    role="reference",
+                    importance="normal",
+                    version=ver,
+                    last_accessed_round=round_idx,
+                    summary=f"技能参考 {rel_path} ({len(file_text)} 字符)",
+                )
+                touch_resource_access(
+                    run,
+                    ref=ref_key,
+                    version=ver,
+                    range_pair=(0, len(file_text)),
+                    round_idx=round_idx,
+                    total_chars=len(file_text),
+                )
+
             activate_skill_tools(run, registry, results.get("SKILL.md"), allowed)
-            return {"id": selected["id"], "files": results}
+            if isinstance(results.get("SKILL.md"), str):
+                contracts = extract_skill_capability_contracts(results["SKILL.md"], skill_id=selected["id"])
+                if contracts:
+                    register_active_capability_contracts(run, contracts, source=f"skill:{selected['id']}")
+                    register_context_resource(
+                        run,
+                        ref=f"skill:{selected['id']}:SKILL.md",
+                        role="constraint",
+                        importance="critical",
+                        summary=f"技能 {selected['id']} 能力契约（{len(contracts)} 项）",
+                    )
+            out: dict[str, Any] = {"id": selected["id"], "files": results}
+            if deferred_files:
+                out["deferredFiles"] = deferred_files
+                if deferred_chars > 0:
+                    m = ensure_v3_metrics(run)
+                    m["exploreOffloadedChars"] = int(m.get("exploreOffloadedChars") or 0) + deferred_chars
+                exploration, suggestion = await maybe_auto_explore_references(
+                    run=run,
+                    registry=registry,
+                    skill_id=selected["id"],
+                    deferred_files=deferred_files,
+                    deferred_versions=deferred_versions,
+                    round_idx=round_idx,
+                )
+                if exploration is not None:
+                    out["exploration"] = exploration
+                out["deferredDetails"] = [
+                    {
+                        "ref": f"skill:{selected['id']}:{df}",
+                        "file": df,
+                        "reason": "isolated-exploration" if (exploration and exploration.get("status") in ("completed", "partial")) else "budget-limit",
+                    }
+                    for df in deferred_files
+                ]
+                if suggestion is not None:
+                    out["exploreSuggestion"] = suggestion
+                    out["exploreHint"] = (
+                        f"本次批量读取已触发参考资料预算控制（单次 {PER_CALL_INLINE_LIMIT} / 累计 {HARD_BUDGET_CHARS} 字符），"
+                        f"剩余文件 {deferred_files} 未直接灌入主上下文；"
+                        + (
+                            "运行时已自动调用隔离 explore 并将结果返回在 exploration 字段（原始 files 未混入摘要）；"
+                            if exploration and exploration.get("status") in ("completed", "partial")
+                            else "如需跨多篇候选文档做选型/比对，请调用 explore（参考 exploreSuggestion，注意 refs 位于 tasks[i] 内部）在隔离上下文中汇总，"
+                        )
+                        + "确需原文片段时请按单文件传 offset/limit/query 定向读取。"
+                    )
+                else:
+                    out["note"] = (
+                        f"本次批量读取已达到参考资料内联预算（单次 {PER_CALL_INLINE_LIMIT} / 累计 {HARD_BUDGET_CHARS} 字符），"
+                        f"剩余文件 {deferred_files} 请按需单文件传 offset/limit/query 分段读取。"
+                    )
+            return out
+
         target_file = str(args.get("file") or "SKILL.md").strip() or "SKILL.md"
-        if context and any(has_active_skill_read(context.chat, ref, target_file) for ref in {skill_ref, selected["id"]}):
+        genuine_targeted = is_genuine_targeted_read(args)
+        if not genuine_targeted and context and any(has_active_skill_read(context.chat, ref, target_file) for ref in {skill_ref, selected["id"]}):
+            ref_key = f"skill:{selected['id']}:{target_file}"
+            acc = touch_resource_access(run, ref=ref_key, round_idx=round_idx)
             return {
                 "id": selected["id"],
                 "file": target_file,
                 "deduplicated": True,
+                "uncoveredRanges": acc.get("uncoveredRanges") or [],
                 "note": "该技能文档已在当前活跃上下文中，无需重复读取，请直接基于已读内容推进执行。",
             }
         content = await asyncio.to_thread(read_skill, selected["directory"], target_file)
+        ver = _content_hash(content)
         if target_file == "SKILL.md":
             activate_skill_tools(run, registry, content, allowed)
+            contracts = extract_skill_capability_contracts(content, skill_id=selected["id"])
+            if contracts:
+                register_active_capability_contracts(run, contracts, source=f"skill:{selected['id']}")
+                register_context_resource(
+                    run,
+                    ref=f"skill:{selected['id']}:SKILL.md",
+                    role="constraint",
+                    importance="critical",
+                    version=ver,
+                    last_accessed_round=round_idx,
+                    summary=f"技能 {selected['id']} 能力契约（{len(contracts)} 项）",
+                )
+            return content
+
+        ref_key = f"skill:{selected['id']}:{target_file}"
+        tracker = get_reference_budget_state(run)
+        cumulative_chars = int(tracker.get("totalChars") or 0) + int(tracker.get("reservedChars") or 0)
+        over_hard_budget = is_main_agent and cumulative_chars >= HARD_BUDGET_CHARS
+
+        # Targeted range / query read (genuine targeted only; prevents offset=0 / empty query bypass).
+        if genuine_targeted:
+            raw_limit = int(args.get("limit") or (TARGETED_SINGLE_LIMIT if over_hard_budget else PER_CALL_INLINE_LIMIT))
+            if over_hard_budget:
+                ok_extra, granted = reserve_targeted_extra_budget(run, raw_limit)
+                eff_limit = granted if ok_extra else min(raw_limit, 1000)
+            else:
+                eff_limit = min(raw_limit, PER_CALL_INLINE_LIMIT)
+            query_str = str(args.get("query") or "").strip()
+            if query_str:
+                matches: list[str] = []
+                used = 0
+                lines = content.splitlines()
+                q_low = query_str.casefold()
+                for idx_l, line in enumerate(lines, start=1):
+                    if q_low in line.casefold():
+                        start_i = max(0, idx_l - 2)
+                        end_i = min(len(lines), idx_l + 3)
+                        snippet = f"[L{start_i + 1}-L{end_i}]\n" + "\n".join(lines[start_i:end_i])
+                        if used + len(snippet) > eff_limit and matches:
+                            break
+                        matches.append(snippet[:eff_limit])
+                        used += len(snippet)
+                excerpt_text = "\n---\n".join(matches) if matches else ""
+                acc = touch_resource_access(
+                    run, ref=ref_key, version=ver, query=query_str, round_idx=round_idx, total_chars=len(content)
+                )
+                return {
+                    "id": selected["id"],
+                    "file": target_file,
+                    "query": query_str,
+                    "totalChars": len(content),
+                    "totalLines": len(lines),
+                    "excerpt": excerpt_text,
+                    "matchCount": len(matches),
+                    "uncoveredRanges": acc.get("uncoveredRanges") or [],
+                    **({"exceptionBudgetApplied": True} if over_hard_budget else {}),
+                }
+            offset = max(0, int(args.get("offset") or 0))
+            slice_text = content[offset : offset + eff_limit]
+            acc = touch_resource_access(
+                run,
+                ref=ref_key,
+                version=ver,
+                range_pair=(offset, offset + len(slice_text)),
+                round_idx=round_idx,
+                total_chars=len(content),
+            )
+            return {
+                "id": selected["id"],
+                "file": target_file,
+                "offset": offset,
+                "limit": eff_limit,
+                "totalChars": len(content),
+                "hasMore": (offset + len(slice_text)) < len(content),
+                "text": slice_text,
+                "uncoveredRanges": acc.get("uncoveredRanges") or [],
+                **({"exceptionBudgetApplied": True} if over_hard_budget else {}),
+            }
+
+        # Predictive hard budget check BEFORE returning single non-entry file content on main agent.
+        if is_main_agent:
+            _inline_lim, remaining_hard = remaining_inline_budget(run, per_call_limit=HARD_BUDGET_CHARS)
+            if len(content) > remaining_hard:
+                from .compact import extract_markdown_headings
+
+                m = ensure_v3_metrics(run)
+                m["exploreOffloadedChars"] = int(m.get("exploreOffloadedChars") or 0) + len(content)
+                headings = extract_markdown_headings(content)
+                out_budget: dict[str, Any] = {
+                    "id": selected["id"],
+                    "file": target_file,
+                    "budgetLimited": True,
+                    "cumulativeReferenceChars": cumulative_chars,
+                    "remainingReferenceChars": remaining_hard,
+                    "totalChars": len(content),
+                    "totalLines": len(content.splitlines()),
+                    **({"headings": headings[:20]} if headings else {}),
+                    "preview": content[:800],
+                    "note": (
+                        f"预测读取 {target_file}（{len(content)} 字符）将超出当前任务参考资料硬预算上限（剩余 {remaining_hard} / {HARD_BUDGET_CHARS} 字符），"
+                        "为保护主上下文未直接内联全文。请使用 skill_read(id=..., file=..., query=... 或 offset/limit<=4000) 定向读取所需片段，"
+                        "或调用 explore 在隔离上下文中汇总。"
+                    ),
+                }
+                if "explore" in registry.entries:
+                    from .explore import build_explore_suggestion
+
+                    out_budget["exploreSuggestion"] = build_explore_suggestion(
+                        "research-reference",
+                        f"在隔离上下文中提取 {target_file} 的关键约束与结构",
+                        refs=[f"skill:{selected['id']}"],
+                    )
+                return out_budget
+            ok_res, tok, _rem = reserve_inline_budget(run, len(content), per_call_limit=HARD_BUDGET_CHARS)
+            if ok_res:
+                settle_inline_budget(run, tok, len(content))
+
+        register_context_resource(
+            run,
+            ref=ref_key,
+            role="reference",
+            importance="normal",
+            version=ver,
+            last_accessed_round=round_idx,
+            summary=f"技能参考 {target_file} ({len(content)} 字符)",
+        )
+        touch_resource_access(
+            run,
+            ref=ref_key,
+            version=ver,
+            range_pair=(0, len(content)),
+            round_idx=round_idx,
+            total_chars=len(content),
+        )
         return content
 
     async def read_skill_image(args):
@@ -657,7 +931,7 @@ def register_workspace_tools(registry, session, run: dict, host, config) -> None
         ("artifact_list", list_artifacts, "列出当前会话工作区中已写入的文件", {"type": "object", "properties": {}, "additionalProperties": False}),
         ("doc_read", read_doc, "结构化读取 PDF、Word(.docx)、Excel(.xlsx) 或 PPT(.pptx) 文档内容", _DOC_READ_SCHEMA),
         ("workspace_exec", exec_workspace, "在隔离离线 Python 沙箱运行代码（支持 code 或工作区 entryScript；无外网，每次执行新建工作目录 /work，前序产物若需复用请通过 inputs 挂载并从 /inputs/<name> 读取，本轮输出文件请写到当前目录 ./<name> 并声明 outputs）。适用于数据分析、画图以及生成 Word/PPT/Excel/PDF/数据驱动 HTML。", _WORKSPACE_EXEC_SCHEMA),
-        ("skill_read", skill, "按需读取已启用技能的 SKILL.md 或目录内文本资源", _SKILL_READ_SCHEMA),
+        ("skill_read", skill, "按需读取已启用技能的 SKILL.md 或已知的精确文本文件；需跨多篇候选文档做选型摸底或大范围查阅时，优先委派 explore 子代理避免挤占主上下文", _SKILL_READ_SCHEMA),
         ("skill_image_read", read_skill_image, "读取已启用技能目录内的图片样例资源并注册为可引用图片 ID", _SKILL_IMAGE_READ_SCHEMA),
         ("image_crop", crop_image_tool, "按像素或归一化坐标裁剪已加载的参考图/截图局部区域，返回带原图版本与坐标溯源的新 imageId", _IMAGE_CROP_SCHEMA),
     ):
@@ -668,6 +942,8 @@ def register_workspace_tools(registry, session, run: dict, host, config) -> None
             extra["execution"] = read_policy
         if name in {"skill_read", "skill_image_read", "image_crop"}:
             extra["execution"] = ExecutionPolicy()
+        if name == "skill_read":
+            extra["locator_fields"] = ("id", "file", "files")
         if name == "workspace_exec":
             extra["execution"] = ExecutionPolicy("host", track_uncertain_effects=False)
             extra["normalize_result"] = default_workspace_normalize_result

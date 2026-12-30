@@ -39,7 +39,7 @@ from .browser_state import (
 )
 
 
-MAX_TOOL_ROUNDS = 80
+DEFAULT_MAX_TOOL_ROUNDS = 0
 
 
 def _stop_notice(run):
@@ -116,7 +116,13 @@ class AgentExecutor:
                     + json.dumps(skills, ensure_ascii=False)
                 ),
             }
-        runner = ReactLoopRunner(context, ledger, system=system, workflow=workflow, max_tool_rounds=MAX_TOOL_ROUNDS)
+        runner = ReactLoopRunner(
+            context,
+            ledger,
+            system=system,
+            workflow=workflow,
+            max_tool_rounds=ledger.effective_max_tool_rounds() if hasattr(ledger, "effective_max_tool_rounds") else DEFAULT_MAX_TOOL_ROUNDS,
+        )
         current_user = next((message for message in reversed(chat['messages']) if message.get('role') == 'user'), {})
         if current_user.get('attachments'):
             results = await rt.host('image.resolve', {'runId': run['runId'], 'attachmentIds': [image['id'] for image in current_user['attachments']]})

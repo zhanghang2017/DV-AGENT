@@ -1,4 +1,5 @@
-import {randomUUID} from 'node:crypto';
+import {createHash,randomUUID} from 'node:crypto';
+import {renameSync,unlinkSync,existsSync,mkdirSync,readFileSync,writeFileSync} from 'node:fs';
 import path from 'node:path';
 import {BrowserTools,handoffPageUrl} from './browser-tools.js';
 import {buildTabContext,MAX_SHARED_TABS,sanitizeOrigin,type SharedTabGrant} from './tabs.js';
@@ -20,10 +21,50 @@ import {classifyHttpResponse} from './web-tools.js';
 
 interface PngDownloads {
   directory():string;
-  save(url:string,filename:string,signal:AbortSignal):Promise<unknown>;
+  save(url:string,filename:string,signal:AbortSignal,beforePublish?:(target:string,digest:string)=>void):Promise<unknown>;
   fetchBytes?(url:string,filename:string,signal:AbortSignal):Promise<Buffer>;
 }
-interface EffectTicket {id:string;server:string;tool:string;saveTo?:'resource'|'downloads'}
+class EffectUncertainError extends Error { readonly code="EFFECT_UNCERTAIN"; }
+interface EffectTicket {binding:string;id:string;runId:string;server:string;tool:string;saveTo:'resource'|'downloads';operationId:string}
+interface EffectJournalItem {
+  binding?:string;
+  itemId:string;
+  saveTo:'resource'|'downloads';
+  filename:string;
+  sourceKey:string;
+  expectedTarget?:string;
+  expectedDigest?:string;
+  status:'pending'|'confirmed'|'uncertain';
+  receipt?:unknown;
+  reason?:string;
+}
+function resolveEffectSaveTarget(
+  requestedSaveTo:unknown,
+  defaultSaveTo:'resource'|'downloads'|undefined,
+  hasResources:boolean,
+  hasDownloads:boolean,
+):'resource'|'downloads'{
+  if(requestedSaveTo!==undefined&&requestedSaveTo!==null&&requestedSaveTo!==''){
+    if(requestedSaveTo!=='resource'&&requestedSaveTo!=='downloads'){
+      throw new Error('无效的保存位置：仅支持 resource 或 downloads');
+    }
+    if(requestedSaveTo==='resource'&&!hasResources){
+      throw new Error('受控任务资源区不可用，无法保存到 resource');
+    }
+    if(requestedSaveTo==='downloads'&&!hasDownloads){
+      throw new Error('桌面下载能力不可用，无法保存到 downloads');
+    }
+    return requestedSaveTo;
+  }
+  const preferred=defaultSaveTo??'downloads';
+  if(preferred==='resource'){
+    if(hasResources)return 'resource';
+    if(hasDownloads)return 'downloads';
+    throw new Error('受控任务资源区与桌面下载能力均不可用');
+  }
+  if(hasDownloads)return 'downloads';
+  throw new Error('桌面下载能力不可用');
+}
 const effectScopePrefix=(server:string)=>'mcp-effect:'+encodeURIComponent(server)+':';
 const toolScopeServer=(scope:string)=>{
   if(!scope.startsWith('mcp-tool:'))return undefined;
@@ -78,13 +119,63 @@ export class DesktopHost {
   private grants=new Map<string,Set<string>>();
   private owners=new Map<string,string>();
   private tabLocks=new Map<string,Promise<void>>();
+  private effectJournal=new Map<string,Record<string,EffectJournalItem>>();
   private tools:BrowserTools;
   readonly builtinMcp=new BuiltinMcpRegistry();
   private get browserProvider():BrowserExecutionProvider|undefined{
     return this.builtinMcp.get('playwright') as BrowserExecutionProvider|undefined;
   }
   constructor(private tabs:Tabs,private changed:()=>void,private waiting:(runId:string,waiting:boolean)=>void,private mcpEnabled:(id:string)=>boolean,
-    private downloads?:PngDownloads,private packages:readonly BuiltinSkillPackage[]=builtinPackages,private isFullAccess:()=>boolean=()=>false,private images?:ChatImages,private toolResults?:ToolResults,private artifacts?:ArtifactsStore,readonly sandbox=new WorkspaceSandbox(),readonly resources:ResourceService=new ResourceService(path.join(process.cwd(),'.dv-resources'),undefined,{toolResults,artifacts,images})){this.tools=new BrowserTools(tabs);}
+    private downloads?:PngDownloads,private packages:readonly BuiltinSkillPackage[]=builtinPackages,private isFullAccess:()=>boolean=()=>false,private images?:ChatImages,private toolResults?:ToolResults,private artifacts?:ArtifactsStore,readonly sandbox=new WorkspaceSandbox(),readonly resources:ResourceService=new ResourceService(path.join(process.cwd(),'.dv-resources'),undefined,{toolResults,artifacts,images}),private effectJournalPath?:string){this.tools=new BrowserTools(tabs);this.loadEffectJournal();}
+  private resolvedEffectJournalPath():string|undefined{
+    if(this.effectJournalPath)return this.effectJournalPath;
+    const res=this.resources as unknown as {blobDirectory?:string;root?:string}|undefined;
+    const dir=res?.blobDirectory||res?.root;
+    return typeof dir==='string'&&dir?path.join(dir,'effect-journal.json'):undefined;
+  }
+  private journalInvalid=false;
+  private loadEffectJournal(){
+    const file=this.resolvedEffectJournalPath();
+    if(!file||!existsSync(file))return;
+    try{
+      const raw=JSON.parse(readFileSync(file,'utf8')) as Record<string,Record<string,EffectJournalItem>>;
+      if(!raw||typeof raw!=='object'||Array.isArray(raw))throw new Error('Invalid journal');
+      for(const [opId,entries] of Object.entries(raw)){
+        if(!entries||typeof entries!=='object'||Array.isArray(entries))throw new Error('Invalid operation');
+        for(const [id,item] of Object.entries(entries)){
+          if(item?.itemId!==id||!['confirmed','pending','uncertain'].includes(item.status))throw new Error('Invalid receipt');
+        }
+        this.effectJournal.set(opId,entries);
+      }
+    }catch{
+      this.journalInvalid=true;
+    }
+  }
+  private persistEffectJournal(next:Map<string,Record<string,EffectJournalItem>>){
+    const file=this.resolvedEffectJournalPath();
+    if(!file||this.journalInvalid)throw new EffectUncertainError('Effect journal unavailable');
+    mkdirSync(path.dirname(file),{recursive:true});
+    const temp=file+'.'+randomUUID()+'.tmp';
+    try{
+      writeFileSync(temp,JSON.stringify(Object.fromEntries(next)),{encoding:'utf8',flag:'wx',flush:true});
+      renameSync(temp,file);
+    }finally{
+      if(existsSync(temp))unlinkSync(temp);
+    }
+    this.effectJournal=next;
+  }
+  private getJournalItem(operationId:string,itemId:string):EffectJournalItem|undefined{
+    return this.effectJournal.get(operationId)?.[itemId];
+  }
+  private setJournalItem(operationId:string,entry:EffectJournalItem){
+    const next=new Map(this.effectJournal);
+    next.set(operationId,{...next.get(operationId),[entry.itemId]:entry});
+    try{this.persistEffectJournal(next);}
+    catch(error){
+      if(entry.status!=='pending')throw new EffectUncertainError('Receipt persistence failed');
+      throw error;
+    }
+  }
   setBrowserProvider(provider?:BrowserExecutionProvider){
     if(!provider){
       this.builtinMcp.unregister('playwright');
@@ -702,8 +793,12 @@ export class DesktopHost {
       if(method==='mcp.effect.prepare'){
         if(!args.input||typeof args.input!=='object'||Array.isArray(args.input))throw new Error('无效工具参数');
         const requestedSaveTo=(args.input as Record<string,unknown>).saveTo;
-        const saveTo:'resource'|'downloads'=requestedSaveTo==='downloads'?'downloads':(this.resources&&requestedSaveTo!=='downloads'&&server==='builtin-figma'?'resource':'downloads');
-        if(saveTo==='downloads'&&!this.downloads)throw new Error('桌面下载能力不可用');
+        const saveTo=resolveEffectSaveTarget(
+          requestedSaveTo,
+          effect.defaultSaveTo,
+          Boolean(this.resources),
+          Boolean(this.downloads),
+        );
         delete active.effectTicket;
         const detail=effect.prepare(args.input).slice(0,4000);
         const destLine=saveTo==='resource'
@@ -712,31 +807,132 @@ export class DesktopHost {
         await this.authorize(args.runId,effectScopePrefix(server)+tool,detail+destLine);
         this.get(args.runId).controller.signal.throwIfAborted();
         const id=randomUUID();
-        active.effectTicket={id,server,tool,saveTo};
+        const operationId=typeof args.operationId==='string'&&args.operationId.trim()?args.operationId.trim():randomUUID();
+        const binding=createHash('sha256').update(JSON.stringify([active.profileId,active.chatId,server,tool,saveTo,
+          saveTo==='downloads'?path.resolve(this.downloads!.directory()):null])).digest('hex');
+        if(this.journalInvalid||Object.values(this.effectJournal.get(operationId)??{}).some(e=>e.binding!==binding)){
+          throw new EffectUncertainError('Effect journal invalid or operation scope mismatch');
+        }
+        active.effectTicket={id,runId:args.runId,server,tool,saveTo,operationId,binding};
         return id;
       }
       const ticket=active.effectTicket;
-      if(!ticket||ticket.id!==args.ticket||ticket.server!==server||ticket.tool!==tool)throw new Error('工具操作尚未授权或授权已失效');
+      if(!ticket||ticket.id!==args.ticket||ticket.runId!==args.runId||ticket.server!==server||ticket.tool!==tool)throw new Error('工具操作尚未授权或授权已失效');
       delete active.effectTicket;
       const transfer=effect.transfer(args.result);
+      if(transfer.saveTo!==undefined&&transfer.saveTo!==ticket.saveTo){
+        throw new Error(`工具返回的保存目标（${transfer.saveTo}）与授权票据（${ticket.saveTo}）冲突，已拒绝落盘`);
+      }
+      const useResource=ticket.saveTo==='resource';
+      if(useResource&&!this.resources)throw new Error('授权后受控任务资源区不可用，已拒绝落盘');
+      if(!useResource&&!this.downloads)throw new Error('授权后桌面下载能力不可用，已拒绝落盘');
       const isBatch='items' in transfer&&Array.isArray(transfer.items);
       const items:PngTransferItem[]=isBatch?transfer.items:[transfer as PngTransferItem];
-      const useResource=(ticket.saveTo==='resource'||transfer.saveTo==='resource')&&ticket.saveTo!=='downloads'&&transfer.saveTo!=='downloads'&&Boolean(this.resources);
-      if(!useResource&&!this.downloads)throw new Error('桌面下载能力不可用');
+      if(items.length===0)throw new Error('工具没有返回可保存的导出条目');
 
-      const saveOne=async(item:PngTransferItem)=>{
+      // Preflight validate all inputs and targets before writing any item.
+      for(const item of items){
+        if(!item||typeof item!=='object'||typeof item.url!=='string'||!item.url.trim()||typeof item.filename!=='string'||!item.filename.trim()){
+          throw new Error('导出条目缺少有效的下载地址或文件名，已拒绝落盘');
+        }
+        const itemSaveTo=(item as unknown as {saveTo?:unknown}).saveTo;
+        if(itemSaveTo!==undefined&&itemSaveTo!==ticket.saveTo){
+          throw new Error(`导出条目的保存目标（${String(itemSaveTo)}）与授权票据（${ticket.saveTo}）冲突，已拒绝落盘`);
+        }
+      }
+
+      const operationId=ticket.operationId;
+      const saveOne=async(item:PngTransferItem,index:number)=>{
+        const sourceKey=item.sourceKey||`mcp-png:${server}:${item.filename}`;
+        const itemId='item_'+createHash('sha256').update(JSON.stringify([operationId,sourceKey,item.filename,items.slice(0,index).filter(prev=>prev.filename===item.filename&&(prev.sourceKey||`mcp-png:${server}:${prev.filename}`)===sourceKey).length])).digest('hex').slice(0,16);
+        const existing=this.getJournalItem(operationId,itemId);
+        if(existing && (existing.binding!==ticket.binding||existing.status==='uncertain')){
+          throw new EffectUncertainError('Operation requires verification');
+        }
+        if(existing?.status==='confirmed'&&existing.receipt!==undefined){
+          return existing.receipt;
+        }
         const resolvedPurpose=item.purpose||'asset';
         const resolvedIsRef=item.isReference===true;
+
+        // Reconcile pending entry if file was written before a crash lost the receipt.
+        if(existing?.status==='pending'){
+          if(!useResource&&existing.expectedTarget&&existsSync(existing.expectedTarget)){
+            let diskDigest:string|undefined;
+            try{diskDigest=createHash('sha256').update(readFileSync(existing.expectedTarget)).digest('hex');}
+            catch{/* An unreadable target must go through the same review as a mismatch. */}
+            if(existing.expectedDigest&&diskDigest===existing.expectedDigest){
+              const recovered={
+                filename:path.basename(existing.expectedTarget),
+                path:existing.expectedTarget,
+                ...(item.nodeId?{nodeId:item.nodeId}:{}),
+                ...(item.origin?{origin:item.origin}:{}),
+                ...(item.transform?{transform:item.transform}:{}),
+                purpose:resolvedPurpose,
+                isReference:resolvedIsRef,
+                saveTo:'downloads' as const,
+                itemId,
+                operationId,
+                recoveredFromReceiptCheck:true,
+              };
+              this.setJournalItem(operationId,{...existing,status:'confirmed',receipt:recovered});
+              return recovered;
+            }
+            this.setJournalItem(operationId,{...existing,status:'uncertain',reason:'unverified_existing_target'});
+            throw new EffectUncertainError(`目标文件已存在但回执缺失且摘要无法核验（${item.filename}），请转入不确定操作复核`);
+          }
+          if(useResource&&existing.expectedDigest&&this.resources){
+            const list=await this.resources.list({profileId:active.profileId??'',chatId:active.chatId,runId:args.runId});
+            const match=list.find(d=>d.sourceKey===sourceKey&&d.digest===existing.expectedDigest);
+            if(match){
+              const recovered={
+                resourceId:match.resourceId,
+                imageId:match.resourceId,
+                version:match.version,
+                filename:match.name,
+                path:match.storageRef,
+                mimeType:match.mimeType,
+                sizeBytes:match.sizeBytes,
+                ...(item.nodeId?{nodeId:item.nodeId}:{}),
+                ...(item.origin?{origin:item.origin}:{}),
+                ...(item.transform?{transform:item.transform}:{}),
+                purpose:resolvedPurpose,
+                isReference:resolvedIsRef,
+                saveTo:'resource' as const,
+                itemId,
+                operationId,
+                recoveredFromReceiptCheck:true,
+              };
+              this.setJournalItem(operationId,{...existing,status:'confirmed',receipt:recovered});
+              return recovered;
+            }
+            if(list.some(d=>d.sourceKey===sourceKey)||list.length>=50){
+              this.setJournalItem(operationId,{...existing,status:'uncertain',reason:'unverified_resource'});
+              throw new EffectUncertainError('Resource requires verification');
+            }
+          }
+        }
+
         if(useResource&&this.resources){
           const fetcher=this.downloads?.fetchBytes
             ?this.downloads.fetchBytes(item.url,item.filename,active.controller.signal)
             :fetchValidatedPngBytes(item.url,item.filename,active.controller.signal);
           const pngBytes=await fetcher;
+          const expectedDigest=createHash('sha256').update(pngBytes).digest('hex');
+          this.setJournalItem(operationId,{
+            binding:ticket.binding,
+            itemId,
+            saveTo:'resource',
+            filename:item.filename,
+            sourceKey,
+            expectedDigest,
+            status:'pending',
+          });
           const desc=await this.resources.register(
             {profileId:active.profileId??'',chatId:active.chatId,runId:args.runId,parentRunId:args.runId!==active.runId?active.runId:undefined},
             {
               provider:'external_mcp',
-              sourceKey:item.sourceKey||`mcp-png:${server}:${item.filename}`,
+              sourceKey,
               name:item.filename,
               mimeType:'image/png',
               capabilities:['read','preview','mount'],
@@ -749,7 +945,7 @@ export class DesktopHost {
               holderId:active.runId,
             },
           );
-          return {
+          const receipt={
             resourceId:desc.resourceId,
             imageId:desc.resourceId,
             version:desc.version,
@@ -763,12 +959,40 @@ export class DesktopHost {
             purpose:resolvedPurpose,
             isReference:resolvedIsRef,
             saveTo:'resource' as const,
+            itemId,
+            operationId,
             uploadHint:'已保存至受控任务资源区；如需传给页面 JS 上传（如 sdk.uploadImage(File)），请调用 browser_evaluate 并传 files=[{key, filename, source:{type:"imageRef", id: resourceId}}]；如需查看图像请调用 readImage(source:{type:"imageRef", id: resourceId})。',
           };
+          this.setJournalItem(operationId,{
+            binding:ticket.binding,
+            itemId,
+            saveTo:'resource',
+            filename:item.filename,
+            sourceKey,
+            expectedTarget:desc.storageRef,
+            expectedDigest,
+            status:'confirmed',
+            receipt,
+          });
+          return receipt;
         }
-        const saved=await this.downloads!.save(item.url,item.filename,active.controller.signal);
+        let expectedTarget:string|undefined;
+        let expectedDigest:string|undefined;
+        const beforePublish=(target:string,digest:string)=>{
+          this.setJournalItem(operationId,{
+            binding:ticket.binding,itemId,saveTo:'downloads',filename:item.filename,sourceKey,
+            expectedTarget:target,expectedDigest:digest,status:'pending',
+          });
+          expectedTarget=target;
+          expectedDigest=digest;
+        };
+        this.setJournalItem(operationId,{
+          binding:ticket.binding,itemId,saveTo:'downloads',filename:item.filename,sourceKey,status:'pending',
+        });
+        const saved=await this.downloads!.save(item.url,item.filename,active.controller.signal,beforePublish);
+        let receipt:unknown=saved;
         if(saved&&typeof saved==='object'&&(item.origin||item.transform||isBatch||transfer.saveTo)){
-          return {
+          receipt={
             ...(saved as Record<string,unknown>),
             ...(item.nodeId?{nodeId:item.nodeId}:{}),
             ...(item.origin?{origin:item.origin}:{}),
@@ -776,29 +1000,66 @@ export class DesktopHost {
             purpose:resolvedPurpose,
             isReference:resolvedIsRef,
             saveTo:'downloads' as const,
+            ...(isBatch?{itemId,operationId}:{}),
             uploadHint:'已保存为本地图片；如需传入页面 JS 上传（如 sdk.uploadImage(File)），可直接调用 browser_evaluate 并通过 files=[{key, source:{type:"file", path}}] 注入为浏览器 File 对象。',
           };
         }
-        return saved;
+        const savedPath=saved&&typeof saved==='object'&&typeof (saved as Record<string,unknown>).path==='string'
+          ?(saved as Record<string,unknown>).path as string
+          :expectedTarget;
+        let finalDigest=expectedDigest;
+        if(!finalDigest&&savedPath&&existsSync(savedPath)){
+          try{finalDigest=createHash('sha256').update(readFileSync(savedPath)).digest('hex');}catch{/* ignore */}
+        }
+        this.setJournalItem(operationId,{
+          binding:ticket.binding,
+          itemId,
+          saveTo:'downloads',
+          filename:item.filename,
+          sourceKey,
+          expectedTarget:savedPath,
+          ...(finalDigest?{expectedDigest:finalDigest}:{}),
+          status:'confirmed',
+          receipt,
+        });
+        return receipt;
       };
 
       if(!isBatch){
-        return await saveOne(items[0]);
+        try{return await saveOne(items[0],0);}
+        catch(error){
+          if(error instanceof EffectUncertainError)return {code:error.code,uncertain:true,error:error.message};
+          throw error;
+        }
       }
-      // Bounded concurrency (max 4 in-flight downloads) for batch PNG exports.
-      const results:unknown[]=new Array(items.length);
+      // Bounded concurrency (max 4 in-flight downloads) for batch PNG exports; preserve succeeded items on partial failure.
+      const results:Array<unknown|undefined>=new Array(items.length);
+      const failedItems:Array<{index:number;filename:string;error:string;code?:string;uncertain?:boolean}>=[];
       let cursor=0;
       const workerCount=Math.min(4,items.length);
       await Promise.all(Array.from({length:workerCount},async()=>{
         while(cursor<items.length){
           const idx=cursor++;
-          results[idx]=await saveOne(items[idx]);
+          try{
+            results[idx]=await saveOne(items[idx],idx);
+          }catch(err){
+            const msg=err instanceof Error?err.message:String(err);
+            failedItems.push({
+              index:idx,
+              filename:items[idx].filename,
+              error:msg,
+              ...(err instanceof EffectUncertainError?{code:err.code,uncertain:true}:{}),
+            });
+          }
         }
       }));
+      const succeededItems=results.filter(r=>r!==undefined);
       return {
-        items:results,
-        count:results.length,
-        saveTo:useResource?'resource':'downloads',
+        operationId,
+        items:succeededItems,
+        ...(failedItems.length>0?{failedItems:failedItems.sort((a,b)=>a.index-b.index),failedCount:failedItems.length}:{}),
+        count:succeededItems.length,
+        saveTo:ticket.saveTo,
         purpose:'asset',
         isReference:false,
         uploadHint:useResource

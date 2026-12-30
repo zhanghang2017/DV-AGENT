@@ -25,6 +25,7 @@ function normalizeTransferItem(raw:unknown):PngTransferItem{
 }
 
 export const exportPng:PngToolEffect={
+  defaultSaveTo:'resource',
   prepare(args){
     const {selection,fileUrl}=parseLink(args.url);
     if(Array.isArray(args.nodeIds)&&args.nodeIds.length>0){

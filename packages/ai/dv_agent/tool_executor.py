@@ -11,12 +11,16 @@ import re
 from dataclasses import dataclass
 from typing import Any
 
-from .browser_state import StateIntegrityError, wrap_untrusted_content
+from .browser_state import StateIntegrityError, ensure_browser_state, project_browser_result_for_loop, wrap_untrusted_content
+from .capability_contracts import check_capability_contract_pre_dispatch, ensure_v3_metrics, is_v3_feature_enabled
 from .compact import extract_markdown_headings, has_active_skill_read
+from .context_resources import record_post_compact_reread, register_context_resource, touch_resource_access
 from .distill_agent import distill_oversized_result
 from .errors import AppError
+from .info_gain import evaluate_batch_info_gain, extract_execution_progress, normalize_tool_facts
 from .reliability import recovery
 from .execution import (
+    ExecutionLedger,
     build_task_snapshot,
     clear_execution_fact_blockers,
     exception_status,
@@ -25,7 +29,12 @@ from .execution import (
 from .local_compute import invocation
 from .tool_policy import FILESYSTEM_WRITES, builtin_classification
 from .tool_registry import ExecutionPolicy, default_normalize_outcome
-from .uncertain_actions import action_fingerprint, build_uncertain_record, record_uncertain_outcome
+from .uncertain_actions import (
+    action_fingerprint,
+    build_locator_summary,
+    build_uncertain_record,
+    record_uncertain_outcome,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -42,6 +51,9 @@ _PRE_EXECUTION_ERROR_CODES = frozenset({
     "TOOL_BUDGET",
     "TOOL_NOT_ALLOWED",
     "TOOL_DEFERRED_NOT_ACTIVATED",
+    "CAPABILITY_CONSTRAINT_UNSATISFIED",
+    "FALLBACK_EVIDENCE_REQUIRED",
+    "CAPABILITY_UNAVAILABLE",
     "UNCERTAIN_ACTION_BLOCKED",
     "DUPLICATE_APPLIED_ACTION_BLOCKED",
     "PERMISSION_DENIED",
@@ -61,7 +73,6 @@ _PRE_EXECUTION_ERROR_CODES = frozenset({
 })
 
 _DETERMINISTIC_NO_EFFECT_CODES = _PRE_EXECUTION_ERROR_CODES | frozenset({
-    "EVAL_SCRIPT_ERROR",
     "WORKSPACE_EXPORT_FAILED",
     "MODAL_EXEC_FAILED",
     "SANDBOX_UNAVAILABLE",
@@ -78,6 +89,7 @@ _READ_CACHE_EXACT_TOOLS = frozenset({
 
 _DYNAMIC_BROWSER_READ_TOOLS = frozenset({
     "browser_snapshot",
+    "browser_inspect",
     "browser_take_screenshot",
     "browser_evaluate",
     "browser_console_messages",
@@ -766,6 +778,11 @@ class ToolBatchResult:
     wrote_state: bool = False
     progress_kind: str = "no_progress"
     uncertain_side_effect: bool = False
+    loop_signal: str | None = None
+    blocked_signature: str | None = None
+    batch_tool_identities: tuple[str, ...] = ()
+    info_gain_report: dict[str, Any] | None = None
+    info_gain_action: str | None = None
 
 
 def _ledger_browser_scope(ledger: Any, run: dict, tab_id: str | None = None) -> str | None:
@@ -811,16 +828,39 @@ class ToolExecutionService:
         error_code = str(getattr(error, "code", "") or "").upper()
         not_started = _is_pre_execution_rejection(error)
         stage = trace.get("executionPhase")
-        explicit_failed_state = str(error_data.get("executionState") or "").strip().lower() == "failed"
+        outcome = exception_status(error)
+        raw_inv = str(error_data.get("invocationStatus") or "").strip().lower()
+        invocation_status = (
+            raw_inv
+            if raw_inv in ("failed", "unknown")
+            else ("unknown" if outcome in ("timeout", "unknown") else "failed")
+        )
+        explicit_certainty = str(error_data.get("effectCertainty") or "").strip().lower()
+        rolled_back = error_data.get("rolledBack") is True
+        trusted_readonly = error_data.get("trustedReadOnly") is True
         deterministic_no_effect = (
             not_started
             or error_code in _DETERMINISTIC_NO_EFFECT_CODES
-            or explicit_failed_state
-            or stage in {"preparing", "computing", "committed"}
+            or not tracks_uncertain
+            or stage in {"preparing", "computing"}
+            or rolled_back
+            or trusted_readonly
         )
-        effect_unknown = dispatched and not deterministic_no_effect and tracks_uncertain
+        if stage == "committed" or explicit_certainty == "certain":
+            effect_certainty = "certain"
+        elif explicit_certainty == "not_applied" and not (error_code == "EFFECT_UNCERTAIN"):
+            effect_certainty = "not_applied"
+        elif explicit_certainty == "unknown" or error_code == "EFFECT_UNCERTAIN":
+            effect_certainty = "unknown"
+        elif deterministic_no_effect:
+            effect_certainty = "not_applied"
+        elif dispatched and tracks_uncertain:
+            effect_certainty = "unknown"
+        else:
+            effect_certainty = "not_applied"
+        effect_unknown = effect_certainty == "unknown"
         policy_blocked = error_code == "TOOL_NOT_ALLOWED"
-        outcome = exception_status(error)
+        trace["invocationStatus"] = invocation_status
         try:
             if desc and desc.domain_update:
                 desc.domain_update(
@@ -836,12 +876,13 @@ class ToolExecutionService:
                     capabilities=getattr(desc, "capabilities", None),
                 )
         finally:
-            if stage == "committed":
-                record_uncertain_outcome(run, trace, status="failed", effect_certainty="certain")
-            elif effect_unknown:
-                record_uncertain_outcome(run, trace, status="unknown", effect_certainty="unknown", detail=str(error))
-            else:
-                record_uncertain_outcome(run, trace, status="failed", effect_certainty="not_applied", detail=str(error))
+            record_uncertain_outcome(
+                run,
+                trace,
+                status=invocation_status,
+                effect_certainty=effect_certainty,
+                detail=str(error),
+            )
             ledger.finish(trace, outcome, error)
         detail = str(error) if isinstance(error, AppError) else "工具执行失败，请检查参数；结果未知时请读取核实"
         trace.update(status="失败", detail=detail[:2000])
@@ -1060,6 +1101,16 @@ class ToolExecutionService:
                                 "resourceId": res_meta.get("resourceId"),
                                 "version": res_meta.get("version"),
                             }
+                        register_context_resource(
+                            run,
+                            ref=saved["ref"],
+                            role="reference" if is_reference else "observation",
+                            importance="normal",
+                            version=str(res_meta.get("version")) if isinstance(res_meta, dict) and res_meta.get("version") is not None else None,
+                            last_accessed_round=int((run.get("metrics") or {}).get("toolCalls") or 0),
+                            summary=offload_text[:300],
+                            source_call_id=str(trace.get("id") or ""),
+                        )
                         outline_payload = _build_offload_outline(
                             offload_text,
                             parsed_slimmed,
@@ -1133,16 +1184,42 @@ class ToolExecutionService:
         circuit_broken = False
         stop_tool_hit = False
         batch_confirmed_write = False
-        batch_opaque_eval = False
-        batch_target_observed = False
-        batch_visual_changed = False
-        batch_new_evidence = False
         batch_uncertain_side_effect = False
-        batch_non_waiting_calls = 0
-        batch_waiting_calls = 0
         batch_tool_names: list[str] = []
+        batch_executed_items: list[dict[str, Any]] = []
+        batch_tool_identities: list[str] = []
+        batch_facts: list[dict[str, Any]] = []
+        batch_progress_signals: list[dict[str, Any]] = []
+        batch_page_version: int | str | None = None
         ask_user_barrier_hit = False
         allowed_names = {definition["function"]["name"] for definition in tools}
+
+        replay_blocked = False
+        if getattr(ledger, "loop_blocked_signatures", None):
+            planned = []
+            for requested in tool_calls:
+                fn = requested["function"]
+                name = fn["name"]
+                try:
+                    params = json.loads(fn.get("arguments") or "{}")
+                except (TypeError, ValueError):
+                    continue
+                if not isinstance(params, dict):
+                    continue
+                if name == "tool_invoke":
+                    name = str(params.get("name") or "").strip()
+                    params = params.get("arguments") or {}
+                    if not isinstance(params, dict):
+                        continue
+                original_name = name
+                name = LEGACY_TOOL_ALIASES.get(name, name)
+                if name in {"todo_update", "task_state_update", "task_state_read", "plan_submit",
+                            "ask_user", "browser_handoff", "browser_wait", "browser_wait_for"}:
+                    continue
+                stable = str(context.tools.entries.get(original_name, (None, None, original_name))[2] or name)
+                fp, _ = ExecutionLedger.compute_call_fingerprint(stable, {k: v for k, v in params.items() if k != "force"})
+                planned.append({"toolIdentity": stable, "callFp": fp})
+            replay_blocked = ledger.is_blocked_replay(planned)
 
         run["undispatchedCallIds"] = [item["id"] for item in tool_calls]
         for index, call in enumerate(tool_calls):
@@ -1160,7 +1237,6 @@ class ToolExecutionService:
                 msg = "用户已主动接管网页，本批后续未执行操作已取消"
                 trace.update(status="已取消", detail=msg)
                 trace["invocationStatus"] = "cancelled"
-                batch_waiting_calls += 1
                 chat["messages"].append({
                     "role": "tool",
                     "tool_call_id": call["id"],
@@ -1172,7 +1248,6 @@ class ToolExecutionService:
                 msg = "因前置 ask_user 等待用户回答，本工具已跳过执行"
                 trace.update(status="已跳过", detail=msg)
                 trace["invocationStatus"] = "skipped"
-                batch_waiting_calls += 1
                 chat["messages"].append({
                     "role": "tool",
                     "tool_call_id": call["id"],
@@ -1206,6 +1281,12 @@ class ToolExecutionService:
             tool_source = tool_protocol or "builtin"
             try:
                 await rt.checkpoint()
+                if replay_blocked:
+                    raise AppError(
+                        f"调用 {tool_name} 与已阻塞的重复序列完全一致，禁止原样重放；请改用其他参数或已授权替代路径。",
+                        "LOOP_REPLAY_BLOCKED",
+                    )
+
                 raw_arguments = call["function"].get("arguments") or "{}"
                 try:
                     args = json.loads(raw_arguments)
@@ -1244,6 +1325,40 @@ class ToolExecutionService:
                     trace["viaProxy"] = "tool_invoke"
                     trace["classification"] = tool_cls
                     trace["tracksUncertainEffects"] = tool_cls in ("side_effect", "unknown") and policy.track_uncertain_effects
+                if canonical_name == "browser_evaluate" and isinstance(args, dict) and "arguments" in args:
+                    if set(args.keys()) != {"arguments"}:
+                        raise AppError(
+                            "browser_evaluate 参数冲突：不得同时传入外层 arguments 与其他顶层字段",
+                            "INVALID_TOOL_ARGS",
+                        )
+                    inner_args = args.get("arguments")
+                    if not isinstance(inner_args, dict) or not inner_args or "arguments" in inner_args:
+                        raise AppError(
+                            "browser_evaluate 的 arguments 必须为包含有效参数的非空对象",
+                            "INVALID_TOOL_ARGS",
+                        )
+                    entry_def = context.tools.entries.get(canonical_name)
+                    params_schema = (
+                        ((entry_def[0] or {}).get("function") or {}).get("parameters")
+                        if entry_def and isinstance(entry_def[0], dict)
+                        else None
+                    )
+                    allowed_props = (
+                        set((params_schema.get("properties") or {}).keys())
+                        if isinstance(params_schema, dict) and isinstance(params_schema.get("properties"), dict)
+                        else {"function", "element", "ref", "tabId"}
+                    )
+                    if (
+                        not set(inner_args.keys()) <= allowed_props
+                        or not isinstance(inner_args.get("function"), str)
+                        or not inner_args["function"].strip()
+                    ):
+                        raise AppError(
+                            "browser_evaluate 内层参数不符合 Schema（需提供非空 function 且不得包含未声明字段）",
+                            "INVALID_TOOL_ARGS",
+                        )
+                    args = dict(inner_args)
+                    trace["argsNormalized"] = True
                 if run.get("exploration"):
                     # Use exact child-local names. A legacy alias must never redirect a read.
                     discovered = getattr(context.tools, "explore_discovered", set())
@@ -1344,6 +1459,20 @@ class ToolExecutionService:
                         )
                     raise AppError("当前模式或执行阶段不允许调用此工具", "TOOL_NOT_ALLOWED")
 
+                # Capability Contract Check (after Permission Check, before Pre-dispatch).
+                contract_check = check_capability_contract_pre_dispatch(
+                    run=run,
+                    tool_name=canonical_name,
+                    desc=desc,
+                    args=args,
+                    registry=context.tools,
+                    disabled_tools=getattr(ledger, "disabled_tools", frozenset()),
+                    settings=getattr(getattr(rt, "config", None), "settings", None),
+                    elapsed_ms=ledger.active_ms() if hasattr(ledger, "active_ms") else None,
+                )
+                if contract_check.get("checked") or contract_check.get("reason") == "arbitrary_script_boundary":
+                    trace["capabilityContractCheck"] = contract_check
+
                 tracks_uncertain = trace["tracksUncertainEffects"]
 
                 if run.get("unresolvedUncertainActions") and tool_cls in ("side_effect", "unknown"):
@@ -1428,6 +1557,11 @@ class ToolExecutionService:
                             call_args = {**args, "files": uncached_files}
 
                     if call_args is not None:
+                        tool_desc = context.tools.descriptor(canonical_name)
+                        locator_fields = getattr(tool_desc, "locator_fields", ()) if tool_desc else ()
+                        locator_summary = build_locator_summary(call_args, locator_fields)
+                        if locator_summary:
+                            trace["locatorSummary"] = locator_summary
                         if tracks_uncertain:
                             trace["uncertainRecord"] = build_uncertain_record(
                                 call["id"],
@@ -1437,6 +1571,8 @@ class ToolExecutionService:
                                 source=tool_source,
                                 classification=tool_cls,
                                 last_known_url=last_known_url,
+                                locator_fields=locator_fields,
+                                locator_summary=locator_summary,
                             )
                             trace["effectCertainty"] = "unknown"
                         run["undispatchedCallIds"] = [item["id"] for item in tool_calls[index + 1:]]
@@ -1464,14 +1600,165 @@ class ToolExecutionService:
                                 "pageRevision": page_rev,
                             }
 
+                if not run.get("parentRunId"):
+                    profile_id = str(run.get("profileId") or "")
+                    ref_tracker = run.get("_refReadTracker")
+                    if not isinstance(ref_tracker, dict) or ref_tracker.get("profileId") != profile_id:
+                        ref_tracker = {
+                            "profileId": profile_id,
+                            "compactCount": compact_count,
+                            "totalChars": 0,
+                            "cycleChars": 0,
+                            "filesRead": {},
+                            "duplicateReads": 0,
+                            "routedToExploreCount": 0,
+                            "hinted": False,
+                            "exploreUsed": False,
+                        }
+                        run["_refReadTracker"] = ref_tracker
+                    elif ref_tracker.get("compactCount") != compact_count:
+                        # Preserve task-level cumulative totals across Micro/Stage-2 compactions; only reset cycle counters.
+                        ref_tracker["compactCount"] = compact_count
+                        ref_tracker["cycleChars"] = 0
+                        ref_tracker["hinted"] = False
+
+                    if canonical_name == "tool_result_read" and isinstance(args, dict):
+                        read_ref = str(args.get("ref") or args.get("resultRef") or "").strip()
+                        if read_ref:
+                            accessed_map = run.setdefault("_resultLastAccessedRound", {})
+                            accessed_map[read_ref] = total_tool_rounds
+                            offset_val = int(args.get("offset") or 0) if isinstance(args.get("offset"), int) else 0
+                            limit_val = int(args.get("limit") or 0) if isinstance(args.get("limit"), int) else 0
+                            range_pair = (offset_val, offset_val + limit_val) if limit_val > 0 else None
+                            query_val = str(args.get("query") or args.get("expr") or "").strip() or None
+                            res_total = result.get("totalChars") if isinstance(result, dict) and isinstance(result.get("totalChars"), int) else None
+                            touch_resource_access(
+                                run,
+                                ref=read_ref,
+                                range_pair=range_pair,
+                                query=query_val,
+                                round_idx=total_tool_rounds,
+                                total_chars=res_total,
+                            )
+                            record_post_compact_reread(run, ref_or_call_id=read_ref, round_idx=total_tool_rounds)
+                    elif canonical_name == "resource_read" and isinstance(args, dict):
+                        rid = str(args.get("resourceId") or "").strip()
+                        if rid:
+                            ver = str(args.get("version") or (result.get("version") if isinstance(result, dict) else "") or "")
+                            offset_val = int(args.get("offset") or 0) if isinstance(args.get("offset"), int) else 0
+                            limit_val = int(args.get("limit") or 0) if isinstance(args.get("limit"), int) else 0
+                            range_pair = (offset_val, offset_val + limit_val) if limit_val > 0 else None
+                            query_val = str(args.get("query") or "").strip() or None
+                            touch_resource_access(
+                                run,
+                                ref=rid,
+                                version=ver,
+                                range_pair=range_pair,
+                                query=query_val,
+                                round_idx=total_tool_rounds,
+                            )
+                            record_post_compact_reread(run, ref_or_call_id=rid, round_idx=total_tool_rounds)
+                    if canonical_name == "explore":
+                        ref_tracker["exploreUsed"] = True
+                        ref_tracker["routedToExploreCount"] = int(ref_tracker.get("routedToExploreCount") or 0) + 1
+                    elif desc is not None and getattr(desc, "content_kind", "observation") == "reference":
+                        v3_metrics = ensure_v3_metrics(run)
+                        if cache_hit or (isinstance(result, dict) and result.get("deduplicated") is True):
+                            ref_tracker["duplicateReads"] = int(ref_tracker.get("duplicateReads") or 0) + 1
+                            dup_len = len(json.dumps(result, ensure_ascii=False, default=str))
+                            v3_metrics["duplicateReadChars"] = int(v3_metrics.get("duplicateReadChars") or 0) + dup_len
+                        elif not (isinstance(result, dict) and (result.get("error") or result.get("isError") is True)):
+                            files_map = ref_tracker.setdefault("filesRead", {})
+                            sid = str(args.get("id") or "") if isinstance(args, dict) else ""
+                            if isinstance(result, dict) and isinstance(result.get("files"), dict):
+                                # Batch read: accurately account per returned file, never mislabeling as SKILL.md.
+                                batch_added = 0
+                                for fname, fval in result["files"].items():
+                                    if isinstance(fval, str):
+                                        fchars = len(fval)
+                                        batch_added += fchars
+                                        fkey = f"{sid}:{fname}" if sid else str(fname)
+                                        prev_f = files_map.get(fkey) if isinstance(files_map.get(fkey), dict) else {"chars": 0, "reads": 0}
+                                        files_map[fkey] = {
+                                            "chars": max(int(prev_f.get("chars") or 0), fchars),
+                                            "reads": int(prev_f.get("reads") or 0) + 1,
+                                            "lastRound": total_tool_rounds,
+                                        }
+                                        touch_resource_access(run, ref=f"skill:{fkey}" if sid else fkey, range_pair=(0, fchars), round_idx=total_tool_rounds, total_chars=fchars)
+                                added_chars = batch_added
+                            else:
+                                if isinstance(result, str):
+                                    added_chars = len(result)
+                                elif isinstance(result, dict) and isinstance(result.get("text"), str):
+                                    added_chars = len(result["text"])
+                                elif isinstance(result, dict) and isinstance(result.get("excerpt"), str):
+                                    added_chars = len(result["excerpt"])
+                                else:
+                                    added_chars = len(json.dumps(result, ensure_ascii=False, default=str))
+                                fsingle = str(args.get("file") or "") if isinstance(args, dict) else ""
+                                if sid or fsingle:
+                                    fkey = f"{sid}:{fsingle or 'SKILL.md'}"
+                                    prev_f = files_map.get(fkey) if isinstance(files_map.get(fkey), dict) else {"chars": 0, "reads": 0}
+                                    files_map[fkey] = {
+                                        "chars": max(int(prev_f.get("chars") or 0), added_chars),
+                                        "reads": int(prev_f.get("reads") or 0) + 1,
+                                        "lastRound": total_tool_rounds,
+                                    }
+                                    touch_resource_access(run, ref=f"skill:{fkey}" if sid else fkey, range_pair=(0, added_chars) if added_chars > 0 else None, round_idx=total_tool_rounds, total_chars=added_chars)
+                                    record_post_compact_reread(run, ref_or_call_id=f"skill:{fkey}" if sid else fkey, round_idx=total_tool_rounds)
+                            if not (isinstance(result, dict) and result.get("budgetLimited") is True):
+                                # skill_read already settles normal inline chars predictively in reference_router.py;
+                                # only accumulate here for other reference tools to prevent double-counting.
+                                if canonical_name != "skill_read":
+                                    ref_tracker["totalChars"] = int(ref_tracker.get("totalChars") or 0) + added_chars
+                                ref_tracker["cycleChars"] = int(ref_tracker.get("cycleChars") or 0) + added_chars
+                                v3_metrics["referenceInlineChars"] = int(ref_tracker.get("totalChars") or 0)
+                            if (
+                                "explore" in context.tools.entries
+                                and ref_tracker["totalChars"] >= 32000
+                                and not ref_tracker.get("hinted")
+                                and not ref_tracker.get("exploreUsed")
+                                and not (isinstance(result, dict) and result.get("budgetLimited") is True)
+                            ):
+                                ref_tracker["hinted"] = True
+                                from .explore import build_explore_suggestion
+
+                                ref_ids = [f"skill:{args['id']}"] if isinstance(args, dict) and isinstance(args.get("id"), str) and args["id"].strip() else []
+                                suggestion = build_explore_suggestion(
+                                    "research-references",
+                                    "在隔离上下文中对比并汇总剩余候选参考文档或外存结果的关键约束",
+                                    refs=ref_ids,
+                                )
+                                hint_msg = (
+                                    f"当前任务主上下文已累计内联约 {ref_tracker['totalChars']} 字符参考文档；"
+                                    "已进入优先隔离探索策略：后续跨多篇文档、Schema 或外存结果（resultRef）的调研/选型，请优先调用 explore（见 exploreSuggestion）汇总，避免挤占主上下文。"
+                                )
+                                if isinstance(result, dict):
+                                    result.setdefault("exploreSuggestion", suggestion)
+                                    result.setdefault("exploreHint", hint_msg)
+                                elif isinstance(result, str):
+                                    result = {"text": result, "exploreSuggestion": suggestion, "exploreHint": hint_msg}
+                    run["exploreMetrics"] = {
+                        "totalInlineChars": int(ref_tracker.get("totalChars") or 0),
+                        "cycleInlineChars": int(ref_tracker.get("cycleChars") or 0),
+                        "duplicateReads": int(ref_tracker.get("duplicateReads") or 0),
+                        "routedToExploreCount": int(ref_tracker.get("routedToExploreCount") or 0),
+                    }
+
                 outcome_obj = (
                     desc.normalize_result(tool_name, result)
                     if desc and desc.normalize_result
-                    else default_normalize_outcome(tool_name, result, protocol=tool_protocol)
+                    else default_normalize_outcome(
+                        tool_name,
+                        result,
+                        protocol=tool_protocol,
+                        tracks_uncertain=tracks_uncertain,
+                    )
                 )
                 result = outcome_obj.result
                 reported_error = outcome_obj.reported_error
                 trace["reportedError"] = reported_error
+                trace["invocationStatus"] = outcome_obj.diagnostic_status or outcome_obj.status
                 failed = reported_error
                 effect_unknown = outcome_obj.effect_certainty == "unknown" and tracks_uncertain
                 if outcome_obj.diagnostic_status == "timeout":
@@ -1591,6 +1878,20 @@ class ToolExecutionService:
                         batch_confirmed_write = True
                     elif canonical_name == "verification_submit" and isinstance(result, dict) and result.get("passed") is True:
                         batch_confirmed_write = True
+                if canonical_name == "browser_evaluate" and isinstance(result, dict):
+                    probe_diag: dict[str, Any] = {}
+                    for pk in (
+                        "trustedReadOnly",
+                        "readOnlyProbeReason",
+                        "readOnlyProbeDetail",
+                        "readOnlyProbeMs",
+                        "readOnlyProbeObservationMs",
+                        "readOnlyProbeMutationCount",
+                    ):
+                        if pk in result:
+                            probe_diag[pk] = result[pk]
+                    if probe_diag:
+                        trace["readOnlyProbe"] = probe_diag
                 trace.update(status="调用失败" if reported_error else "调用结束", detail=json.dumps(result, ensure_ascii=False)[:4000])
                 ledger.finish(trace, outcome_obj.diagnostic_status or ("failed" if reported_error else "succeeded"))
             except asyncio.CancelledError:
@@ -1652,6 +1953,11 @@ class ToolExecutionService:
                 last_error = str(result.get("error") or "")
 
             if failed and isinstance(result, dict):
+                err_ev = run.setdefault("toolErrorEvidence", [])
+                if isinstance(err_ev, list) and call["id"] not in err_ev:
+                    err_ev.append(call["id"])
+                    if len(err_ev) > 40:
+                        del err_ev[:-40]
                 err_code_upper = str(result.get("code") or "").upper()
                 advice = recovery(err_code_upper, dispatched and not not_started, effect_unknown)
                 trace["recovery"] = advice
@@ -1771,121 +2077,91 @@ class ToolExecutionService:
                 run["repeatWarning"] = True
                 trace["repeatWarning"] = True
 
-            is_waiting_call = (
-                canonical_name in {"ask_user", "browser_handoff", "browser_wait", "browser_wait_for"}
-                or (
-                    isinstance(result, dict)
-                    and isinstance(result.get("polling"), dict)
-                    and bool(result["polling"].get("waiting"))
-                )
-            )
             unchanged_screenshot = False
-            if not failed:
-                if canonical_name == "browser_evaluate" and not is_readonly_eval_call(result):
-                    batch_opaque_eval = True
-                if canonical_name in ("browser_visual_compare", "image_compare"):
-                    run["_visualCompareUsed"] = True
-                elif tool_cls in ("side_effect", "navigation") or batch_confirmed_write:
-                    run["_mutationSeq"] = int(run.get("_mutationSeq") or 0) + 1
+            if not failed and canonical_name == "browser_take_screenshot" and isinstance(result, dict):
+                shot_state = browser_state if hasattr(browser_state, "record_ordinary_screenshot") else ensure_browser_state(rt)
+                unchanged_screenshot = shot_state.record_ordinary_screenshot(
+                    run,
+                    args,
+                    result,
+                    media=media,
+                    explicit_tab_id=explicit_tab_id,
+                )
 
-                if canonical_name in ("browser_take_screenshot", "browser_visual_compare") and isinstance(result, dict):
-                    cur_tab = str(result.get("tabId") or explicit_tab_id or run.get("tabId") or "")
-                    cur_rev = result.get("pageRevision")
-                    img_hash = str(
-                        result.get("imageContentHash")
-                        or result.get("contentHash")
-                        or result.get("screenshotHash")
-                        or result.get("actualImageHash")
-                        or ""
-                    ).strip()
-                    cur_img_id = str(result.get("attachmentId") or result.get("imageId") or "").strip()
-                    cur_mut_seq = int(run.get("_mutationSeq") or 0)
-                    prev_shot = run.get("_lastScreenshotState")
-                    if isinstance(prev_shot, dict) and prev_shot.get("tabId") == cur_tab:
-                        if img_hash and prev_shot.get("imageHash") and img_hash != prev_shot.get("imageHash"):
-                            batch_visual_changed = True
-                        elif (
-                            isinstance(cur_rev, int)
-                            and isinstance(prev_shot.get("pageRevision"), int)
-                            and cur_rev != prev_shot.get("pageRevision")
-                        ):
-                            batch_visual_changed = True
-                    if (
-                        canonical_name == "browser_take_screenshot"
-                        and img_hash
-                        and isinstance(prev_shot, dict)
-                        and prev_shot.get("imageHash") == img_hash
-                        and prev_shot.get("tabId") == cur_tab
-                        and prev_shot.get("pageRevision") == cur_rev
-                        and prev_shot.get("mutationSeq") == cur_mut_seq
-                    ):
-                        unchanged_screenshot = True
-                        result["unchangedSinceLastScreenshot"] = True
-                        if prev_shot.get("imageId"):
-                            result["previousImageId"] = prev_shot["imageId"]
-                        result["notice"] = (
-                            "当前画面像素与上次截图完全一致，期间未发生可见变更，无需重复截图或重复裁剪；"
-                            "如需修改请直接调整参数或直接收尾交付。"
+            if effect_unknown:
+                batch_uncertain_side_effect = True
+
+            # Record executed item for the 24-batch ordered-window loop detector BEFORE truncation/offload.
+            # Cache-hit calls still participate; interactive ask_user/browser_handoff are not background waiting;
+            # external tools returning polling.waiting cannot pause loop detection.
+            is_interactive_wait = canonical_name in {"ask_user", "browser_handoff"}
+            is_trusted_bg_wait = (
+                canonical_name in {"browser_wait", "browser_wait_for"}
+                or (tool_source == "builtin" and isinstance(result, dict) and result.get("trustedWaiting") is True)
+            )
+            is_passive_call = canonical_name in {"todo_update", "task_state_update", "task_state_read", "plan_submit"} or is_interactive_wait
+            if not is_interactive_wait:
+                stable_id = str(identity or canonical_name)
+                call_fp, param_fp = ExecutionLedger.compute_call_fingerprint(stable_id, args if isinstance(args, dict) else {})
+                if failed:
+                    payload_for_fp: Any = {"error": last_error, "errorCode": err_code_for_ledger}
+                elif canonical_name.startswith("browser_") or canonical_name == "image_compare":
+                    payload_for_fp = project_browser_result_for_loop(
+                        canonical_name,
+                        args,
+                        result,
+                        explicit_tab_id=explicit_tab_id,
+                    )
+                elif isinstance(result, dict):
+                    payload_for_fp = {
+                        k: v
+                        for k, v in result.items()
+                        if k not in ("runId", "callId", "durationMs", "wallMs", "authorizationMs")
+                    }
+                else:
+                    payload_for_fp = result
+                res_fp = ExecutionLedger.compute_result_fingerprint(payload_for_fp)
+                batch_executed_items.append({
+                    "toolIdentity": stable_id,
+                    "callFp": call_fp,
+                    "paramFp": param_fp,
+                    "resultFp": res_fp,
+                    "waiting": is_trusted_bg_wait,
+                    "passive": is_passive_call,
+                })
+                if not is_passive_call and not is_trusted_bg_wait:
+                    batch_tool_identities.append(stable_id)
+                    pv = (
+                        result.get("pageRevision")
+                        if isinstance(result, dict) and result.get("pageRevision") is not None
+                        else (
+                            (result.get("page") or {}).get("pageRevision")
+                            if isinstance(result, dict) and isinstance(result.get("page"), dict)
+                            else getattr(browser_state, "page_revision", 0)
                         )
-                    elif img_hash:
-                        run["_lastScreenshotState"] = {
-                            "tabId": cur_tab,
-                            "pageRevision": cur_rev,
-                            "imageHash": img_hash,
-                            "mutationSeq": cur_mut_seq,
-                            "imageId": cur_img_id,
-                        }
-
-                if canonical_name in (
-                    "browser_take_screenshot",
-                    "browser_visual_compare",
-                    "image_compare",
-                    "browser_snapshot",
-                    "browser_read",
-                    "browser_console_messages",
-                    "browser_network_requests",
-                ) and not unchanged_screenshot:
-                    batch_target_observed = True
-
-                if (
-                    canonical_name in ("browser_take_screenshot", "image_crop")
-                    and isinstance(result, dict)
-                    and getattr(ledger, "has_any_mutation", False)
-                    and not run.get("_visualCompareUsed")
-                    and int(run.get("_visualCompareHintCount") or 0) < 2
-                    and media is not None
-                    and hasattr(media, "list_available_image_ids")
-                    and hasattr(media, "effective_purpose")
-                ):
-                    inspect_cnt = int(run.get("_postMutationManualInspectCount") or 0) + 1
-                    run["_postMutationManualInspectCount"] = inspect_cnt
-                    if inspect_cnt >= 2:
-                        ref_ids = [
-                            img_id
-                            for img_id in media.list_available_image_ids(limit=12)
-                            if media.effective_purpose(img_id) == "reference"
-                        ]
-                        if ref_ids:
-                            run["_visualCompareHintCount"] = int(run.get("_visualCompareHintCount") or 0) + 1
-                            result["visualCompareHint"] = {
-                                "referenceIds": ref_ids[:4],
-                                "suggestion": (
-                                    "当前存在参考图且页面已修改，建议优先使用 browser_visual_compare(referenceId=..., region=...) "
-                                    "或 image_compare(leftImageId=..., rightImageId=...) 一步获取量化差异与热力图，替代反复肉眼截图与裁剪。"
-                                ),
-                            }
-
-            if is_waiting_call:
-                batch_waiting_calls += 1
-            else:
-                batch_non_waiting_calls += 1
-                if effect_unknown:
-                    batch_uncertain_side_effect = True
-                if not failed and not unchanged_screenshot:
-                    if canonical_name not in _NON_DELIVERABLE_STATE_TOOLS:
-                        if hasattr(ledger, "evaluate_call_evidence"):
-                            if ledger.evaluate_call_evidence(identity, result, failed=False, tool_name=canonical_name):
-                                batch_new_evidence = True
+                    )
+                    if pv is not None:
+                        batch_page_version = pv
+                    batch_facts.extend(
+                        normalize_tool_facts(
+                            canonical_name,
+                            args,
+                            result,
+                            call_id=str(call.get("id") or ""),
+                            page_version=pv if pv is not None else 0,
+                            failed=failed,
+                            error_code=err_code_for_ledger,
+                            page_url=last_known_url or None,
+                        )
+                    )
+                    trusted_progress = bool(
+                        desc is not None
+                        and isinstance(getattr(desc, "capabilities", None), dict)
+                        and desc.capabilities.get("supportsExecutionProgress") is True
+                    )
+                    ep_sig = extract_execution_progress(result, trusted=trusted_progress)
+                    if ep_sig:
+                        batch_progress_signals.append(ep_sig)
 
             message_content = await self._serialize_and_offload_result(
                 tool_name=tool_name,
@@ -1907,62 +2183,76 @@ class ToolExecutionService:
                 ask_user_barrier_hit = True
             await rt.checkpoint()
 
-        # Settle progress & stagnation once per completed tool batch (decoupled from mutated_page risk flag).
+        # Settle repetition detection once per completed tool batch (24-batch ordered window).
+        loop_signal: str | None = None
+        blocked_signature: str | None = None
+        loop_status = "ok"
+        if replay_blocked:
+            batch_tool_identities = [item["toolIdentity"] for item in planned]
+            loop_signal = "loop_blocked"
+            loop_status = "blocked"
+        elif hasattr(ledger, "record_tool_batch"):
+            loop_eval = ledger.record_tool_batch(batch_executed_items)
+            loop_signal = loop_eval.get("signal")
+            loop_status = str(loop_eval.get("status") or "ok")
+            blocked_signature = loop_eval.get("blockedSignature")
+            if hasattr(ledger, "export_loop_checkpoint"):
+                run["loopCheckpoint"] = ledger.export_loop_checkpoint()
+            if loop_signal == "replan":
+                run["streakWarning"] = (
+                    "检测到连续重复的调用与结果序列（已满 3 个完整周期）。"
+                    "请立即重新规划：更换参数、数据源或执行路径，或向用户确认阻塞点。"
+                )
+            elif loop_signal == "same_result_nudge":
+                run["streakWarning"] = (
+                    "同一工具连续 3 次以不同参数返回了完全相同的结果。"
+                    "请检查分页参数、游标或读取范围是否已经到达边界。"
+                )
+            elif loop_signal == "loop_blocked":
+                run["streakWarning"] = (
+                    "检测到连续重复调用序列已达阻塞阈值（6 个完整周期），当前重复路径已阻塞。"
+                    "请切换到其他已授权的可执行路径，若无替代路径请汇总当前已完成范围与阻塞原因。"
+                )
+
+        settings_obj = getattr(getattr(rt, "config", None), "settings", None)
+        info_gain_report: dict[str, Any] | None = None
+        info_gain_action: str | None = None
+        if is_v3_feature_enabled(settings_obj, "informationGain", True):
+            is_passive_only = bool(batch_executed_items) and all(it.get("passive") for it in batch_executed_items)
+            info_gain_report = evaluate_batch_info_gain(
+                run,
+                batch_facts,
+                mutated_page=mutated_page or batch_confirmed_write,
+                wrote_state=wrote_state,
+                is_waiting=(loop_status == "waiting"),
+                is_passive_only=is_passive_only,
+                page_version=batch_page_version,
+                page_url=last_known_url or None,
+                progress_signals=batch_progress_signals or None,
+            )
+            info_gain_action = info_gain_report.get("action")
+
         if batch_confirmed_write:
             progress_kind = "confirmed_write"
-        elif batch_non_waiting_calls == 0 and batch_waiting_calls > 0:
+        elif loop_status == "waiting":
             progress_kind = "waiting"
-        elif batch_new_evidence:
-            progress_kind = "new_evidence"
-        else:
+        elif loop_signal in ("replan", "loop_blocked"):
             progress_kind = "no_progress"
+        elif isinstance(info_gain_report, dict):
+            progress_kind = str(info_gain_report.get("progressKind") or "no_progress")
+        else:
+            progress_kind = "new_evidence"
 
-        if hasattr(ledger, "record_batch_progress"):
-            try:
-                progress_signal = ledger.record_batch_progress(
-                    progress_kind=progress_kind,
-                    uncertain_side_effect=batch_uncertain_side_effect,
-                    tool_names=batch_tool_names,
-                    mutated_state=bool(wrote_state or mutated_page),
-                    confirmed_write=batch_confirmed_write,
-                    opaque_eval=batch_opaque_eval,
-                    target_observed=batch_target_observed,
-                    visual_changed=batch_visual_changed,
-                )
-            except TypeError:
-                progress_signal = ledger.record_batch_progress(
-                    progress_kind=progress_kind,
-                    uncertain_side_effect=batch_uncertain_side_effect,
-                    tool_names=batch_tool_names,
-                )
-            if progress_signal == "replan":
-                run["streakWarning"] = (
-                    "连续 3 个工具批次均未产生新的有效证据或已确认状态变化。"
-                    "请立即重新规划：更换数据源/执行路径、先执行最小验证写入，或通过 ask_user 确认阻塞点。"
-                )
-            elif progress_signal == "pre_mutation_stall":
-                run["streakWarning"] = (
-                    "已连续多轮执行只读探索但尚未产生首次有效写入。"
-                    "若核心结构与目标位置已明确，请优先落盘最小可用的首轮写入并观察真实效果，再按需补充核对，避免过长时间只读不写。"
-                )
-            elif progress_signal == "post_mutation_stall":
-                run["streakWarning"] = (
-                    "已执行变更后连续多轮仅做只读检查或截图，未再产生新的有效修改。"
-                    "请基于已有观测立即执行明确修正，或确认结果达标后直接收尾交付，避免重复截图与原地自旋。"
-                )
-            elif progress_signal == "refinement_limit_warning":
-                run["streakWarning"] = (
-                    "当前目标已进入最后一轮微调预算（修改→复核循环上限）。"
-                    "请基于批量诊断一次性修完剩余实质差异，完成本次客观验证后直接收尾交付，避免继续像素级单点微调。"
-                )
-            elif progress_signal == "refinement_budget_exhausted":
-                run["streakWarning"] = (
-                    "当前目标的微调次数已达上限，即将进入最终总结交付，请汇总当前已验证成果与剩余差异。"
-                )
-            elif progress_signal == "stagnation_blocked":
-                run["streakWarning"] = (
-                    "重新规划或变更后连续多轮仍无有效状态进展，已触发停滞阻塞保护，请汇总当前已验证成果与未完成原因。"
-                )
+        # Update V3 latency milestones (Section 5.4 / 9) without imposing forced write rounds.
+        v3_m = ensure_v3_metrics(run)
+        elapsed_ms_now = ledger.active_ms() if hasattr(ledger, "active_ms") else None
+        if elapsed_ms_now is not None:
+            if progress_kind == "new_evidence" and v3_m.get("timeToFirstUsefulEvidenceMs") is None:
+                v3_m["timeToFirstUsefulEvidenceMs"] = elapsed_ms_now
+            if (batch_confirmed_write or wrote_state) and v3_m.get("timeToFirstMutationMs") is None:
+                v3_m["timeToFirstMutationMs"] = elapsed_ms_now
+            if (batch_confirmed_write or (progress_kind == "new_evidence" and not last_failed)) and v3_m.get("timeToFirstVerifiedProgressMs") is None:
+                v3_m["timeToFirstVerifiedProgressMs"] = elapsed_ms_now
 
         run.pop("undispatchedCallIds", None)
         return ToolBatchResult(
@@ -1978,4 +2268,9 @@ class ToolExecutionService:
             wrote_state=wrote_state,
             progress_kind=progress_kind,
             uncertain_side_effect=batch_uncertain_side_effect,
+            loop_signal=loop_signal,
+            blocked_signature=blocked_signature,
+            batch_tool_identities=tuple(dict.fromkeys(batch_tool_identities)),
+            info_gain_report=info_gain_report,
+            info_gain_action=info_gain_action,
         )

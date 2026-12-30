@@ -36,6 +36,7 @@ class ToolDescriptor:
     capabilities: dict[str, Any] = field(default_factory=dict)
     effect_type: str | None = None
     builtin_trusted: bool = False
+    locator_fields: tuple[str, ...] = ()
     untrusted_output: bool = False
     allow_offload: bool = True
     content_kind: str = "observation"  # reference | observation
@@ -65,12 +66,25 @@ def default_normalize_outcome(
     result: Any,
     *,
     protocol: str | None = None,
+    tracks_uncertain: bool = False,
 ) -> NormalizedToolOutcome:
     """Default outcome normalizer for tools without a specialized domain normalizer."""
     if protocol == "mcp" and isinstance(result, dict) and result.get("isError") is True:
+        explicit_certainty = str(result.get("effectCertainty") or "").strip().lower()
+        if explicit_certainty in ("certain", "not_applied", "unknown"):
+            certainty = explicit_certainty
+        elif (
+            not tracks_uncertain
+            or result.get("rolledBack") is True
+            or result.get("executionStarted") is False
+            or result.get("trustedReadOnly") is True
+        ):
+            certainty = "not_applied"
+        else:
+            certainty = "unknown"
         return NormalizedToolOutcome(
             status="failed",
-            effect_certainty="not_applied",
+            effect_certainty=certainty,
             reported_error=True,
             result=result,
         )
@@ -173,6 +187,7 @@ class ToolRegistry:
         capabilities=None,
         effect_type=None,
         builtin_trusted=False,
+        locator_fields=None,
         untrusted_output=None,
         allow_offload=None,
         content_kind=None,
@@ -269,6 +284,22 @@ class ToolRegistry:
         else:
             resolved_content_kind = "observation"
 
+        raw_params = definition.get("function", {}).get("parameters") if isinstance(definition, dict) else None
+        schema_props = raw_params.get("properties") if isinstance(raw_params, dict) and isinstance(raw_params.get("properties"), dict) else None
+        resolved_locator_fields: tuple[str, ...] = ()
+        if (builtin_trusted or protocol is None) and isinstance(locator_fields, (list, tuple)):
+            deduped: list[str] = []
+            for field_name in locator_fields:
+                if not isinstance(field_name, str):
+                    continue
+                cleaned = field_name.strip()
+                if not cleaned or cleaned in deduped:
+                    continue
+                if schema_props is not None and cleaned not in schema_props:
+                    continue
+                deduped.append(cleaned)
+            resolved_locator_fields = tuple(deduped)
+
         self.descriptors[name] = ToolDescriptor(
             name=name,
             category=resolved_cls,
@@ -280,6 +311,7 @@ class ToolRegistry:
             capabilities=resolved_caps,
             effect_type=effect_type if effect_type in {"read", "mutation", "artifact", "navigation"} else None,
             builtin_trusted=bool(builtin_trusted),
+            locator_fields=resolved_locator_fields,
             untrusted_output=resolved_untrusted,
             allow_offload=(
                 (resolved_content_kind != "reference" and name not in {"tool_result_read", "resource_read", "task_state_read", "task_state_update"})
@@ -784,7 +816,9 @@ def register_tool_result_read(registry: ToolRegistry, run: dict, host) -> None:
             payload["query"] = args["query"]
         res = await host("toolResult.read", payload, timeout=0)
         if isinstance(res, dict) and isinstance(res.get("content"), str) and not payload.get("query"):
-            raw_content = res["content"]
+            from .compact import _strip_untrusted_fence
+
+            raw_content = _strip_untrusted_fence(res["content"])
             src_tool = res.get("tool")
             # Avoid double-escaping when the read slice/body is itself a valid JSON object/array.
             parsed_json: Any | None = None
@@ -832,12 +866,16 @@ def register_tool_result_read(registry: ToolRegistry, run: dict, host) -> None:
                     "nextOffset": req_offset + len(trimmed),
                     "serializedTrimmed": True,
                 }
+            elif raw_content != res["content"]:
+                res = {**res, "content": raw_content}
         if (
             isinstance(res, dict)
             and res.get("tool") in _UNTRUSTED_TOOLS
             and isinstance(res.get("content"), str)
         ):
-            res = {**res, "content": wrap_untrusted_content(res["content"])}
+            from .compact import _strip_untrusted_fence
+
+            res = {**res, "content": wrap_untrusted_content(_strip_untrusted_fence(res["content"]))}
         return res
 
     tool_result_schema = {
@@ -911,6 +949,63 @@ def activate_skill_tools(run: dict, registry: ToolRegistry, text, allowed=None):
         if (name.casefold() in wanted or original.casefold() in wanted) and (allowed is None or allowed(name, original)):
             matches.append(name)
     activate_tools(run, registry, matches)
+
+
+def seed_discovered_tools(run: dict, chat: dict, registry: ToolRegistry) -> list[str]:
+    """Inherit previously discovered deferred tools across turns in the same chat.
+
+    Populates `run["discoveredTools"]` only (never promotes into `tools[]`) so the
+    request tool schema prefix stays immutable for KV cache reuse while follow-up
+    turns can immediately invoke already-searched tools without redundant `tool_search`.
+    """
+    existing = [n for n in (run.get("discoveredTools") or []) if isinstance(n, str) and registry.is_deferred(n)]
+    seen = set(existing)
+    merged = list(existing)
+
+    def _add(name: Any) -> None:
+        if isinstance(name, str) and name and name not in seen and registry.is_deferred(name):
+            seen.add(name)
+            merged.append(name)
+
+    search_call_ids: set[str] = set()
+    for msg in (chat.get("messages") or []):
+        if not isinstance(msg, dict):
+            continue
+        if msg.get("role") == "assistant":
+            for tc in (msg.get("tool_calls") or []):
+                if not isinstance(tc, dict):
+                    continue
+                fn = tc.get("function") or {}
+                if fn.get("name") == "tool_search" and isinstance(tc.get("id"), str):
+                    search_call_ids.add(tc["id"])
+        elif msg.get("role") == "tool" and msg.get("tool_call_id") in search_call_ids:
+            raw = msg.get("content")
+            if isinstance(raw, str) and raw.lstrip().startswith("{"):
+                try:
+                    parsed = json.loads(raw)
+                except Exception:
+                    parsed = None
+                if isinstance(parsed, dict) and not parsed.get("error"):
+                    for item in (parsed.get("found") or []):
+                        if isinstance(item, dict):
+                            _add(item.get("name"))
+                    for name in (parsed.get("activated") or []):
+                        _add(name)
+
+    for trace in (chat.get("traces") or []):
+        if not isinstance(trace, dict):
+            continue
+        if trace.get("invocationStatus") == "succeeded" and not trace.get("reportedError"):
+            tname = trace.get("name")
+            if isinstance(tname, str) and (
+                trace.get("viaProxy") == "tool_invoke"
+                or _browser_op_scope_for_tool(registry, tname) is not None
+            ):
+                _add(tname)
+
+    if merged:
+        run["discoveredTools"] = merged
+    return merged
 
 
 def seed_activated_tools(run: dict, chat: dict, registry: ToolRegistry) -> list[str]:

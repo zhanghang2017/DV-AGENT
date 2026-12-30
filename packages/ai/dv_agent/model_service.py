@@ -10,6 +10,7 @@ import time
 from dataclasses import dataclass
 from typing import Any
 
+from .capability_contracts import ensure_v3_metrics
 from .compact import compute_projection_fingerprint
 from .dsml import extract_dsml_tool_calls, strip_dsml_tool_blocks, strip_dsml_tool_blocks_with_flag
 from .execution import exception_status
@@ -49,6 +50,7 @@ class ModelRequestService:
         workflow: Any,
         final_reply: bool,
         history_message_count: int | None = None,
+        budget_meta: dict[str, Any] | None = None,
         node_rounds: int = 0,
         last_failed: bool = False,
         has_repeat_warning: bool = False,
@@ -122,19 +124,6 @@ class ModelRequestService:
             kwargs: dict[str, Any] = {}
             if "on_phase" in params or has_varkw:
                 kwargs["on_phase"] = on_phase
-            if "on_usage" in params or has_varkw:
-                anchor_count = history_message_count if history_message_count is not None else len(model_messages)
-                def _handle_usage(usage, req=request, msg_count=anchor_count):
-                    ledger.record_usage(req, usage)
-                    if isinstance(usage, dict) and type(usage.get("promptTokens")) is int:
-                        ledger.update_token_anchor(usage["promptTokens"], msg_count)
-                kwargs["on_usage"] = _handle_usage
-            if "on_reasoning" in params or has_varkw:
-                kwargs["on_reasoning"] = on_reasoning
-            if "strict_output_budget" in params or has_varkw:
-                kwargs["strict_output_budget"] = True
-            if final_reply and not tools and ("tool_choice" in params or has_varkw):
-                kwargs["tool_choice"] = "none"
             step_model = resolve_step_model_config(
                 context.model,
                 graph_node=str(run.get("graphNode") or ""),
@@ -143,7 +132,17 @@ class ModelRequestService:
                 has_repeat_warning=has_repeat_warning,
                 needs_replan=needs_replan,
                 observed_reasoning=bool(run.get("_observedReasoning")),
+                final_reply=final_reply,
+                run=run,
             )
+            provider_caps = (
+                rt.model.provider_reasoning_capabilities(step_model)
+                if hasattr(rt.model, "provider_reasoning_capabilities")
+                else {}
+            )
+            request["requestedReasoningEffort"] = step_model.get("reasoningEffort")
+            if provider_caps:
+                request["providerCapabilities"] = provider_caps
             tools_sig = json.dumps(
                 [
                     (
@@ -155,13 +154,65 @@ class ModelRequestService:
                 ],
                 ensure_ascii=False,
             )
-            request["requestConfigFingerprint"] = request_config_fingerprint(step_model)
-            request["toolsFingerprint"] = hashlib.sha256(tools_sig.encode("utf-8", errors="replace")).hexdigest()[:16]
+            req_config_fp = request_config_fingerprint(step_model)
+            tools_fp = hashlib.sha256(tools_sig.encode("utf-8", errors="replace")).hexdigest()[:16]
+            step_model_id = str(step_model.get("id") or step_model.get("model") or "")
+            request["requestConfigFingerprint"] = req_config_fp
+            request["toolsFingerprint"] = tools_fp
             request["projectionFingerprint"] = compute_projection_fingerprint(
-                str(step_model.get("id") or step_model.get("model") or ""),
+                step_model_id,
                 tools,
                 model_messages,
             )
+            if isinstance(budget_meta, dict):
+                request["tokenBudget"] = {
+                    "anchorStatus": budget_meta.get("anchorStatus"),
+                    "anchorEstimate": budget_meta.get("anchorEstimate"),
+                    "rawEstimate": budget_meta.get("rawEstimate"),
+                    "calibratedEstimate": budget_meta.get("calibratedEstimate"),
+                    "effectiveEstimate": budget_meta.get("effectiveEstimate"),
+                }
+            if "on_usage" in params or has_varkw:
+                anchor_count = history_message_count if history_message_count is not None else len(model_messages)
+                meta = budget_meta if isinstance(budget_meta, dict) else {}
+                def _handle_usage(usage, req=request, msg_count=anchor_count):
+                    ledger.record_usage(req, usage)
+                    if isinstance(usage, dict) and type(usage.get("promptTokens")) is int:
+                        actual_prompt = usage["promptTokens"]
+                        try:
+                            ledger.update_token_anchor(
+                                actual_prompt,
+                                msg_count,
+                                boundary_fingerprint=str(meta.get("boundaryFingerprint") or ""),
+                                tools_fingerprint=tools_fp,
+                                model_id=step_model_id,
+                                dynamic_tokens=int(meta.get("dynamicTokens") or 0),
+                                compact_gen=int(meta.get("compactGen") or 0),
+                            )
+                        except TypeError:
+                            ledger.update_token_anchor(actual_prompt, msg_count)
+                        raw_est = meta.get("rawEstimate")
+                        if hasattr(ledger, "record_usage_calibration") and type(raw_est) is int and raw_est > 0:
+                            ledger.record_usage_calibration(
+                                model_id=step_model_id,
+                                tools_fingerprint=tools_fp,
+                                config_fingerprint=str(meta.get("configFingerprint") or req_config_fp),
+                                raw_estimated_tokens=raw_est,
+                                actual_prompt_tokens=actual_prompt,
+                            )
+                        tb = req.get("tokenBudget")
+                        if isinstance(tb, dict):
+                            tb["actualPromptTokens"] = actual_prompt
+                            eff = tb.get("effectiveEstimate")
+                            if type(eff) is int:
+                                tb["estimationError"] = actual_prompt - eff
+                kwargs["on_usage"] = _handle_usage
+            if "on_reasoning" in params or has_varkw:
+                kwargs["on_reasoning"] = on_reasoning
+            if "strict_output_budget" in params or has_varkw:
+                kwargs["strict_output_budget"] = True
+            if final_reply and not tools and ("tool_choice" in params or has_varkw):
+                kwargs["tool_choice"] = "none"
             response = await rt.model.complete(step_model, context.key, model_messages, tools, delta, **kwargs)
         except asyncio.CancelledError:
             finish_reasoning()
@@ -175,7 +226,7 @@ class ModelRequestService:
                 assistant["reasoningStatus"] = "failed"
             ledger.finish(request, exception_status(error), error)
             error_code = getattr(error, "code", None)
-            if error_code == "MODEL_CONTRACT_CHANGED":
+            if error_code in ("MODEL_CONTRACT_CHANGED", "PROVIDER_CONTEXT_LIMIT"):
                 _pop_empty_assistant(chat)
             elif error_code == "MODEL_OUTPUT_TRUNCATED":
                 messages = chat.get("messages")
@@ -183,9 +234,45 @@ class ModelRequestService:
                     messages.pop()
             raise
         else:
+            sent_params = response.pop("_requestParams", None)
+            if isinstance(sent_params, dict):
+                request["actualRequestParams"] = sent_params
             request["outputToolNames"] = [call["function"]["name"] for call in response.get("tool_calls") or []]
             request["outputToolCount"] = len(request["outputToolNames"])
             ledger.finish(request, "succeeded")
+            v3_m = ensure_v3_metrics(run)
+            lat_ms = request.get("durationMs")
+            if isinstance(lat_ms, (int, float)):
+                lat_list = v3_m.setdefault("modelLatenciesMs", [])
+                lat_list.append(int(lat_ms))
+                if len(lat_list) > 100:
+                    del lat_list[:-100]
+                v3_m["avgModelLatencyMs"] = int(round(sum(lat_list) / len(lat_list)))
+            if isinstance(request.get("reasoningTokens"), int):
+                v3_m["totalReasoningTokens"] = int(v3_m.get("totalReasoningTokens") or 0) + int(request["reasoningTokens"])
+            actual_prompt = request.get("promptTokens") or request.get("inputTextTokensEstimate") or 0
+            if isinstance(actual_prompt, int) and actual_prompt > int(v3_m.get("peakInputTokens") or 0):
+                v3_m["peakInputTokens"] = actual_prompt
+            prompt_toks = request.get("promptTokens") or 0
+            cached_toks = request.get("cachedTokens") or 0
+            cache_hit_ratio = round(cached_toks / prompt_toks, 4) if isinstance(prompt_toks, int) and prompt_toks > 0 and isinstance(cached_toks, int) else None
+            param_summary = {
+                "requestId": request["id"],
+                "configuredEffort": context.model.get("reasoningEffort") if isinstance(context.model, dict) else None,
+                "sentEffort": (sent_params or {}).get("reasoningEffort") if isinstance(sent_params, dict) else step_model.get("reasoningEffort"),
+                "sentThinking": (sent_params or {}).get("thinking") if isinstance(sent_params, dict) else None,
+                "reasoningTokens": request.get("reasoningTokens", 0),
+                "promptTokens": prompt_toks,
+                "cachedTokens": cached_toks,
+                **({"cacheHitRatio": cache_hit_ratio} if cache_hit_ratio is not None else {}),
+                "latencyMs": request.get("durationMs", 0),
+            }
+            if isinstance(sent_params, dict) and "reasoningEffortSupported" in sent_params:
+                param_summary["reasoningEffortSupported"] = sent_params["reasoningEffortSupported"]
+            params_log = v3_m.setdefault("actualReasoningParams", [])
+            params_log.append(param_summary)
+            if len(params_log) > 60:
+                del params_log[:-60]
 
         if workflow or (final_reply and not tools):
             ignored = response.pop("tool_calls", None)

@@ -470,7 +470,9 @@ class TestUncertainActionsBatchA(unittest.IsolatedAsyncioTestCase):
         runtime.model = SimpleNamespace(complete=complete)
         await AgentExecutor().execute(session.context)
 
-        self.assertEqual(run.get("unresolvedUncertainActions") or [], [])
+        self.assertEqual(len(run.get("unresolvedUncertainActions") or []), 1)
+        self.assertEqual(run["unresolvedUncertainActions"][0]["effectCertainty"], "unknown")
+        self.assertEqual(run["unresolvedUncertainActions"][0]["status"], "failed")
         tool_msgs = [m["content"] for m in chat["messages"] if m.get("role") == "tool"]
         self.assertIn('"code": "PLAYWRIGHT_MCP_TOOL_ERROR"', tool_msgs[0])
 

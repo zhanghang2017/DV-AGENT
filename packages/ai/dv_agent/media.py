@@ -1418,6 +1418,7 @@ class RunMediaBuffer:
             top = int(round(y * src_h))
             right = int(round(min(1.0, x + width) * src_w))
             bottom = int(round(min(1.0, y + height) * src_h))
+            adjusted = False
         elif space == "source":
             if width <= 0 or height <= 0:
                 raise AppError("源坐标裁剪宽高必须为正", "INVALID_ARGUMENT")
@@ -1439,27 +1440,29 @@ class RunMediaBuffer:
             px_y = (y - eff_oy) * eff_sy
             px_w = width * eff_sx
             px_h = height * eff_sy
-            if px_x < -1e-6 or px_y < -1e-6 or px_x >= src_w or px_y >= src_h or (px_x + px_w) > src_w + 1.0 or (px_y + px_h) > src_h + 1.0:
+            if px_x < -1.0 or px_y < -1.0 or px_x >= src_w or px_y >= src_h or (px_x + px_w) > src_w + 1.0 or (px_y + px_h) > src_h + 1.0:
                 raise AppError(
                     f"换算后的裁剪区域超出源图范围（源图 {src_w}x{src_h}，scaleX={eff_sx}, scaleY={eff_sy}, offset=({eff_ox},{eff_oy})，换算后 x={px_x:.1f}, y={px_y:.1f}, w={px_w:.1f}, h={px_h:.1f}）",
                     "INVALID_ARGUMENT",
                 )
+            adjusted = bool(px_x < 0 or px_y < 0 or (px_x + px_w) > src_w or (px_y + px_h) > src_h)
             left = max(0, int(round(px_x)))
             top = max(0, int(round(px_y)))
             right = min(src_w, int(round(px_x + px_w)))
             bottom = min(src_h, int(round(px_y + px_h)))
         else:
-            if x < 0 or y < 0 or width < 1 or height < 1:
+            if x < -1.0 or y < -1.0 or width < 1 or height < 1:
                 raise AppError("像素裁剪坐标必须非负且宽高至少为 1 像素（禁止无效亚像素区域）", "INVALID_ARGUMENT")
-            if x >= src_w or y >= src_h or (x + width) > src_w or (y + height) > src_h:
+            if x >= src_w or y >= src_h or (x + width) > src_w + 1.0 or (y + height) > src_h + 1.0:
                 raise AppError(
                     f"裁剪区域超出源图范围（源图尺寸 {src_w}x{src_h}，请求 x={x}, y={y}, width={width}, height={height}）",
                     "INVALID_ARGUMENT",
                 )
-            left = int(round(x))
-            top = int(round(y))
-            right = int(round(x + width))
-            bottom = int(round(y + height))
+            adjusted = bool(x < 0 or y < 0 or (x + width) > src_w or (y + height) > src_h)
+            left = max(0, int(round(x)))
+            top = max(0, int(round(y)))
+            right = min(src_w, int(round(x + width)))
+            bottom = min(src_h, int(round(y + height)))
         if right <= left or bottom <= top:
             raise AppError("裁剪区域过小，宽和高至少为 1 像素", "INVALID_ARGUMENT")
         cropped = img.crop((left, top, right, bottom))
@@ -1547,6 +1550,8 @@ class RunMediaBuffer:
             "sourceWidth": src_w,
             "sourceHeight": src_h,
             "coordinateSpace": space,
+            "actualRegion": {"x": left, "y": top, "width": crop_w, "height": crop_h},
+            **({"adjusted": True} if adjusted else {}),
             **({"origin": dict(src_origin)} if src_origin else {}),
             "transform": child_transform,
             "provenance": provenance,

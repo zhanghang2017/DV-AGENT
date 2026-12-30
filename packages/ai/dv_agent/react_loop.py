@@ -6,7 +6,9 @@ from typing import Any
 
 from . import deliverables
 from .browser_state import browser_block_reason, ensure_browser_state
+from .convergence import bootstrap_convergence_state, evaluate_convergence
 from .execution import SummaryModel
+from .info_gain import build_no_gain_feedback
 from .media import ensure_media_buffer
 from .model_service import ModelRequestService
 from .react_context import ContextService
@@ -23,7 +25,7 @@ class ReactLoopRunner:
         *,
         system: dict,
         workflow: Any = None,
-        max_tool_rounds: int = 80,
+        max_tool_rounds: int | None = None,
         context_service: ContextService | None = None,
         model_service: ModelRequestService | None = None,
         tool_executor: ToolExecutionService | None = None,
@@ -35,7 +37,11 @@ class ReactLoopRunner:
         self.ledger = ledger
         self.system = system
         self.workflow = workflow
-        self.max_tool_rounds = max_tool_rounds
+        self.max_tool_rounds = (
+            ledger.effective_max_tool_rounds(max_tool_rounds)
+            if hasattr(ledger, "effective_max_tool_rounds")
+            else (max_tool_rounds if isinstance(max_tool_rounds, int) and max_tool_rounds >= 0 else 0)
+        )
         self.summary_model = SummaryModel(self.rt.model, ledger)
         self.media = ensure_media_buffer(self.rt)
         self.browser_state = ensure_browser_state(self.rt)
@@ -44,7 +50,7 @@ class ReactLoopRunner:
         self.last_known_url = str(getattr(context, "tab_url", None) or "")
         self.last_action_sig: Any = None
         self.same_action_streak = 0
-        self.context_service = context_service or ContextService(max_tool_rounds=max_tool_rounds)
+        self.context_service = context_service or ContextService(max_tool_rounds=self.max_tool_rounds)
         self.model_service = model_service or ModelRequestService()
         self.tool_executor = tool_executor or ToolExecutionService()
 
@@ -82,11 +88,17 @@ class ReactLoopRunner:
         dsml_retries = 0
         gate_retries = 0
         truncation_retries = 0
+        context_limit_retries = 0
         only_exhausted = False
-        consecutive_circuit_broken_rounds = 0
         blocker_recovery_attempts: dict[tuple, int] = {}
         run["loopPhase"] = "executing"
 
+        def _rounds_exhausted() -> bool:
+            if hasattr(ledger, "is_round_budget_exhausted"):
+                return ledger.is_round_budget_exhausted(self.total_tool_rounds, max_tool_rounds=self.max_tool_rounds)
+            return self.max_tool_rounds > 0 and self.total_tool_rounds >= self.max_tool_rounds
+
+        replay_rejected = False
         while True:
             if run.get("settled"):
                 run["loopPhase"] = "finishing"
@@ -99,11 +111,26 @@ class ReactLoopRunner:
                     )
                 except TypeError:
                     soft_land_reason, soft_land_code = ledger.soft_land_info()
+                if soft_land_reason and not run.get("parentRunId"):
+                    settings_obj = getattr(getattr(rt, "config", None), "settings", None)
+                    active_ms_now = int(ledger.active_ms()) if hasattr(ledger, "active_ms") else 0
+                    conv_budget = evaluate_convergence(
+                        run,
+                        elapsed_ms=active_ms_now,
+                        resource_exhausted=True,
+                        budget_reason_code=soft_land_code,
+                        budget_reason_text=soft_land_reason,
+                        settings=settings_obj,
+                    )
+                    dec_action = (conv_budget.get("decision") or {}).get("action")
+                    if dec_action == "finalize_success":
+                        soft_land_reason = conv_budget.get("softLandReason") or "已收集全部必要证据并完成验证，进入最终回答阶段"
+                        soft_land_code = "evidence_sufficient"
                 final_reply = bool(soft_land_reason)
             if final_reply:
                 run["loopPhase"] = "finishing"
                 reason_code = soft_land_code or (
-                    "budget_rounds" if self.total_tool_rounds >= self.max_tool_rounds
+                    "budget_rounds" if _rounds_exhausted()
                     else "tools_exhausted" if only_exhausted
                     else "node_rounds"
                 )
@@ -113,8 +140,22 @@ class ReactLoopRunner:
                     else "当前可用工具已达调用上限或停用" if reason_code == "tools_exhausted"
                     else "本轮已达到收敛条件"
                 )
-                if reason_code in {"budget_requests", "budget_time", "budget_rounds", "stagnation_blocked"}:
+                conv_dec = run.get("convergenceDecision") if isinstance(run.get("convergenceDecision"), dict) else {}
+                if reason_code in {"budget_requests", "budget_time", "budget_rounds", "loop_blocked", "waiting_timeout", "tools_exhausted", "authorization_denied", "blocker_unrecoverable"}:
                     run["stopReason"] = "budget_soft_land"
+                    run["finalStopReason"] = reason_code
+                    if not run.get("convergenceOutcome"):
+                        run["convergenceOutcome"] = "partial"
+                elif reason_code == "evidence_sufficient" and conv_dec.get("action") == "finalize_success":
+                    run["finalStopReason"] = "evidence_sufficient"
+                    run["convergenceOutcome"] = "complete"
+                elif reason_code in {"no_info_gain_converged", "dynamic_budget_requests", "dynamic_budget_time", "no_viable_strategy", "strategy_exhausted", "browser_block_user_input_required"}:
+                    run["finalStopReason"] = reason_code
+                    if conv_dec.get("action") == "finalize_success":
+                        run["convergenceOutcome"] = "complete"
+                    else:
+                        run["stopReason"] = "budget_soft_land"
+                        run["convergenceOutcome"] = conv_dec.get("completionOutcome") or "partial"
                 await rt.checkpoint()
 
             step_ctx = await self.context_service.prepare_step(
@@ -153,6 +194,7 @@ class ReactLoopRunner:
                     workflow=self.workflow,
                     final_reply=final_reply,
                     history_message_count=step_ctx.history_message_count,
+                    budget_meta=step_ctx.budget_meta,
                     node_rounds=node_rounds,
                     last_failed=last_failed,
                     has_repeat_warning=step_ctx.has_repeat_warning,
@@ -163,6 +205,18 @@ class ReactLoopRunner:
                 if code == "MODEL_CONTRACT_CHANGED":
                     ledger.reset_token_anchor()
                     continue
+                if code == "PROVIDER_CONTEXT_LIMIT" and not self.workflow:
+                    if context_limit_retries < 1:
+                        context_limit_retries += 1
+                        try:
+                            ledger.reset_token_anchor("provider_context_limit")
+                        except TypeError:
+                            ledger.reset_token_anchor()
+                        run["_forceMechanicalShrink"] = True
+                        continue
+                    from .errors import AppError
+
+                    raise AppError("上下文已超过模型服务窗口上限，请先压缩上下文或新建对话", "CONTEXT_LIMIT") from None
                 if code == "MODEL_OUTPUT_TRUNCATED" and not self.workflow:
                     max_requests = ledger.limits["maxModelRequests"]
                     can_retry_trunc = not max_requests or run["metrics"]["modelRequests"] < max_requests
@@ -182,6 +236,7 @@ class ReactLoopRunner:
                         continue
                 raise
             truncation_retries = 0
+            context_limit_retries = 0
             response = model_res.response
             stripped_dsml = model_res.stripped_dsml
 
@@ -223,10 +278,35 @@ class ReactLoopRunner:
                         return {"mutated_page": mutated_page, "failed": True, "circuit_broken": circuit_broken, "error": last_error, "stop_reason": "malformed_tool_leak"}
                     delivery = deliverables.summary(run)
                     missing_files = delivery["missing"] if delivery and run.get("graphNode") == "craft_node" else []
-                    if run.get("browserBlock") or missing_files or callable(stop_gate):
+                    # V3 Section 4.5: Reject premature completion when explicit criteria or conflicts remain unresolved
+                    conv_state = run.get("convergenceState") if isinstance(run.get("convergenceState"), dict) else {}
+                    premature_conv_reason = ""
+                    if (
+                        not run.get("parentRunId")
+                        and conv_state.get("bootstrapped")
+                        and not run.get("browserBlock")
+                        and (conv_state.get("completionCriteria") or conv_state.get("conflicts"))
+                    ):
+                        settings_obj = getattr(getattr(rt, "config", None), "settings", None)
+                        premature_eval = evaluate_convergence(
+                            run,
+                            model_finished=True,
+                            settings=settings_obj,
+                        )
+                        premature_dec = premature_eval.get("decision") or {}
+                        if premature_dec.get("action") != "finalize_success":
+                            open_list = [str(x) for x in (premature_dec.get("openItems") or []) if x][:3]
+                            premature_conv_reason = (
+                                "必要证据尚未齐备：" + "；".join(open_list)
+                                if open_list
+                                else "尚未收集足够的有效证据支持结论"
+                            )
+                    if run.get("browserBlock") or missing_files or premature_conv_reason or callable(stop_gate):
                         nudge_reason = browser_block_reason(run)
                         if not nudge_reason and missing_files:
                             nudge_reason = "仍缺少已登记的交付项：" + "、".join(missing_files)
+                        if not nudge_reason and premature_conv_reason:
+                            nudge_reason = premature_conv_reason
                         allow_stop = False
                         if not nudge_reason and callable(stop_gate):
                             allow_stop, nudge_reason = stop_gate(run, response)
@@ -240,6 +320,10 @@ class ReactLoopRunner:
                                     "请继续调用相应工具完成或核实。"
                                 )
                                 continue
+                            if premature_conv_reason:
+                                run["stopReason"] = "budget_soft_land"
+                                run["finalStopReason"] = "evidence_insufficient"
+                                run["convergenceOutcome"] = "partial"
                             return {
                                 "mutated_page": mutated_page,
                                 "failed": True,
@@ -247,7 +331,7 @@ class ReactLoopRunner:
                                 "last_tool_failed": last_failed,
                                 "content": str(response.get("content") or "").strip(),
                                 "error": nudge_reason or last_error,
-                                "stop_reason": "gate_unmet",
+                                "stop_reason": "evidence_insufficient" if premature_conv_reason else "gate_unmet",
                             }
                 if last_failed and not final_reply and not self.workflow and step_ctx.tools and not policy_blocked and not circuit_broken:
                     if not str(response.get("content") or "").strip():
@@ -256,10 +340,42 @@ class ReactLoopRunner:
                             pending_feedback = f"[执行反馈] 上一步操作失败（{last_error or '工具调用失败'}），且未给出有效说明。请继续使用工具排查或向用户说明阻塞原因。"
                             continue
                         return {"mutated_page": mutated_page, "failed": True, "error": last_error}
+                if not policy_blocked and not last_failed and not run.get("finalStopReason"):
+                    run["finalStopReason"] = "completed"
+                    if (
+                        isinstance(run.get("convergenceDecision"), dict)
+                        and run["convergenceDecision"].get("action") == "request_input"
+                        and not run.get("browserBlock")
+                    ):
+                        run["convergenceDecision"] = {
+                            **run["convergenceDecision"],
+                            "action": "finalize_success",
+                            "completionOutcome": "complete",
+                        }
+                        run["convergenceOutcome"] = "complete"
                 return {"mutated_page": mutated_page, "failed": policy_blocked or (last_failed and not str(response.get("content") or "").strip()), "circuit_broken": circuit_broken, "error": last_error}
 
             self.total_tool_rounds += 1
             node_rounds += 1
+            if not self.workflow and not run.get("parentRunId"):
+                user_goal_text = str(
+                    run.get("userGoal")
+                    or getattr(self.context, "text", None)
+                    or next(
+                        (
+                            m.get("content")
+                            for m in reversed(chat.get("messages") or [])
+                            if isinstance(m, dict) and m.get("role") == "user" and isinstance(m.get("content"), str)
+                        ),
+                        "",
+                    )
+                )
+                bootstrap_convergence_state(
+                    run,
+                    user_text=user_goal_text,
+                    first_tool_calls=response["tool_calls"],
+                    settings=getattr(getattr(rt, "config", None), "settings", None),
+                )
             all_called_exhausted = all(self._exhausted(call["function"]["name"]) for call in response["tool_calls"])
             has_other_available = any(
                 not self._exhausted(d["function"]["name"])
@@ -325,42 +441,102 @@ class ReactLoopRunner:
                             "error": str(matched_step.get("result") or last_error or "步骤已标记为失败"),
                             "step_marked_failed": True,
                         }
-            if step_budget_rounds is not None and node_rounds >= step_budget_rounds:
-                return {
-                    "mutated_page": mutated_page,
-                    "failed": True,
-                    "circuit_broken": circuit_broken,
-                    "step_budget_exceeded": True,
-                    "error": f"单步执行已达轮数上限（{step_budget_rounds} 轮），尚未通过 todo_update 更新状态",
-                }
-
-            if batch_res.circuit_broken and not batch_res.mutated_page and (all_called_exhausted or not has_other_available):
-                consecutive_circuit_broken_rounds += 1
-            elif batch_res.circuit_broken and batch_res.last_failed:
-                consecutive_circuit_broken_rounds += 1
-            else:
-                consecutive_circuit_broken_rounds = 0
-
-            # Recompute whether any usable tool remains after this batch's outcomes (e.g. a single tool just got disabled).
-            if all_called_exhausted and has_other_available:
-                has_remaining_after_batch = any(
-                    not self._exhausted(d["function"]["name"])
+            # Recompute whether any usable tool remains after this batch's outcomes (decoupled from mutated_page and fixed streaks).
+            has_remaining_after_batch = any(
+                not self._exhausted(d["function"]["name"])
+                for d in step_ctx.tools
+                if d["function"]["name"] not in {"todo_update", "task_state_update", "tool_search", "task_state_read", "plan_submit"}
+            )
+            only_exhausted = not has_remaining_after_batch and (all_called_exhausted or batch_res.circuit_broken)
+            if (all_called_exhausted or batch_res.circuit_broken) and has_remaining_after_batch and not pending_feedback:
+                pending_feedback = (
+                    "[执行反馈] 部分工具已达上限或已局部熔断，但当前仍有其他可用工具可以继续推进任务。"
+                    "请改用其他可用工具或合法参数继续执行，切勿重复调用已停用工具。"
+                )
+            # Path switching on loop_blocked: if other authorized executable tools remain, switch paths instead of terminating.
+            loop_path_exhausted = False
+            if batch_res.loop_signal != "loop_blocked":
+                replay_rejected = False
+            if batch_res.loop_signal == "loop_blocked":
+                passive_controls = {"todo_update", "task_state_update", "tool_search", "task_state_read", "plan_submit"}
+                alternative_tools = [
+                    d["function"]["name"]
                     for d in step_ctx.tools
-                    if d["function"]["name"] not in {"todo_update", "task_state_update", "tool_search"}
-                )
-                only_exhausted = not has_remaining_after_batch
-                if not only_exhausted and not pending_feedback:
+                    if d["function"]["name"] not in passive_controls
+                    and not self._exhausted(d["function"]["name"])
+                ]
+                # A different argument set is a valid path even with only one available tool.
+                # Stop if the model uses that opportunity to request the same blocked batch again.
+                if replay_rejected and not batch_res.blocked_signature:
+                    alternative_tools = []
+                replay_rejected = not batch_res.blocked_signature
+                if alternative_tools:
+                    if hasattr(ledger, "loop_blocked"):
+                        ledger.loop_blocked = False
+                        if hasattr(ledger, "export_loop_checkpoint"):
+                            run["loopCheckpoint"] = ledger.export_loop_checkpoint()
                     pending_feedback = (
-                        "[执行反馈] 部分工具已达上限或已局部熔断，但当前仍有其他可用工具可以继续推进任务。"
-                        "请改用其他可用工具或合法参数继续执行，切勿重复调用已停用工具。"
+                        "[路径切换] 检测到当前重复调用序列已阻塞，禁止原样重放该序列。"
+                        f"请改用其他已授权的可执行路径（例如：{', '.join(alternative_tools[:6])}）继续推进任务。"
                     )
+                else:
+                    loop_path_exhausted = True
+                    soft_land_reason = getattr(ledger, "loop_blocked_reason", "") or "检测到连续重复调用序列且无可行替代路径，已停止重复尝试"
+                    soft_land_code = "loop_blocked"
+                    if self.workflow:
+                        return {
+                            "mutated_page": mutated_page,
+                            "failed": True,
+                            "circuit_broken": circuit_broken,
+                            "loop_blocked": True,
+                            "error": soft_land_reason,
+                        }
+
             try:
-                soft_land_reason, soft_land_code = ledger.soft_land_info(
-                    total_tool_rounds=self.total_tool_rounds,
-                    max_tool_rounds=self.max_tool_rounds,
-                )
+                if not loop_path_exhausted:
+                    soft_land_reason, soft_land_code = ledger.soft_land_info(
+                        total_tool_rounds=self.total_tool_rounds,
+                        max_tool_rounds=self.max_tool_rounds,
+                    )
             except TypeError:
-                soft_land_reason, soft_land_code = ledger.soft_land_info()
+                if not loop_path_exhausted:
+                    soft_land_reason, soft_land_code = ledger.soft_land_info()
+
+            # Unified post-batch convergence & zero-gain evaluation (V3 Section 4.4).
+            if not self.workflow and not run.get("parentRunId") and not loop_path_exhausted and not soft_land_reason:
+                settings_obj = getattr(getattr(rt, "config", None), "settings", None)
+                passive_controls = {"todo_update", "task_state_update", "tool_search", "task_state_read", "plan_submit"}
+                failed_strats = set((run.get("infoGainState") or {}).get("failedStrategies") or ())
+                untried_tools = [
+                    d["function"]["name"]
+                    for d in step_ctx.tools
+                    if d["function"]["name"] not in passive_controls
+                    and not self._exhausted(d["function"]["name"])
+                    and self.tool_counts.get(d["function"]["name"], 0) == 0
+                    and f"repeat:{d['function']['name']}" not in failed_strats
+                ]
+                conv_eval = evaluate_convergence(
+                    run,
+                    info_gain_report=batch_res.info_gain_report,
+                    batch_tool_names=batch_res.batch_tool_identities,
+                    mutated_page=batch_res.mutated_page,
+                    last_failed=batch_res.last_failed,
+                    elapsed_ms=int(ledger.active_ms()) if hasattr(ledger, "active_ms") else None,
+                    has_viable_action=not only_exhausted,
+                    has_viable_strategy=not only_exhausted,
+                    has_untried_valid_path=bool(untried_tools),
+                    waiting=(batch_res.progress_kind == "waiting"),
+                    settings=settings_obj,
+                )
+                if conv_eval.get("shouldConverge"):
+                    soft_land_reason = conv_eval.get("softLandReason") or "已收集充分的有效证据，进入最终回答阶段"
+                    soft_land_code = conv_eval.get("reason") or "evidence_sufficient"
+                elif conv_eval.get("feedback") and not pending_feedback:
+                    pending_feedback = conv_eval["feedback"]
+                elif batch_res.info_gain_action and not pending_feedback:
+                    ig_fb = build_no_gain_feedback(batch_res.info_gain_action, run)
+                    if ig_fb:
+                        pending_feedback = ig_fb
             facts = run.get("executionFacts") if isinstance(run.get("executionFacts"), dict) else {}
             active_blockers = [b for b in (facts.get("blockers") or []) if isinstance(b, dict) and b.get("active", True)]
             blocker_exhausted = False
@@ -398,11 +574,35 @@ class ReactLoopRunner:
             elif not final_reply:
                 run["loopPhase"] = "executing"
 
+            # Workflow single-step yield: completion, budget exhaustion, pending uncertain side effects,
+            # and loop/tool exhaustion take priority over ordinary step_yield.
+            if (
+                step_budget_rounds is not None
+                and node_rounds >= step_budget_rounds
+                and not only_exhausted
+                and not loop_path_exhausted
+                and not blocker_exhausted
+                and not _rounds_exhausted()
+                and not soft_land_reason
+                and not run.get("unresolvedUncertainActions")
+            ):
+                if hasattr(ledger, "export_loop_checkpoint"):
+                    run["loopCheckpoint"] = ledger.export_loop_checkpoint()
+                run["nextExecutionPosition"] = "model_request"
+                await rt.checkpoint()
+                return {
+                    "mutated_page": mutated_page,
+                    "failed": False,
+                    "circuit_broken": circuit_broken,
+                    "step_yield": True,
+                    "nextPosition": "model_request",
+                }
+
             final_reply = (
                 only_exhausted
+                or loop_path_exhausted
                 or blocker_exhausted
-                or consecutive_circuit_broken_rounds >= 3
-                or self.total_tool_rounds >= self.max_tool_rounds
+                or _rounds_exhausted()
                 or (max_rounds is not None and node_rounds >= max_rounds)
                 or bool(soft_land_reason)
             )

@@ -13,6 +13,7 @@ import {
   getBrowserToolCapabilities,
   type ToolCapabilities,
 } from './tool-capabilities.js';
+import { inspectPageTargets } from './browser-inspect.js';
 
 type PlaywrightMcpConfig = NonNullable<Parameters<typeof createConnection>[0]>;
 
@@ -51,6 +52,11 @@ export interface BrowserExecutionError extends Error {
   executionStarted: boolean;
   phase: BrowserExecutionPhase;
   executionState: BrowserExecutionPhase;
+  invocationStatus?: 'failed' | 'unknown';
+  effectCertainty?: 'certain' | 'not_applied' | 'unknown';
+  rolledBack?: boolean;
+  trustedReadOnly?: boolean;
+  readOnlyProbeReason?: string;
   diagnosticStage?: string;
 }
 
@@ -233,15 +239,24 @@ export async function captureScreenshotFallbackViaCdp(
   }
 }
 
+export interface EvaluateReadOnlyProbeResult {
+  trustedReadOnly: boolean;
+  reason?: string;
+  detail?: string;
+  probeMs?: number;
+  observationMs?: number;
+  mutationCount?: number;
+}
+
 export interface EvaluateReadOnlyProbe {
-  verifyReadOnly: () => Promise<boolean>;
+  verifyReadOnly: () => Promise<EvaluateReadOnlyProbeResult>;
   dispose: () => Promise<void>;
 }
 
 const EVAL_RO_PRE_PROBE_EXPR = `(() => {
   try {
-    const MAX_FORMS = 500;
-    const MAX_CANVASES = 32;
+    const MAX_FORMS = 2500;
+    const MAX_CANVASES = 64;
     const fnv1a = (bytes) => {
       let h = 2166136261 >>> 0;
       for (let i = 0; i < bytes.length; i++) {
@@ -254,8 +269,9 @@ const EVAL_RO_PRE_PROBE_EXPR = `(() => {
     let offCtx = null;
     const snapDoc = (doc) => {
       let unreadable = false;
+      let reason = '';
       const forms = doc.querySelectorAll('input,textarea,select');
-      if (forms.length > MAX_FORMS) return { unreadable: true };
+      if (forms.length > MAX_FORMS) return { unreadable: true, reason: 'too_many_forms' };
       const formParts = [];
       for (let i = 0; i < forms.length; i++) {
         const el = forms[i];
@@ -272,7 +288,7 @@ const EVAL_RO_PRE_PROBE_EXPR = `(() => {
       }
       styleSig += '|a:' + (doc.adoptedStyleSheets ? doc.adoptedStyleSheets.length : 0);
       const canvases = doc.querySelectorAll('canvas');
-      if (canvases.length > MAX_CANVASES) return { unreadable: true };
+      if (canvases.length > MAX_CANVASES) return { unreadable: true, reason: 'too_many_canvases' };
       const canvasParts = [];
       for (let i = 0; i < canvases.length; i++) {
         const c = canvases[i];
@@ -288,18 +304,20 @@ const EVAL_RO_PRE_PROBE_EXPR = `(() => {
             offCanvas.height = 32;
             offCtx = offCanvas.getContext('2d', { willReadFrequently: true });
           }
-          if (!offCtx) { unreadable = true; break; }
+          if (!offCtx) { unreadable = true; reason = 'no_2d_ctx'; break; }
           offCtx.clearRect(0, 0, 32, 32);
           offCtx.drawImage(c, 0, 0, 32, 32);
           const data = offCtx.getImageData(0, 0, 32, 32).data;
           canvasParts.push(w + 'x' + h + ':' + fnv1a(data));
         } catch {
           unreadable = true;
+          reason = 'unreadable_canvas';
           break;
         }
       }
       return {
         unreadable,
+        reason,
         sig: JSON.stringify({
           href: String(doc.location ? doc.location.href : ''),
           title: String(doc.title || ''),
@@ -338,11 +356,12 @@ const EVAL_RO_PRE_PROBE_EXPR = `(() => {
       const docSigs = [];
       for (let i = 0; i < docs.length; i++) {
         const s = snapDoc(docs[i]);
-        if (s.unreadable) return { unreadable: true, sig: '' };
+        if (s.unreadable) return { unreadable: true, reason: s.reason || 'unreadable_doc', sig: '' };
         docSigs.push(s.sig);
       }
       return {
         unreadable: false,
+        reason: '',
         sig: JSON.stringify({
           scroll: (window.scrollX | 0) + ',' + (window.scrollY | 0),
           ls: storageSig(window.localStorage),
@@ -351,124 +370,198 @@ const EVAL_RO_PRE_PROBE_EXPR = `(() => {
         }),
       };
     };
-    const state = { mutations: 0, observers: [], takeSnapshot, before: null, unreadable: false };
+    const state = { mutations: 0, firstMutation: '', observers: [], takeSnapshot, before: null, unreadable: false, reason: '' };
+    const recordMutations = (records) => {
+      if (!records || !records.length) return;
+      state.mutations += records.length;
+      if (!state.firstMutation) {
+        const rec = records[0];
+        const tag = rec && rec.target && rec.target.nodeName ? String(rec.target.nodeName) : '';
+        const attr = rec && rec.attributeName ? ('.' + String(rec.attributeName)) : '';
+        state.firstMutation = String(rec && rec.type ? rec.type : 'mutation') + (tag ? (':' + tag + attr) : '');
+      }
+    };
     const before = takeSnapshot();
     state.before = before.sig;
     state.unreadable = before.unreadable;
+    state.reason = before.reason;
     if (!state.unreadable) {
       const docs = collectDocs();
       for (let i = 0; i < docs.length; i++) {
-        const obs = new MutationObserver((records) => { state.mutations += records.length; });
+        const obs = new MutationObserver(recordMutations);
         obs.observe(docs[i], { subtree: true, childList: true, attributes: true, characterData: true });
         state.observers.push(obs);
       }
     }
+    state.recordMutations = recordMutations;
     globalThis.__dvRoProbe = state;
-    return { ok: true, unreadable: state.unreadable };
+    return { ok: true, unreadable: state.unreadable, reason: state.reason };
   } catch {
-    return { ok: false, unreadable: true };
+    return { ok: false, unreadable: true, reason: 'pre_probe_exception' };
   }
 })()`;
 
 const EVAL_RO_POST_PROBE_EXPR = `(async () => {
   const state = globalThis.__dvRoProbe;
   delete globalThis.__dvRoProbe;
-  if (!state) return { ok: false, trustedReadOnly: false };
+  if (!state) return { ok: false, trustedReadOnly: false, reason: 'missing_state' };
   try {
-    await new Promise((resolve) => {
-      let done = false;
-      const finish = () => { if (!done) { done = true; resolve(); } };
-      setTimeout(finish, 60);
-      if (typeof requestAnimationFrame === 'function') {
-        requestAnimationFrame(() => setTimeout(finish, 0));
-      } else {
-        setTimeout(finish, 0);
-      }
-    });
+    // Flush microtasks (e.g. Vue nextTick / Promise callbacks) and one zero-delay macrotask turn
+    // without waiting an extra requestAnimationFrame (16-60ms) that picks up unrelated background SPA ticks.
+    await Promise.resolve();
+    await new Promise((resolve) => setTimeout(resolve, 0));
     for (let i = 0; i < state.observers.length; i++) {
       const obs = state.observers[i];
       try {
         const pending = obs.takeRecords();
-        state.mutations += pending.length;
+        if (typeof state.recordMutations === 'function') state.recordMutations(pending);
+        else state.mutations += pending.length;
       } catch {}
       try { obs.disconnect(); } catch {}
     }
-    if (state.unreadable || state.mutations > 0) {
-      return { ok: true, trustedReadOnly: false };
+    if (state.unreadable) {
+      return { ok: true, trustedReadOnly: false, reason: state.reason || 'unreadable_pre' };
+    }
+    if (state.mutations > 0) {
+      return { ok: true, trustedReadOnly: false, reason: 'dom_mutated', detail: state.firstMutation || undefined, mutationCount: state.mutations };
     }
     const after = state.takeSnapshot();
     if (after.unreadable) {
-      return { ok: true, trustedReadOnly: false };
+      return { ok: true, trustedReadOnly: false, reason: after.reason || 'unreadable_post' };
     }
-    return { ok: true, trustedReadOnly: after.sig === state.before };
+    if (after.sig !== state.before) {
+      return { ok: true, trustedReadOnly: false, reason: 'snapshot_changed' };
+    }
+    return { ok: true, trustedReadOnly: true };
   } catch {
     for (let i = 0; i < (state.observers || []).length; i++) {
       try { state.observers[i].disconnect(); } catch {}
     }
-    return { ok: false, trustedReadOnly: false };
+    return { ok: false, trustedReadOnly: false, reason: 'post_probe_exception' };
   }
 })()`;
 
 /**
  * Installs a fail-closed, tamper-resistant CDP Isolated World probe around browser_evaluate.
  * Only when the probe confirms zero DOM mutations, identical form/style/storage/canvas/URL
- * snapshots, and no unreadable canvases will verifyReadOnly() resolve to true.
+ * snapshots, and no unreadable canvases will verifyReadOnly() resolve to { trustedReadOnly: true }.
  */
-export async function createEvaluateReadOnlyProbe(page: Page): Promise<EvaluateReadOnlyProbe | null> {
-  if (page.isClosed()) return null;
+export async function createEvaluateReadOnlyProbe(page: Page): Promise<EvaluateReadOnlyProbe> {
+  const startedAt = Date.now();
+  const makeDegradedProbe = (reason: string): EvaluateReadOnlyProbe => {
+    const preMs = Math.max(0, Date.now() - startedAt);
+    return {
+      verifyReadOnly: async () => ({ trustedReadOnly: false, reason, probeMs: preMs }),
+      dispose: async () => {},
+    };
+  };
+  if (page.isClosed()) return makeDegradedProbe('page_closed');
   const ctx = typeof page.context === 'function' ? page.context() : null;
-  if (!ctx || typeof ctx.newCDPSession !== 'function') return null;
+  if (!ctx || typeof ctx.newCDPSession !== 'function') return makeDegradedProbe('no_cdp_session');
+
   let cdp: Awaited<ReturnType<typeof ctx.newCDPSession>> | null = null;
+  let disposed = false;
+  const dispose = async () => {
+    if (disposed) return;
+    disposed = true;
+    const session = cdp;
+    cdp = null;
+    if (session) {
+      await session.detach().catch(() => {});
+    }
+  };
+
   try {
-    cdp = await ctx.newCDPSession(page);
-    const tree = (await cdp.send('Page.getFrameTree' as any)) as { frameTree?: { frame?: { id?: string } } };
+    let preTimer: ReturnType<typeof setTimeout> | undefined;
+    const sessionPromise = ctx.newCDPSession(page).then((s) => {
+      if (disposed) {
+        void s.detach().catch(() => {});
+        return null;
+      }
+      cdp = s;
+      return s;
+    });
+    const preTimeout = new Promise<'__PRE_TIMEOUT__'>((resolve) => {
+      preTimer = setTimeout(() => resolve('__PRE_TIMEOUT__'), 500);
+    });
+    const sessionOrTimeout = await Promise.race([sessionPromise, preTimeout]);
+    if (preTimer) clearTimeout(preTimer);
+    if (sessionOrTimeout === '__PRE_TIMEOUT__') {
+      await dispose();
+      return makeDegradedProbe('pre_probe_timeout');
+    }
+    if (!sessionOrTimeout) {
+      await dispose();
+      return makeDegradedProbe('no_cdp_session');
+    }
+
+    const tree = (await sessionOrTimeout.send('Page.getFrameTree' as any)) as { frameTree?: { frame?: { id?: string } } };
     const frameId = tree?.frameTree?.frame?.id;
     if (!frameId) {
-      await cdp.detach().catch(() => {});
-      return null;
+      await dispose();
+      return makeDegradedProbe('no_frame');
     }
-    const world = (await cdp.send('Page.createIsolatedWorld' as any, {
+    const world = (await sessionOrTimeout.send('Page.createIsolatedWorld' as any, {
       frameId,
       worldName: '__dv_agent_ro_probe__',
-      grantUniveralAccess: false,
     })) as { executionContextId?: number };
     const contextId = world?.executionContextId;
     if (typeof contextId !== 'number') {
-      await cdp.detach().catch(() => {});
-      return null;
+      await dispose();
+      return makeDegradedProbe('no_isolated_world');
     }
-    const pre = (await cdp.send('Runtime.evaluate' as any, {
+    const pre = (await sessionOrTimeout.send('Runtime.evaluate' as any, {
       contextId,
       expression: EVAL_RO_PRE_PROBE_EXPR,
       returnByValue: true,
-    })) as { result?: { value?: { ok?: boolean; unreadable?: boolean } } };
+    })) as { result?: { value?: { ok?: boolean; unreadable?: boolean; reason?: string } } };
     if (!pre?.result?.value?.ok || pre.result.value.unreadable) {
-      await cdp.detach().catch(() => {});
-      return null;
+      const reason = pre?.result?.value?.reason || (pre?.result?.value?.unreadable ? 'snapshot_unreadable' : 'pre_probe_failed');
+      await dispose();
+      return makeDegradedProbe(reason);
     }
-    let disposed = false;
-    const dispose = async () => {
-      if (disposed) return;
-      disposed = true;
-      await cdp?.detach().catch(() => {});
-    };
-    const verifyReadOnly = async (): Promise<boolean> => {
-      if (disposed || page.isClosed() || !cdp) return false;
+
+    const verifyReadOnly = async (): Promise<EvaluateReadOnlyProbeResult> => {
+      const verifyStart = Date.now();
+      if (disposed) return { trustedReadOnly: false, reason: 'probe_disposed', probeMs: 0 };
+      if (page.isClosed()) {
+        await dispose();
+        return { trustedReadOnly: false, reason: 'page_closed', probeMs: Math.max(0, Date.now() - verifyStart) };
+      }
+      const activeCdp = cdp;
+      if (!activeCdp) {
+        await dispose();
+        return { trustedReadOnly: false, reason: 'no_cdp_session', probeMs: Math.max(0, Date.now() - verifyStart) };
+      }
       let timer: ReturnType<typeof setTimeout> | undefined;
       try {
-        const evalPromise = cdp.send('Runtime.evaluate' as any, {
+        const evalPromise = activeCdp.send('Runtime.evaluate' as any, {
           contextId,
           expression: EVAL_RO_POST_PROBE_EXPR,
           awaitPromise: true,
           returnByValue: true,
-        }) as Promise<{ result?: { value?: { ok?: boolean; trustedReadOnly?: boolean } } }>;
+        }) as Promise<{ result?: { value?: { ok?: boolean; trustedReadOnly?: boolean; reason?: string; detail?: string; mutationCount?: number } } }>;
         const timeoutPromise = new Promise<null>((resolve) => {
           timer = setTimeout(() => resolve(null), 250);
         });
         const post = await Promise.race([evalPromise, timeoutPromise]);
-        return Boolean(post?.result?.value?.ok && post.result.value.trustedReadOnly === true);
+        const elapsed = Math.max(0, Date.now() - verifyStart);
+        const observationMs = Math.max(elapsed, Date.now() - startedAt);
+        if (!post) return { trustedReadOnly: false, reason: 'timeout', probeMs: elapsed, observationMs };
+        if (post.result?.value?.ok && post.result.value.trustedReadOnly === true) {
+          return { trustedReadOnly: true, probeMs: elapsed, observationMs, mutationCount: 0 };
+        }
+        return {
+          trustedReadOnly: false,
+          reason: post.result?.value?.reason || 'probe_not_readonly',
+          ...(post.result?.value?.detail ? { detail: post.result.value.detail } : {}),
+          ...(typeof post.result?.value?.mutationCount === 'number' ? { mutationCount: post.result.value.mutationCount } : {}),
+          probeMs: elapsed,
+          observationMs,
+        };
       } catch {
-        return false;
+        const elapsed = Math.max(0, Date.now() - verifyStart);
+        return { trustedReadOnly: false, reason: 'cdp_error', probeMs: elapsed, observationMs: Math.max(elapsed, Date.now() - startedAt) };
       } finally {
         if (timer) clearTimeout(timer);
         await dispose();
@@ -476,8 +569,8 @@ export async function createEvaluateReadOnlyProbe(page: Page): Promise<EvaluateR
     };
     return { verifyReadOnly, dispose };
   } catch {
-    await cdp?.detach().catch(() => {});
-    return null;
+    await dispose();
+    return makeDegradedProbe('pre_probe_exception');
   }
 }
 
@@ -510,12 +603,27 @@ export function browserExecutionError(
   message: string,
   phase: BrowserExecutionPhase,
   diagnosticStage?: string,
+  extra?: {
+    invocationStatus?: 'failed' | 'unknown';
+    effectCertainty?: 'certain' | 'not_applied' | 'unknown';
+    rolledBack?: boolean;
+    trustedReadOnly?: boolean;
+    readOnlyProbeReason?: string;
+  },
 ): BrowserExecutionError {
+  const defaultInvocationStatus: 'failed' | 'unknown' = phase === 'unknown' ? 'unknown' : 'failed';
+  const defaultCertainty: 'certain' | 'not_applied' | 'unknown' | undefined =
+    phase === 'not_started' ? 'not_applied' : phase === 'unknown' ? 'unknown' : undefined;
   return Object.assign(new Error(redactCdpCredentials(message)), {
     code,
     phase,
     executionState: phase,
     executionStarted: phase !== 'not_started',
+    invocationStatus: extra?.invocationStatus ?? defaultInvocationStatus,
+    ...((extra?.effectCertainty ?? defaultCertainty) ? { effectCertainty: extra?.effectCertainty ?? defaultCertainty } : {}),
+    ...(extra?.rolledBack !== undefined ? { rolledBack: extra.rolledBack } : {}),
+    ...(extra?.trustedReadOnly !== undefined ? { trustedReadOnly: extra.trustedReadOnly } : {}),
+    ...(extra?.readOnlyProbeReason ? { readOnlyProbeReason: extra.readOnlyProbeReason } : {}),
     ...(diagnosticStage ? { diagnosticStage } : {}),
   });
 }
@@ -744,7 +852,7 @@ export class BrowserMcpHost implements BrowserExecutionProvider, BuiltinMcpServi
                       type: 'array',
                       maxItems: 8,
                       description:
-                        '可选：将受控图片或本地文件安全注入为标准浏览器 File 对象字典，传给 function(files)（或传入 ref 时 function(element, files)）后立即释放。适用于 window.__DVSDK__.uploadImage(files.key) 等 JS 上传接口。',
+                        '可选：将受控图片或本地文件安全注入为标准浏览器 File 对象字典，传给 function(files)（或传入 ref 时 function(element, files)）后立即释放。适用于页面 JS 文件上传接口。',
                       items: {
                         type: 'object',
                         required: ['key', 'source'],
@@ -759,7 +867,7 @@ export class BrowserMcpHost implements BrowserExecutionProvider, BuiltinMcpServi
                             properties: {
                               type: { type: 'string', enum: ['imageRef', 'file', 'artifact'] },
                               id: { type: 'string', description: 'type=imageRef 时的已加载图片或附件 ID' },
-                              path: { type: 'string', description: 'type=file 时的本地绝对路径（如 figma_download_image 返回的 path，需用户授权）' },
+                              path: { type: 'string', description: 'type=file 时的本地绝对路径（由受控工具或本地下载返回，需用户授权）' },
                               name: { type: 'string', description: 'type=artifact 时的工作区产物相对路径' },
                             },
                           },
@@ -805,6 +913,7 @@ export class BrowserMcpHost implements BrowserExecutionProvider, BuiltinMcpServi
    */
   async hasTool(name: string): Promise<boolean> {
     if (this.blockedTools.has(name)) return false;
+    if (name === 'browser_inspect') return true;
     const tools = await this.listTools();
     return tools.some((t) => t.name === name);
   }
@@ -1203,6 +1312,38 @@ export class BrowserMcpHost implements BrowserExecutionProvider, BuiltinMcpServi
     context?.verifyTarget?.();
     this.assertLiveTarget(target);
 
+    if (name === 'browser_inspect') {
+      try {
+        const inspected = await inspectPageTargets(page, args ?? {}, {
+          tabId: target.tabId,
+          pageRevision: target.pageRevision,
+        });
+        const textPayload = JSON.stringify(inspected);
+        const contentHash = createHash('sha256').update(textPayload).digest('hex');
+        return {
+          source: 'official_playwright_mcp',
+          tool: 'browser_inspect',
+          runId: target.runId,
+          profileId: target.profileId,
+          tabId: target.tabId,
+          pageRevision: target.pageRevision,
+          executionState: 'completed',
+          content: [{ type: 'text', text: textPayload }],
+          contentHash,
+          structuredContent: inspected,
+        };
+      } catch (err) {
+        if ((err as Partial<BrowserExecutionError>)?.phase) throw err;
+        throw browserExecutionError(
+          'INSPECT_FAILED',
+          `browser_inspect 执行失败: ${this.sanitizeError(err)}`,
+          'failed',
+          'tool_error',
+          { effectCertainty: 'not_applied', trustedReadOnly: true },
+        );
+      }
+    }
+
     const session = await this.getOrCreateSession(target, page, targetId);
 
     // Final check right before dispatching tools/call.
@@ -1269,9 +1410,11 @@ export class BrowserMcpHost implements BrowserExecutionProvider, BuiltinMcpServi
     const onParentAbortForProbe = () => probeController.abort();
     signal.addEventListener('abort', onParentAbortForProbe, { once: true });
 
-    const evalReadOnlyProbe =
-      name === 'browser_evaluate' && !signal.aborted && !page.isClosed()
-        ? await createEvaluateReadOnlyProbe(page).catch(() => null)
+    const evalReadOnlyProbe: EvaluateReadOnlyProbe | null =
+      name === 'browser_evaluate'
+        ? signal.aborted
+          ? { verifyReadOnly: async () => ({ trustedReadOnly: false, reason: 'cancelled', probeMs: 0 }), dispose: async () => {} }
+          : await createEvaluateReadOnlyProbe(page)
         : null;
 
     const callPromise = (async () => {
@@ -1431,10 +1574,38 @@ export class BrowserMcpHost implements BrowserExecutionProvider, BuiltinMcpServi
             }
             rawResult = fallback;
           } else {
-            throw browserExecutionError('PLAYWRIGHT_MCP_TOOL_ERROR', message, 'failed', diagStage);
+            throw browserExecutionError('PLAYWRIGHT_MCP_TOOL_ERROR', message, 'failed', diagStage, {
+              invocationStatus: 'failed',
+              effectCertainty: 'not_applied',
+            });
           }
         } else {
-          throw browserExecutionError('PLAYWRIGHT_MCP_TOOL_ERROR', message, 'failed', diagStage);
+          let errCertainty: 'not_applied' | 'unknown' = isReadonlyObs ? 'not_applied' : 'unknown';
+          let errTrustedRo: boolean | undefined;
+          let errProbeReason: string | undefined;
+          if (name === 'browser_evaluate' && evalReadOnlyProbe) {
+            if (!signal.aborted && !page.isClosed()) {
+              const probeRes = await evalReadOnlyProbe
+                .verifyReadOnly()
+                .catch(() => ({ trustedReadOnly: false, reason: 'verify_error', probeMs: 0 }));
+              if (probeRes.trustedReadOnly === true) {
+                errCertainty = 'not_applied';
+                errTrustedRo = true;
+              } else {
+                errCertainty = 'unknown';
+                errProbeReason = probeRes.reason || 'probe_not_readonly';
+              }
+            } else {
+              await evalReadOnlyProbe.dispose().catch(() => {});
+              errCertainty = 'unknown';
+            }
+          }
+          throw browserExecutionError('PLAYWRIGHT_MCP_TOOL_ERROR', message, 'failed', diagStage, {
+            invocationStatus: 'failed',
+            effectCertainty: errCertainty,
+            ...(errTrustedRo !== undefined ? { trustedReadOnly: errTrustedRo } : {}),
+            ...(errProbeReason ? { readOnlyProbeReason: errProbeReason } : {}),
+          });
         }
       }
 
@@ -1452,10 +1623,37 @@ export class BrowserMcpHost implements BrowserExecutionProvider, BuiltinMcpServi
       const structuredContent = (rawResult as { structuredContent?: unknown }).structuredContent;
       const normalized = normalizePlaywrightMcpOutput(name, rawContent, structuredContent);
 
-      const trustedReadOnly =
-        evalReadOnlyProbe && liveRevision === liveRevisionBefore && !signal.aborted && !page.isClosed()
-          ? await evalReadOnlyProbe.verifyReadOnly().catch(() => false)
-          : false;
+      let roProbeResult: EvaluateReadOnlyProbeResult = { trustedReadOnly: false, probeMs: 0 };
+      if (name === 'browser_evaluate' && evalReadOnlyProbe) {
+        if (signal.aborted) {
+          roProbeResult = { trustedReadOnly: false, reason: 'cancelled', probeMs: 0 };
+          await evalReadOnlyProbe.dispose().catch(() => {});
+        } else if (page.isClosed()) {
+          roProbeResult = { trustedReadOnly: false, reason: 'page_closed', probeMs: 0 };
+          await evalReadOnlyProbe.dispose().catch(() => {});
+        } else if (liveRevision !== liveRevisionBefore) {
+          roProbeResult = { trustedReadOnly: false, reason: 'revision_changed', probeMs: 0 };
+          await evalReadOnlyProbe.dispose().catch(() => {});
+        } else {
+          roProbeResult = await evalReadOnlyProbe
+            .verifyReadOnly()
+            .catch(() => ({ trustedReadOnly: false, reason: 'verify_error', probeMs: 0 }));
+        }
+      }
+      const trustedReadOnly = roProbeResult.trustedReadOnly === true;
+      const sanitizedStructured =
+        structuredContent && typeof structuredContent === 'object' && !Array.isArray(structuredContent)
+          ? (() => {
+              const copy = { ...(structuredContent as Record<string, unknown>) };
+              delete copy.trustedReadOnly;
+              delete copy.readOnlyProbeReason;
+              delete copy.readOnlyProbeDetail;
+              delete copy.readOnlyProbeMs;
+              delete copy.readOnlyProbeObservationMs;
+              delete copy.readOnlyProbeMutationCount;
+              return copy;
+            })()
+          : structuredContent;
 
       return {
         source: 'official_playwright_mcp',
@@ -1467,10 +1665,23 @@ export class BrowserMcpHost implements BrowserExecutionProvider, BuiltinMcpServi
         executionState: 'completed',
         content: normalized.content,
         contentHash: normalized.contentHash,
+        ...(name === 'browser_evaluate' ? { readOnlyProbeMs: Math.max(0, Number(roProbeResult.probeMs ?? 0)) } : {}),
+        ...(name === 'browser_evaluate' && typeof roProbeResult.observationMs === 'number'
+          ? { readOnlyProbeObservationMs: Math.max(0, roProbeResult.observationMs) }
+          : {}),
+        ...(name === 'browser_evaluate' && typeof roProbeResult.mutationCount === 'number'
+          ? { readOnlyProbeMutationCount: Math.max(0, roProbeResult.mutationCount) }
+          : {}),
+        ...(name === 'browser_evaluate' && roProbeResult.detail
+          ? { readOnlyProbeDetail: String(roProbeResult.detail).slice(0, 120) }
+          : {}),
         ...(trustedReadOnly ? { trustedReadOnly: true } : {}),
+        ...(!trustedReadOnly && name === 'browser_evaluate'
+          ? { readOnlyProbeReason: roProbeResult.reason || 'probe_not_readonly' }
+          : {}),
         ...(normalized.playwrightOutputs.length ? { playwrightOutputs: normalized.playwrightOutputs } : {}),
         ...(this.options.outputDir ? { outputDir: this.options.outputDir } : {}),
-        ...(structuredContent !== undefined ? { structuredContent } : {}),
+        ...(sanitizedStructured !== undefined ? { structuredContent: sanitizedStructured } : {}),
       };
     } catch (error) {
       settled = true;

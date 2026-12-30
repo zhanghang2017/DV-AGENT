@@ -79,6 +79,62 @@ export const browserTools = [
       },
     },
   ),
+  tool(
+    'browser_inspect',
+    '只读结构化页面诊断工具（复用 Playwright 与 CDP）：一次调用批量获取多个目标元素的 DOM 状态、元素实例、几何尺寸坐标、父容器布局、计算样式、匹配 CSS 规则及样式来源、祖先布局、可见性与视口信息，并直接输出带证据角色的结构化证据与能力边界；默认不修改页面状态，优先替代反复编写 browser_evaluate 排查样式与布局。',
+    {
+      selector: { type: 'string', description: '单个目标元素的 CSS 选择器（与 targets 二选一）' },
+      targets: {
+        type: 'array',
+        minItems: 1,
+        maxItems: 12,
+        description: '批量目标元素列表（一次检查最多 12 个元素，支持字符串选择器如 ["#cfg", "#sources"] 或对象描述）',
+        items: {
+          oneOf: [
+            { type: 'string' },
+            {
+              type: 'object',
+              properties: {
+                id: { type: 'string', description: '可选自定义目标标识' },
+                selector: { type: 'string', description: 'CSS 选择器' },
+                text: { type: 'string', description: '按可见文本模糊定位' },
+                ref: { type: 'string', description: '元素 ref 或 aria-label' },
+              },
+              additionalProperties: false,
+            },
+          ],
+        },
+      },
+      include: {
+        type: 'array',
+        items: {
+          type: 'string',
+          enum: [
+            'dom',
+            'box',
+            'geometry',
+            'styles',
+            'computedStyles',
+            'rules',
+            'matchedRules',
+            'styleSources',
+            'ancestors',
+            'parentLayout',
+            'viewport',
+          ],
+        },
+        description: '可选，要包含的诊断维度（默认全部；支持 geometry/parentLayout/computedStyles/matchedRules/styleSources 别名）',
+      },
+      styleProperties: {
+        type: 'array',
+        items: { type: 'string' },
+        maxItems: 40,
+        description: '可选，指定需要读取的计算样式属性列表（省略时返回关键布局与视觉样式）',
+      },
+      maxAncestors: { type: 'number', description: '可选，向上检查的祖先节点层数（默认 5，最大 10）' },
+      tabId: { type: 'string', description: '可选，指定目标标签页 ID' },
+    },
+  ),
 ];
 
 /**

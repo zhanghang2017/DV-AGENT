@@ -1,6 +1,7 @@
 import asyncio
 import json
 import unittest
+from unittest.mock import AsyncMock
 from types import SimpleNamespace
 
 from dv_agent.errors import AppError
@@ -61,6 +62,7 @@ class TestSkillAndMcpServicesBatchF(unittest.IsolatedAsyncioTestCase):
 
         svc = McpInvocationService()
         session = FakeSession()
+        session.checkpoint = AsyncMock()
         run = {"runId": "r1"}
 
         with self.assertRaises(AppError) as ctx:
@@ -74,6 +76,29 @@ class TestSkillAndMcpServicesBatchF(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(res["completed"])
         self.assertEqual(res["ticket"], "ticket-123")
         self.assertEqual(mcp_calls, [("s1", "submit_order", {"id": 2})])
+
+        first = events[-2][1]["operationId"]
+        self.assertTrue(first)
+        self.assertNotIn("pendingEffects", run)
+        session.checkpoint.reset_mock()
+        session.active_tool_call_id = "call-1"
+        invocation = dict(host=host, mcp=FakeMcp(), server="s1", name="submit_order", args={"id": 2}, session=session)
+        interrupted = {"runId": "r2"}
+        with self.assertRaises(ConnectionError):
+            await svc.invoke(**{**invocation, "host": AsyncMock(side_effect=["ticket", ConnectionError()])}, run=interrupted)
+        session.checkpoint.assert_awaited()
+        session.active_tool_call_id = "call-2"
+        resumed = {"runId": "r3", "previousTaskState": json.loads(json.dumps(interrupted))}
+        await svc.invoke(**invocation, run=resumed)
+        self.assertEqual(events[-2][1]["operationId"], next(iter(interrupted["pendingEffects"].values())))
+        self.assertNotEqual(first, events[-2][1]["operationId"])
+        session.active_tool_call_id = "call-3"
+        uncertain_host = AsyncMock(side_effect=["ticket", {"failedItems": [{"uncertain": True}]}])
+        with self.assertRaises(AppError) as error:
+            await svc.invoke(**{**invocation, "host": uncertain_host}, run=resumed)
+        self.assertEqual(error.exception.code, "EFFECT_UNCERTAIN")
+        self.assertTrue(resumed["pendingEffects"])
+
 
         reg = ToolRegistry()
         svc.register_tools(reg, host=host, mcp=FakeMcp(), run=run, session=session)

@@ -1,3 +1,4 @@
+import {createHash} from 'node:crypto';
 import assert from 'node:assert/strict';
 import {EventEmitter} from 'node:events';
 import {mkdtempSync,rmSync,writeFileSync,readFileSync,existsSync} from 'node:fs';
@@ -112,6 +113,26 @@ test('native download setup failure cancels only that item and reports the error
 const signed='https://assets.example.test/file?signature=private-fixture';
 const filename='figma-ABC123-12-34.png';
 const png=Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAABklEQVR4nGNgSDnFkIK1AAAAB0lEQVTxHwADwAIs+ittyAAAAABJRU5ErkJggg==','base64');
+test('publication callback journals actual collision path and digest before the file appears',async t=>{
+  const dir=mkdtempSync(path.join(tmpdir(),'dv-effect-'));
+  t.after(()=>rmSync(dir,{recursive:true,force:true}));
+  const manager=new DownloadManager(()=>dir,()=>{},async()=>'',()=>{});
+  const targets=[];
+  const saved=await manager.savePng(signed,filename,new AbortController().signal,async()=>new Response(png),(target,digest)=>{
+    assert.equal(existsSync(target),false);
+    assert.equal(digest,createHash('sha256').update(png).digest('hex'));
+    targets.push(target);
+    if(targets.length===1)writeFileSync(target,'keep');
+  });
+  assert.equal(targets.length,2);
+  assert.equal(targets[1],saved.path);
+  assert.equal(readFileSync(targets[0],'utf8'),'keep');
+  assert.deepEqual(readFileSync(saved.path),png);
+  await assert.rejects(manager.savePng(signed,'blocked.png',new AbortController().signal,
+    async()=>new Response(png),()=>{throw new Error('journal unavailable');}));
+  assert.equal(existsSync(path.join(dir,'blocked.png')),false);
+});
+
 
 test('Figma PNGs are saved without sending credentials, overwriting or publishing the temporary URL',async t=>{
   const dir=mkdtempSync(path.join(tmpdir(),'dv-dl-figma-'));

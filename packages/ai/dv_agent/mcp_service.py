@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
+import uuid
 from typing import Any
 
 from .errors import AppError
@@ -85,14 +87,41 @@ class McpInvocationService:
                 require_explore_read(mcp, server, name, explore_fingerprint)
             result = await mcp.call(server, name, args)
         else:
+            fingerprint = hashlib.sha256(json.dumps(
+                [server, name, args], sort_keys=True, separators=(",", ":")
+            ).encode()).hexdigest()
+            call_id = getattr(session, "active_tool_call_id", "")
+            key = f"{call_id}:{fingerprint}"
+            pending = run.setdefault("pendingEffects", {})
+            previous = (run.get("previousTaskState") or {}).pop("pendingEffects", {})
+            if isinstance(previous, dict):
+                for prior_key, op_id in previous.items():
+                    pending.setdefault(prior_key, op_id)
+            if key not in pending:
+                matches = [k for k in pending if k.endswith(":" + fingerprint)]
+                if len(matches) > 1:
+                    raise AppError("Ambiguous interrupted operation", "EFFECT_UNCERTAIN")
+                pending[key] = pending.pop(matches[0]) if matches else str(uuid.uuid4())
+            identity = {"runId": run["runId"], "server": server, "tool": name, "operationId": pending[key]}
+            await session.checkpoint()
             await session.permission(True)
             try:
-                identity = {"runId": run["runId"], "server": server, "tool": name}
                 ticket = await host("mcp.effect.prepare", {**identity, "input": args}, timeout=0)
             finally:
                 await session.permission(False)
             result = await mcp.call(server, name, args)
             result = await host("mcp.effect.complete", {**identity, "ticket": ticket, "result": result}, timeout=0)
+            failures = []
+            if isinstance(result, dict):
+                failures = result.get("failedItems") or []
+                if result.get("code") == "EFFECT_UNCERTAIN" or any(
+                    isinstance(item, dict) and item.get("uncertain") for item in failures
+                ):
+                    raise AppError("\u4fdd\u5b58\u7ed3\u679c\u5f85\u590d\u6838", "EFFECT_UNCERTAIN", result)
+            if not failures:
+                pending.pop(key, None)
+                if not pending:
+                    run.pop("pendingEffects", None)
         return await self._register_mcp_resources(host=host, run=run, server=server, config=config, result=result)
 
     async def _register_mcp_resources(self, *, host: Any, run: dict, server: str, config: dict, result: Any) -> Any:
@@ -191,6 +220,7 @@ class McpInvocationService:
                 source=f"mcp:{entry['server']}",
                 effect_type=entry.get("effectType"),
                 builtin_trusted=bool(entry.get("builtinTrusted")),
+                locator_fields=entry.get("locatorFields") or (),
                 capabilities={
                     **(entry["definition"].get("capabilities") or {}),
                     "readOnlyHint": bool(entry.get("readOnlyHint")),

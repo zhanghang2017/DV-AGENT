@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {mkdir,mkdtemp,rm,writeFile} from 'node:fs/promises';
+import {mkdir,mkdtemp,rm,writeFile,readFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import path from 'node:path';
 import {DesktopHost} from '../dist/desktop/host.js';
@@ -908,6 +908,213 @@ test('browser_evaluate accepts up to 16 injected files and rejects 17; screensho
       err=>err.code==='INVALID_ARGUMENT'&&String(err.message).includes('16'),
     );
     host.finish('r-16');
+  }finally{
+    await rm(dir,{recursive:true,force:true});
+  }
+});
+
+test('two differently named extensions with identical contract get identical auth/save behavior, conflict rejection, and crash-safe batch recovery',async()=>{
+  const {packageRuntime}=await import('../dist/desktop/builtin-packages.js');
+  const {validateData,emptyData}=await import('../dist/desktop/data-validation.js');
+  const dir=await mkdtemp(path.join(tmpdir(),'dv-host-batch1-'));
+  try{
+    const resources=new ResourceService(path.join(dir,'resources'));
+    const pngBytesA=Buffer.from([0x89,0x50,0x4e,0x47,0x0d,0x0a,0x1a,0x0a,1,2,3,4]);
+    const pngBytesB=Buffer.from([0x89,0x50,0x4e,0x47,0x0d,0x0a,0x1a,0x0a,5,6,7,8]);
+    const makePkg=id=>({
+      id,
+      folder:id,
+      skill:{name:id,command:'/'+id,tools:['read_'+id]},
+      service:{
+        name:id,
+        provider:id,
+        entry:'scripts/server.mjs',
+        toolLocatorFields:{export_png:['boardKey','itemId']},
+        effects:{
+          export_png:{
+            defaultSaveTo:'resource',
+            prepare:args=>`Export ${args.boardKey}`,
+            transfer:result=>result,
+          },
+        },
+      },
+    });
+    const pkgAlpha=makePkg('mock-ext-alpha');
+    const pkgBeta=makePkg('mock-ext-beta');
+    const registry=[pkgAlpha,pkgBeta];
+
+    // packageRuntime strips forged builtinToolLocatorFields on untrusted servers and emits trusted ones.
+    const runtimeCfg=packageRuntime({
+      mcp:[
+        {id:'mock-ext-alpha',type:'builtin',provider:'mock-ext-alpha',builtinToolLocatorFields:{export_png:['forged']}},
+        {id:'custom-untrusted',type:'stdio',command:'node',args:['x.js'],builtinToolLocatorFields:{t:['forged']}},
+      ],
+    },process.execPath,'packages',registry);
+    assert.deepEqual(runtimeCfg.mcp[0].builtinToolLocatorFields,{export_png:['boardKey','itemId']});
+    assert.equal('builtinToolLocatorFields' in runtimeCfg.mcp[1],false);
+
+    // validateData rejects persisted builtinToolLocatorFields.
+    const badData=emptyData();
+    badData.settings.mcp.push({id:'s1',name:'S1',type:'stdio',command:'node',args:[],enabled:true,builtinToolLocatorFields:{t:['x']}});
+    assert.throws(()=>validateData(badData),/格式无效/);
+
+    // Identical contract -> identical defaultSaveTo:'resource' behavior regardless of extension name.
+    const downloadsDir=path.join(dir,'downloads');
+    await mkdir(downloadsDir,{recursive:true});
+    const writtenFiles=[];
+    let failSecond=false;
+    const host=new DesktopHost(
+      tabs(),()=>{},()=>{},id=>id==='mock-ext-alpha'||id==='mock-ext-beta',
+      {
+        directory:()=>downloadsDir,
+        save:async(url,filename)=>{
+          if(failSecond&&filename==='b.png')throw new Error('simulated disk error');
+          const out=path.join(downloadsDir,filename);
+          await writeFile(out,url.includes('a.png')?pngBytesA:pngBytesB);
+          writtenFiles.push(filename);
+          return {filename,path:out};
+        },
+        fetchBytes:async url=>url.includes('a.png')?pngBytesA:pngBytesB,
+      },
+      registry,()=>false,undefined,undefined,undefined,undefined,resources,
+    );
+
+    for(const extId of ['mock-ext-alpha','mock-ext-beta']){
+      const runId='run-'+extId;
+      host.register({runId,chatId:'c-'+extId,tabId:'t',profileId:'p1'});
+      const prep=host.execute('mcp.effect.prepare',{runId,server:extId,tool:'export_png',input:{boardKey:'BK1'}});
+      assert.match(host.permission.detail,/受控任务资源区/);
+      host.answer(host.permission.id,'once');
+      const ticket=await prep;
+      const done=await host.execute('mcp.effect.complete',{runId,server:extId,tool:'export_png',ticket,result:{
+        url:'https://assets.example.test/a.png',filename:'a.png',sourceKey:`${extId}:a`,
+      }});
+      assert.equal(done.saveTo,'resource');
+      assert.ok(done.resourceId);
+      // Ticket replay must fail.
+      await assert.rejects(host.execute('mcp.effect.complete',{runId,server:extId,tool:'export_png',ticket,result:{
+        url:'https://assets.example.test/a.png',filename:'a.png',
+      }}),/尚未授权/);
+      host.finish(runId);
+    }
+
+    // Conflict between transfer.saveTo and ticket.saveTo must reject before writing anything.
+    host.register({runId:'run-conflict',chatId:'c-conf',tabId:'t',profileId:'p1'});
+    const prepConf=host.execute('mcp.effect.prepare',{runId:'run-conflict',server:'mock-ext-alpha',tool:'export_png',input:{boardKey:'BK2',saveTo:'downloads'}});
+    host.answer(host.permission.id,'once');
+    const ticketConf=await prepConf;
+    await assert.rejects(host.execute('mcp.effect.complete',{
+      runId:'run-conflict',server:'mock-ext-alpha',tool:'export_png',ticket:ticketConf,
+      result:{saveTo:'resource',url:'https://assets.example.test/a.png',filename:'a.png'},
+    }),/冲突/);
+    assert.equal(writtenFiles.length,0);
+
+    // Explicit invalid saveTo rejected before auth.
+    await assert.rejects(host.execute('mcp.effect.prepare',{
+      runId:'run-conflict',server:'mock-ext-alpha',tool:'export_png',input:{boardKey:'BK2',saveTo:'invalid'},
+    }),/无效的保存位置/);
+
+    // Batch preflight rejects before writing any item if any item is invalid.
+    const prepPre=host.execute('mcp.effect.prepare',{runId:'run-conflict',server:'mock-ext-alpha',tool:'export_png',input:{boardKey:'BK3',saveTo:'downloads'}});
+    host.answer(host.permission.id,'once');
+    const ticketPre=await prepPre;
+    await assert.rejects(host.execute('mcp.effect.complete',{
+      runId:'run-conflict',server:'mock-ext-alpha',tool:'export_png',ticket:ticketPre,
+      result:{items:[{url:'https://assets.example.test/a.png',filename:'a.png'},{url:'',filename:'bad.png'}]},
+    }),/缺少有效的下载地址或文件名/);
+    assert.equal(writtenFiles.length,0);
+
+    // Partial failure in batch -> returns items + failedItems; recovery with same operationId + new ticket writes item 1 ONLY ONCE.
+    failSecond=true;
+    const opId='op-batch-recover-1';
+    const prepB1=host.execute('mcp.effect.prepare',{runId:'run-conflict',server:'mock-ext-alpha',tool:'export_png',operationId:opId,input:{boardKey:'BK4',saveTo:'downloads'}});
+    host.answer(host.permission.id,'once');
+    const ticketB1=await prepB1;
+    const partial=await host.execute('mcp.effect.complete',{
+      runId:'run-conflict',server:'mock-ext-alpha',tool:'export_png',ticket:ticketB1,
+      result:{items:[
+        {url:'https://assets.example.test/a.png',filename:'a.png',sourceKey:'k:a'},
+        {url:'https://assets.example.test/b.png',filename:'b.png',sourceKey:'k:b'},
+      ]},
+    });
+    assert.equal(partial.items.length,1);
+    assert.equal(partial.failedItems.length,1);
+    assert.equal(partial.failedItems[0].filename,'b.png');
+    assert.deepEqual(writtenFiles,['a.png']);
+
+    const journalPath=path.join(dir,'resources','effect-journal.json');
+    const journal=JSON.parse(await readFile(journalPath,'utf8'));
+    const first=Object.values(journal[opId]).find(e=>e.filename==='a.png');
+    first.status='pending';
+    delete first.receipt;
+    await writeFile(journalPath,JSON.stringify(journal));
+    // Simulate restart with a brand new DesktopHost sharing the same resources/journal root.
+    failSecond=false;
+    const host2=new DesktopHost(
+      tabs(),()=>{},()=>{},id=>id==='mock-ext-alpha',
+      {
+        directory:()=>downloadsDir,
+        save:async(url,filename)=>{
+          const out=path.join(downloadsDir,filename);
+          await writeFile(out,url.includes('a.png')?pngBytesA:pngBytesB);
+          writtenFiles.push(filename);
+          return {filename,path:out};
+        },
+        fetchBytes:async url=>url.includes('a.png')?pngBytesA:pngBytesB,
+      },
+      registry,()=>false,undefined,undefined,undefined,undefined,resources,
+    );
+    host2.register({runId:'run-recover',chatId:'c-conf',tabId:'t',profileId:'p1'});
+    const prepB2=host2.execute('mcp.effect.prepare',{runId:'run-recover',server:'mock-ext-alpha',tool:'export_png',operationId:opId,input:{boardKey:'BK4',saveTo:'downloads'}});
+    host2.answer(host2.permission.id,'once');
+    const ticketB2=await prepB2;
+    const recovered=await host2.execute('mcp.effect.complete',{
+      runId:'run-recover',server:'mock-ext-alpha',tool:'export_png',ticket:ticketB2,
+      result:{items:[
+        {url:'https://assets.example.test/a.png',filename:'a.png',sourceKey:'k:a'},
+        {url:'https://assets.example.test/b.png',filename:'b.png',sourceKey:'k:b'},
+      ]},
+    });
+    assert.equal(recovered.items.length,2);
+    assert.equal(recovered.failedItems,undefined);
+    // Item a.png was written only once across both attempts; only b.png was written on recovery!
+    assert.deepEqual(writtenFiles,['a.png','b.png']);
+    const recoveryRequest={runId:'run-recover',server:'mock-ext-alpha',tool:'export_png',operationId:opId,input:{boardKey:'BK4',saveTo:'downloads'}};
+    const resume=async instance=>{
+      const preparation=instance.execute('mcp.effect.prepare',recoveryRequest);
+      if(instance.permission)instance.answer(instance.permission.id,'once');
+      return instance.execute('mcp.effect.complete',{
+        ...recoveryRequest,ticket:await preparation,
+        result:{items:[
+          {url:'https://assets.example.test/a.png',filename:'a.png',sourceKey:'k:a'},
+        ]},
+      });
+    };
+    await writeFile(first.expectedTarget,'modified');
+    await writeFile(journalPath,JSON.stringify(journal));
+    const restart=()=>{
+      const instance=new DesktopHost(tabs(),()=>{},()=>{},()=>true,{
+        directory:()=>downloadsDir,
+        save:async()=>{throw new Error('unexpected write');},
+      },registry,()=>false,undefined,undefined,undefined,undefined,resources);
+      instance.register({runId:'run-recover',chatId:'c-conf',tabId:'t',profileId:'p1'});
+      return instance;
+    };
+    for(let n=0;n<2;n++){
+      const instance=restart();
+      const blocked=await resume(instance);
+      assert.equal(blocked.failedItems[0].code,'EFFECT_UNCERTAIN');
+      assert.equal(blocked.failedItems[0].uncertain,true);
+      instance.finish('run-recover');
+    }
+    assert.equal(await readFile(first.expectedTarget,'utf8'),'modified');
+    await writeFile(journalPath,'{invalid');
+    const invalid=restart();
+    await assert.rejects(resume(invalid),/journal/i);
+    assert.equal(await readFile(journalPath,'utf8'),'{invalid');
+    invalid.finish('run-recover');
+    host2.finish('run-recover');
+    host.finish('run-conflict');
   }finally{
     await rm(dir,{recursive:true,force:true});
   }

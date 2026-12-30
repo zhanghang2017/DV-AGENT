@@ -49,6 +49,12 @@ def _grid_position_label(row: int, col: int, grid: int) -> str:
     return f"{v_labels[row]}-{h_labels[col]}"
 
 
+def _exceeds_threshold(raw_diff_pct: float, threshold: float) -> bool:
+    if threshold == 0.0:
+        return raw_diff_pct > 0.0
+    return raw_diff_pct >= threshold
+
+
 def compare_pngs(
     ref_bytes: bytes,
     cur_bytes: bytes,
@@ -59,6 +65,12 @@ def compare_pngs(
     diff_threshold_pct: float = 5.0,
 ) -> dict:
     """Compare reference and rendered PNGs using proportional letterboxing and 4x4 grid diff."""
+    if isinstance(diff_threshold_pct, bool) or not isinstance(diff_threshold_pct, (int, float)):
+        raise ValueError("diff_threshold_pct must be a finite number between 0 and 100")
+    threshold = float(diff_threshold_pct)
+    if not math.isfinite(threshold) or threshold < 0.0 or threshold > 100.0:
+        raise ValueError("diff_threshold_pct must be a finite number between 0 and 100")
+
     ref_img = Image.open(io.BytesIO(ref_bytes)).convert("RGB")
     cur_img = Image.open(io.BytesIO(cur_bytes)).convert("RGB")
     ref_w, ref_h = ref_img.size
@@ -123,31 +135,39 @@ def compare_pngs(
                 heat_px[x, y] = (cr // 3, cg // 3, cb // 3)
 
     total_pixels = target_w * target_h - ignored_count
+    if total_pixels <= 0:
+        raise ValueError("Effective comparison region has no pixels")
     mean_diff = total_err / total_pixels
+    overall_diff_pct = mean_diff * 100.0
     similarity_score = round(max(0.0, (1.0 - mean_diff) * 100.0), 2)
     brightness_delta = round((cur_luma_sum - ref_luma_sum) / total_pixels, 2)
     mean_delta_rgb = round(mean_diff * 255.0, 2)
 
-    threshold = max(0.0, float(diff_threshold_pct))
-    cells = []
+    cells_with_raw: list[tuple[float, dict]] = []
     for r in range(grid):
         for c in range(grid):
-            if ignored is not None and not grid_counts[r][c]:
+            cnt = grid_counts[r][c]
+            if cnt <= 0:
                 continue
-            cnt = max(1, grid_counts[r][c])
             bx0 = int(round(c * ref_w / grid))
             by0 = int(round(r * ref_h / grid))
             bx1 = int(round((c + 1) * ref_w / grid))
             by1 = int(round((r + 1) * ref_h / grid))
-            cells.append({
-                "row": r + 1,
-                "col": c + 1,
-                "position": _grid_position_label(r, c, grid),
-                "bounds": {"x": bx0, "y": by0, "width": max(1, bx1 - bx0), "height": max(1, by1 - by0)},
-                "diffPct": round((grid_sums[r][c] / cnt) * 100.0, 2),
-            })
-    cells.sort(key=lambda item: item["diffPct"], reverse=True)
-    exceeding_cells = [cell for cell in cells if cell["diffPct"] >= threshold]
+            raw_cell_diff_pct = (grid_sums[r][c] / cnt) * 100.0
+            cells_with_raw.append((
+                raw_cell_diff_pct,
+                {
+                    "row": r + 1,
+                    "col": c + 1,
+                    "position": _grid_position_label(r, c, grid),
+                    "bounds": {"x": bx0, "y": by0, "width": max(1, bx1 - bx0), "height": max(1, by1 - by0)},
+                    "diffPct": round(raw_cell_diff_pct, 2),
+                },
+            ))
+    cells_with_raw.sort(key=lambda pair: pair[0], reverse=True)
+    cells = [cell for _raw, cell in cells_with_raw]
+    exceeding_cells = [cell for raw_pct, cell in cells_with_raw if _exceeds_threshold(raw_pct, threshold)]
+    visual_changed = _exceeds_threshold(overall_diff_pct, threshold) or bool(exceeding_cells)
 
     return {
         "refSize": {"width": ref_w, "height": ref_h},
@@ -155,6 +175,7 @@ def compare_pngs(
         "ratioMismatch": ratio_mismatch,
         "ratioDiffPct": round(ratio_diff * 100.0, 2),
         "similarityScore": similarity_score,
+        "visual_changed": visual_changed,
         "comparedPixelCount": total_pixels,
         "ignoredPixelPct": round(100 * ignored_count / (target_w * target_h), 2),
         "diffThresholdPct": round(threshold, 2),

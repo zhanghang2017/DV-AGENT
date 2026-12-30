@@ -367,7 +367,7 @@ app
         if (backend?.status === 'ready') void backend.request('run.permission', { runId, waiting }).catch(() => {});
       },
       (id) => !!repository.publicSettings().mcp.some((config: any) => config.id === id && config.enabled),
-      { directory: () => activeDownloadDir(), save: (url, filename, signal) => downloads.savePng(url, filename, signal) },
+      { directory: () => activeDownloadDir(), save: (url, filename, signal, beforePublish) => downloads.savePng(url, filename, signal, undefined, beforePublish) },
       undefined,
       () => repository.publicSettings().approvalMode === 'full_access',
       images,

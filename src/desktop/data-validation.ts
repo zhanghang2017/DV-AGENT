@@ -10,10 +10,16 @@ export function migrateImageToolLimit(limits:Record<string,number>|undefined){
   return true;
 }
 export const DEFAULT_EXECUTION_LIMITS={maxActiveMs:0,maxModelRequests:0};
+export const DEFAULT_TOOL_ROUND_LIMIT=0;
+export const DEFAULT_MAX_WAITING_MS=300000;
 export const DEFAULT_TOOL_CLEAR_LIMITS={toolClearTriggerTokens:72000,toolClearKeepRecent:6,toolClearMinTokens:16000};
-const EXECUTION_LIMIT_KEYS=new Set(['maxActiveMs','maxModelRequests','toolClearTriggerTokens','toolClearKeepRecent','toolClearMinTokens']);
+const EXECUTION_LIMIT_KEYS=new Set(['maxActiveMs','maxModelRequests','maxToolRounds','maxWaitingMs','toolClearTriggerTokens','toolClearKeepRecent','toolClearMinTokens']);
 export function normalizeExecutionLimits(value:any=DEFAULT_EXECUTION_LIMITS){
   if(!value||typeof value!=='object'||Array.isArray(value)||Object.keys(value).some(k=>!EXECUTION_LIMIT_KEYS.has(k))||!Number.isSafeInteger(value.maxActiveMs)||value.maxActiveMs<0||value.maxActiveMs>604800000||!Number.isInteger(value.maxModelRequests)||value.maxModelRequests<0||value.maxModelRequests>10000)throw new Error('执行预算无效：时限须为 0–7 天，模型请求次数须为 0–10000（0 表示不限制）');
+  const maxToolRounds=value.maxToolRounds??DEFAULT_TOOL_ROUND_LIMIT;
+  const maxWaitingMs=value.maxWaitingMs??DEFAULT_MAX_WAITING_MS;
+  if(!Number.isInteger(maxToolRounds)||maxToolRounds<0||maxToolRounds>10000)throw new Error('执行预算无效：工具轮数上限须为 0–10000 之间的整数（0 表示关闭）');
+  if(!Number.isSafeInteger(maxWaitingMs)||maxWaitingMs<1||maxWaitingMs>604800000)throw new Error('执行预算无效：后台等待时限须为正整数（1–604800000 毫秒）');
   const trigger=value.toolClearTriggerTokens??DEFAULT_TOOL_CLEAR_LIMITS.toolClearTriggerTokens;
   const keep=value.toolClearKeepRecent??DEFAULT_TOOL_CLEAR_LIMITS.toolClearKeepRecent;
   const minTokens=value.toolClearMinTokens??DEFAULT_TOOL_CLEAR_LIMITS.toolClearMinTokens;
@@ -21,10 +27,12 @@ export function normalizeExecutionLimits(value:any=DEFAULT_EXECUTION_LIMITS){
   if(!Number.isInteger(keep)||keep<0||keep>50)throw new Error('执行预算无效：保留最近工具结果数须为 0–50 之间的整数');
   if(!Number.isInteger(minTokens)||minTokens<1000||minTokens>500000)throw new Error('执行预算无效：单次最少清理须为 1000–500000 之间的整数');
   const normalized:Record<string,number>={maxActiveMs:value.maxActiveMs,maxModelRequests:value.maxModelRequests};
+  if(maxToolRounds!==DEFAULT_TOOL_ROUND_LIMIT)normalized.maxToolRounds=maxToolRounds;
+  if(maxWaitingMs!==DEFAULT_MAX_WAITING_MS)normalized.maxWaitingMs=maxWaitingMs;
   if(trigger!==DEFAULT_TOOL_CLEAR_LIMITS.toolClearTriggerTokens)normalized.toolClearTriggerTokens=trigger;
   if(keep!==DEFAULT_TOOL_CLEAR_LIMITS.toolClearKeepRecent)normalized.toolClearKeepRecent=keep;
   if(minTokens!==DEFAULT_TOOL_CLEAR_LIMITS.toolClearMinTokens)normalized.toolClearMinTokens=minTokens;
-  return normalized as {maxActiveMs:number;maxModelRequests:number;toolClearTriggerTokens?:number;toolClearKeepRecent?:number;toolClearMinTokens?:number};
+  return normalized as {maxActiveMs:number;maxModelRequests:number;maxToolRounds?:number;maxWaitingMs?:number;toolClearTriggerTokens?:number;toolClearKeepRecent?:number;toolClearMinTokens?:number};
 }
 export const FILE_NAMES=['models.json','browser-v2.json','runs.json'] as const;
 export type FileName=typeof FILE_NAMES[number];
@@ -111,7 +119,7 @@ export function validateData(data:Data){
   for(const skill of data.settings.skills)if(!text(skill.name)||typeof skill.description!=='string'||!text(skill.directory)||typeof skill.enabled!=='boolean'||(skill.sourceDirectory!==undefined&&!text(skill.sourceDirectory)))fail();
   for(const server of data.settings.mcp){
     if(!text(server.name)||typeof server.enabled!=='boolean')fail();
-    if('builtinToolClassifications' in server||'builtinToolEffectTypes' in server||'builtinTrusted' in server)fail();
+    if('builtinToolClassifications' in server||'builtinToolEffectTypes' in server||'builtinToolLocatorFields' in server||'builtinTrusted' in server)fail();
     if(server.toolPolicies!==undefined){
       if(!object(server.toolPolicies))fail();
       for(const [name,policy] of Object.entries(server.toolPolicies) as [string,any][]){

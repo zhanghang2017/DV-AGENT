@@ -84,6 +84,26 @@ def resolve_mode_policy(mode: str | None) -> ModePolicy:
     return MODE_POLICIES.get(mode or "craft", MODE_POLICIES["craft"])
 
 
+def _normalize_requirement_verification(raw: object) -> dict | None:
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        raise AppError("requirement.verification 必须为对象", "INVALID_ARGUMENT")
+    method = str(raw.get("method") or "").strip()
+    if method not in ("visual", "state", "artifact", "citation"):
+        raise AppError("requirement.verification.method 仅支持 visual / state / artifact / citation", "INVALID_ARGUMENT")
+    out: dict = {"method": method}
+    target_id = raw.get("targetId")
+    if isinstance(target_id, str) and target_id.strip():
+        out["targetId"] = target_id.strip()
+    raw_criteria = raw.get("criteria")
+    if raw_criteria is not None:
+        if not isinstance(raw_criteria, list) or len(raw_criteria) > 20 or not all(isinstance(c, str) and c.strip() for c in raw_criteria):
+            raise AppError("requirement.verification.criteria 必须为最多 20 项的非空字符串数组", "INVALID_ARGUMENT")
+        out["criteria"] = [c.strip()[:240] for c in raw_criteria]
+    return out
+
+
 def ensure_task_requirement(
     run: dict,
     *,
@@ -92,34 +112,50 @@ def ensure_task_requirement(
     description: str,
     required: bool = True,
     resource_id: str | None = None,
+    verification: dict | None = None,
+    source: str = "task_state_update",
 ) -> dict:
-    """Register or update a run-level TaskRequirement without duplicating by id."""
+    """Register or update a run-level TaskRequirement without duplicating by id or weakening required items."""
     reqs = run.setdefault("taskRequirements", [])
     if not isinstance(reqs, list):
         reqs = []
         run["taskRequirements"] = reqs
     norm_res = resource_id.strip() if isinstance(resource_id, str) and resource_id.strip() else None
+    norm_ver = _normalize_requirement_verification(verification)
+    if norm_ver and not norm_res and isinstance(norm_ver.get("targetId"), str):
+        norm_res = norm_ver["targetId"]
     existing = next((r for r in reqs if isinstance(r, dict) and r.get("id") == req_id), None)
     if existing is not None:
         prev_kind = str(existing.get("kind") or "").strip()
         prev_res = str(existing.get("resourceId") or "").strip() or None
         prev_desc = str(existing.get("description") or "").strip()
+        prev_ver = existing.get("verification") if isinstance(existing.get("verification"), dict) else None
         next_desc = (description or prev_desc).strip()
         substantively_changed = (
             (prev_kind and prev_kind != kind)
             or (norm_res is not None and prev_res is not None and norm_res != prev_res)
             or (norm_res is not None and prev_res is None)
             or (prev_desc and next_desc and next_desc != prev_desc)
+            or (norm_ver is not None and prev_ver != norm_ver)
         )
         existing["kind"] = kind
         existing["description"] = next_desc
-        if required:
+        # Required obligations cannot be downgraded to optional via simple overwrites.
+        if existing.get("required") is True or required:
             existing["required"] = True
         if norm_res:
             existing["resourceId"] = norm_res
-        if substantively_changed and existing.get("status") == "fulfilled":
-            existing["status"] = "pending"
-            existing["evidenceRefs"] = []
+        if norm_ver is not None:
+            existing["verification"] = norm_ver
+        if substantively_changed:
+            existing.setdefault("history", []).append({
+                "source": source,
+                "prevStatus": existing.get("status"),
+                "prevDescription": prev_desc[:160],
+            })
+            if existing.get("status") == "fulfilled":
+                existing["status"] = "pending"
+                existing["evidenceRefs"] = []
         return existing
     entry = {
         "id": req_id,
@@ -128,7 +164,9 @@ def ensure_task_requirement(
         "required": bool(required),
         "status": "pending",
         "evidenceRefs": [],
+        "source": source,
         **({"resourceId": norm_res} if norm_res else {}),
+        **({"verification": norm_ver} if norm_ver is not None else {}),
     }
     reqs.append(entry)
     return entry
@@ -141,8 +179,9 @@ def fulfill_task_requirement(
     req_id: str | None = None,
     evidence_ref: str | None = None,
     resource_id: str | None = None,
+    verification_method: str | None = None,
 ) -> None:
-    """Mark matching TaskRequirement entries as fulfilled when kind and target resource match."""
+    """Mark matching TaskRequirement entries as fulfilled when kind, verification method, and target resource match."""
     reqs = run.get("taskRequirements")
     if not isinstance(reqs, list):
         return
@@ -154,10 +193,15 @@ def fulfill_task_requirement(
             continue
         if req_id is None and item.get("kind") != kind:
             continue
+        if verification_method is not None:
+            ver = item.get("verification") if isinstance(item.get("verification"), dict) else None
+            if ver is not None and ver.get("method") != verification_method:
+                continue
         req_res = str(item.get("resourceId") or "").strip()
         if req_id is None and req_res and (not norm_res or norm_res != req_res):
             continue
         item["status"] = "fulfilled"
+        item.pop("evidenceStale", None)
         if evidence_ref:
             refs = item.setdefault("evidenceRefs", [])
             if isinstance(refs, list) and evidence_ref not in refs:
@@ -170,6 +214,8 @@ def reopen_task_requirement(
     *,
     req_id: str | None = None,
     resource_id: str | None = None,
+    verification_method: str | None = None,
+    mark_stale: bool = False,
 ) -> int:
     """Revert matching fulfilled TaskRequirement entries back to pending when evidence goes stale."""
     reqs = run.get("taskRequirements")
@@ -184,15 +230,21 @@ def reopen_task_requirement(
             continue
         if req_id is None and item.get("kind") != kind:
             continue
+        if verification_method is not None:
+            ver = item.get("verification") if isinstance(item.get("verification"), dict) else None
+            if not ver or ver.get("method") != verification_method:
+                continue
         req_res = str(item.get("resourceId") or "").strip()
         if norm_res and req_res and req_res != norm_res:
             continue
         item["status"] = "pending"
+        if mark_stale:
+            item["evidenceStale"] = True
         reopened += 1
     return reopened
 
 
-def register_task_requirements(run: dict, raw_requirements: object) -> list[dict]:
+def register_task_requirements(run: dict, raw_requirements: object, *, source: str = "task_state_update") -> list[dict]:
     """Validate and register explicit TaskRequirement items from planning or state updates."""
     if not isinstance(raw_requirements, list) or len(raw_requirements) > 30:
         raise AppError("requirements 必须为最多 30 项的数组", "INVALID_ARGUMENT")
@@ -210,26 +262,44 @@ def register_task_requirements(run: dict, raw_requirements: object) -> list[dict
         req_id = str(item.get("id") or f"req-{kind}-{idx + 1}").strip()
         res_id = str(item.get("resourceId") or "").strip() or None
         required = bool(item.get("required", True))
-        registered.append(
-            ensure_task_requirement(
-                run,
-                req_id=req_id,
-                kind=kind,  # type: ignore[arg-type]
-                description=desc,
-                required=required,
-                resource_id=res_id,
-            )
+        ver = _normalize_requirement_verification(item.get("verification"))
+        entry = ensure_task_requirement(
+            run,
+            req_id=req_id,
+            kind=kind,  # type: ignore[arg-type]
+            description=desc,
+            required=required,
+            resource_id=res_id,
+            verification=ver,
+            source=source,
         )
+        registered.append(entry)
+        if ver and ver.get("method") == "visual":
+            previous = run.get("verificationPolicy") if isinstance(run.get("verificationPolicy"), dict) else {}
+            targets = list(previous.get("requiredTargetIds") or [])
+            tid = ver.get("targetId") or res_id
+            if isinstance(tid, str) and tid.strip() and tid.strip() not in targets:
+                targets.append(tid.strip())
+            run["verificationPolicy"] = {"mode": "visual", "requiredTargetIds": targets}
     return registered
 
 
 def get_verification_policy(run: dict) -> dict:
-    """Only explicit requirements and visual todos create completion obligations."""
+    """Derive verification policy solely from explicit taskRequirements, compatible visual todos, and verificationPolicy."""
     policy = run.get("verificationPolicy")
     if not isinstance(policy, dict):
         policy = {"mode": "none", "requiredTargetIds": []}
     mode = str(policy.get("mode") or "none")
     req_targets = list(policy.get("requiredTargetIds") or [])
+    for req in run.get("taskRequirements") or []:
+        if not isinstance(req, dict):
+            continue
+        ver = req.get("verification")
+        if isinstance(ver, dict) and ver.get("method") == "visual":
+            mode = "visual"
+            tid = ver.get("targetId") or req.get("resourceId")
+            if isinstance(tid, str) and tid.strip() and tid.strip() not in req_targets:
+                req_targets.append(tid.strip())
     for todo in run.get("todos") or []:
         if isinstance(todo, dict) and todo.get("verification") == "visual":
             mode = "visual"
@@ -276,9 +346,31 @@ class PlanExecuteStateMachine:
 
     @staticmethod
     def _is_budget_soft_land(run: dict) -> bool:
+        conv_dec = run.get("convergenceDecision") if isinstance(run.get("convergenceDecision"), dict) else {}
+        if conv_dec.get("action") == "finalize_success" or run.get("convergenceOutcome") == "complete":
+            return False
+        if conv_dec.get("action") == "finalize_partial" or run.get("convergenceOutcome") == "partial":
+            return True
+        if (conv_dec.get("action") == "request_input" or run.get("convergenceOutcome") == "needs_input") and (
+            run.get("browserBlock") or run.get("finalStopReason") == "browser_block_user_input_required"
+        ):
+            return True
         if run.get("stopReason") == "budget_soft_land":
             return True
-        if run.get("settleReasonCode") in {"budget_requests", "budget_time", "budget_rounds", "stagnation_blocked"}:
+        if run.get("settleReasonCode") in {
+            "budget_requests",
+            "budget_time",
+            "budget_rounds",
+            "loop_blocked",
+            "waiting_timeout",
+            "stagnation_blocked",
+            "no_info_gain_converged",
+            "dynamic_budget_requests",
+            "dynamic_budget_time",
+            "no_viable_strategy",
+            "strategy_exhausted",
+            "evidence_insufficient",
+        }:
             return True
         reason = str(run.get("settleReason") or "")
         return ("配额" in reason) or ("时间" in reason) or ("执行轮数" in reason)
@@ -387,7 +479,12 @@ class PlanExecuteStateMachine:
         elif submission and submission.get("status") == "incomplete":
             reason = str(submission.get("summary") or "任务尚未完成，可继续")
         elif budget_incomplete:
-            reason = run.get("settleReason") or "阶段结束，尚未完成，可继续"
+            conv_dec = run.get("convergenceDecision") if isinstance(run.get("convergenceDecision"), dict) else {}
+            open_items = [str(x) for x in (conv_dec.get("openItems") or []) if x][:3]
+            if open_items:
+                reason = f"{run.get('settleReason') or '阶段结束，部分完成'}（未补齐：{'；'.join(open_items)}）"
+            else:
+                reason = run.get("settleReason") or "阶段结束，尚未完成，可继续"
         elif verify_passed is False:
             reason = verify_feedback or "未获得明确验收结果"
         elif failed:
@@ -736,16 +833,16 @@ class PlanExecuteStateMachine:
                     f"当前步骤「{title}」尚未结算，请调用 todo_update 将其明确标记为 done（附 result 与 references）或 failed（说明阻塞原因）。",
                 )
 
+            continuations = 0
             while attempts <= self.policy.max_step_retries and not run.get("settled"):
-                attempts += 1
                 step_prompt = (
                     f"\n[当前节点：Executor 执行步骤 {idx + 1}/{len(todos)}] "
                     f"当前目标：{step.get('title', '')}。"
                     f"请专注完成此步骤，若修改了页面或工作区请自行核实结果后再调用 todo_update 将该步骤标记为 done，提供 result 与 references 工具证据；"
                     f"若遇到阻塞无法继续，请调用 todo_update 将该步骤标记为 failed 并说明原因。"
                 )
-                if attempts > 1:
-                    step_prompt += f"（第 {attempts} 次局部重试，上次原因：{last_error}）"
+                if attempts > 0 and last_error:
+                    step_prompt += f"（第 {attempts + 1} 次局部重试，上次原因：{last_error}）"
                 try:
                     outcome = await self.run_react_loop(
                         self.context,
@@ -757,9 +854,14 @@ class PlanExecuteStateMachine:
                         step_budget_rounds=DEFAULT_STEP_BUDGET_ROUNDS,
                     )
                     mutated_page = mutated_page or bool(outcome.get("mutated_page"))
+                    # Single-step yield: continue from next model request without consuming a failure retry.
+                    if outcome.get("step_yield") and not run.get("settled"):
+                        continuations += 1
+                        continue
+                    attempts += 1
                     step = next((t for t in run.get("todos", []) if t["id"] == step_id), None)
-                    # Layer 1: explicit failed exits retries immediately to trigger replanning.
-                    if outcome.get("step_marked_failed") or (step and step.get("status") == "failed"):
+                    # Layer 1: explicit failed or loop_blocked exits retries immediately to trigger replanning.
+                    if outcome.get("step_marked_failed") or outcome.get("loop_blocked") or (step and step.get("status") == "failed"):
                         last_error = str((step or {}).get("result") or outcome.get("error") or "步骤已标记为失败")
                         break
                     # Layer 1: explicit done with clean terminal state.
@@ -795,6 +897,7 @@ class PlanExecuteStateMachine:
                 except AppError as err:
                     if err.code in ("CONTEXT_LIMIT", "BUDGET_EXCEEDED", "STATE_INTEGRITY_ERROR"):
                         raise
+                    attempts += 1
                     last_error = str(err)
 
             if succeeded:

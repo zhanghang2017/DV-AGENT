@@ -3,9 +3,162 @@ from __future__ import annotations
 
 import copy
 import json
+import os
+import re
 from hashlib import sha256
+from typing import Any
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from .browser_state import browser_url_key
+
+GENERIC_LOCATOR_FIELDS: tuple[str, ...] = ("id", "url", "path", "file")
+_SENSITIVE_KEY_RE = re.compile(
+    r"(token|secret|password|passwd|api[_-]?key|auth|cookie|session|credential|private[_-]?key|sig|signature)",
+    re.IGNORECASE,
+)
+_WINDOWS_ABS_PATH_RE = re.compile(r"^[a-zA-Z]:[\\/]")
+_POSIX_ABS_PATH_RE = re.compile(r"^/(?:Users|home|var|tmp|etc|opt|mnt|Volumes|root|srv)/")
+
+
+def _sanitize_url_for_locator(raw: str) -> str:
+    try:
+        parts = urlsplit(raw)
+    except ValueError:
+        return raw[:48]
+    if parts.scheme not in ("http", "https") or not parts.hostname:
+        return raw
+    host = parts.hostname
+    if parts.port:
+        host = f"{host}:{parts.port}"
+    safe_query = [
+        (k, "[REDACTED]" if _SENSITIVE_KEY_RE.search(k) else v[:32])
+        for k, v in parse_qsl(parts.query, keep_blank_values=False)
+    ]
+    return urlunsplit((parts.scheme, host, parts.path, urlencode(safe_query), ""))
+
+
+def _sanitize_path_for_locator(raw: str) -> str:
+    normalized = raw.replace("\\", "/")
+    if _WINDOWS_ABS_PATH_RE.match(raw) or _POSIX_ABS_PATH_RE.match(normalized):
+        parts = [p for p in normalized.split("/") if p]
+        if len(parts) >= 2:
+            return f".../{parts[-2]}/{parts[-1]}"
+        return f".../{parts[-1]}" if parts else "..."
+    return raw
+
+
+def _sanitize_locator_scalar(key: str, value: Any, *, max_len: int = 48) -> str | None:
+    if _SENSITIVE_KEY_RE.search(key):
+        return "[REDACTED]"
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, (int, float)):
+        return str(value)[:max_len]
+    if isinstance(value, str):
+        clean = value.strip().replace("\n", " ").replace("\r", " ")
+        if not clean:
+            return None
+        if clean.startswith(("http://", "https://")):
+            clean = _sanitize_url_for_locator(clean)
+        elif key.lower() in {"path", "file", "filepath", "outputpath", "destination", "source"} or _WINDOWS_ABS_PATH_RE.match(clean) or _POSIX_ABS_PATH_RE.match(clean):
+            clean = _sanitize_path_for_locator(clean)
+        return (clean[: max_len - 3] + "...") if len(clean) > max_len else clean
+    return None
+
+
+def build_locator_summary(
+    args: Any,
+    locator_fields: tuple[str, ...] | list[str] | None = None,
+    *,
+    max_fields: int = 4,
+    max_array_items: int = 3,
+    max_total_chars: int = 180,
+) -> dict[str, Any]:
+    """Build a sanitized, bounded locator summary snapshot for compaction and recovery."""
+    if not isinstance(args, dict):
+        return {}
+    fields = tuple(f for f in (locator_fields or ()) if isinstance(f, str) and f.strip()) or GENERIC_LOCATOR_FIELDS
+    summary: dict[str, Any] = {}
+    used_chars = 0
+    for key in fields:
+        if len(summary) >= max_fields:
+            break
+        if key not in args:
+            continue
+        raw = args.get(key)
+        entry: Any = None
+        if isinstance(raw, list):
+            items: list[str] = []
+            for item in raw[:max_array_items]:
+                s = _sanitize_locator_scalar(key, item, max_len=32)
+                if s is not None:
+                    items.append(s)
+            if items:
+                if len(raw) > len(items):
+                    items.append(f"+{len(raw) - len(items)}")
+                entry = items
+        elif isinstance(raw, dict):
+            # Never serialize arbitrary nested blobs; extract up to 2 generic scalar identifiers if present.
+            nested: dict[str, str] = {}
+            for nk in GENERIC_LOCATOR_FIELDS:
+                if nk in raw:
+                    s = _sanitize_locator_scalar(nk, raw[nk], max_len=32)
+                    if s is not None:
+                        nested[nk] = s
+                if len(nested) >= 2:
+                    break
+            if nested:
+                entry = nested
+        else:
+            entry = _sanitize_locator_scalar(key, raw, max_len=48)
+        if entry is None:
+            continue
+        encoded_len = len(key) + len(json.dumps(entry, ensure_ascii=False)) + 2
+        if used_chars + encoded_len > max_total_chars:
+            if not summary:
+                text = str(entry)[: max(16, max_total_chars - len(key) - 4)]
+                summary[key] = text
+            break
+        summary[key] = entry
+        used_chars += encoded_len
+    return summary
+
+
+def is_valid_locator_summary(value: Any) -> bool:
+    if not isinstance(value, dict) or not value or len(value) > 8:
+        return False
+    for k, v in value.items():
+        if not isinstance(k, str) or not k.strip() or len(k) > 64:
+            return False
+        if isinstance(v, str):
+            if len(v) > 200:
+                return False
+        elif isinstance(v, list):
+            if len(v) > 8 or not all(isinstance(x, str) and len(x) <= 80 for x in v):
+                return False
+        elif isinstance(v, dict):
+            if len(v) > 4 or not all(isinstance(sk, str) and isinstance(sv, str) and len(sv) <= 80 for sk, sv in v.items()):
+                return False
+        else:
+            return False
+    return True
+
+
+def format_locator_summary(summary: dict[str, Any] | None, *, max_parts: int = 3) -> str:
+    if not isinstance(summary, dict) or not summary:
+        return ""
+    parts: list[str] = []
+    for k, v in summary.items():
+        if isinstance(v, list):
+            parts.append(f"{k}=[{','.join(str(x) for x in v)}]")
+        elif isinstance(v, dict):
+            inner = ",".join(f"{sk}={sv}" for sk, sv in v.items())
+            parts.append(f"{k}={{{inner}}}")
+        else:
+            parts.append(f"{k}={v}")
+        if len(parts) >= max_parts:
+            break
+    return ", ".join(parts)
 
 MAX_CONTEXT_UNCERTAIN_SUMMARY = 5
 NON_EVIDENCE_READONLY_TOOLS = {
@@ -90,12 +243,8 @@ def extract_action_target(tool_name: str, args, run: dict | None, *, last_known_
             or arg_dict.get("source")
             or ""
         )
-        node_id = str(arg_dict.get("nodeId") or "")
-        if path or node_id:
-            target = {"kind": "file", "path": path[:300]}
-            if node_id:
-                target["nodeId"] = node_id[:120]
-            return target
+        if path:
+            return {"kind": "file", "path": path[:300]}
         return None
     return None
 
@@ -121,9 +270,16 @@ def build_uncertain_record(
     source: str = "builtin",
     classification: str = "side_effect",
     last_known_url: str = "",
+    locator_fields: tuple[str, ...] | list[str] | None = None,
+    locator_summary: dict[str, Any] | None = None,
 ) -> dict:
     """Build execution-layer metadata for an uncertain write/unknown operation."""
     profile_id = str(run.get("profileId") or "")
+    snapshot = (
+        copy.deepcopy(locator_summary)
+        if is_valid_locator_summary(locator_summary)
+        else build_locator_summary(args, locator_fields)
+    )
     return {
         "id": call_id,
         "runId": str(run.get("runId") or ""),
@@ -132,6 +288,7 @@ def build_uncertain_record(
         "source": source,
         "classification": classification,
         "argSummary": summarize_args(args),
+        **({"locatorSummary": snapshot} if snapshot else {}),
         "target": extract_action_target(tool_name, args, run, last_known_url=last_known_url),
         "fingerprint": action_fingerprint(profile_id, tool_name, args, source=source),
         "status": "unknown",
@@ -154,6 +311,8 @@ def normalize_loaded_record(raw: dict) -> dict:
     item.setdefault("argSummary", "")
     item.setdefault("detail", "")
     item.setdefault("status", "unknown")
+    if "locatorSummary" in item and not is_valid_locator_summary(item.get("locatorSummary")):
+        item.pop("locatorSummary", None)
     item["effectCertainty"] = "unknown"
     if not has_target or not has_fingerprint:
         item["legacy"] = True

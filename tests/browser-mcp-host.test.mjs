@@ -400,12 +400,43 @@ test('Phase 1.2: Real Electron + DesktopHost + BrowserMcpHost concurrent profile
       (err) => err.code === 'FORBIDDEN_ISOLATED_CONTEXT',
     );
 
-    const uploadVerify = getText((await host.execute('browser.run', {
+    const uploadVerifyRes = await host.execute('browser.run', {
       runId: 'run-a',
       name: 'browser_evaluate',
       args: { function: '() => document.getElementById("file-result").textContent' },
-    })).result);
+    });
+    const uploadVerify = getText(uploadVerifyRes.result);
     assert.ok(uploadVerify.includes('secret-upload.txt:critical-upload-content'));
+    // Real Electron CDP Isolated World probe: pure read-only eval must return trustedReadOnly: true
+    assert.equal(uploadVerifyRes.result.trustedReadOnly, true, `expected trustedReadOnly: true on read-only DOM eval, got reason=${uploadVerifyRes.result.readOnlyProbeReason}`);
+
+    // Real Electron CDP Isolated World probe: DOM mutation must fail-closed (not trustedReadOnly)
+    const domMutRes = await host.execute('browser.run', {
+      runId: 'run-a',
+      name: 'browser_evaluate',
+      args: { function: '() => { document.getElementById("heading").textContent = "Mutated Heading"; return "ok"; }' },
+    });
+    assert.notEqual(domMutRes.result.trustedReadOnly, true, 'DOM mutation eval must not be marked trustedReadOnly');
+
+    // Real Electron CDP Isolated World probe: <canvas> pixel redraw must fail-closed (not trustedReadOnly)
+    const canvasSetupRes = await host.execute('browser.run', {
+      runId: 'run-a',
+      name: 'browser_evaluate',
+      args: { function: '() => { const c = document.createElement("canvas"); c.id = "ro-probe-canvas"; c.width = 64; c.height = 64; document.body.appendChild(c); return "added"; }' },
+    });
+    assert.notEqual(canvasSetupRes.result.trustedReadOnly, true);
+    const canvasReadRes = await host.execute('browser.run', {
+      runId: 'run-a',
+      name: 'browser_evaluate',
+      args: { function: '() => document.getElementById("ro-probe-canvas").width' },
+    });
+    assert.equal(canvasReadRes.result.trustedReadOnly, true, 'reading canvas dimensions without drawing must be trustedReadOnly');
+    const canvasDrawRes = await host.execute('browser.run', {
+      runId: 'run-a',
+      name: 'browser_evaluate',
+      args: { function: '() => { const ctx = document.getElementById("ro-probe-canvas").getContext("2d"); ctx.fillStyle = "#ff0000"; ctx.fillRect(0, 0, 64, 64); return "drawn"; }' },
+    });
+    assert.notEqual(canvasDrawRes.result.trustedReadOnly, true, 'canvas pixel draw must not be marked trustedReadOnly');
 
     // 5. Cancellation while async browser_evaluate is running -> 5-state lifecycle (outcome_unknown -> recovering -> idle)
     const slowEval = host.execute('browser.run', {
@@ -715,16 +746,16 @@ test('Phase 1.5: createEvaluateReadOnlyProbe uses isolated CDP world and fails c
           }
           if (method === 'Page.createIsolatedWorld') {
             assert.equal(params.frameId, 'frame-main');
-            assert.equal(params.grantUniveralAccess, false);
+            assert.equal('grantUniveralAccess' in params, false);
             return { executionContextId: 42 };
           }
           if (method === 'Runtime.evaluate') {
             assert.equal(params.contextId, 42);
             if (!params.awaitPromise) {
-              return { result: { value: { ok: true, unreadable: preUnreadable } } };
+              return { result: { value: { ok: true, unreadable: preUnreadable, reason: preUnreadable ? 'unreadable_canvas' : '' } } };
             }
             if (throwPost) throw new Error('isolated world destroyed');
-            return { result: { value: { ok: postOk, trustedReadOnly: postTrusted } } };
+            return { result: { value: { ok: postOk, trustedReadOnly: postTrusted, reason: postTrusted ? undefined : 'dom_mutated' } } };
           }
           throw new Error(`unexpected CDP method: ${method}`);
         },
@@ -735,31 +766,65 @@ test('Phase 1.5: createEvaluateReadOnlyProbe uses isolated CDP world and fails c
     }),
   });
 
-  // 1. Clean read-only evaluation -> returns true and detaches CDP session
+  // 1. Clean read-only evaluation -> returns { trustedReadOnly: true, probeMs } and detaches CDP session
   const probe1 = await createEvaluateReadOnlyProbe(makeFakePage());
   assert.ok(probe1);
-  assert.equal(await probe1.verifyReadOnly(), true);
+  const res1 = await probe1.verifyReadOnly();
+  assert.equal(res1.trustedReadOnly, true);
+  assert.equal(typeof res1.probeMs, 'number');
   assert.equal(detached, true);
+  await probe1.dispose(); // idempotent dispose
 
-  // 2. Mutation detected in post-probe -> returns false (fail-closed)
+  // 2. Mutation detected in post-probe -> returns { trustedReadOnly: false, reason: 'dom_mutated', probeMs }
   detached = false;
   postTrusted = false;
   const probe2 = await createEvaluateReadOnlyProbe(makeFakePage());
   assert.ok(probe2);
-  assert.equal(await probe2.verifyReadOnly(), false);
+  const res2 = await probe2.verifyReadOnly();
+  assert.equal(res2.trustedReadOnly, false);
+  assert.equal(res2.reason, 'dom_mutated');
+  assert.equal(typeof res2.probeMs, 'number');
   assert.equal(detached, true);
 
-  // 3. Unreadable canvas in pre-probe -> returns null immediately and detaches
+  // 3. Unreadable canvas in pre-probe -> returns disposable degraded probe (never null) and detaches immediately
   detached = false;
   const probe3 = await createEvaluateReadOnlyProbe(makeFakePage({ preUnreadable: true }));
-  assert.equal(probe3, null);
+  assert.ok(probe3);
   assert.equal(detached, true);
+  const res3 = await probe3.verifyReadOnly();
+  assert.equal(res3.trustedReadOnly, false);
+  assert.equal(res3.reason, 'unreadable_canvas');
 
-  // 4. Error in post-probe -> fails closed (false) and detaches
+  // 4. Error in post-probe -> fails closed ({ trustedReadOnly: false, reason: 'cdp_error' }) and detaches
   detached = false;
   postTrusted = true;
   const probe4 = await createEvaluateReadOnlyProbe(makeFakePage({ throwPost: true }));
   assert.ok(probe4);
-  assert.equal(await probe4.verifyReadOnly(), false);
+  const res4 = await probe4.verifyReadOnly();
+  assert.equal(res4.trustedReadOnly, false);
+  assert.equal(res4.reason, 'cdp_error');
   assert.equal(detached, true);
+
+  // 5. Closed page / missing context -> degraded probes with explicit reasons
+  const probeClosed = await createEvaluateReadOnlyProbe({ isClosed: () => true });
+  assert.equal((await probeClosed.verifyReadOnly()).reason, 'page_closed');
+  const probeNoCtx = await createEvaluateReadOnlyProbe({ isClosed: () => false, context: () => null });
+  assert.equal((await probeNoCtx.verifyReadOnly()).reason, 'no_cdp_session');
+
+  // 6. Pre-probe timeout detaches late-arriving CDP session
+  let lateDetached = false;
+  let resolveLateSession;
+  const latePage = {
+    isClosed: () => false,
+    context: () => ({
+      newCDPSession: () => new Promise((resolve) => {
+        resolveLateSession = resolve;
+      }),
+    }),
+  };
+  const probeTimeout = await createEvaluateReadOnlyProbe(latePage);
+  assert.equal((await probeTimeout.verifyReadOnly()).reason, 'pre_probe_timeout');
+  resolveLateSession({ detach: async () => { lateDetached = true; } });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(lateDetached, true);
 });

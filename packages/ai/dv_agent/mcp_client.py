@@ -183,10 +183,21 @@ class MCPManager:
                 if config.get("builtinTrusted") is True and isinstance(config.get("builtinToolEffectTypes"), dict)
                 else {}
             )
+            builtin_locators = (
+                config.get("builtinToolLocatorFields")
+                if config.get("builtinTrusted") is True and isinstance(config.get("builtinToolLocatorFields"), dict)
+                else {}
+            )
             for i, tool in enumerate(record["tools"]):
                 alias = "mcp_" + hashlib.sha256(config["id"].encode()).hexdigest()[:12] + "_" + str(i)
                 raw_effect_type = builtin_effects.get(tool["name"])
                 effect_type = raw_effect_type if raw_effect_type in {"read", "mutation", "artifact", "navigation"} else None
+                raw_locators = builtin_locators.get(tool["name"])
+                locator_fields = (
+                    tuple(f.strip() for f in raw_locators if isinstance(f, str) and f.strip())
+                    if isinstance(raw_locators, (list, tuple))
+                    else ()
+                )
                 entries.append({
                     "server": config["id"],
                     "original": tool["name"],
@@ -195,6 +206,7 @@ class MCPManager:
                     "classification": mcp_classification(config, tool),
                     "effectType": effect_type,
                     "builtinTrusted": config.get("builtinTrusted") is True,
+                    "locatorFields": locator_fields,
                     "readOnlyHint": (tool.get("annotations") or {}).get("readOnlyHint") is True,
                     "definition": {"type": "function", "function": {
                         "name": alias, "description": (config["name"] + ": " + tool.get("description", tool["name"]))[:2000], "parameters": tool["inputSchema"]}},

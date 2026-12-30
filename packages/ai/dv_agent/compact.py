@@ -325,13 +325,51 @@ def _extract_result_ref(raw: str) -> str:
     return ""
 
 
+def _strip_untrusted_fence(raw: str) -> str:
+    """Strip one or more outer <untrusted_page_content ...>...</untrusted_page_content> fences."""
+    text = raw if isinstance(raw, str) else ""
+    while True:
+        stripped = text.strip()
+        if not stripped.startswith("<untrusted_page_content"):
+            break
+        start_end = stripped.find(">")
+        if start_end < 0:
+            break
+        end_idx = stripped.rfind("</untrusted_page_content>")
+        if end_idx > start_end:
+            text = stripped[start_end + 1 : end_idx].strip()
+        else:
+            text = stripped[start_end + 1 :].strip()
+            break
+    return text
+
+
+def _is_entry_skill_read(tool_name: str, tool_args: dict[str, Any] | None) -> bool:
+    """Return True when a skill_read call loads the entry SKILL.md handbook."""
+    if tool_name != "skill_read":
+        return False
+    args = tool_args if isinstance(tool_args, dict) else {}
+    if isinstance(args.get("files"), list):
+        files = [str(f or "").strip() for f in args["files"] if str(f or "").strip()]
+        return bool(files) and all(f == "SKILL.md" for f in files)
+    target = str(args.get("file") or "SKILL.md").strip() or "SKILL.md"
+    return target == "SKILL.md"
+
+
+def _evicted_call_ids(chat: dict) -> set[str]:
+    compact_state = chat.get("compact") if isinstance(chat.get("compact"), dict) else {}
+    evicted = compact_state.get("evicted")
+    if not isinstance(evicted, list):
+        return set()
+    return {
+        str(item.get("callId") or "").strip()
+        for item in evicted
+        if isinstance(item, dict) and str(item.get("callId") or "").strip()
+    }
+
+
 def _unwrap_json_payload(raw: str):
-    text = raw.strip()
-    if text.startswith("<untrusted_page_content"):
-        gt = text.find(">")
-        end = text.rfind("</untrusted_page_content>")
-        if gt != -1:
-            text = (text[gt + 1 : end] if end > gt else text[gt + 1 :]).strip()
+    text = _strip_untrusted_fence(raw).strip()
     try:
         return json.loads(text)
     except (ValueError, TypeError):
@@ -427,7 +465,7 @@ def _summarize_cleared_payload(data: Any) -> str:
             elif isinstance(v, str) and 0 < len(v) <= 96:
                 summary_parts.append(f"{k}={v}")
             elif isinstance(v, dict):
-                sub_val = v.get("path") or v.get("designId") or v.get("id") or v.get("url")
+                sub_val = v.get("path") or v.get("id") or v.get("url") or v.get("file")
                 if isinstance(sub_val, str) and 0 < len(sub_val) <= 96:
                     summary_parts.append(f"{k}={sub_val}")
         return " · " + "; ".join(summary_parts)[:320]
@@ -624,6 +662,7 @@ def _build_deterministic_fallback_summary(
     messages: list[dict],
     *,
     max_chars: int = 4500,
+    locator_summaries: dict[str, dict[str, Any]] | None = None,
 ) -> str:
     """Offline deterministic mechanical compaction when LLM summarization fails near hard context limits."""
     sections: list[str] = ["[确定性操作历史摘要（模型压缩不可用时的硬兜底；用户要求见上方独立事实记录）]"]
@@ -654,10 +693,20 @@ def _build_deterministic_fallback_summary(
             raw = str(msg.get("content") or "")
             data = _unwrap_json_payload(raw)
             hints: list[str] = []
-            for k in ("url", "nodeId", "file", "path", "id", "designId"):
-                v = targs.get(k)
-                if isinstance(v, str) and v.strip():
-                    hints.append(f"{k}={v.strip()[:80]}")
+            saved_locator = (locator_summaries or {}).get(cid)
+            if isinstance(saved_locator, dict) and saved_locator:
+                from .uncertain_actions import format_locator_summary
+
+                formatted_loc = format_locator_summary(saved_locator, max_parts=4)
+                if formatted_loc:
+                    hints.append(formatted_loc[:120])
+            else:
+                from .uncertain_actions import build_locator_summary, format_locator_summary
+
+                fallback_loc = build_locator_summary(targs)
+                formatted_loc = format_locator_summary(fallback_loc, max_parts=4)
+                if formatted_loc:
+                    hints.append(formatted_loc[:120])
             if isinstance(data, dict):
                 for rk in ("resultRef", "ref", "imageId", "attachmentId", "path", "url"):
                     rv = data.get(rk)
@@ -861,22 +910,21 @@ _DEFAULT_REFERENCE_TOOLS = frozenset({"skill_read", "doc_read", "artifact_read",
 
 _COMPACT_TARGET_ARG_KEYS = (
     "file",
-    "files",
     "path",
-    "nodeId",
-    "nodeIds",
     "id",
     "url",
-    "ref",
-    "resultRef",
-    "query",
-    "expr",
-    "name",
 )
 
 
-def _format_compact_call_target(tname: str, targs: dict[str, Any]) -> str:
+def _format_compact_call_target(
+    tname: str,
+    targs: dict[str, Any],
+    *,
+    locator_summary: dict[str, Any] | None = None,
+) -> str:
     """Format a concise toolName(k=v, ...) identifier for Micro-Compact placeholders."""
+    from .uncertain_actions import build_locator_summary, format_locator_summary, is_valid_locator_summary
+
     display_name = tname or "tool"
     effective_args = targs if isinstance(targs, dict) else {}
     if display_name == "tool_invoke" and isinstance(effective_args.get("name"), str) and effective_args["name"].strip():
@@ -884,24 +932,12 @@ def _format_compact_call_target(tname: str, targs: dict[str, Any]) -> str:
         inner_args = effective_args.get("arguments")
         if isinstance(inner_args, dict):
             effective_args = inner_args
-    parts: list[str] = []
-    for key in _COMPACT_TARGET_ARG_KEYS:
-        if key not in effective_args:
-            continue
-        val = effective_args.get(key)
-        if isinstance(val, str) and val.strip():
-            clean = val.strip().replace("\n", " ")
-            if len(clean) > 48:
-                clean = clean[:45] + "..."
-            parts.append(f"{key}={clean}")
-        elif isinstance(val, list) and val:
-            sample = [str(x).strip()[:24] for x in val[:2] if str(x).strip()]
-            if sample:
-                suffix = f"+{len(val) - len(sample)}" if len(val) > len(sample) else ""
-                parts.append(f"{key}=[{','.join(sample)}{suffix}]")
-        if len(parts) >= 2:
-            break
-    return f"{display_name}({', '.join(parts)})" if parts else display_name
+    if is_valid_locator_summary(locator_summary):
+        formatted = format_locator_summary(locator_summary, max_parts=3)
+        return f"{display_name}({formatted})" if formatted else display_name
+    fallback = build_locator_summary(effective_args, _COMPACT_TARGET_ARG_KEYS, max_fields=2)
+    formatted = format_locator_summary(fallback, max_parts=2)
+    return f"{display_name}({formatted})" if formatted else display_name
 
 
 async def _micro_compact_slice(
@@ -913,14 +949,38 @@ async def _micro_compact_slice(
     target_tokens_to_save: int | None = None,
     reference_target_tokens_to_save: int | None = None,
     reference_tools: set[str] | frozenset[str] | None = None,
+    locator_summaries: dict[str, dict[str, Any]] | None = None,
+    recent_protect_rounds: int = 0,
+    recent_protect_token_cap: int | None = None,
+    active_resource_token_cap: int | None = None,
+    context_resources: list[dict[str, Any]] | None = None,
+    last_accessed_rounds: dict[str, int] | None = None,
+    protected_call_ids: set[str] | frozenset[str] | None = None,
+    current_round: int = 0,
 ) -> tuple[list[dict], list[dict[str, Any]]]:
-    """Zero-LLM programmatic pre-compaction with two-pass priority: fold observations first, then LRU reference docs only if still needed."""
+    """Zero-LLM programmatic pre-compaction ordered by ContextResource value, recency protection, and LRU/savable tokens."""
+    from .context_resources import compute_resource_fold_tier
+
+    res_by_ref: dict[str, dict[str, Any]] = {}
+    res_by_call_id: dict[str, dict[str, Any]] = {}
+    for res in context_resources or ():
+        if not isinstance(res, dict):
+            continue
+        if isinstance(res.get("ref"), str) and res["ref"].strip():
+            res_by_ref[res["ref"].strip()] = res
+        if isinstance(res.get("sourceCallId"), str) and res["sourceCallId"].strip():
+            res_by_call_id[res["sourceCallId"].strip()] = res
     call_meta: dict[str, tuple[str, dict[str, Any]]] = {}
     call_order: dict[tuple[str, str], str] = {}
+    call_round_idx: dict[str, int] = {}
+    round_seq = 0
     for msg in messages:
         if msg.get("role") != "assistant":
             continue
-        for tc in msg.get("tool_calls") or []:
+        tcs = msg.get("tool_calls") or []
+        if tcs:
+            round_seq += 1
+        for tc in tcs:
             if not isinstance(tc, dict) or not tc.get("id"):
                 continue
             cid = str(tc["id"])
@@ -933,121 +993,243 @@ async def _micro_compact_slice(
                 parsed_args = {}
             call_meta[cid] = (name, parsed_args if isinstance(parsed_args, dict) else {})
             call_order[(name, raw_args)] = cid
+            call_round_idx[cid] = round_seq
 
     ref_tools = reference_tools if reference_tools is not None else _DEFAULT_REFERENCE_TOOLS
+    accessed_map = last_accessed_rounds if isinstance(last_accessed_rounds, dict) else {}
+    hard_protected = set(protected_call_ids or ())
+    effective_current_round = max(current_round, round_seq)
     compacted = copy.deepcopy(messages)
     evicted: list[dict[str, Any]] = []
     saved_tokens = 0
-    for folding_reference in (False, True):
+
+    # First pass: collect candidate tool messages with ContextResource value tier, last access round, and estimated tokens.
+    candidates: list[dict[str, Any]] = []
+    recent_protected_tokens = 0
+    active_protected_tokens = 0
+    for idx, msg in enumerate(compacted):
+        if msg.get("role") != "tool" or not isinstance(msg.get("content"), str):
+            continue
+        content = msg["content"]
+        if content.startswith("[工具结果已清除]") or content.startswith("[已折叠工具结果"):
+            continue
+        cid = str(msg.get("tool_call_id") or "")
+        tname, targs = call_meta.get(cid, (str(msg.get("name") or "tool"), {}))
+        if tname in _MICRO_COMPACT_PROTECTED_TOOLS:
+            continue
+        if _is_entry_skill_read(tname, targs):
+            continue
+        if cid and cid in hard_protected:
+            continue
+
+        # Strip stale inline image attachment payloads in older tool messages (keep metadata/imageId).
+        if isinstance(msg.get("attachments"), list) and msg["attachments"]:
+            msg["attachments"] = [
+                {k: v for k, v in att.items() if k in ("id", "imageId", "name", "mimeType", "width", "height")}
+                for att in msg["attachments"]
+                if isinstance(att, dict)
+            ]
+
+        parsed = _unwrap_json_payload(content)
+        raw_args_key = json.dumps(targs, sort_keys=True, ensure_ascii=False)
+        is_superseded_dup = bool(cid and any(
+            k[0] == tname and v != cid and k[1] == raw_args_key
+            for k, v in call_order.items()
+        ))
+        is_ack_receipt = (
+            isinstance(parsed, dict)
+            and len(content) <= 600
+            and (
+                parsed.get("cached") is True
+                or (set(parsed.keys()) <= {"ok", "status", "success", "message", "notice"} and parsed.get("ok") is not False)
+            )
+        )
+        is_ref = tname in ref_tools
+        ref_id = _extract_result_ref(content)
+        if not ref_id and tname == "tool_result_read":
+            orig_ref = (
+                targs.get("ref")
+                or targs.get("resultRef")
+                or (parsed.get("ref") if isinstance(parsed, dict) else None)
+            )
+            if isinstance(orig_ref, str) and orig_ref.strip():
+                ref_id = orig_ref.strip()
+
+        matched_resource = res_by_ref.get(ref_id) if ref_id else None
+        if matched_resource is None and cid:
+            matched_resource = res_by_call_id.get(cid)
+        if matched_resource is None and tname == "skill_read" and isinstance(targs.get("id"), str):
+            skill_ref_key = f"skill:{targs['id']}:{targs.get('file') or 'SKILL.md'}"
+            matched_resource = res_by_ref.get(skill_ref_key)
+
+        created_r = call_round_idx.get(cid, 0)
+        res_last_r = int(matched_resource.get("lastAccessedRound") or 0) if isinstance(matched_resource, dict) else 0
+        reaccess_r = max(
+            int(accessed_map.get(cid) or 0) if cid else 0,
+            int(accessed_map.get(ref_id) or 0) if ref_id else 0,
+            res_last_r,
+        )
+        last_access_r = max(created_r, reaccess_r)
+        is_recent = (
+            recent_protect_rounds > 0
+            and effective_current_round > 0
+            and last_access_r > 0
+            and (effective_current_round - last_access_r) < recent_protect_rounds
+        )
+        est_tokens = estimate_text_tokens(content)
+
+        if (is_superseded_dup or is_ack_receipt) and len(content) > 120:
+            tier = 1 if is_superseded_dup else 2
+        elif len(content) <= fold_threshold:
+            continue
+        elif tname in {"browser_snapshot", "browser_take_screenshot"} and not is_recent:
+            tier = 2
+        else:
+            tier = compute_resource_fold_tier(
+                matched_resource,
+                is_dup=is_superseded_dup,
+                is_ack=is_ack_receipt,
+                is_recent=is_recent,
+                is_ref=is_ref,
+            )
+            if tier == 6:
+                active_protected_tokens += est_tokens
+                if is_recent:
+                    recent_protected_tokens += est_tokens
+            elif tier == 7:
+                # Overlapping budgets count each resource once (Section 3.3).
+                active_protected_tokens += est_tokens
+
+        reread_weight = int(matched_resource.get("rereadWeight") or 0) if isinstance(matched_resource, dict) else 0
+        candidates.append({
+            "idx": idx,
+            "msg": msg,
+            "cid": cid,
+            "tname": tname,
+            "targs": targs,
+            "content": content,
+            "parsed": parsed,
+            "ref": ref_id,
+            "is_ref": is_ref,
+            "is_recent": is_recent,
+            "is_superseded_dup": is_superseded_dup,
+            "is_ack_receipt": is_ack_receipt,
+            "tier": tier,
+            "reread_weight": reread_weight,
+            "last_access_r": last_access_r,
+            "est_tokens": est_tokens,
+        })
+
+    # Sort by tier ascending (lowest value first), reread weight ascending, LRU oldest first, then largest savable tokens.
+    candidates.sort(key=lambda c: (c["tier"], c["reread_weight"], c["last_access_r"], c["idx"], -c["est_tokens"]))
+
+    protected_recent_kept = recent_protected_tokens
+    protected_active_kept = active_protected_tokens
+    for cand in candidates:
+        is_ref = cand["is_ref"]
         pass_target = (
             reference_target_tokens_to_save
-            if (folding_reference and reference_target_tokens_to_save is not None)
+            if (is_ref and reference_target_tokens_to_save is not None)
             else target_tokens_to_save
         )
         if pass_target is not None and saved_tokens >= pass_target:
-            break
-        for msg in compacted:
-            if pass_target is not None and saved_tokens >= pass_target:
-                break
-            if msg.get("role") != "tool" or not isinstance(msg.get("content"), str):
+            if cand["tier"] >= 4:
                 continue
-            content = msg["content"]
-            if content.startswith("[工具结果已清除]") or content.startswith("[已折叠工具结果"):
+        # Tier 7 (critical core inputs / constraints) is protected unless active resource budget is exceeded.
+        if cand["tier"] == 7:
+            if active_resource_token_cap is None or protected_active_kept <= active_resource_token_cap:
                 continue
-            cid = str(msg.get("tool_call_id") or "")
-            tname, targs = call_meta.get(cid, (str(msg.get("name") or "tool"), {}))
-            if tname in _MICRO_COMPACT_PROTECTED_TOOLS:
-                continue
-            if (tname in ref_tools) != folding_reference:
-                continue
-            parsed = _unwrap_json_payload(content)
-
-            # Strip stale inline image attachment payloads in older tool messages (keep metadata/imageId).
-            if isinstance(msg.get("attachments"), list) and msg["attachments"]:
-                msg["attachments"] = [
-                    {k: v for k, v in att.items() if k in ("id", "imageId", "name", "mimeType", "width", "height")}
-                    for att in msg["attachments"]
-                    if isinstance(att, dict)
-                ]
-
-            # Fold superseded duplicate calls or short cached/ack receipts.
-            raw_args_key = json.dumps(targs, sort_keys=True, ensure_ascii=False)
-            is_superseded_dup = bool(cid and any(
-                k[0] == tname and v != cid and k[1] == raw_args_key
-                for k, v in call_order.items()
-            ))
-            is_ack_receipt = (
-                isinstance(parsed, dict)
-                and len(content) <= 600
-                and (
-                    parsed.get("cached") is True
-                    or (set(parsed.keys()) <= {"ok", "status", "success", "message", "notice"} and parsed.get("ok") is not False)
-                )
+            protected_active_kept = max(0, protected_active_kept - cand["est_tokens"])
+        # Tier 6 (active working set / recent) respects 15% recent cap and 20% active resource cap (counted once).
+        elif cand["tier"] == 6:
+            within_recent = cand["is_recent"] and (
+                recent_protect_token_cap is None or protected_recent_kept <= recent_protect_token_cap
             )
-            if (is_superseded_dup or is_ack_receipt) and len(content) > 120:
-                placeholder = f"[已折叠工具结果: {tname} · 原长 {len(content)} 字符（已覆盖/确认回执）]"
-                saved_tokens += max(0, estimate_text_tokens(content) - estimate_text_tokens(placeholder))
-                msg["content"] = placeholder
-                if cid:
-                    evicted.append({"callId": cid, "tool": tname, "placeholder": placeholder})
+            within_active = (
+                active_resource_token_cap is None or protected_active_kept <= active_resource_token_cap
+            )
+            if within_recent or (not cand["is_recent"] and within_active):
                 continue
+            if cand["is_recent"]:
+                protected_recent_kept = max(0, protected_recent_kept - cand["est_tokens"])
+            protected_active_kept = max(0, protected_active_kept - cand["est_tokens"])
 
-            if len(content) <= fold_threshold:
-                continue
+        msg = cand["msg"]
+        content = cand["content"]
+        cid = cand["cid"]
+        tname = cand["tname"]
+        targs = cand["targs"]
+        parsed = cand["parsed"]
+        ref = cand["ref"]
 
-            ref = _extract_result_ref(content)
-            if not ref and tname == "tool_result_read":
-                orig_ref = (
-                    targs.get("ref")
-                    or targs.get("resultRef")
-                    or (parsed.get("ref") if isinstance(parsed, dict) else None)
-                )
-                if isinstance(orig_ref, str) and orig_ref.strip():
-                    ref = orig_ref.strip()
-            if not ref and tname != "tool_result_read" and callable(host) and run_id:
-                try:
-                    saved = await host(
-                        "toolResult.save",
-                        {
-                            "runId": run_id,
-                            "tool": tname,
-                            "content": content,
-                            "callId": cid,
-                            "outputIndex": 0,
-                            "holderKind": "message",
-                            "holderId": cid,
-                        },
-                    )
-                    if isinstance(saved, dict) and isinstance(saved.get("ref"), str) and saved["ref"].strip():
-                        ref = saved["ref"].strip()
-                except Exception:
-                    ref = ""
-
-            shape_hint = ""
-            if isinstance(parsed, dict):
-                top_type = str(parsed.get("topLevelType") or "object")
-                keys_preview = ", ".join(str(k) for k in list(parsed.keys())[:6])
-                shape_hint = f" · {top_type}({keys_preview})"
-            elif isinstance(parsed, list):
-                shape_hint = f" · array[{len(parsed)}]"
-
-            if ref:
-                target_label = _format_compact_call_target(tname, targs)
-                placeholder = (
-                    f"[已折叠工具结果: {target_label} · 原长 {len(content)} 字符{shape_hint} · "
-                    f"如需原文请用 tool_result_read(ref={ref!r}) 读取]"
-                )
-            else:
-                placeholder = _mask_tool_observation(content, tname, targs)
+        if (cand["is_superseded_dup"] or cand["is_ack_receipt"]) and len(content) > 120:
+            placeholder = f"[已折叠工具结果: {tname} · 原长 {len(content)} 字符（已覆盖/确认回执）]"
             saved_tokens += max(0, estimate_text_tokens(content) - estimate_text_tokens(placeholder))
             msg["content"] = placeholder
             if cid:
-                evicted.append({
-                    "callId": cid,
-                    "tool": tname,
-                    **({"resultRef": ref} if ref else {}),
-                    "placeholder": placeholder,
-                })
+                evicted.append({"callId": cid, "tool": tname, "tier": cand["tier"], "placeholder": placeholder})
+            continue
+
+        if not ref and tname != "tool_result_read" and callable(host) and run_id:
+            try:
+                raw_to_save = _strip_untrusted_fence(content)
+                saved = await host(
+                    "toolResult.save",
+                    {
+                        "runId": run_id,
+                        "tool": tname,
+                        "content": raw_to_save,
+                        "callId": cid,
+                        "outputIndex": 0,
+                        "holderKind": "message",
+                        "holderId": cid,
+                    },
+                )
+                if isinstance(saved, dict) and isinstance(saved.get("ref"), str) and saved["ref"].strip():
+                    ref = saved["ref"].strip()
+            except Exception:
+                ref = ""
+
+        shape_hint = ""
+        if isinstance(parsed, dict):
+            top_type = str(parsed.get("topLevelType") or "object")
+            keys_preview = ", ".join(str(k) for k in list(parsed.keys())[:6])
+            shape_hint = f" · {top_type}({keys_preview})"
+        elif isinstance(parsed, list):
+            shape_hint = f" · array[{len(parsed)}]"
+        trust_tag = " · untrusted" if "<untrusted_page_content" in content else ""
+
+        if ref:
+            target_label = _format_compact_call_target(
+                tname,
+                targs,
+                locator_summary=(locator_summaries or {}).get(cid),
+            )
+            # Preserve a concise heading/lead preview when no structured shape_hint is available.
+            preview_part = ""
+            if not shape_hint:
+                first_line = next((ln.strip() for ln in _strip_untrusted_fence(content).splitlines() if ln.strip()), "")
+                if first_line:
+                    preview_part = f" · {first_line[:48]}{'…' if len(first_line) > 48 else ''}"
+            placeholder = (
+                f"[已折叠工具结果: {target_label} · 原长 {len(content)} 字符{shape_hint}{trust_tag}{preview_part} · "
+                f"如需原文请用 tool_result_read(ref={ref!r}) 读取]"
+            )
+        else:
+            placeholder = _mask_tool_observation(content, tname, targs)
+        # Enforce 512-token cap on single structured summary placeholder.
+        if estimate_text_tokens(placeholder) > 512:
+            placeholder = placeholder[:1500] + "...]"
+        saved_tokens += max(0, estimate_text_tokens(content) - estimate_text_tokens(placeholder))
+        msg["content"] = placeholder
+        if cid:
+            evicted.append({
+                "callId": cid,
+                "tool": tname,
+                "tier": cand["tier"],
+                **({"resultRef": ref} if ref else {}),
+                "placeholder": placeholder,
+            })
 
     return compacted, evicted
 
@@ -1067,6 +1249,11 @@ async def compact_history(
     host=None,
     run_id="",
     reference_tools: set[str] | frozenset[str] | None = None,
+    force_mechanical: bool = False,
+    last_accessed_rounds: dict[str, int] | None = None,
+    protected_call_ids: set[str] | frozenset[str] | None = None,
+    context_resources: list[dict[str, Any]] | None = None,
+    current_round: int = 0,
 ):
     """Assemble Append-only history and run single-pass compaction at 80% with 95% deterministic hard fallback."""
     from .context_projection import (
@@ -1076,6 +1263,13 @@ async def compact_history(
         validate_candidate_projection,
     )
 
+    from .uncertain_actions import is_valid_locator_summary
+
+    locator_summaries: dict[str, dict[str, Any]] = {}
+    for tr in chat.get("traces") or []:
+        if isinstance(tr, dict) and tr.get("id") and is_valid_locator_summary(tr.get("locatorSummary")):
+            locator_summaries[str(tr["id"])] = tr["locatorSummary"]
+
     upto, summary, tail = history_parts(chat)
     compact_state = chat.get("compact") if isinstance(chat.get("compact"), dict) else {}
     committed_evicted = list(compact_state.get("evicted") or [])
@@ -1084,7 +1278,7 @@ async def compact_history(
     if committed_evicted or legacy_upto > 0:
         tail, _replayed = replay_evicted_tool_bodies(tail, committed_evicted, raw_upto=legacy_upto)
     failed_attempt = compact_state.get("failedAttempt") if isinstance(compact_state.get("failedAttempt"), dict) else None
-    should_auto = not manual and auto_trigger > 0 and current_tokens >= auto_trigger
+    should_auto = (not manual and auto_trigger > 0 and current_tokens >= auto_trigger) or (not manual and force_mechanical)
     compacted_now = False
     budget = resolve_context_budget(model_config, allow_max_tokens=allow_max_tokens)
 
@@ -1104,7 +1298,7 @@ async def compact_history(
         prev_failures = int((failed_attempt or {}).get("consecutiveFailures") or 0)
         prev_tail_units = (failed_attempt or {}).get("tailUnits")
         prev_user_turns = (failed_attempt or {}).get("userTurns")
-        hard_fallback_due = tokens_before >= int(budget["hard_fallback_trigger"])
+        hard_fallback_due = force_mechanical or tokens_before >= int(budget["hard_fallback_trigger"])
         in_cooldown = False
         if not manual and failed_attempt and not hard_fallback_due:
             if failed_attempt.get("fingerprint") == proj_fp:
@@ -1125,13 +1319,26 @@ async def compact_history(
             pass
         else:
             # Stage 1 (Zero-LLM Micro-Compact): programmatically fold oversized historical tool bodies before LLM summarization.
+            # Cap at 1 consecutive micro-compact between Stage-2 summaries to prevent repeated KV-cache invalidation + re-read thrashing.
             micro_tail = tail
             micro_evicted: list[dict[str, Any]] = []
-            if not manual and not hard_fallback_due and split > 0:
-                desired_waterline = int(auto_trigger * 0.55) if auto_trigger > 0 else int(budget["target_tokens"] * 0.75)
+            consecutive_micro = int(compact_state.get("consecutiveMicroCount") or 0)
+            if not manual and not hard_fallback_due and split > 0 and consecutive_micro < 1:
+                # Adaptive Micro-Compact target: 75% normal, 65% under high growth (recent 3-round avg > 5% input_budget).
+                recent_batches = [u for u in units if u.kind == "tool_batch"][-3:]
+                recent_avg_tokens = (
+                    sum(estimate_messages_tokens(tail[u.start : u.end]) for u in recent_batches) / len(recent_batches)
+                    if recent_batches
+                    else 0.0
+                )
+                high_growth = recent_avg_tokens > (budget["input_budget"] * 0.05)
+                target_ratio = 0.65 if high_growth else 0.75
+                desired_waterline = int(auto_trigger * target_ratio) if auto_trigger > 0 else int(budget["target_tokens"] * 0.75)
                 target_to_save = max(0, tokens_before - desired_waterline)
-                ref_comfort_waterline = int(auto_trigger * 0.70) if auto_trigger > 0 else int(budget["target_tokens"] * 0.85)
+                ref_comfort_waterline = int(auto_trigger * min(0.82, target_ratio + 0.07)) if auto_trigger > 0 else int(budget["target_tokens"] * 0.85)
                 ref_target_to_save = max(0, tokens_before - ref_comfort_waterline)
+                recent_cap = int(budget["input_budget"] * 0.15)
+                active_cap = int(budget["input_budget"] * 0.20)
                 micro_prefix, micro_evicted = await _micro_compact_slice(
                     tail[:split],
                     host=host,
@@ -1139,6 +1346,14 @@ async def compact_history(
                     target_tokens_to_save=target_to_save if target_to_save > 0 else None,
                     reference_target_tokens_to_save=ref_target_to_save,
                     reference_tools=reference_tools,
+                    locator_summaries=locator_summaries,
+                    recent_protect_rounds=4,
+                    recent_protect_token_cap=recent_cap,
+                    active_resource_token_cap=active_cap,
+                    context_resources=context_resources,
+                    last_accessed_rounds=last_accessed_rounds,
+                    protected_call_ids=protected_call_ids,
+                    current_round=current_round,
                 )
                 if micro_evicted:
                     micro_tail = [*micro_prefix, *tail[split:]]
@@ -1156,13 +1371,20 @@ async def compact_history(
                         next_compact["upto"] = upto
                         next_compact["summary"] = summary
                         next_compact["evicted"] = merged_evicted
+                        next_compact["consecutiveMicroCount"] = consecutive_micro + 1
                         chat["compact"] = next_compact
+                        folded_refs = [str(e["resultRef"]) for e in micro_evicted if isinstance(e, dict) and e.get("resultRef")]
+                        folded_cids = [str(e["callId"]) for e in micro_evicted if isinstance(e, dict) and e.get("callId")]
                         chat["_lastCompactEvent"] = {
                             "mode": "micro",
+                            "microStrategy": "high_growth" if high_growth else "normal",
                             "upto": upto,
                             "tokensBefore": tokens_before,
                             "tokensAfter": micro_tokens,
+                            "netSavedTokens": max(0, tokens_before - micro_tokens),
                             "foldedCount": len(micro_evicted),
+                            "foldedRefs": folded_refs,
+                            "foldedCallIds": folded_cids,
                             "projectionFingerprint": proj_fp,
                         }
                         return micro_assembled, True
@@ -1170,11 +1392,12 @@ async def compact_history(
             applied_split = 0
             next_summary = ""
             fallback_mode = None
-            last_error: Exception | None = None
-            candidate_splits = [split]
-            earlier = earlier_legal_split(units, split)
-            if earlier > 0 and earlier not in candidate_splits:
-                candidate_splits.append(earlier)
+            last_error: Exception | None = AppError("forced mechanical shrink", "COMPACT_FAILED") if force_mechanical else None
+            candidate_splits = [] if force_mechanical else [split]
+            if not force_mechanical:
+                earlier = earlier_legal_split(units, split)
+                if earlier > 0 and earlier not in candidate_splits:
+                    candidate_splits.append(earlier)
             for cand_split in candidate_splits:
                 try:
                     slice_for_summary = micro_tail[:cand_split] if cand_split <= len(micro_tail) else tail[:cand_split]
@@ -1214,7 +1437,11 @@ async def compact_history(
                     if aggressive_split > split:
                         fallback_splits.append(aggressive_split)
                 for fb_split in fallback_splits:
-                    det_summary = _build_deterministic_fallback_summary(summary, tail[:fb_split])
+                    det_summary = _build_deterministic_fallback_summary(
+                        summary,
+                        tail[:fb_split],
+                        locator_summaries=locator_summaries,
+                    )
                     cand_images = image_catalog(chat["messages"][: upto + fb_split])
                     cand_assembled = _assemble(det_summary, tail[fb_split:], cand_images)
                     cand_val = validate_candidate_projection(
@@ -1384,7 +1611,7 @@ def _extract_skill_title(text: str) -> str:
     return ""
 
 
-def _iter_skill_read_records(messages):
+def _iter_skill_read_records(messages, *, exclude_call_ids: set[str] | None = None, only_call_ids: set[str] | None = None):
     calls = {}
     for msg in messages:
         for tc in msg.get("tool_calls") or []:
@@ -1398,7 +1625,12 @@ def _iter_skill_read_records(messages):
             if isinstance(parsed, dict) and isinstance(parsed.get("id"), str) and tc.get("id"):
                 calls[tc["id"]] = parsed
         if msg.get("role") == "tool" and msg.get("tool_call_id") in calls:
-            call = calls.pop(msg["tool_call_id"])
+            tool_call_id = str(msg.get("tool_call_id") or "")
+            call = calls.pop(tool_call_id)
+            if exclude_call_ids and tool_call_id in exclude_call_ids:
+                continue
+            if only_call_ids is not None and tool_call_id not in only_call_ids:
+                continue
             raw = msg.get("content") or ""
             if not raw:
                 continue
@@ -1423,8 +1655,8 @@ def _iter_skill_read_records(messages):
                 yield call["id"], call.get("file") or "SKILL.md", body["text"], call["id"]
 
 
-def skill_read_entries(messages):
-    for call_id, name, _text, resolved_id in _iter_skill_read_records(messages):
+def skill_read_entries(messages, *, exclude_call_ids: set[str] | None = None):
+    for call_id, name, _text, resolved_id in _iter_skill_read_records(messages, exclude_call_ids=exclude_call_ids):
         yield call_id, name
         if resolved_id != call_id:
             yield resolved_id, name
@@ -1433,23 +1665,36 @@ def skill_read_entries(messages):
 def has_active_skill_read(chat: dict, skill_id: str, skill_file: str) -> bool:
     if not skill_id:
         return False
-    return (skill_id, skill_file) in skill_read_entries((chat.get("messages") or [])[skill_history_start(chat):])
+    evicted_ids = _evicted_call_ids(chat)
+    return (skill_id, skill_file) in skill_read_entries(
+        (chat.get("messages") or [])[skill_history_start(chat):],
+        exclude_call_ids=evicted_ids or None,
+    )
 
 
-def pinned_skill_contents(chat: dict, *, max_total_chars: int = 12000) -> list[dict]:
-    """Preserve loaded entry SKILL.md texts across compaction/clearing within a bounded budget."""
+def pinned_skill_contents(chat: dict, *, max_total_chars: int = 16000) -> list[dict]:
+    """Preserve loaded entry SKILL.md texts across compaction/clearing within a bounded MRU budget."""
     messages = chat.get("messages") or []
     boundary = _skill_boundary(chat, entry_only=True)
-    if boundary <= 0:
+    evicted_ids = _evicted_call_ids(chat)
+    if boundary <= 0 and not evicted_ids:
         return []
     pinned_by_id: dict[str, dict] = {}
-    for _call_id, name, text, resolved_id in _iter_skill_read_records(messages[:boundary]):
-        if name == "SKILL.md" and isinstance(text, str) and text.strip():
-            pinned_by_id[resolved_id] = {"id": resolved_id, "file": "SKILL.md", "text": text}
+    if boundary > 0:
+        for _call_id, name, text, resolved_id in _iter_skill_read_records(messages[:boundary]):
+            if name == "SKILL.md" and isinstance(text, str) and text.strip():
+                pinned_by_id.pop(resolved_id, None)
+                pinned_by_id[resolved_id] = {"id": resolved_id, "file": "SKILL.md", "text": text}
+    if evicted_ids:
+        for _call_id, name, text, resolved_id in _iter_skill_read_records(messages[boundary:], only_call_ids=evicted_ids):
+            if name == "SKILL.md" and isinstance(text, str) and text.strip():
+                pinned_by_id.pop(resolved_id, None)
+                pinned_by_id[resolved_id] = {"id": resolved_id, "file": "SKILL.md", "text": text}
 
     result: list[dict] = []
     remaining = max_total_chars
-    for item in pinned_by_id.values():
+    # Most-recently-used skill gets priority within the bounded re-injection budget (aligned with Claude Code).
+    for item in reversed(list(pinned_by_id.values())):
         if remaining <= 0:
             break
         text = item["text"]
@@ -1466,11 +1711,15 @@ def pinned_skill_contents(chat: dict, *, max_total_chars: int = 12000) -> list[d
 def archived_skill_reads(chat: dict) -> list[dict]:
     messages = chat.get("messages") or []
     boundary = skill_history_start(chat)
-    archived_ids = {msg.get("tool_call_id") for msg in messages[:boundary] if msg.get("role") == "tool"}
+    evicted_ids = _evicted_call_ids(chat)
+    archived_ids = {msg.get("tool_call_id") for msg in messages[:boundary] if msg.get("role") == "tool"} | evicted_ids
     pinned_ids = {item["id"] for item in pinned_skill_contents(chat)}
     titles: dict[tuple[str, str], str] = {}
     entries: dict[tuple[str, str], None] = {}
-    for call_id, name, text, resolved_id in _iter_skill_read_records(messages[:boundary]):
+    archived_records = list(_iter_skill_read_records(messages[:boundary]))
+    if evicted_ids:
+        archived_records.extend(_iter_skill_read_records(messages[boundary:], only_call_ids=evicted_ids))
+    for call_id, name, text, resolved_id in archived_records:
         if name == "SKILL.md" and resolved_id in pinned_ids:
             continue
         entries[(resolved_id, name)] = None

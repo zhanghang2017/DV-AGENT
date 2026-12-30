@@ -1,6 +1,6 @@
 import {accessSync,constants,existsSync,mkdirSync} from 'node:fs';
-import {open,rm,type FileHandle} from 'node:fs/promises';
-import {randomUUID} from 'node:crypto';
+import {link,open,rm,type FileHandle} from 'node:fs/promises';
+import {createHash,randomUUID} from 'node:crypto';
 import path from 'node:path';
 import {Readable,Transform} from 'node:stream';
 import type {ReadableStream as NodeReadableStream} from 'node:stream/web';
@@ -161,7 +161,7 @@ export class DownloadManager{
     return entry.id;
   }
 
-  async savePng(value:string,filename:string,runSignal:AbortSignal,fetcher=fetch){
+  async savePng(value:string,filename:string,runSignal:AbortSignal,fetcher=fetch,beforePublish?:(target:string,digest:string)=>void){
     runSignal.throwIfAborted();
     let url:URL;
     try{url=new URL(value);}catch{throw new Error('无效的图片下载地址');}
@@ -189,19 +189,15 @@ export class DownloadManager{
       const length=Number(response.headers.get('content-length'));
       if(length>MAX_PNG_BYTES)throw new ImageDownloadError('PNG 超过下载大小限制');
       entry.totalBytes=Number.isFinite(length)&&length>0?length:0;
-      while(!file){
-        signal.throwIfAborted();
-        try{file=await open(entry.savePath,'wx');}
-        catch(error){
-          if((error as NodeJS.ErrnoException).code!=='EEXIST')throw error;
-          entry.savePath=nextPath(entry);entry.filename=path.basename(entry.savePath);
-        }
-      }
+      const staged=path.join(dir,'.'+entry.id+'.part');
+      file=await open(staged,'wx');
+      const digest=createHash('sha256');
       const png=new PngValidator();
       const check=new Transform({
         transform:(chunk:Buffer,_encoding,callback)=>{
           entry.receivedBytes+=chunk.length;
           if(entry.receivedBytes>MAX_PNG_BYTES)return callback(new ImageDownloadError('PNG 超过下载大小限制'));
+          digest.update(chunk);
           try{png.push(chunk);}catch(error){return callback(error as Error);}
           this.scheduleEmit();callback(null,chunk);
         },
@@ -211,6 +207,19 @@ export class DownloadManager{
         },
       });
       await pipeline(Readable.fromWeb(body as NodeReadableStream<Uint8Array>),check,file.createWriteStream(),{signal});
+      const expectedDigest=digest.digest('hex');
+      while(true){
+        signal.throwIfAborted();
+        beforePublish?.(entry.savePath,expectedDigest);
+        try{
+          await link(staged,entry.savePath);
+          break;
+        }catch(error){
+          if((error as NodeJS.ErrnoException).code!=='EEXIST')throw error;
+          entry.savePath=nextPath(entry);
+          entry.filename=path.basename(entry.savePath);
+        }
+      }
       entry.state='completed';
       return {filename:entry.filename,path:entry.savePath};
     }catch(error){
@@ -224,7 +233,7 @@ export class DownloadManager{
       if(body&&!body.locked)await body.cancel().catch(()=>{});
       if(file){
         await file.close().catch(()=>{});
-        if(entry.state!=='completed')await rm(entry.savePath,{force:true}).catch(()=>{});
+        await rm(path.join(dir,'.'+entry.id+'.part'),{force:true}).catch(()=>{});
       }
       entry.cancelTransfer=undefined;
       this.emitDone();

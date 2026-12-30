@@ -67,7 +67,7 @@ class BrowserEvalTests(unittest.IsolatedAsyncioTestCase):
     def test_eval_timeout_is_a_timeout_status(self):
         self.assertEqual(exception_status(AppError("fixture", "EVAL_TIMEOUT")), "timeout")
 
-    async def test_script_error_does_not_lock_uncertain_actions(self):
+    async def test_script_error_locks_uncertain_actions_unless_readonly_or_rolled_back(self):
         runtime, session, run, chat = _make_runtime()
         calls = 0
 
@@ -76,9 +76,9 @@ class BrowserEvalTests(unittest.IsolatedAsyncioTestCase):
             calls += 1
             if calls == 1:
                 raise AppError(
-                    "TypeError: Failed to fetch",
+                    "TypeError: Failed to set props after addComponent",
                     "EVAL_SCRIPT_ERROR",
-                    {"executionStarted": True, "executionId": "eval-err"},
+                    {"executionStarted": True, "executionState": "failed", "executionId": "eval-err"},
                 )
             return {"value": "ok"}
 
@@ -98,5 +98,7 @@ class BrowserEvalTests(unittest.IsolatedAsyncioTestCase):
 
         runtime.model = SimpleNamespace(complete=complete)
         await AgentExecutor().execute(session.context)
-        self.assertEqual(calls, 2)
-        self.assertEqual(run.get("unresolvedUncertainActions", []), [])
+        # Runtime script error on a writable eval must lock uncertain actions and block blind duplicate replay.
+        self.assertEqual(calls, 1)
+        self.assertEqual(len(run.get("unresolvedUncertainActions", [])), 1)
+        self.assertEqual(run["unresolvedUncertainActions"][0]["effectCertainty"], "unknown")

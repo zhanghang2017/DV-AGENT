@@ -278,8 +278,8 @@ class TestTodoStateMechanisms(unittest.IsolatedAsyncioTestCase):
         runner = ReactLoopRunner(context, ledger, system={"role": "system", "content": "sys"}, max_tool_rounds=20)
         res = await runner.run(context, stop_when_step_done="1", step_budget_rounds=3)
 
-        self.assertTrue(res["failed"])
-        self.assertTrue(res.get("step_budget_exceeded"))
+        self.assertFalse(res["failed"])
+        self.assertTrue(res.get("step_yield"))
         self.assertFalse(run.get("settled", False))
         self.assertEqual(turn, 3)
 

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import logging
+import math
 import time
 from urllib.parse import urlsplit
 from uuid import uuid4
@@ -125,10 +126,10 @@ def _parse_diff_threshold_pct(raw_val) -> float:
     if raw_val is None:
         return 5.0
     if isinstance(raw_val, bool) or not isinstance(raw_val, (int, float)):
-        raise AppError("diffThresholdPct 必须为 0 到 100 之间的数字", "INVALID_ARGUMENT")
+        raise AppError("diffThresholdPct 必须为 0 到 100 之间的有限数字", "INVALID_ARGUMENT")
     val = float(raw_val)
-    if not (0.0 < val <= 100.0):
-        raise AppError("diffThresholdPct 必须为 0 到 100 之间的数字", "INVALID_ARGUMENT")
+    if not math.isfinite(val) or not (0.0 <= val <= 100.0):
+        raise AppError("diffThresholdPct 必须为 0 到 100 之间的有限数字", "INVALID_ARGUMENT")
     return val
 
 
@@ -336,12 +337,13 @@ def register_browser_tools(registry, session, run: dict, host, browser_tools: li
                 diff.pop("refAlignedB64", None)
                 diff.pop("curAlignedB64", None)
                 score = float(diff.get("similarityScore") or 0.0)
-                exceeds = int(diff.get("exceedingCellCount") or 0) > 0 or score < (100.0 - diff_threshold_pct)
+                region_changed = bool(diff.get("visual_changed"))
                 entry_report = {
                     "id": item["id"],
                     "referenceId": item["referenceId"],
                     "region": item["region"],
-                    "passed": not exceeds,
+                    "visual_changed": region_changed,
+                    "passed": not region_changed,
                     "similarityScore": diff["similarityScore"],
                     "exceedingCellCount": diff["exceedingCellCount"],
                     "exceedingCells": diff["exceedingCells"],
@@ -350,7 +352,7 @@ def register_browser_tools(registry, session, run: dict, host, browser_tools: li
                     "colorDiff": diff["colorDiff"],
                 }
                 region_reports.append(entry_report)
-                if exceeds:
+                if region_changed:
                     exceeding_regions.append(entry_report)
                     if heatmap_b64 and score < worst_score:
                         worst_score = score
@@ -371,6 +373,7 @@ def register_browser_tools(registry, session, run: dict, host, browser_tools: li
                 "pageKey": cur_page_key,
                 "pageRevision": cur_page_rev,
                 "diffThresholdPct": round(diff_threshold_pct, 2),
+                "visual_changed": any(r["visual_changed"] for r in region_reports),
                 "regionCount": len(region_reports),
                 "exceedingRegionCount": len(exceeding_regions),
                 "regions": region_reports,
@@ -777,8 +780,9 @@ def register_browser_tools(registry, session, run: dict, host, browser_tools: li
         left, ref = await _resolve_image_arg(args.get("leftImageId"), "leftImageId")
         right, cur = await _resolve_image_arg(args.get("rightImageId"), "rightImageId")
         ignored = args.get("ignoreRegions", [])
+        diff_threshold_pct = _parse_diff_threshold_pct(args.get("diffThresholdPct"))
         right_bytes = _decode_image_b64(cur["b64"], "rightImageId")
-        diff = _compute(ref, right_bytes, ignored, left_param="leftImageId")
+        diff = _compute(ref, right_bytes, ignored, left_param="leftImageId", diff_threshold_pct=diff_threshold_pct)
         return _result({"status": "compared", "compareTraceId": session.active_tool_call_id or uuid4().hex,
                         "leftImageId": left, "rightImageId": right, "ignoreRegions": ignored}, diff)
 
@@ -855,8 +859,12 @@ def register_browser_tools(registry, session, run: dict, host, browser_tools: li
     })
     image_schema = {
         "type": "object", "required": ["leftImageId", "rightImageId"], "additionalProperties": False,
-        "properties": {"leftImageId": {"type": "string"}, "rightImageId": {"type": "string"},
-                       "ignoreRegions": mask_schema},
+        "properties": {
+            "leftImageId": {"type": "string"},
+            "rightImageId": {"type": "string"},
+            "ignoreRegions": mask_schema,
+            "diffThresholdPct": {"type": "number", "description": "可选：差异判定阈值百分比（0–100，默认 5）"},
+        },
     }
     handoff_schema = {
         "type": "object",

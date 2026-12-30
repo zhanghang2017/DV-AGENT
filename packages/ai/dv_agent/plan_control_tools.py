@@ -8,6 +8,8 @@ import json
 
 from . import deliverables
 from .browser_state import browser_block_reason
+from .capability_contracts import record_capability_decision
+from .context_resources import register_context_resource
 from .errors import AppError
 from .execution import NOTE_FIELDS, OPTIONAL_NOTE_FIELDS, build_task_snapshot, empty_notes, ensure_execution_facts, validate_notes
 from .state_machine import resolve_mode_policy, sync_task_state_from_todos
@@ -410,7 +412,7 @@ _TODO_SCHEMA = {
 _REQUIREMENTS_SCHEMA = {
     "type": "array",
     "maxItems": 30,
-    "description": "可选：显式登记的任务交付要求（answer / mutation / artifact / verification）",
+    "description": "可选：显式登记的任务交付与验收要求（answer / mutation / artifact / verification），支持在无 Todo 时通过 verification.method（visual / state / artifact / citation）独立声明验收方式",
     "items": {
         "type": "object",
         "properties": {
@@ -419,8 +421,56 @@ _REQUIREMENTS_SCHEMA = {
             "resourceId": {"type": "string", "description": "可选：绑定的目标资源 ID（如标签页 ID、文件路径或视觉目标 ID）"},
             "description": {"type": "string"},
             "required": {"type": "boolean"},
+            "verification": {
+                "type": "object",
+                "description": "可选：声明该要求的验收方式（visual / state / artifact / citation）、目标及语义验收条件",
+                "properties": {
+                    "method": {"type": "string", "enum": ["visual", "state", "artifact", "citation"]},
+                    "targetId": {"type": "string"},
+                    "criteria": {"type": "array", "maxItems": 20, "items": {"type": "string"}},
+                },
+                "required": ["method"],
+                "additionalProperties": False,
+            },
         },
         "required": ["kind", "description"],
+        "additionalProperties": False,
+    },
+}
+
+_CAPABILITY_DECISION_SCHEMA = {
+    "type": "object",
+    "description": "可选：声明能力选择或降级决策依据（selected / alternatives / reason / limitationRefs / tradeoffs / evidenceRefs）",
+    "properties": {
+        "selected": {"type": "string"},
+        "alternatives": {"type": "array", "maxItems": 12, "items": {"type": "string"}},
+        "reason": {"type": "string"},
+        "limitationRefs": {"type": "array", "maxItems": 12, "items": {"type": "string"}},
+        "tradeoffs": {"type": "array", "maxItems": 12, "items": {"type": "string"}},
+        "evidenceRefs": {"type": "array", "maxItems": 12, "items": {"type": "string"}},
+        "targetKey": {"type": "string"},
+        "contractVersion": {"type": "string"},
+        "userApproved": {"type": "boolean"},
+    },
+    "required": ["selected"],
+    "additionalProperties": False,
+}
+
+_CONTEXT_RESOURCES_SCHEMA = {
+    "type": "array",
+    "maxItems": 20,
+    "description": "可选：显式声明当前任务依赖的关键上下文资源（ref / role / importance / version / summary）",
+    "items": {
+        "type": "object",
+        "properties": {
+            "ref": {"type": "string"},
+            "role": {"type": "string", "enum": ["source", "constraint", "reference", "observation", "evidence"]},
+            "importance": {"type": "string", "enum": ["critical", "active", "normal"]},
+            "version": {"type": "string"},
+            "relatedRequirementIds": {"type": "array", "maxItems": 10, "items": {"type": "string"}},
+            "summary": {"type": "string"},
+        },
+        "required": ["ref"],
         "additionalProperties": False,
     },
 }
@@ -451,16 +501,22 @@ def register_plan_control_tools(registry, session, run: dict) -> None:
         if not isinstance(args, dict) or not args:
             raise AppError("请提供任务笔记或交付要求", "INVALID_ARGUMENT")
         note_keys = NOTE_FIELDS | OPTIONAL_NOTE_FIELDS
-        allowed_keys = {"state", "deliverables", "requirements"} | note_keys
+        allowed_keys = {"state", "deliverables", "requirements", "capabilityDecision", "contextResources"} | note_keys
         if set(args) - allowed_keys:
             raise AppError(
-                "存在不支持的字段；请传入 state（含 goal/currentStep/completed/pending/blockers/references，可选 decisions/openQuestions）、deliverables 或 requirements",
+                "存在不支持的字段；请传入 state（含 goal/currentStep/completed/pending/blockers/references，可选 decisions/openQuestions）、deliverables、requirements、capabilityDecision 或 contextResources",
                 "INVALID_ARGUMENT",
             )
         raw_state = args.get("state")
         if raw_state is None and any(k in args for k in note_keys):
             raw_state = {k: args[k] for k in note_keys if k in args}
-        if raw_state is None and "deliverables" not in args and "requirements" not in args:
+        if (
+            raw_state is None
+            and "deliverables" not in args
+            and "requirements" not in args
+            and "capabilityDecision" not in args
+            and "contextResources" not in args
+        ):
             raise AppError("请提供任务笔记或交付要求", "INVALID_ARGUMENT")
         if isinstance(raw_state, dict) and raw_state and set(raw_state) <= note_keys:
             base_notes = run.get("taskState") if isinstance(run.get("taskState"), dict) else empty_notes()
@@ -475,7 +531,28 @@ def register_plan_control_tools(registry, session, run: dict) -> None:
             deliverables.apply(run, deliverables.validate(args["deliverables"]), require_clarification=True)
         if "requirements" in args:
             from .state_machine import register_task_requirements
-            register_task_requirements(run, args["requirements"])
+            register_task_requirements(run, args["requirements"], source="task_state_update")
+        if "capabilityDecision" in args:
+            elapsed_ms = session.execution.active_ms() if getattr(session, "execution", None) else None
+            record_capability_decision(run, args["capabilityDecision"], elapsed_ms=elapsed_ms)
+        if "contextResources" in args:
+            raw_res_list = args["contextResources"]
+            if not isinstance(raw_res_list, list) or len(raw_res_list) > 20:
+                raise AppError("contextResources 必须为最多 20 项的数组", "INVALID_ARGUMENT")
+            cur_round = int((run.get("metrics") or {}).get("toolCalls") or 0)
+            for item in raw_res_list:
+                if not isinstance(item, dict) or not isinstance(item.get("ref"), str) or not item["ref"].strip():
+                    raise AppError("每项 contextResource 必须包含非空 ref", "INVALID_ARGUMENT")
+                register_context_resource(
+                    run,
+                    ref=item["ref"].strip(),
+                    role=str(item.get("role") or "observation"),
+                    importance=str(item.get("importance") or "active"),
+                    version=item.get("version"),
+                    related_requirement_ids=item.get("relatedRequirementIds"),
+                    last_accessed_round=cur_round,
+                    summary=str(item.get("summary") or ""),
+                )
         if state is not None:
             run["taskState"] = state
         await session.checkpoint()
@@ -485,6 +562,8 @@ def register_plan_control_tools(registry, session, run: dict) -> None:
             "source": "model",
             **({"deliverables": deliverables.snapshot(run)} if "deliverables" in run else {}),
             **({"requirements": copy.deepcopy(run["taskRequirements"])} if "taskRequirements" in run else {}),
+            **({"capabilityDecisions": copy.deepcopy(run["capabilityDecisions"])} if "capabilityDecisions" in run else {}),
+            **({"contextResources": copy.deepcopy(run["contextResources"])} if "contextResources" in run else {}),
         }
 
     async def update_todos(args):
@@ -498,6 +577,22 @@ def register_plan_control_tools(registry, session, run: dict) -> None:
         )
         run["todos"] = normalized
         run["_lastTodoUpdateToolCalls"] = int((run.get("metrics") or {}).get("toolCalls") or 0)
+        from .state_machine import ensure_task_requirement
+        for t in normalized:
+            if isinstance(t, dict) and t.get("verification") == "visual":
+                ensure_task_requirement(
+                    run,
+                    req_id=f"todo-visual-{t['id']}",
+                    kind="verification",
+                    description=str(t.get("title") or f"视觉验收步骤 {t['id']}"),
+                    required=True,
+                    resource_id=t.get("targetId") or t.get("zoneId"),
+                    verification={
+                        "method": "visual",
+                        **({"targetId": t["targetId"]} if t.get("targetId") else {}),
+                    },
+                    source="todo_update",
+                )
         sync_task_state_from_todos(run)
         await session.checkpoint()
         return {"ok": True, "count": len(normalized)}
@@ -535,7 +630,7 @@ def register_plan_control_tools(registry, session, run: dict) -> None:
                 deliverables.apply(run, proposed)
             if "requirements" in args:
                 from .state_machine import register_task_requirements
-                register_task_requirements(run, args["requirements"])
+                register_task_requirements(run, args["requirements"], source="plan_submit")
             await session.checkpoint()
             return {"approved": True, "message": "计划已自动确认，进入分步执行阶段。"}
         run["graphNode"] = "await_confirm"
@@ -570,7 +665,7 @@ def register_plan_control_tools(registry, session, run: dict) -> None:
         return {"approved": False, "feedback": feedback, "message": "用户未批准当前计划，请根据反馈调整计划或停止。"}
 
     for name, handler, description, parameters in (
-        ("task_state_update", update_notes, "更新本轮任务笔记（含可选方案决策 decisions 与未决问题 openQuestions）、交付要求 requirements 或登记用户明确要求的必须文件 deliverables", {"type": "object", "properties": {"state": _NOTE_SCHEMA, "deliverables": deliverables.SCHEMA, "requirements": _REQUIREMENTS_SCHEMA}, "additionalProperties": False}),
+        ("task_state_update", update_notes, "更新本轮任务笔记（含可选方案决策 decisions 与未决问题 openQuestions）、自主声明任务交付/验收要求 requirements（支持无需 Todo 通过 verification.method=visual|state|artifact|citation 激活验收）、记录能力降级决策 capabilityDecision、关键资源依赖 contextResources 或登记用户明确要求的必须文件 deliverables", {"type": "object", "properties": {"state": _NOTE_SCHEMA, "deliverables": deliverables.SCHEMA, "requirements": _REQUIREMENTS_SCHEMA, "capabilityDecision": _CAPABILITY_DECISION_SCHEMA, "contextResources": _CONTEXT_RESOURCES_SCHEMA}, "additionalProperties": False}),
         ("todo_update", update_todos, "创建或实时更新当前任务的 Todo 步骤清单与进度；按已有 id 更新状态时可省略 title", _TODO_SCHEMA),
         ("plan_submit", submit_plan, "在 Plan 或 Craft 模式下使用：提交结构化执行计划（Plan 模式等待用户确认，Craft 模式自动批准并进入分步执行与重规划验收）", _PLAN_SCHEMA),
     ):

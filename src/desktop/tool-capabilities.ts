@@ -118,6 +118,7 @@ export const BROWSER_TOOL_CAPABILITIES: Readonly<Record<string, ToolCapabilities
   // Official @playwright/mcp read/inspection tools
   browser_snapshot: READ_PAGE,
   browser_find: READ_PAGE,
+  browser_inspect: READ_PAGE,
   browser_take_screenshot: {
     ...READ_PAGE,
     resultTrust: 'trusted',

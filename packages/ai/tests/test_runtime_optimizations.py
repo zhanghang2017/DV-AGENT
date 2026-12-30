@@ -479,20 +479,22 @@ class RuntimeOptimizationsTest(unittest.IsolatedAsyncioTestCase):
 
         ledger = ExecutionLedger({"runId": "r-streak", "metrics": {}}, {})
         for i in range(16):
-            self.assertTrue(ledger.evaluate_call_evidence("workspace_exec", {"stdout": f"out-{i}"}, failed=False, tool_name="workspace_exec"))
-            ledger.record_batch_progress(progress_kind="new_evidence")
+            call_fp, param_fp = ExecutionLedger.compute_call_fingerprint("workspace_exec", {"cmd": f"step-{i}"})
+            res_fp = ExecutionLedger.compute_result_fingerprint({"stdout": f"out-{i}"})
+            self.assertIsNone(ledger.record_tool_batch([{"toolIdentity": "workspace_exec", "callFp": call_fp, "paramFp": param_fp, "resultFp": res_fp, "waiting": False, "passive": False}])["signal"])
         self.assertIsNone(ledger.soft_land_info()[0])
 
+        dup_call_fp, dup_param_fp = ExecutionLedger.compute_call_fingerprint("workspace_exec", {"cmd": "step-0"})
+        dup_res_fp = ExecutionLedger.compute_result_fingerprint({"stdout": "out-0"})
         for _ in range(6):
-            self.assertFalse(ledger.evaluate_call_evidence("workspace_exec", {"stdout": "out-0"}, failed=False, tool_name="workspace_exec"))
-            ledger.record_batch_progress(progress_kind="no_progress")
-        self.assertIsNotNone(ledger.soft_land_info()[0])
+            ledger.record_tool_batch([{"toolIdentity": "workspace_exec", "callFp": dup_call_fp, "paramFp": dup_param_fp, "resultFp": dup_res_fp, "waiting": False, "passive": False}])
+        self.assertEqual(ledger.soft_land_info()[1], "loop_blocked")
 
     async def test_final_reply_skips_node_prompt_and_retries_stripped_dsml_stub(self):
         registry = ToolRegistry()
 
         async def ro_tool(_args):
-            return {"ok": True}
+            return {"ok": True, "round": rounds}
 
         registry.register(
             {"type": "function", "function": {"name": "ro_tool", "parameters": {"type": "object", "properties": {}}}},
@@ -517,7 +519,7 @@ class RuntimeOptimizationsTest(unittest.IsolatedAsyncioTestCase):
             pass
 
         rt = SimpleNamespace(
-            config=SimpleNamespace(settings={"skills": [], "executionLimits": {"maxModelRequests": 20}}),
+            config=SimpleNamespace(settings={"skills": [], "executionLimits": {"maxActiveMs": 0, "maxModelRequests": 20, "maxToolRounds": 8}}),
             model=SimpleNamespace(complete=complete),
             checkpoint=noop,
             event=noop,
@@ -566,7 +568,7 @@ class RuntimeOptimizationsTest(unittest.IsolatedAsyncioTestCase):
         from unittest.mock import patch
 
         rt = SimpleNamespace(
-            config=SimpleNamespace(settings={"skills": [], "executionLimits": {"maxModelRequests": 20}}),
+            config=SimpleNamespace(settings={"skills": [], "executionLimits": {"maxActiveMs": 0, "maxModelRequests": 20, "maxToolRounds": 1}}),
             model=SimpleNamespace(complete=complete),
             checkpoint=noop,
             event=noop,
@@ -578,8 +580,7 @@ class RuntimeOptimizationsTest(unittest.IsolatedAsyncioTestCase):
             "deliverables": [{"id": "doc_1", "requirement": "提交 DOCX 文件", "required": True, "extension": ".docx"}],
         }
         chat = {"id": "c-soft-land-deliverables", "messages": [{"role": "user", "content": "帮我完成任务"}], "traces": []}
-        with patch("dv_agent.runtime.MAX_TOOL_ROUNDS", 1):
-            await AgentExecutor().execute(RunContext(run, chat, {}, "", registry, rt))
+        await AgentExecutor().execute(RunContext(run, chat, {}, "", registry, rt))
 
         self.assertEqual(rounds, 3)
         self.assertIn("artifact_submit", seen_calls[1]["tools"])
@@ -642,7 +643,7 @@ class RuntimeOptimizationsTest(unittest.IsolatedAsyncioTestCase):
         registry = ToolRegistry()
 
         async def ro_tool(_args):
-            return {"ok": True}
+            return {"ok": True, "round": rounds}
 
         registry.register(
             {"type": "function", "function": {"name": "ro_tool", "parameters": {"type": "object", "properties": {}}}},
@@ -670,7 +671,7 @@ class RuntimeOptimizationsTest(unittest.IsolatedAsyncioTestCase):
             pass
 
         rt = SimpleNamespace(
-            config=SimpleNamespace(settings={"skills": [], "executionLimits": {"maxModelRequests": 20}}),
+            config=SimpleNamespace(settings={"skills": [], "executionLimits": {"maxActiveMs": 0, "maxModelRequests": 20, "maxToolRounds": 8}}),
             model=SimpleNamespace(complete=complete),
             checkpoint=noop,
             event=noop,
@@ -893,16 +894,14 @@ class RuntimeOptimizationsTest(unittest.IsolatedAsyncioTestCase):
         ledger.record_parallel_call()
         self.assertIsNotNone(ledger.check_parallel_quota())
 
-        # Post-artifact convergence window triggers soft landing after window rounds
+        # Intermediate artifact no longer forces hard convergence window soft-land.
         run2 = {"runId": "r-conv2", "mode": "craft"}
         ledger2 = ExecutionLedger(run2, {"executionLimits": {"maxActiveMs": 0, "maxModelRequests": 0}})
         run2["metrics"]["modelRequests"] = 5
         ledger2.mark_artifact_written()
         self.assertIsNone(ledger2.soft_land_info()[0])
-        run2["metrics"]["modelRequests"] = 9
-        self.assertIsNone(ledger2.soft_land_info()[0])
         run2["metrics"]["modelRequests"] = 10
-        self.assertIn("收敛窗口", ledger2.soft_land_info()[0])
+        self.assertIsNone(ledger2.soft_land_info()[0])
 
         # Default safety cap applies to unlimited main runs (maxModelRequests=0 -> 100 requests)
         run3 = {"runId": "r-safety", "mode": "craft"}
@@ -937,9 +936,9 @@ class RuntimeOptimizationsTest(unittest.IsolatedAsyncioTestCase):
         run_multi["metrics"]["modelRequests"] = 19
         self.assertIsNone(ledger_multi.soft_land_info()[0])
         run_multi["metrics"]["modelRequests"] = 20
-        self.assertIn("收敛窗口", ledger_multi.soft_land_info()[0])
+        self.assertIsNone(ledger_multi.soft_land_info()[0])
 
-        # Refreshing artifact_write extends post_artifact_request_base up to post_artifact_max_window (10)
+        # Refreshing artifact_write tracks request bases without forcing hard convergence soft-land
         run_two = {"runId": "r-two", "mode": "craft"}
         ledger_two = ExecutionLedger(run_two, {"executionLimits": {"maxActiveMs": 0, "maxModelRequests": 0}})
         run_two["metrics"]["modelRequests"] = 10
@@ -948,21 +947,8 @@ class RuntimeOptimizationsTest(unittest.IsolatedAsyncioTestCase):
         ledger_two.mark_artifact_written()
         self.assertEqual(ledger_two.first_artifact_request_base, 10)
         self.assertEqual(ledger_two.post_artifact_request_base, 13)
-        run_two["metrics"]["modelRequests"] = 17
-        self.assertIsNone(ledger_two.soft_land_info()[0])
         run_two["metrics"]["modelRequests"] = 18
-        self.assertIn("收敛窗口", ledger_two.soft_land_info()[0])
-
-        run_cap = {"runId": "r-cap", "mode": "craft"}
-        ledger_cap = ExecutionLedger(run_cap, {"executionLimits": {"maxActiveMs": 0, "maxModelRequests": 0}})
-        run_cap["metrics"]["modelRequests"] = 10
-        ledger_cap.mark_artifact_written()
-        run_cap["metrics"]["modelRequests"] = 14
-        ledger_cap.mark_artifact_written()
-        run_cap["metrics"]["modelRequests"] = 18
-        ledger_cap.mark_artifact_written()
-        run_cap["metrics"]["modelRequests"] = 20
-        self.assertIn("收敛窗口", ledger_cap.soft_land_info()[0])
+        self.assertIsNone(ledger_two.soft_land_info()[0])
 
         # Unfinished todos prevent deliverable_ready soft-landing
         run_todos = {
@@ -976,7 +962,7 @@ class RuntimeOptimizationsTest(unittest.IsolatedAsyncioTestCase):
         run_todos["metrics"]["modelRequests"] = 12
         self.assertIsNone(ledger_todos.soft_land_info()[0])
         run_todos["todos"][0]["status"] = "completed"
-        self.assertIn("收敛窗口", ledger_todos.soft_land_info()[0])
+        self.assertIsNone(ledger_todos.soft_land_info()[0])
 
     async def test_workspace_exec_artifacts_do_not_trigger_deliverable_ready(self):
         from dv_agent.execution import ExecutionLedger
@@ -1573,8 +1559,10 @@ class RuntimeOptimizationsTest(unittest.IsolatedAsyncioTestCase):
         rt = SimpleNamespace(config=SimpleNamespace(settings={"skills": [], "executionLimits": {}}), checkpoint=noop, event=noop)
         ctx = RunContext(run, chat, {"model": "m1", "contextWindow": 131072}, "", ToolRegistry(), rt)
         ledger = ExecutionLedger(run, {})
-        for _ in range(16):
-            ledger.record_batch_progress(progress_kind="new_evidence")
+        for i in range(16):
+            cfp, pfp = ExecutionLedger.compute_call_fingerprint("web_search", {"q": f"topic-{i}"})
+            rfp = ExecutionLedger.compute_result_fingerprint({"items": [i]})
+            ledger.record_tool_batch([{"toolIdentity": "web_search", "callFp": cfp, "paramFp": pfp, "resultFp": rfp, "waiting": False, "passive": False}])
 
         svc = ContextService()
         step = await svc.prepare_step(
@@ -2831,8 +2819,10 @@ class RuntimeOptimizationsTest(unittest.IsolatedAsyncioTestCase):
             rt = SimpleNamespace(config=SimpleNamespace(settings={"skills": [], "executionLimits": {}}), checkpoint=noop, event=noop)
             ctx = RunContext(run, chat, {"model": "m1", "contextWindow": 131072}, "", ToolRegistry(), rt)
             ledger = ExecutionLedger(run, {})
-            for _ in range(28):
-                ledger.record_batch_progress(progress_kind="new_evidence")
+            for i in range(28):
+                cfp, pfp = ExecutionLedger.compute_call_fingerprint("web_search", {"q": f"page-{i}"})
+                rfp = ExecutionLedger.compute_result_fingerprint({"items": [i]})
+                ledger.record_tool_batch([{"toolIdentity": "web_search", "callFp": cfp, "paramFp": pfp, "resultFp": rfp, "waiting": False, "passive": False}])
 
             svc = ContextService()
             step28 = await svc.prepare_step(

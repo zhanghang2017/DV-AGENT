@@ -36,6 +36,13 @@ export const figmaPackage:BuiltinSkillPackage={
     toolEffectTypes:{
       figma_download_image:'read',
     },
+    toolLocatorFields:{
+      figma_list_frames:['url','designId'],
+      figma_outline:['url','designId','nodeId'],
+      figma_render_preview:['url','designId','nodeId'],
+      figma_read_frame:['url','designId','nodeId'],
+      figma_download_image:['url','designId','nodeId','nodeIds'],
+    },
     effects:{figma_download_image:exportPng},
   },
 };

@@ -259,32 +259,32 @@ class RuntimeV2FixesTests(unittest.IsolatedAsyncioTestCase):
             "contentHash": "hash-diff-2",
             "content": [{"type": "text", "text": '### Result\n{"count": 8}\n### Ran Playwright code\n```js\nawait page.evaluate(() => 2)\n```'}],
         }
-        self.assertTrue(ledger.evaluate_call_evidence("browser_evaluate", res_a))
-        self.assertFalse(ledger.evaluate_call_evidence("browser_evaluate", res_b))
+        from dv_agent.browser_state import project_browser_result_for_loop
 
-        # Duplicate screenshots with different filenames deduplicate via imageContentHash
-        shot_a = {"tool": "browser_take_screenshot", "filename": "a.png", "imageContentHash": "deadbeef12345678", "content": [{"type": "text", "text": "- [Screenshot of viewport](a.png)"}]}
-        shot_b = {"tool": "browser_take_screenshot", "filename": "b.png", "imageContentHash": "deadbeef12345678", "content": [{"type": "text", "text": "- [Screenshot of viewport](b.png)"}]}
-        self.assertTrue(ledger.evaluate_call_evidence("browser_take_screenshot", shot_a))
-        self.assertFalse(ledger.evaluate_call_evidence("browser_take_screenshot", shot_b))
+        proj_a = project_browser_result_for_loop("browser_evaluate", {}, res_a)
+        proj_b = project_browser_result_for_loop("browser_evaluate", {}, res_b)
+        self.assertEqual(
+            ExecutionLedger.compute_result_fingerprint(proj_a),
+            ExecutionLedger.compute_result_fingerprint(proj_b),
+        )
 
         # Repeated screenshot failures ignore filename in _call_key
         k1 = ledger._call_key("browser_take_screenshot", {"scale": "css", "filename": "chk1.png"})
         k2 = ledger._call_key("browser_take_screenshot", {"scale": "css", "filename": "chk2.png"})
         self.assertEqual(k1, k2)
 
-        # Confirmed write sets has_mutated=True, but subsequent 6 no-progress batches STILL trigger replan (3) & stagnation_blocked (6)
-        self.assertIsNone(ledger.record_batch_progress(progress_kind="confirmed_write", tool_names=["artifact_write"]))
-        self.assertTrue(ledger.has_mutated)
-        self.assertIsNone(ledger.record_batch_progress(progress_kind="no_progress", tool_names=["browser_evaluate"], uncertain_side_effect=True))
-        self.assertIsNone(ledger.record_batch_progress(progress_kind="no_progress", tool_names=["browser_take_screenshot"]))
-        self.assertEqual(ledger.record_batch_progress(progress_kind="no_progress", tool_names=["browser_take_screenshot"]), "replan")
-        # Waiting batch does not break or increment stagnation
-        self.assertIsNone(ledger.record_batch_progress(progress_kind="waiting", tool_names=["ask_user"]))
-        self.assertIsNone(ledger.record_batch_progress(progress_kind="no_progress", tool_names=["browser_evaluate"]))
-        self.assertIsNone(ledger.record_batch_progress(progress_kind="no_progress", tool_names=["browser_evaluate"]))
-        self.assertEqual(ledger.record_batch_progress(progress_kind="no_progress", tool_names=["browser_evaluate"]), "stagnation_blocked")
-        self.assertTrue(ledger.stagnation_blocked)
+        # Repeated identical batches trigger replan at 3 and loop_blocked at 6; trusted waiting pauses counting.
+        cfp, pfp = ExecutionLedger.compute_call_fingerprint("browser_evaluate", {"fn": "x"})
+        rfp = ExecutionLedger.compute_result_fingerprint(proj_a)
+        rep = {"toolIdentity": "browser_evaluate", "callFp": cfp, "paramFp": pfp, "resultFp": rfp, "waiting": False, "passive": False}
+        self.assertIsNone(ledger.record_tool_batch([rep])["signal"])
+        self.assertIsNone(ledger.record_tool_batch([rep])["signal"])
+        self.assertEqual(ledger.record_tool_batch([rep])["signal"], "replan")
+        self.assertIsNone(ledger.record_tool_batch([{"toolIdentity": "browser_wait", "callFp": "w", "paramFp": "w", "resultFp": "ok", "waiting": True, "passive": False}])["signal"])
+        self.assertIsNone(ledger.record_tool_batch([rep])["signal"])
+        self.assertIsNone(ledger.record_tool_batch([rep])["signal"])
+        self.assertEqual(ledger.record_tool_batch([rep])["signal"], "loop_blocked")
+        self.assertTrue(ledger.loop_blocked)
 
     # ------------------------------------------------------------------
     # 4. Invariant config, artifact_list non-deferred, MCP unwrap threshold, attribution fingerprints
@@ -907,9 +907,10 @@ class RuntimeV2FixesTests(unittest.IsolatedAsyncioTestCase):
         run = {"runId": "r-conv", "mode": "craft", "graphNode": "craft_node", "metrics": {"modelRequests": 25}}
         chat = {"id": "c-conv", "messages": [{"role": "user", "content": "build"}], "traces": []}
         ledger = ExecutionLedger(run, {"maxModelRequests": 100, "maxActiveMs": 0})
-        for _ in range(16):
-            ledger.record_batch_progress(progress_kind="new_evidence", mutated_state=True)
-        self.assertEqual(ledger.post_mutation_rounds, 16)
+        for i in range(16):
+            cfp, pfp = ExecutionLedger.compute_call_fingerprint("browser_evaluate", {"step": i})
+            rfp = ExecutionLedger.compute_result_fingerprint({"ok": True, "step": i})
+            ledger.record_tool_batch([{"toolIdentity": "browser_evaluate", "callFp": cfp, "paramFp": pfp, "resultFp": rfp, "waiting": False, "passive": False}])
         rt = SimpleNamespace(config=SimpleNamespace(settings={}), checkpoint=AsyncMock())
         ctx = RunContext(run, chat, {"contextWindow": 131072}, "", reg, rt)
         media = SimpleNamespace(prune_stale_images=lambda *_, **__: 0, build_visual_context_message=lambda: None, prune_for_compaction=lambda: None)

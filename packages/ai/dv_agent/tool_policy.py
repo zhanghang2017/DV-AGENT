@@ -5,6 +5,7 @@ import json
 READONLY_BROWSER = {
     "browser_snapshot",
     "browser_find",
+    "browser_inspect",
     "browser_take_screenshot",
     "browser_console_messages",
     "browser_network_requests",

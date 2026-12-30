@@ -475,8 +475,8 @@ class ToolLimitTests(unittest.IsolatedAsyncioTestCase):
                                           model=SimpleNamespace(complete=complete), checkpoint=AsyncMock())
                 chat = {'id': 'chat', 'messages': [{'role': 'user', 'content': 'go'}], 'traces': []}
                 context = RunContext({'runId': 'run', 'tabId': 'tab'}, chat, {}, '', tools, runtime)
-                with patch('dv_agent.runtime.MAX_TOOL_ROUNDS', rounds):
-                    await AgentExecutor().execute(context)
+                runtime.config.settings["executionLimits"] = {"maxActiveMs": 0, "maxModelRequests": 0, "maxToolRounds": rounds}
+                await AgentExecutor().execute(context)
                 self.assertEqual(handler.await_count, expected_calls)
                 self.assertEqual(visible_tools, [['ping'], [] if limit == 1 else ['ping'], []])
                 self.assertEqual(chat['messages'][-1], {'role': 'assistant', 'content': TOOL_LIMIT_NOTICE, 'runId': 'run'})

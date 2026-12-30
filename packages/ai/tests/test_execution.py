@@ -534,23 +534,25 @@ class ExecutionTests(unittest.IsolatedAsyncioTestCase):
     def test_progress_and_stagnation_detection(self):
         ledger = ExecutionLedger({'runId': 'r-prog', 'metrics': {}}, {})
         for i in range(10):
-            has_new = ledger.evaluate_call_evidence('browser_evaluate', {'val': i}, failed=False, tool_name='browser_evaluate')
-            self.assertTrue(has_new)
-            self.assertIsNone(ledger.record_batch_progress(progress_kind='new_evidence'))
+            call_fp, param_fp = ExecutionLedger.compute_call_fingerprint('browser_evaluate', {'step': i})
+            res_fp = ExecutionLedger.compute_result_fingerprint({'val': i})
+            self.assertIsNone(ledger.record_tool_batch([{'toolIdentity': 'browser_evaluate', 'callFp': call_fp, 'paramFp': param_fp, 'resultFp': res_fp, 'waiting': False, 'passive': False}])['signal'])
         self.assertIsNone(ledger.soft_land_info()[0])
 
-        for _ in range(2):
-            self.assertFalse(ledger.evaluate_call_evidence('browser_evaluate', {'val': 0}, failed=False, tool_name='browser_evaluate'))
-            self.assertIsNone(ledger.record_batch_progress(progress_kind='no_progress'))
-        self.assertEqual(ledger.record_batch_progress(progress_kind='no_progress'), 'replan')
-        self.assertIsNone(ledger.record_batch_progress(progress_kind='no_progress'))
-        self.assertIsNone(ledger.record_batch_progress(progress_kind='no_progress'))
-        self.assertEqual(ledger.record_batch_progress(progress_kind='no_progress'), 'stagnation_blocked')
-        self.assertIsNotNone(ledger.soft_land_info()[0])
+        call_fp, param_fp = ExecutionLedger.compute_call_fingerprint('browser_evaluate', {'step': 0})
+        res_fp = ExecutionLedger.compute_result_fingerprint({'val': 0})
+        dup_item = {'toolIdentity': 'browser_evaluate', 'callFp': call_fp, 'paramFp': param_fp, 'resultFp': res_fp, 'waiting': False, 'passive': False}
+        self.assertIsNone(ledger.record_tool_batch([dup_item])['signal'])
+        self.assertIsNone(ledger.record_tool_batch([dup_item])['signal'])
+        self.assertEqual(ledger.record_tool_batch([dup_item])['signal'], 'replan')
+        self.assertIsNone(ledger.record_tool_batch([dup_item])['signal'])
+        self.assertIsNone(ledger.record_tool_batch([dup_item])['signal'])
+        self.assertEqual(ledger.record_tool_batch([dup_item])['signal'], 'loop_blocked')
+        self.assertEqual(ledger.soft_land_info()[1], 'loop_blocked')
 
         ledger2 = ExecutionLedger({'runId': 'r-poll', 'metrics': {}}, {})
         for _ in range(8):
-            self.assertIsNone(ledger2.record_batch_progress(progress_kind='waiting'))
+            self.assertIsNone(ledger2.record_tool_batch([{'toolIdentity': 'browser_wait', 'callFp': 'w', 'paramFp': 'w', 'resultFp': 'ok', 'waiting': True, 'passive': False}])['signal'])
         self.assertIsNone(ledger2.soft_land_info()[0])
 
     def test_ask_user_multi_deliverables_and_work_routing(self):

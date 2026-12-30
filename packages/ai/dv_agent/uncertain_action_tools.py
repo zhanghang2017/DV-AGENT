@@ -200,6 +200,7 @@ def register_uncertain_action_tools(registry, session, run: dict, *, ask_user_ha
                             "verification",
                             evidence_ref=compare_trace_id,
                             resource_id=ev_target_id or target_tab_id or None,
+                            verification_method="visual",
                         )
         ev_region = ev.get("region") if isinstance(ev, dict) and ev.get("region") is not None else None
         verification_record = {

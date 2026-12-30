@@ -422,8 +422,9 @@ def mark_visual_evidence_stale(
     if marked > 0 or affected_target_ids:
         from .state_machine import reopen_task_requirement
         for tid in affected_target_ids:
-            reopen_task_requirement(run, "verification", resource_id=tid)
-        reopen_task_requirement(run, "verification", req_id="req-visual-verification")
+            reopen_task_requirement(run, "verification", resource_id=tid, mark_stale=True)
+        reopen_task_requirement(run, "verification", req_id="req-visual-verification", mark_stale=True)
+        reopen_task_requirement(run, "verification", verification_method="visual", mark_stale=True)
     return marked
 
 

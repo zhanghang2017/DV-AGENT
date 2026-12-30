@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from hashlib import sha256
 from typing import Any
 from urllib.parse import urlsplit
@@ -78,6 +79,114 @@ def set_browser_block(run: dict, traces: list[dict], tab_id: str, target_url: st
     }
 
 
+_BROWSER_RUNTIME_META_KEYS = frozenset({
+    "runId",
+    "tabId",
+    "profileId",
+    "pageRevision",
+    "revision",
+    "timing",
+    "durationMs",
+    "wallMs",
+    "authorizationMs",
+    "readOnlyProbeMs",
+    "readOnlyProbeReason",
+    "trustedReadOnly",
+    "executionContext",
+    "tabContext",
+    "contentHash",
+    "callId",
+    "outputDir",
+    "playwrightOutputs",
+    "resources",
+    "attachmentId",
+    "imageId",
+    "imageVersion",
+    "imageContentHash",
+    "screenshotHash",
+    "actualImageHash",
+    "previousImageId",
+    "executionState",
+    "source",
+    "tool",
+    "visualContextLoaded",
+    "compareTraceId",
+})
+
+
+def extract_denoised_browser_text(raw_text: str) -> str:
+    """Strip untrusted wrappers and Playwright code/event scaffolding from browser text output."""
+    text = str(raw_text or "").strip()
+    if not text:
+        return ""
+    text = re.sub(r'^<untrusted_page_content\s+nonce="[^"]*">\s*', "", text)
+    text = re.sub(r"\s*</untrusted_page_content>\s*$", "", text)
+    if "### Result" in text:
+        after_result = text.split("### Result", 1)[1]
+        for marker in ("\n### Ran Playwright code", "\n### Page", "\n### Events", "\n### Console", "\n### New console messages"):
+            if marker in after_result:
+                after_result = after_result.split(marker, 1)[0]
+        text = after_result.strip()
+    text = re.sub(r"- \[Screenshot[^\]]*\]\([^\)]+\)", "[Screenshot]", text)
+    return text.strip()
+
+
+def project_browser_result_for_loop(
+    tool_name: str,
+    args: Any,
+    result: Any,
+    *,
+    explicit_tab_id: str | None = None,
+) -> Any:
+    """Project a browser tool result into a stable business payload for loop detection.
+
+    - Ordinary screenshots project stable capture scope + status only (pixels/animations/temp IDs stay in observation).
+    - Explicit visual compare returns its structured report minus volatile image bytes & trace IDs.
+    - Other Playwright MCP outputs extract denoised text/business payload without runtime metadata.
+    """
+    if tool_name in ("browser_take_screenshot", "browser_screenshot"):
+        arg_dict = args if isinstance(args, dict) else {}
+        if arg_dict.get("ref") or arg_dict.get("element") or arg_dict.get("selector"):
+            scope = "element"
+        elif arg_dict.get("fullPage") is True:
+            scope = "full_page"
+        else:
+            scope = "viewport"
+        tab_id = str(
+            (result.get("tabId") if isinstance(result, dict) else "")
+            or explicit_tab_id
+            or ""
+        )
+        return {
+            "captureScope": scope,
+            "tabId": tab_id,
+            "status": "error" if (isinstance(result, dict) and (result.get("error") or result.get("isError"))) else "ok",
+        }
+    if tool_name in ("browser_visual_compare", "image_compare") and isinstance(result, dict):
+        return {
+            k: v
+            for k, v in result.items()
+            if k not in ("content", "compareTraceId", "observationId", "observationVersion", "pageRevision", "implRevision", "zoneRevision")
+        }
+    if isinstance(result, dict):
+        if result.get("source") == "official_playwright_mcp" or (
+            isinstance(result.get("content"), list)
+            and any(isinstance(p, dict) and p.get("type") == "text" for p in result["content"])
+        ):
+            parts = []
+            for p in result.get("content") or []:
+                if isinstance(p, dict) and p.get("type") == "text" and isinstance(p.get("text"), str):
+                    extracted = extract_denoised_browser_text(p["text"])
+                    if extracted:
+                        parts.append(extracted)
+            if parts:
+                return "\n".join(parts)
+        return {k: v for k, v in result.items() if k not in _BROWSER_RUNTIME_META_KEYS}
+    if isinstance(result, str):
+        return extract_denoised_browser_text(result)
+    return result
+
+
 def wrap_untrusted_content(text: str) -> str:
     nonce = uuid4().hex[:12]
     safe_content = text.replace("</untrusted_page_content>", "&lt;/untrusted_page_content&gt;")
@@ -85,12 +194,129 @@ def wrap_untrusted_content(text: str) -> str:
 
 
 class RunBrowserState:
-    """Isolated per-run browser navigation and visual invalidation tracker."""
+    """Isolated per-run browser navigation, screenshot dedup, and visual invalidation tracker."""
 
     def __init__(self, browser_navigation: dict[str, dict[str, str]] | None = None) -> None:
         self.browser_navigation: dict[str, dict[str, str]] = (
             browser_navigation if isinstance(browser_navigation, dict) else {}
         )
+        self._tab_mutation_seq: dict[str, int] = {}
+        self._screenshot_baselines: dict[tuple[str, str, str, str], dict[str, Any]] = {}
+
+    def mutation_seq(self, tab_id: str | None) -> int:
+        return int(self._tab_mutation_seq.get(str(tab_id or ""), 0))
+
+    def bump_mutation_seq(self, tab_id: str | None) -> int:
+        key = str(tab_id or "")
+        next_val = int(self._tab_mutation_seq.get(key, 0)) + 1
+        self._tab_mutation_seq[key] = next_val
+        return next_val
+
+    def clear_tab_screenshots(self, tab_id: str | None) -> None:
+        key = str(tab_id or "")
+        for k in [k for k in list(self._screenshot_baselines.keys()) if k[1] == key]:
+            self._screenshot_baselines.pop(k, None)
+        self._tab_mutation_seq.pop(key, None)
+
+    def clear_run_screenshots(self, run_id: str | None = None) -> None:
+        if run_id is None:
+            self._screenshot_baselines.clear()
+            self._tab_mutation_seq.clear()
+            return
+        rid = str(run_id or "")
+        for k in [k for k in list(self._screenshot_baselines.keys()) if k[0] == rid]:
+            self._screenshot_baselines.pop(k, None)
+
+    @staticmethod
+    def _screenshot_scope_key(run: dict, args: Any, result: dict, *, explicit_tab_id: str | None = None) -> tuple[str, str, str, str]:
+        run_id = str(run.get("runId") or "")
+        tab_id = str(result.get("tabId") or explicit_tab_id or run.get("tabId") or "")
+        arg_dict = args if isinstance(args, dict) else {}
+        if arg_dict.get("ref") or arg_dict.get("element") or arg_dict.get("selector"):
+            scope = "element"
+        elif arg_dict.get("fullPage") is True:
+            scope = "full_page"
+        else:
+            scope = "viewport"
+        norm_params = "|".join([
+            f"fp={bool(arg_dict.get('fullPage'))}",
+            f"ref={str(arg_dict.get('ref') or arg_dict.get('selector') or '')}",
+            f"type={str(arg_dict.get('type') or 'png').lower()}",
+            f"scale={str(arg_dict.get('scale') or 'device').lower()}",
+        ])
+        return (run_id, tab_id, scope, norm_params)
+
+    @staticmethod
+    def _image_is_readable(media: Any, image_id: str) -> bool:
+        if not image_id or media is None:
+            return False
+        store = getattr(media, "image_store", None)
+        if isinstance(store, dict) and image_id in store:
+            ent = store.get(image_id)
+            if isinstance(ent, dict) and ent.get("b64"):
+                return True
+        transient = getattr(media, "transient_images", None)
+        if isinstance(transient, dict) and image_id in transient:
+            return True
+        if hasattr(media, "has_image"):
+            try:
+                return bool(media.has_image(image_id))
+            except Exception:
+                return False
+        return False
+
+    def record_ordinary_screenshot(
+        self,
+        run: dict,
+        args: Any,
+        result: Any,
+        *,
+        media: Any = None,
+        explicit_tab_id: str | None = None,
+    ) -> bool:
+        """Deduplicate ordinary browser_take_screenshot calls per (runId, tabId, captureScope, normalizedParams).
+
+        Explicit visual comparison screenshots never call this method and never overwrite the ordinary baseline.
+        Returns True when the screenshot was unchanged since the previous baseline.
+        """
+        if not isinstance(result, dict):
+            return False
+        img_hash = str(
+            result.get("imageContentHash")
+            or result.get("contentHash")
+            or result.get("screenshotHash")
+            or result.get("actualImageHash")
+            or ""
+        ).strip()
+        if not img_hash:
+            return False
+        key = self._screenshot_scope_key(run, args, result, explicit_tab_id=explicit_tab_id)
+        cur_tab = key[1]
+        cur_rev = result.get("pageRevision")
+        cur_mut_seq = self.mutation_seq(cur_tab)
+        cur_img_id = str(result.get("attachmentId") or result.get("imageId") or "").strip()
+        prev = self._screenshot_baselines.get(key)
+        if (
+            isinstance(prev, dict)
+            and prev.get("imageHash") == img_hash
+            and prev.get("pageRevision") == cur_rev
+            and prev.get("mutationSeq") == cur_mut_seq
+        ):
+            result["unchangedSinceLastScreenshot"] = True
+            prev_id = str(prev.get("imageId") or "").strip()
+            if prev_id and self._image_is_readable(media, prev_id):
+                result["previousImageId"] = prev_id
+            result["notice"] = (
+                "当前画面像素与上次截图完全一致，期间未发生可见变更，无需重复截图或重复裁剪。"
+            )
+            return True
+        self._screenshot_baselines[key] = {
+            "imageHash": img_hash,
+            "pageRevision": cur_rev,
+            "mutationSeq": cur_mut_seq,
+            "imageId": cur_img_id,
+        }
+        return False
 
     def on_tool_outcome(self, run, trace, tool_name, args, result, **kwargs):
         try:
@@ -179,6 +405,11 @@ class RunBrowserState:
                 sync_visual_target(selected_vs, tab_id=target_tab_id, page_key=sel_page_key or None, page_revision=sel_rev)
 
         if (is_mutating or is_navigation) and may_have_side_effect:
+            self.bump_mutation_seq(target_tab_id)
+            if tool_name == "browser_close" or (
+                tool_name == "browser_tabs" and isinstance(args, dict) and args.get("action") == "close"
+            ):
+                self.clear_tab_screenshots(target_tab_id)
             if media is not None:
                 is_page_boundary = is_navigation or tool_name == "browser_close" or status in ("cancelled", "unknown")
                 try:

@@ -19,6 +19,7 @@ export type PngTransferResult=
   | {items:PngTransferItem[];saveTo?:'resource'|'downloads'};
 
 export interface PngToolEffect {
+  defaultSaveTo?:'resource'|'downloads';
   prepare(args:Record<string,unknown>):string;
   transfer(result:unknown):PngTransferResult;
 }
@@ -35,6 +36,7 @@ export interface BuiltinSkillPackage {
     credential?:{key:string;label:string;hint?:string;normalize(value:unknown):string};
     toolClassifications?:Readonly<Record<string,'readonly'|'side_effect'>>;
     toolEffectTypes?:Readonly<Record<string,'read'|'mutation'|'artifact'|'navigation'>>;
+    toolLocatorFields?:Readonly<Record<string,readonly string[]>>;
     effects?:Readonly<Record<string,PngToolEffect>>;
   };
 }
@@ -78,10 +80,13 @@ export async function initializePackageServices(repository:Repository){
 
 export function packageRuntime(config:any,executable:string,resources:string,packages=builtinPackages){
   return {...config,mcp:config.mcp.map((server:any)=>{
-    const {builtinToolClassifications:_c,builtinToolEffectTypes:_e,builtinTrusted:_t,...sanitized}=server;
+    const {builtinToolClassifications:_c,builtinToolEffectTypes:_e,builtinToolLocatorFields:_l,builtinTrusted:_t,...sanitized}=server;
     const pkg=packages.find(pkg=>pkg.id===sanitized.id);
     if(sanitized.type!=='builtin'||!pkg||sanitized.provider!==pkg.service.provider)return sanitized;
-    const {entry,credential,effects,toolClassifications,toolEffectTypes}=pkg.service;
+    const {entry,credential,effects,toolClassifications,toolEffectTypes,toolLocatorFields}=pkg.service;
+    const normalizedLocators=toolLocatorFields
+      ?Object.fromEntries(Object.entries(toolLocatorFields).map(([toolName,fields])=>[toolName,[...fields]]))
+      :undefined;
     return {
       ...sanitized,type:'stdio',command:executable,args:[path.join(resources,pkg.folder,entry)],
       runtimeEnv:{ELECTRON_RUN_AS_NODE:'1'},
@@ -91,6 +96,7 @@ export function packageRuntime(config:any,executable:string,resources:string,pac
       builtinTrusted:true,
       ...(toolClassifications?{builtinToolClassifications:{...toolClassifications}}:{}),
       ...(toolEffectTypes?{builtinToolEffectTypes:{...toolEffectTypes}}:{}),
+      ...(normalizedLocators?{builtinToolLocatorFields:normalizedLocators}:{}),
       raiseToolErrors:true,
     };
   })};

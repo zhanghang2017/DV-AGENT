@@ -979,33 +979,31 @@ class TestToolSlimmingExprAndDedup(unittest.TestCase):
                 {"role": "tool", "tool_call_id": "c1", "content": big},
                 {"role": "tool", "tool_call_id": "c2", "content": big},
             ]
-            compacted, evicted = await _micro_compact_slice(msgs, host=fake_host, run_id="r1")
+            compacted, evicted = await _micro_compact_slice(
+                msgs,
+                host=fake_host,
+                run_id="r1",
+                locator_summaries={"c2": {"nodeId": "25:29", "url": "https://example.com/a"}},
+            )
             self.assertEqual(len(evicted), 2)
             self.assertIn("skill_read(file=schemas/demo.schema.json, id=s1)", compacted[1]["content"])
             self.assertIn("mcp_srv_3(nodeId=25:29, url=https://example.com/a)", compacted[2]["content"])
+
+            # Without declared locator_summaries, generic fallback preserves only url (no hardcoded nodeId).
+            compacted_generic, _ = await _micro_compact_slice(msgs, host=fake_host, run_id="r1")
+            self.assertIn("mcp_srv_3(url=https://example.com/a)", compacted_generic[2]["content"])
+            self.assertNotIn("nodeId=", compacted_generic[2]["content"])
 
         asyncio.run(_run())
 
     def test_post_mutation_spin_guard_signals_and_resets_on_write(self) -> None:
         ledger = ExecutionLedger({"runId": "r_spin"}, {})
-        # Before any mutation, 6 rounds of new_evidence should not trigger post_mutation_stall
-        for _ in range(7):
-            self.assertIsNone(ledger.record_batch_progress(progress_kind="new_evidence"))
-        # Perform a mutation
-        self.assertIsNone(ledger.record_batch_progress(progress_kind="confirmed_write", mutated_state=True))
-        self.assertEqual(ledger.read_only_rounds, 0)
-        # 5 read-only rounds -> None, 6th -> post_mutation_stall
-        for _ in range(5):
-            self.assertIsNone(ledger.record_batch_progress(progress_kind="new_evidence"))
-        self.assertEqual(ledger.record_batch_progress(progress_kind="new_evidence"), "post_mutation_stall")
-        # Another 5 rounds -> None, 12th -> stagnation_blocked
-        for _ in range(5):
-            self.assertIsNone(ledger.record_batch_progress(progress_kind="new_evidence"))
-        self.assertEqual(ledger.record_batch_progress(progress_kind="new_evidence"), "stagnation_blocked")
-        # New confirmed write resets counters
-        self.assertIsNone(ledger.record_batch_progress(progress_kind="confirmed_write", mutated_state=True))
-        self.assertEqual(ledger.read_only_rounds, 0)
-        self.assertFalse(ledger.stagnation_blocked)
+        # Distinct read/write batches never trigger universal write nudges or refinement hard stops.
+        for i in range(18):
+            cfp, pfp = ExecutionLedger.compute_call_fingerprint("read_doc", {"page": i})
+            rfp = ExecutionLedger.compute_result_fingerprint({"text": f"page-{i}"})
+            self.assertIsNone(ledger.record_tool_batch([{"toolIdentity": "read_doc", "callFp": cfp, "paramFp": pfp, "resultFp": rfp, "waiting": False, "passive": False}])["signal"])
+        self.assertFalse(ledger.loop_blocked)
 
     def test_unchanged_screenshot_dedup_and_visual_compare_hint(self) -> None:
         async def _run() -> None:
@@ -1044,24 +1042,26 @@ class TestToolSlimmingExprAndDedup(unittest.TestCase):
                 classification="readonly",
             )
 
+            from dv_agent.browser_state import RunBrowserState
+
             run = {"runId": "r_vis", "tabId": "tab-1", "compactEvents": []}
             chat = {"messages": [], "traces": []}
             rt = SimpleNamespace(config=SimpleNamespace(settings={}), checkpoint=AsyncMock(), active_tool_call_id="")
             ctx = SimpleNamespace(tools=reg, allowed_tools=reg.definitions, deferred_tool_names=())
             ledger = ExecutionLedger(run, {})
-            ledger.has_any_mutation = True
             media = RunMediaBuffer()
-            media.image_store["ref_design_1"] = {"id": "ref_design_1", "kind": "original", "purpose": "reference", "version": "v1"}
+            media.image_store["ref_design_1"] = {"id": "ref_design_1", "kind": "original", "purpose": "reference", "version": "v1", "b64": "x"}
+            media.image_store["att_1"] = {"id": "att_1", "kind": "screenshot", "b64": "x"}
             executor = ToolExecutionService()
             base_kwargs = dict(
                 context=ctx, rt=rt, run=run, chat=chat, ledger=ledger,
-                media=media, browser_state=SimpleNamespace(on_tool_outcome=lambda *a, **k: {}), tools=reg.definitions,
+                media=media, browser_state=RunBrowserState(), tools=reg.definitions,
                 model_messages=[], budget={"input_budget": 100000}, tool_counts={},
                 total_tool_rounds=1, stop_on_tools=None, last_known_url="",
                 last_action_sig=None, same_action_streak=0,
             )
 
-            # 1st screenshot after mutation: normal, no hint yet
+            # 1st screenshot: normal, no auto visualCompareHint
             res1 = await executor.execute_batch(
                 tool_calls=[{"id": "s1", "function": {"name": "browser_take_screenshot", "arguments": "{}"}}],
                 **base_kwargs,
@@ -1069,9 +1069,8 @@ class TestToolSlimmingExprAndDedup(unittest.TestCase):
             body1 = json.loads(chat["messages"][-1]["content"])
             self.assertNotIn("unchangedSinceLastScreenshot", body1)
             self.assertNotIn("visualCompareHint", body1)
-            self.assertEqual(res1.progress_kind, "new_evidence")
 
-            # 2nd identical screenshot with zero mutation in between: flagged unchanged + visualCompareHint + no_progress
+            # 2nd identical screenshot with zero mutation in between: flagged unchanged + previousImageId, NO auto visualCompareHint
             res2 = await executor.execute_batch(
                 tool_calls=[{"id": "s2", "function": {"name": "browser_take_screenshot", "arguments": "{}"}}],
                 **base_kwargs,
@@ -1079,9 +1078,7 @@ class TestToolSlimmingExprAndDedup(unittest.TestCase):
             body2 = json.loads(chat["messages"][-1]["content"])
             self.assertTrue(body2.get("unchangedSinceLastScreenshot"))
             self.assertEqual(body2.get("previousImageId"), "att_1")
-            self.assertIn("visualCompareHint", body2)
-            self.assertIn("ref_design_1", body2["visualCompareHint"]["referenceIds"])
-            self.assertEqual(res2.progress_kind, "no_progress")
+            self.assertNotIn("visualCompareHint", body2)
 
             # After a write, taking screenshot again is not flagged unchanged
             await executor.execute_batch(
@@ -1095,7 +1092,7 @@ class TestToolSlimmingExprAndDedup(unittest.TestCase):
             body3 = json.loads(chat["messages"][-1]["content"])
             self.assertNotIn("unchangedSinceLastScreenshot", body3)
 
-            # Once browser_visual_compare is used, hint stops appearing
+            # Explicit browser_visual_compare does not overwrite ordinary screenshot baseline
             await executor.execute_batch(
                 tool_calls=[{"id": "vc1", "function": {"name": "browser_visual_compare", "arguments": "{}"}}],
                 **base_kwargs,
@@ -1440,20 +1437,14 @@ class TestToolSlimmingExprAndDedup(unittest.TestCase):
 
         run: dict = {"runId": "r_pre"}
         ledger = ExecutionLedger(run, {})
-        signals = [
-            ledger.record_batch_progress(progress_kind="new_evidence", tool_names=["skill_read"], mutated_state=False)
-            for _ in range(18)
-        ]
-        # Only round 15 emits pre_mutation_stall; never blocks execution
-        self.assertEqual(signals[14], "pre_mutation_stall")
-        self.assertEqual(signals.count("pre_mutation_stall"), 1)
-        self.assertFalse(ledger.stagnation_blocked)
-        self.assertEqual(ledger.pre_mutation_read_rounds, 18)
-
-        # Confirmed write resets pre_mutation_read_rounds
-        ledger.record_batch_progress(progress_kind="confirmed_write", tool_names=["browser_evaluate"], mutated_state=True)
-        self.assertTrue(ledger.has_any_mutation)
-        self.assertEqual(ledger.pre_mutation_read_rounds, 0)
+        # Pure reading across 20 distinct pages never triggers universal write nudges or hard stops.
+        signals = []
+        for i in range(20):
+            cfp, pfp = ExecutionLedger.compute_call_fingerprint("skill_read", {"file": f"doc_{i}.md"})
+            rfp = ExecutionLedger.compute_result_fingerprint({"text": f"content-{i}"})
+            signals.append(ledger.record_tool_batch([{"toolIdentity": "skill_read", "callFp": cfp, "paramFp": pfp, "resultFp": rfp, "waiting": False, "passive": False}])["signal"])
+        self.assertTrue(all(s is None for s in signals))
+        self.assertFalse(ledger.loop_blocked)
 
     def test_micro_compact_reuses_original_ref_for_tool_result_read_and_respects_pass2_threshold(self) -> None:
         from dv_agent.compact import _micro_compact_slice
@@ -1512,49 +1503,17 @@ class TestToolSlimmingExprAndDedup(unittest.TestCase):
         run: dict = {"runId": "r_ref", "todos": [{"id": "t1", "status": "in_progress"}, {"id": "t2", "status": "pending"}]}
         ledger = ExecutionLedger(run, {"executionLimits": {"maxRefinementCycles": 3}})
 
-        # Consecutive initial build writes do NOT count as refinement cycles
-        for _ in range(3):
-            sig = ledger.record_batch_progress(progress_kind="confirmed_write", tool_names=["browser_evaluate"], mutated_state=True)
-            self.assertIsNone(sig)
-        self.assertEqual(ledger.refinement_cycles, 0)
-
-        # Cycle 1 & 2: observe -> mutate (normal refinement)
-        for expected_cycle in (1, 2):
-            self.assertIsNone(ledger.record_batch_progress(progress_kind="new_evidence", tool_names=["browser_visual_compare"], mutated_state=False))
-            self.assertIsNone(ledger.record_batch_progress(progress_kind="confirmed_write", tool_names=["browser_evaluate"], mutated_state=True))
-            self.assertEqual(ledger.refinement_cycles, expected_cycle)
-
-        # Cycle 3: triggers soft refinement_limit_warning (still allows subsequent final verification)
-        self.assertIsNone(ledger.record_batch_progress(progress_kind="new_evidence", tool_names=["browser_visual_compare"], mutated_state=False))
-        sig3 = ledger.record_batch_progress(progress_kind="confirmed_write", tool_names=["browser_evaluate"], mutated_state=True)
-        self.assertEqual(sig3, "refinement_limit_warning")
-        self.assertFalse(ledger.refinement_budget_exhausted)
+        # Consecutive distinct batches never trigger refinement_cycles or hard stops.
+        for i in range(6):
+            cfp, pfp = ExecutionLedger.compute_call_fingerprint("browser_evaluate", {"step": i})
+            rfp = ExecutionLedger.compute_result_fingerprint({"ok": True, "v": i})
+            self.assertIsNone(ledger.record_tool_batch([{"toolIdentity": "browser_evaluate", "callFp": cfp, "paramFp": pfp, "resultFp": rfp, "waiting": False, "passive": False}])["signal"])
         self.assertEqual(ledger.soft_land_info(), (None, None))
-
-        # Completing a todo resets refinement_cycles cleanly for the next module
-        run["todos"][0]["status"] = "done"
-        self.assertIsNone(ledger.record_batch_progress(progress_kind="new_evidence", tool_names=["browser_visual_compare"], mutated_state=False))
-        self.assertEqual(ledger.refinement_cycles, 0)
-        self.assertFalse(ledger.refinement_warning_notified)
-
-        # Exhausting cap on new module (4th observe->mutate cycle) triggers graceful soft_land convergence
-        for cycle in (1, 2, 3, 4):
-            ledger.record_batch_progress(progress_kind="new_evidence", tool_names=["browser_take_screenshot"], mutated_state=False)
-            sig = ledger.record_batch_progress(progress_kind="confirmed_write", tool_names=["browser_evaluate"], mutated_state=True)
-            if cycle == 3:
-                self.assertEqual(sig, "refinement_limit_warning")
-            elif cycle == 4:
-                self.assertEqual(sig, "refinement_budget_exhausted")
-        self.assertTrue(ledger.refinement_budget_exhausted)
-        reason, code = ledger.soft_land_info()
-        self.assertEqual(code, "refinement_budget_exhausted")
-        self.assertIsNotNone(reason)
 
     def test_opaque_eval_and_failed_writes_do_not_burn_refinement_cycles_and_trusted_readonly_preserves_visual_state(self) -> None:
         from dv_agent.browser_state import RunBrowserState
-        from dv_agent.execution import ExecutionLedger
 
-        # 1. trustedReadOnly: True from host CDP probe prevents mutated_page, screenshot demotion, and visual invalidation
+        # trustedReadOnly: True from host CDP probe prevents mutated_page, screenshot demotion, and visual invalidation
         bs = RunBrowserState()
         run_bs: dict = {
             "runId": "r_ro",
@@ -1585,50 +1544,50 @@ class TestToolSlimmingExprAndDedup(unittest.TestCase):
         self.assertEqual(run_bs["visualStates"]["tab-1"]["implRevision"], 1)
         self.assertIn("z1", run_bs["visualStates"]["tab-1"]["verifiedZones"])
 
-        # 2. Replay 05aa1e1b sequence even when trustedReadOnly is absent (fail-closed dynamic page):
-        #    read-only browser_evaluate + non-target reads + baseline shot + first real visual write + failed setProps + read-only getComponents
-        run: dict = {"runId": "r_05aa"}
-        ledger = ExecutionLedger(run, {"executionLimits": {"maxRefinementCycles": 3}})
-        # M[06], M[09]: read-only opaque browser_evaluate
-        self.assertIsNone(ledger.record_batch_progress(progress_kind="new_evidence", opaque_eval=True, confirmed_write=False, target_observed=False, visual_changed=False))
-        self.assertIsNone(ledger.record_batch_progress(progress_kind="new_evidence", opaque_eval=True, confirmed_write=False, target_observed=False, visual_changed=False))
-        # M[12]: tool_result_read (non-target read)
-        self.assertIsNone(ledger.record_batch_progress(progress_kind="new_evidence", opaque_eval=False, confirmed_write=False, target_observed=False, visual_changed=False))
-        # M[14], M[17]: more read-only opaque browser_evaluate
-        self.assertIsNone(ledger.record_batch_progress(progress_kind="new_evidence", opaque_eval=True, confirmed_write=False, target_observed=False, visual_changed=False))
-        self.assertIsNone(ledger.record_batch_progress(progress_kind="new_evidence", opaque_eval=True, confirmed_write=False, target_observed=False, visual_changed=False))
-        # M[19]: baseline screenshot (visual_changed=False)
-        self.assertIsNone(ledger.record_batch_progress(progress_kind="new_evidence", opaque_eval=False, confirmed_write=False, target_observed=True, visual_changed=False))
-        # M[25]: read-only opaque browser_evaluate + M[28..37]: skill_read / mcp / readImage
-        self.assertIsNone(ledger.record_batch_progress(progress_kind="new_evidence", opaque_eval=True, confirmed_write=False, target_observed=False, visual_changed=False))
-        self.assertIsNone(ledger.record_batch_progress(progress_kind="new_evidence", opaque_eval=False, confirmed_write=False, target_observed=False, visual_changed=False))
-        # M[39]: first actual write (panel title) + screenshot (visual_changed=True) -> initial verified mutation (cycles stays 0!)
-        self.assertIsNone(ledger.record_batch_progress(progress_kind="new_evidence", opaque_eval=True, confirmed_write=False, target_observed=True, visual_changed=True))
-        self.assertTrue(ledger.has_verified_mutation)
-        self.assertEqual(ledger.refinement_cycles, 0)
-        # M[42]: failed setProps rollback (no_progress, opaque_eval=False, target_observed=False)
-        self.assertIsNone(ledger.record_batch_progress(progress_kind="no_progress", opaque_eval=False, confirmed_write=False, target_observed=False, visual_changed=False))
-        # M[44]: read-only getComponents() -> must NOT increment refinement_cycles or exhaust budget!
-        self.assertIsNone(ledger.record_batch_progress(progress_kind="new_evidence", opaque_eval=True, confirmed_write=False, target_observed=False, visual_changed=False))
-        self.assertEqual(ledger.refinement_cycles, 0)
-        self.assertFalse(ledger.refinement_budget_exhausted)
+    def test_seed_discovered_tools_inherits_across_turns_without_polluting_tools_prefix(self) -> None:
+        from dv_agent.tool_registry import seed_activated_tools, seed_discovered_tools
 
-        # Unchanged screenshot after opaque eval does NOT burn a refinement cycle
-        self.assertIsNone(ledger.record_batch_progress(progress_kind="new_evidence", opaque_eval=False, confirmed_write=False, target_observed=True, visual_changed=False))
-        self.assertEqual(ledger.refinement_cycles, 0)
+        reg = ToolRegistry()
+        for name in ("browser_evaluate", "mcp_ext_1", "mcp_ext_2"):
+            reg.register(
+                {"type": "function", "function": {"name": name, "parameters": {"type": "object"}}},
+                AsyncMock(return_value={}),
+                deferred=True,
+                classification="readonly",
+            )
 
-        # 3. Genuine visual refinement cycles (eval -> screenshot with changed hash) still enforce cap (warn at 3, exhaust at 4)
-        for cycle in (1, 2, 3, 4):
-            self.assertIsNone(ledger.record_batch_progress(progress_kind="new_evidence", opaque_eval=True, confirmed_write=False, target_observed=False, visual_changed=False))
-            sig = ledger.record_batch_progress(progress_kind="new_evidence", opaque_eval=False, confirmed_write=False, target_observed=True, visual_changed=True)
-            if cycle == 3:
-                self.assertEqual(sig, "refinement_limit_warning")
-            elif cycle == 4:
-                self.assertEqual(sig, "refinement_budget_exhausted")
-            else:
-                self.assertIsNone(sig)
-        self.assertTrue(ledger.refinement_budget_exhausted)
-        self.assertEqual(ledger.soft_land_info()[1], "refinement_budget_exhausted")
+        # Turn 1 history has tool_search returning browser_evaluate + mcp_ext_1 + a removed tool, plus trace for mcp_ext_2
+        chat = {
+            "messages": [
+                {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [
+                        {"id": "tc_search", "type": "function", "function": {"name": "tool_search", "arguments": '{"names":["browser_evaluate","mcp_ext_1"]}'}},
+                    ],
+                },
+                {
+                    "role": "tool",
+                    "tool_call_id": "tc_search",
+                    "content": json.dumps({
+                        "found": [{"name": "browser_evaluate"}, {"name": "mcp_ext_1"}, {"name": "removed_tool"}],
+                        "activated": ["browser_evaluate"],
+                    }),
+                },
+            ],
+            "traces": [
+                {"name": "mcp_ext_2", "invocationStatus": "succeeded", "reportedError": False, "viaProxy": "tool_invoke"},
+                {"name": "removed_trace_tool", "invocationStatus": "succeeded", "reportedError": False},
+            ],
+        }
+        # Turn 2 starts with a fresh run dict (no discoveredTools yet)
+        run_turn2: dict = {"runId": "r_turn2"}
+        seeded = seed_discovered_tools(run_turn2, chat, reg)
+        self.assertEqual(seeded, ["browser_evaluate", "mcp_ext_1", "mcp_ext_2"])
+        self.assertEqual(run_turn2["discoveredTools"], ["browser_evaluate", "mcp_ext_1", "mcp_ext_2"])
+        # seed_activated_tools must NOT promote discoveredTools into activatedTools (protects KV cache prefix)
+        activated = seed_activated_tools(run_turn2, chat, reg)
+        self.assertEqual(activated, [])
 
 
 if __name__ == "__main__":

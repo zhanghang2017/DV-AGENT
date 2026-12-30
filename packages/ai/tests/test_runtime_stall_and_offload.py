@@ -79,16 +79,11 @@ class RuntimeStallAndOffloadTests(unittest.IsolatedAsyncioTestCase):
     def test_ledger_post_mutation_read_only_rounds_and_reset(self):
         run = {"runId": "r-stall", "metrics": {"modelRequests": 10, "toolCalls": 10}}
         ledger = ExecutionLedger(run, {})
-        ledger.record_batch_progress(progress_kind="confirmed_write")
-        self.assertTrue(ledger.has_mutated)
-        self.assertEqual(ledger.read_only_rounds, 0)
-        for _ in range(8):
-            ledger.record_batch_progress(progress_kind="new_evidence")
-        self.assertEqual(ledger.read_only_rounds, 8)
-        ledger.post_mutation_stall_notified = True
-        ledger.record_batch_progress(progress_kind="confirmed_write")
-        self.assertEqual(ledger.read_only_rounds, 0)
-        self.assertFalse(ledger.post_mutation_stall_notified)
+        for i in range(8):
+            cfp, pfp = ExecutionLedger.compute_call_fingerprint("read_page", {"page": i})
+            rfp = ExecutionLedger.compute_result_fingerprint({"data": f"p{i}"})
+            self.assertIsNone(ledger.record_tool_batch([{"toolIdentity": "read_page", "callFp": cfp, "paramFp": pfp, "resultFp": rfp, "waiting": False, "passive": False}])["signal"])
+        self.assertFalse(ledger.loop_blocked)
 
     async def test_context_service_emits_post_mutation_stall_notice_once_per_stall(self):
         run = {
@@ -104,9 +99,10 @@ class RuntimeStallAndOffloadTests(unittest.IsolatedAsyncioTestCase):
             "context": {"tokens": 0, "limit": 131072},
         }
         ledger = ExecutionLedger(run, {})
-        ledger.record_batch_progress(progress_kind="confirmed_write")
-        for _ in range(8):
-            ledger.record_batch_progress(progress_kind="new_evidence")
+        for i in range(8):
+            cfp, pfp = ExecutionLedger.compute_call_fingerprint("read_page", {"page": i})
+            rfp = ExecutionLedger.compute_result_fingerprint({"data": f"p{i}"})
+            ledger.record_tool_batch([{"toolIdentity": "read_page", "callFp": cfp, "paramFp": pfp, "resultFp": rfp, "waiting": False, "passive": False}])
 
         registry = ToolRegistry()
         context = SimpleNamespace(

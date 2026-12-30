@@ -111,6 +111,24 @@ class ModelClient:
     async def close(self):
         await self.client.aclose()
 
+    def provider_reasoning_capabilities(self, config: dict | None) -> dict[str, Any]:
+        """Report observed provider reasoning parameter support for telemetry."""
+        if not isinstance(config, dict):
+            return {"reasoningEffortSupported": True, "thinkingControlSupported": True}
+        base = config.get("baseURL")
+        model = config.get("model")
+        if not isinstance(base, str) or not isinstance(model, str):
+            return {"reasoningEffortSupported": True, "thinkingControlSupported": True}
+        try:
+            key = (endpoint(base), model)
+        except AppError:
+            return {"reasoningEffortSupported": True, "thinkingControlSupported": True}
+        return {
+            "reasoningEffortSupported": key not in getattr(self, "_no_reasoning_effort", ()),
+            "thinkingControlSupported": key not in getattr(self, "_no_thinking", ()),
+            "maxTokensSupported": key not in getattr(self, "_no_max_tokens", ()),
+        }
+
     async def complete(
         self,
         config,
@@ -274,12 +292,34 @@ class ModelClient:
                                 if retried:
                                     continue
                             code = ""
+                            raw_lower = raw.decode("utf-8", errors="ignore").lower()
                             try:
-                                candidate = json.loads(raw).get("error", {}).get("code", "")
+                                parsed_err = json.loads(raw)
+                                err_obj = parsed_err.get("error") if isinstance(parsed_err, dict) else {}
+                                candidate = err_obj.get("code", "") if isinstance(err_obj, dict) else ""
                                 if isinstance(candidate, str) and re.fullmatch(r"[A-Za-z][A-Za-z0-9_.]{0,63}", candidate) and (not key or candidate not in key):
                                     code = candidate
                             except (ValueError, AttributeError):
                                 pass
+                            if response.status_code in (400, 413, 422) and (
+                                code.lower() in {"context_length_exceeded", "inputtokensexceedlimit", "max_tokens_exceeded"}
+                                or any(
+                                    marker in raw_lower
+                                    for marker in (
+                                        "context_length_exceeded",
+                                        "maximum context length",
+                                        "context window",
+                                        "too many tokens",
+                                        "input length",
+                                        "prompt is too long",
+                                        "exceeds the maximum",
+                                    )
+                                )
+                            ):
+                                raise AppError(
+                                    f"模型服务提示输入超过上下文窗口上限 HTTP {response.status_code}" + (f" ({code})" if code else ""),
+                                    "PROVIDER_CONTEXT_LIMIT",
+                                )
                             hint = "：请在火山方舟控制台开通该模型服务" if code == "ModelNotOpen" else "：请检查 API Key" if response.status_code == 401 else ""
                             if not hint and response.status_code in (400, 415, 422) and any(isinstance(message.get('content'), list) and any(part.get('type') == 'image_url' for part in message['content']) for message in messages):
                                 hint = '：当前请求包含图片，请确认所选模型和服务支持图片输入；图片仍保留在聊天中，可切换模型重试'
@@ -329,7 +369,22 @@ class ModelClient:
             raise AppError("模型未返回回复或工具调用", "MODEL_PROTOCOL")
         if calls:
             result["tool_calls"] = [calls[i] for i in sorted(calls)]
+        result["_requestParams"] = {
+            "reasoningEffort": payload.get("reasoning_effort"),
+            "thinking": payload.get("thinking"),
+            "maxTokens": payload.get("max_tokens"),
+            **self.provider_reasoning_capabilities(config),
+        }
         return result
+
+
+_EFFORT_RANK = {"low": 1, "medium": 2, "high": 3, "xhigh": 4}
+
+
+def _cap_effort(desired: str, configured: str) -> str:
+    if configured in _EFFORT_RANK and _EFFORT_RANK.get(desired, 1) > _EFFORT_RANK[configured]:
+        return configured
+    return desired
 
 
 def resolve_step_model_config(
@@ -341,25 +396,56 @@ def resolve_step_model_config(
     has_repeat_warning: bool = False,
     needs_replan: bool = False,
     observed_reasoning: bool = False,
+    final_reply: bool = False,
+    run: dict | None = None,
 ) -> dict:
-    """Phase-stable, hysteresis-guarded reasoning effort step-down for routine execution turns.
+    """Single stage-based reasoning effort scheduler (V3).
 
-    Keeps configured reasoningEffort on planning/initial turns (node_rounds == 0) and escalates back only
-    on repeat failure warnings or stagnation replanning (ignoring single transient tool errors to avoid
-    cross-provider config flapping). Also steps down implicit reasoning models (no configured reasoningEffort
-    but observed emitting reasoning_content in this run) to 'low', relying on ModelClient._no_reasoning_effort
-    for safe fallback if an endpoint rejects the parameter.
+    Decoupled from task type, business domain, and prompt length:
+    - User disabled adaptiveReasoning -> strictly follow original config
+    - Initial task understanding (node_rounds == 0 and not final_reply) -> keep user config
+    - Evidence conflict, failure, repeat warning, or replanning -> keep user config
+    - Confirmed conclusion synthesis (final_reply without conflicts) -> 'low'
+    - Evidence gap requiring causal reasoning (targets located, cause pending) -> 'medium' (capped by user config)
+    - Clear routine tool execution / continuous batch data processing -> 'low'
     """
     if not isinstance(model_config, dict) or model_config.get("adaptiveReasoning") is False:
         return model_config
     effort = str(model_config.get("reasoningEffort") or "").strip().lower()
     if effort not in ("medium", "high", "xhigh") and not (not effort and observed_reasoning):
         return model_config
-    if graph_node not in ("craft_node", "executor_node"):
+
+    conv = run.get("convergenceState") if isinstance(run, dict) and isinstance(run.get("convergenceState"), dict) else {}
+    has_conflicts = bool(conv.get("conflicts")) or str(conv.get("phase") or "") == "verifying_conflict"
+
+    # Confirmed conclusion synthesis -> low reasoning cost
+    if final_reply and not has_conflicts:
+        return {**model_config, "reasoningEffort": "low"}
+
+    # Evidence conflicts, repeat warnings, or replanning -> keep user configured effort
+    # (single transient tool error retains hysteresis to avoid cross-provider config flapping)
+    if has_conflicts or has_repeat_warning or needs_replan:
         return model_config
-    if node_rounds == 0 or has_repeat_warning or needs_replan:
+
+    # Initial task understanding -> keep user configured effort
+    if node_rounds == 0:
         return model_config
-    return {**model_config, "reasoningEffort": "low"}
+
+    # Active reasoning gap (e.g., targets resolved, causal evidence still pending) -> medium (<= configured)
+    criteria = conv.get("completionCriteria") if isinstance(conv.get("completionCriteria"), list) else []
+    has_reasoning_gap = bool(conv.get("resolvedTargets")) and any(
+        isinstance(c, dict)
+        and c.get("kind") in {"cause", "verification"}
+        and c.get("status") != "satisfied"
+        for c in criteria
+    )
+    if has_reasoning_gap:
+        return {**model_config, "reasoningEffort": _cap_effort("medium", effort)}
+
+    # Routine tool execution & continuous batch data processing -> low
+    if graph_node in ("craft_node", "executor_node", "qa_node"):
+        return {**model_config, "reasoningEffort": "low"}
+    return model_config
 
 
 def request_config_fingerprint(model_config: dict | None) -> str:
