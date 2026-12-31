@@ -45,6 +45,7 @@ class ToolDescriptor:
     streak_scoped: bool = False
     visibility_check: Callable[[dict], bool] | None = None
     pre_dispatch: Callable[..., None] | None = None
+    resolve_write_targets: Callable[[dict], set[str] | None] | None = None
     normalize_result: Callable[..., "NormalizedToolOutcome"] | None = None
     domain_update: Callable[..., dict[str, Any]] | None = None
 
@@ -196,6 +197,7 @@ class ToolRegistry:
         streak_scoped=None,
         visibility_check=None,
         pre_dispatch=None,
+        resolve_write_targets=None,
         normalize_result=None,
         domain_update=None,
         execution=None,
@@ -328,6 +330,7 @@ class ToolRegistry:
             streak_scoped=(name.startswith("browser_") if streak_scoped is None else bool(streak_scoped)),
             visibility_check=visibility_check,
             pre_dispatch=pre_dispatch,
+            resolve_write_targets=resolve_write_targets,
             normalize_result=normalize_result,
             domain_update=domain_update,
         )
@@ -731,7 +734,7 @@ def safe_eval_data_expr(expr: str, data: Any) -> Any:
 def register_tool_result_read(registry: ToolRegistry, run: dict, host) -> None:
     """Register `tool_result_read` for structured expression query, search, or paged retrieval of offloaded outputs."""
 
-    run = {"runId": run.get("parentRunId") or run["runId"]} if run.get("exploration") else run
+    original_run = run
     _UNTRUSTED_TOOLS = (
         "browser_snapshot",
         "browser_find",
@@ -743,20 +746,39 @@ def register_tool_result_read(registry: ToolRegistry, run: dict, host) -> None:
         "web_fetch",
     )
 
+    def _resolve_read_run_id(ref_val: str) -> str:
+        from .scoped_worker import check_worker_resource_access
+
+        is_worker = bool(original_run.get("parentRunId"))
+        auth_refs = original_run.get("_authorizedRefs")
+        own_refs = original_run.get("_ownResultRefs")
+        own_set = set(own_refs) if isinstance(own_refs, (set, frozenset, list, tuple)) else set()
+        if is_worker or auth_refs is not None:
+            auth_set = set(auth_refs) if isinstance(auth_refs, (set, frozenset, list, tuple)) else set()
+            check_worker_resource_access(ref_val, authorized_refs=auth_set, own_refs=own_set)
+            return str(original_run.get("parentRunId") or original_run["runId"])
+        return str(original_run["runId"])
+
     async def _fetch_full_offloaded(ref_val: str) -> tuple[str, str]:
+        target_run_id = _resolve_read_run_id(ref_val)
         chunks: list[str] = []
         offset = 0
         tool_name = ""
         for _ in range(140):
             res = await host(
                 "toolResult.read",
-                {"runId": run["runId"], "ref": ref_val, "offset": offset, "limit": 16000},
+                {"runId": target_run_id, "ref": ref_val, "offset": offset, "limit": 16000},
                 timeout=0,
             )
             if not isinstance(res, dict):
                 break
             if not tool_name and isinstance(res.get("tool"), str):
                 tool_name = res["tool"]
+                if tool_name == "skill_read":
+                    raise AppError(
+                        "禁止通过 tool_result_read 分段读取 Skill 文件；Skill 必须通过 skill_read 完整读取。",
+                        "INVALID_ARGUMENT",
+                    )
             chunk = res.get("content")
             if isinstance(chunk, str) and chunk:
                 chunks.append(chunk)
@@ -799,7 +821,8 @@ def register_tool_result_read(registry: ToolRegistry, run: dict, host) -> None:
                 out["result"] = wrap_untrusted_content(json.dumps(evaluated, ensure_ascii=False))
             return out
 
-        payload: dict[str, Any] = {"runId": run["runId"], "ref": ref_val}
+        target_run_id = _resolve_read_run_id(ref_val)
+        payload: dict[str, Any] = {"runId": target_run_id, "ref": ref_val}
         req_offset = 0
         if "offset" in args and args["offset"] is not None:
             payload["offset"] = args["offset"]
@@ -815,6 +838,11 @@ def register_tool_result_read(registry: ToolRegistry, run: dict, host) -> None:
         if "query" in args and args["query"] is not None:
             payload["query"] = args["query"]
         res = await host("toolResult.read", payload, timeout=0)
+        if isinstance(res, dict) and res.get("tool") == "skill_read":
+            raise AppError(
+                "禁止通过 tool_result_read 分段读取 Skill 文件；Skill 必须通过 skill_read 完整读取。",
+                "INVALID_ARGUMENT",
+            )
         if isinstance(res, dict) and isinstance(res.get("content"), str) and not payload.get("query"):
             from .compact import _strip_untrusted_fence
 

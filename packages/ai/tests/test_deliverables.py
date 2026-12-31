@@ -15,7 +15,7 @@ def tool(call_id, name, args):
 class DeliverablesTest(unittest.IsolatedAsyncioTestCase):
     async def run_craft(self, extension, content, *, partial=False):
         runtime, session, run, chat = _make_session()
-        session.execution.limits["maxModelRequests"] = 6
+        session.execution.limits["maxModelRequests"] = 7
         original_host = runtime.host
         files = {}
         command_calls = []
@@ -52,7 +52,10 @@ class DeliverablesTest(unittest.IsolatedAsyncioTestCase):
             [tool("write", "artifact_write", {"name": name, "content": content}), tool("submit", "artifact_submit", {"id": "main", "name": name})],
         ]
 
-        async def model(_config, _key, messages, tools, _delta):
+        async def model(_config, _key, messages, tools, _delta, **kwargs):
+            if not calls:
+                self.assertEqual(kwargs.get("tool_choice"), "none")
+                return {"content": "已完成产物交付与核验。"}
             batch = calls.pop(0)
             allowed = {entry["function"]["name"] for entry in tools}
             self.assertTrue(all(entry["function"]["name"] in allowed for entry in batch))
@@ -64,7 +67,6 @@ class DeliverablesTest(unittest.IsolatedAsyncioTestCase):
                 self.assertNotIn("workspace_exec", allowed)
             if batch[0]["id"] == "write":
                 self.assertNotIn("workspace_exec", allowed)
-                self.assertNotIn("browser_handoff", allowed)
             return {"content": "", "tool_calls": batch}
 
         runtime.model = SimpleNamespace(complete=model)

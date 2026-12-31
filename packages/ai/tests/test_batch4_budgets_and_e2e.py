@@ -51,12 +51,12 @@ class Batch4BudgetsAndE2ETests(unittest.TestCase):
         async def read_page(args):
             p = int(args["page"])
             pages_read.append(p)
-            return {"page": p, "rows": [f"item_{p}"], "hasMore": p < 30}
+            return {"executionProgress": {"scope": "read_page", "processed": p}, "page": p, "rows": [f"item_{p}"], "hasMore": p < 30}
 
         reg.register(
             {"type": "function", "function": {"name": "read_page", "parameters": {"type": "object", "properties": {"page": {"type": "integer"}}}}},
             read_page,
-            classification="readonly",
+            capabilities={"supportsExecutionProgress": True}, classification="readonly",
         )
 
         step = 0
@@ -89,12 +89,12 @@ class Batch4BudgetsAndE2ETests(unittest.TestCase):
         async def next_item(args):
             nonlocal calls
             calls += 1
-            return {"idx": args["i"], "v": f"data_{args['i']}"}
+            return {"executionProgress": {"scope": "next_item", "processed": calls}, "idx": args["i"], "v": f"data_{args['i']}"}
 
         reg.register(
             {"type": "function", "function": {"name": "next_item", "parameters": {"type": "object", "properties": {"i": {"type": "integer"}}}}},
             next_item,
-            classification="readonly",
+            capabilities={"supportsExecutionProgress": True}, classification="readonly",
         )
 
         step = 0
@@ -134,12 +134,12 @@ class Batch4BudgetsAndE2ETests(unittest.TestCase):
                 async def tick(args):
                     nonlocal calls
                     calls += 1
-                    return {"n": args["n"]}
+                    return {"executionProgress": {"scope": "tick", "processed": calls}, "n": args["n"]}
 
                 reg.register(
                     {"type": "function", "function": {"name": "tick", "parameters": {"type": "object", "properties": {"n": {"type": "integer"}}}}},
                     tick,
-                    classification="readonly",
+                    capabilities={"supportsExecutionProgress": True}, classification="readonly",
                 )
 
                 step = 0
@@ -193,7 +193,7 @@ class Batch4BudgetsAndE2ETests(unittest.TestCase):
 
         async def do_read(args):
             read_calls.append(args["n"])
-            return {"read": args["n"]}
+            return {"executionProgress": {"scope": "do_read", "processed": len(read_calls)}, "read": args["n"]}
 
         async def do_write(args):
             write_calls.append(args["payload"])
@@ -206,7 +206,7 @@ class Batch4BudgetsAndE2ETests(unittest.TestCase):
                     t["result"] = args.get("result", "")
             return {"ok": True}
 
-        reg.register({"type": "function", "function": {"name": "do_read", "parameters": {"type": "object", "properties": {"n": {"type": "integer"}}}}}, do_read, classification="readonly")
+        reg.register({"type": "function", "function": {"name": "do_read", "parameters": {"type": "object", "properties": {"n": {"type": "integer"}}}}}, do_read, capabilities={"supportsExecutionProgress": True}, classification="readonly")
         reg.register({"type": "function", "function": {"name": "do_write", "parameters": {"type": "object", "properties": {"payload": {"type": "string"}}}}}, do_write, classification="side_effect")
         reg.register({"type": "function", "function": {"name": "todo_update", "parameters": {"type": "object", "properties": {"id": {"type": "string"}, "status": {"type": "string"}, "result": {"type": "string"}}}}}, do_todo, classification="control")
 

@@ -856,6 +856,46 @@ test('SQLite v3 browser history, bookmarks, and omnibox suggestions persist and 
   assert.equal((await repository.call('historyList',{})).items.length,0);
 });
 
+test('chat.send binds explicit continuation to the new run without leaking into a new task',async t=>{
+  const {open}=await fixture(t,seed()),repo=await open();
+  async function send(text){
+    const service=new DesktopApplication(repo,{status:'ready',state:{},request:async(method,args)=>args,stop:async()=>{}},()=>{},()=>{});
+    const input=await service.request('chat.send',{chatId:'c',modelId:'m',text});
+    const {run,chat}=input;
+    const confirmedConstraints=[{source:'ask_user',profileId:run.profileId??'',workspaceKey:run.workspacePath??'',allowedTargetIds:['A']}];
+    await service.host('run.checkpoint',{runId:run.runId,sequence:1,chat,run:{...run,status:'failed',confirmedConstraints}});
+    await service.interrupted();
+    return input;
+  }
+  await send('start');
+  for(const command of ['继续','/continue']){
+    const resumed=await send(command);
+    assert.equal(resumed.previousTaskState.resumeForRunId,resumed.run.runId);
+    assert.deepEqual(resumed.previousTaskState.confirmedConstraints[0].allowedTargetIds,['A']);
+  }
+  assert.equal((await send('new task')).previousTaskState?.confirmedConstraints,undefined);
+});
+
+test('write scope resumes only the adjacent unfinished run on explicit continuation',async t=>{
+  const {open}=await fixture(t),repo=await open();
+  const chatId=await repo.call('newChat',{id:'scope',modelId:'m',title:'scope',updated:1,messages:[],traces:[]});
+  const scope=[{source:'ask_user',allowedTargetIds:['A'],profileId:'',workspaceKey:''}];
+  async function start(runId,created){
+    const run={runId,chatId,modelId:'m',status:'pending',mode:'craft',created,updated:created,checkpoint:0};
+    const chat=await repo.startRun({chatId,modelId:'m',text:'next',run});
+    return status=>repo.checkpoint({chat,runId,sequence:1,run:{...run,status,checkpoint:1,confirmedConstraints:scope}});
+  }
+  await (await start('first',1))('failed');
+  const finish=await start('second',2);
+  const previous=resumeForRunId=>repo.call('previousTaskState',{chatId,resumeForRunId});
+  assert.equal((await previous())?.confirmedConstraints,undefined);
+  assert.equal((await previous('wrong'))?.confirmedConstraints,undefined);
+  assert.deepEqual((await previous('second')).confirmedConstraints,scope);
+  await finish('succeeded');
+  await start('third',3);
+  assert.equal((await previous('third'))?.confirmedConstraints,undefined);
+});
+
 test('previousTaskState persists and restores active visualState across runs',async t=>{
   const {open}=await fixture(t),repository=await open();
   const modelId=repository.publicSettings().models[0]?.id??'m1';

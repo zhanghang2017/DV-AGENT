@@ -126,7 +126,7 @@ class ExploreTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_scoped_read_and_budget(self):
         registry = ToolRegistry()
-        run = {"runId": "child", "parentRunId": "parent", "exploration": True}
+        run = {"runId": "child", "parentRunId": "parent", "exploration": True, "_authorizedRefs": {"allowed"}}
         seen = []
 
         async def host(method, payload, **kwargs):
@@ -141,7 +141,7 @@ class ExploreTests(unittest.IsolatedAsyncioTestCase):
         register_workspace_tools(registry, SimpleNamespace(allowed_skills=set()), run, host,
                                  SimpleNamespace(settings={"skills": []}))
         sources = []
-        scoped = guard_reads(registry, sources)
+        scoped = guard_reads(registry, sources, run=run, authorized_refs={"allowed"})
         self.assertIn("skill_read", scoped.entries)
         self.assertIn("resource_read", scoped.entries)
         with self.assertRaises(AppError):

@@ -79,7 +79,7 @@ def _make_env(
 
 class InfoGainAndSemanticRepetitionTests(unittest.TestCase):
     def test_six_gain_categories_and_arbitrary_js_not_marked_duplicate(self):
-        run = {"runId": "r_ig", "metrics": {}}
+        run = {"runId": "r_ig", "metrics": {}, "convergenceState": {"targets": ["#submit-btn"]}}
 
         # 1. new_fact
         f1 = normalize_tool_facts(
@@ -101,10 +101,10 @@ class InfoGainAndSemanticRepetitionTests(unittest.TestCase):
         )
         rep1 = evaluate_batch_info_gain(run, f1, page_version=1)
         self.assertGreater(rep1["counts"]["new_fact"], 0)
-        self.assertEqual(rep1["progressKind"], "new_evidence")
+        self.assertEqual(rep1["progress"], "unknown")
         self.assertEqual(rep1["consecutiveNoGainRounds"], 0)
 
-        # 2. duplicate_observation (same tool, same pageVersion, same values)
+        # 2. duplicate_observation (same tool, same pageVersion, same values) -> stalled
         f2 = normalize_tool_facts(
             "browser_inspect",
             {"selector": "#submit-btn"},
@@ -125,10 +125,10 @@ class InfoGainAndSemanticRepetitionTests(unittest.TestCase):
         rep2 = evaluate_batch_info_gain(run, f2, page_version=1)
         self.assertEqual(rep2["counts"]["new_fact"], 0)
         self.assertGreater(rep2["counts"]["duplicate_observation"], 0)
-        self.assertEqual(rep2["progressKind"], "duplicate_observation")
+        self.assertEqual(rep2["progress"], "stalled")
         self.assertEqual(rep2["consecutiveNoGainRounds"], 1)
 
-        # 3. corroboration (independent source browser_evaluate confirms same value)
+        # 3. corroboration (independent source browser_evaluate confirms same value) -> unknown (does not increment or reset)
         f3 = normalize_tool_facts(
             "browser_evaluate",
             {"selector": "#submit-btn"},
@@ -138,8 +138,8 @@ class InfoGainAndSemanticRepetitionTests(unittest.TestCase):
         )
         rep3 = evaluate_batch_info_gain(run, f3, page_version=1)
         self.assertEqual(rep3["counts"]["corroboration"], 1)
-        self.assertEqual(rep3["progressKind"], "new_evidence")
-        self.assertEqual(rep3["consecutiveNoGainRounds"], 0)
+        self.assertEqual(rep3["progress"], "unknown")
+        self.assertEqual(rep3["consecutiveNoGainRounds"], 1)
 
         # 4. conflict (same pageVersion, no mutation, contradictory value)
         f4 = normalize_tool_facts(
@@ -153,7 +153,7 @@ class InfoGainAndSemanticRepetitionTests(unittest.TestCase):
         self.assertEqual(rep4["counts"]["conflict"], 1)
         self.assertEqual(len(rep4["conflicts"]), 1)
 
-        # 5. fact_changed (pageVersion advanced after mutation)
+        # 5. fact_changed (pageVersion advanced after mutation) -> unknown (not stalled)
         f5 = normalize_tool_facts(
             "browser_evaluate",
             {"selector": "#submit-btn"},
@@ -163,9 +163,10 @@ class InfoGainAndSemanticRepetitionTests(unittest.TestCase):
         )
         rep5 = evaluate_batch_info_gain(run, f5, page_version=2)
         self.assertEqual(rep5["counts"]["fact_changed"], 1)
-        self.assertEqual(rep5["consecutiveNoGainRounds"], 0)
+        self.assertEqual(rep5["progress"], "unknown")
+        self.assertEqual(rep5["consecutiveNoGainRounds"], 1)
 
-        # 6. unknown_result (arbitrary unparseable JS must NOT be marked duplicate)
+        # 6. unknown_result (arbitrary unparseable JS must NOT be marked duplicate or stalled)
         f6 = normalize_tool_facts(
             "browser_evaluate",
             {"function": "() => window.__opaqueDump()"},
@@ -176,7 +177,8 @@ class InfoGainAndSemanticRepetitionTests(unittest.TestCase):
         rep6 = evaluate_batch_info_gain(run, f6, page_version=2)
         self.assertEqual(rep6["counts"]["unknown_result"], 1)
         self.assertEqual(rep6["counts"]["duplicate_observation"], 0)
-        self.assertEqual(rep6["progressKind"], "unknown_result")
+        self.assertEqual(rep6["progress"], "unknown")
+        self.assertEqual(rep6["consecutiveNoGainRounds"], 1)
 
     def test_no_gain_streak_escalation_2_3_4_and_false_positive_guards(self):
         run = {"runId": "r_streak", "metrics": {}}
@@ -200,14 +202,16 @@ class InfoGainAndSemanticRepetitionTests(unittest.TestCase):
         r4 = evaluate_batch_info_gain(run, normalize_tool_facts("browser_inspect", {"selector": "#box"}, base_payload, call_id="c4", page_version=1), page_version=1)
         self.assertEqual(r4["action"], "force_convergence_eval")
 
-        # V3 guards: async waiting pauses streak (does not increment); verified mutation & new open-domain target reset streak!
+        # Four-state guards: waiting pauses streak; unknown (unverified mutation or new target) neither increments nor resets streak, and does not re-trigger prior action.
         r_wait = evaluate_batch_info_gain(run, [], is_waiting=True, page_version=1)
         self.assertEqual(r_wait["consecutiveNoGainRounds"], 4)
-        self.assertEqual(r_wait["progressKind"], "waiting")
+        self.assertEqual(r_wait["progress"], "waiting")
+        self.assertIsNone(r_wait["action"])
 
         r_mut = evaluate_batch_info_gain(run, [], mutated_page=True, page_version=1)
-        self.assertEqual(r_mut["consecutiveNoGainRounds"], 0)
-        self.assertEqual(r_mut["progressKind"], "confirmed_write")
+        self.assertEqual(r_mut["consecutiveNoGainRounds"], 4)
+        self.assertEqual(r_mut["progress"], "unknown")
+        self.assertIsNone(r_mut["action"])
 
         r_new_tgt = evaluate_batch_info_gain(
             run,
@@ -217,18 +221,27 @@ class InfoGainAndSemanticRepetitionTests(unittest.TestCase):
             }, call_id="c5", page_version=1),
             page_version=1,
         )
-        self.assertEqual(r_new_tgt["consecutiveNoGainRounds"], 0)
+        self.assertEqual(r_new_tgt["consecutiveNoGainRounds"], 4)
+        self.assertEqual(r_new_tgt["progress"], "unknown")
+        self.assertIsNone(r_new_tgt["action"])
 
 
 class ConvergenceAndStageReasoningTests(unittest.TestCase):
     def test_convergence_requires_evidence_and_handles_conflicts(self):
-        run = {"runId": "r_c", "mode": "craft", "metrics": {}}
+        run = {
+            "runId": "r_c",
+            "mode": "craft",
+            "metrics": {},
+            "taskRequirements": [
+                {"id": "req-1", "kind": "verification", "description": "确认按钮隐藏原因", "resourceId": "#header-cta", "required": True, "status": "pending", "evidenceRefs": []},
+            ],
+        }
         state = bootstrap_convergence_state(
             run,
             user_text="为什么 `#header-cta` 按钮不显示？只排查不修改",
             first_tool_calls=[{"function": {"name": "browser_inspect", "arguments": json.dumps({"selector": "#header-cta"})}}],
         )
-        self.assertTrue(state["needsCausalEvidence"])
+        self.assertNotIn("needsCausalEvidence", state)
         self.assertIn("#header-cta", state["targets"])
         self.assertNotIn("taskType", state)
 
@@ -236,7 +249,7 @@ class ConvergenceAndStageReasoningTests(unittest.TestCase):
         ev_fail = evaluate_convergence(run, batch_tool_names=("browser_inspect",), last_failed=True, elapsed_ms=1200)
         self.assertFalse(ev_fail["shouldConverge"])
 
-        # Add valid structured fact (location + symptom + cause + matchedRules) -> sufficient!
+        # Add valid structured fact and fulfill explicit requirement
         f1 = normalize_tool_facts(
             "browser_inspect",
             {"selector": "#header-cta"},
@@ -255,6 +268,8 @@ class ConvergenceAndStageReasoningTests(unittest.TestCase):
             page_version=1,
         )
         evaluate_batch_info_gain(run, f1, page_version=1)
+        run["taskRequirements"][0]["status"] = "fulfilled"
+        run["taskRequirements"][0]["evidenceRefs"] = ["c1"]
 
         # Introduce a conflict -> must enter verifying_conflict, NOT converge!
         f_conflict = normalize_tool_facts(
@@ -289,9 +304,10 @@ class ConvergenceAndStageReasoningTests(unittest.TestCase):
         )
         rep_res = evaluate_batch_info_gain(run, f_resolve, page_version=1)
         self.assertGreaterEqual(rep_res["counts"]["conflict_resolved"], 1)
+        self.assertEqual(rep_res["progress"], "advanced")
         ev_ok = evaluate_convergence(run, batch_tool_names=("browser_inspect",), elapsed_ms=3200)
         self.assertTrue(ev_ok["shouldConverge"])
-        self.assertEqual(ev_ok["reason"], "evidence_sufficient")
+        self.assertEqual(ev_ok["reason"], "completed")
         self.assertEqual(run["v3Metrics"]["timeToSufficientEvidenceMs"], 3200)
 
     def test_single_stage_reasoning_scheduler_decoupled_from_task_type(self):
@@ -303,11 +319,14 @@ class ConvergenceAndStageReasoningTests(unittest.TestCase):
         initial = resolve_step_model_config(base_cfg, run=run, graph_node="craft_node", node_rounds=0)
         self.assertEqual(initial["reasoningEffort"], "high")
 
-        # Routine tool execution (no reasoning gap yet) -> low
+        # Routine tool execution (no explicit requirement gap) -> low
         routine = resolve_step_model_config(base_cfg, run=run, graph_node="craft_node", node_rounds=1)
         self.assertEqual(routine["reasoningEffort"], "low")
 
-        # Targets resolved with pending causal reasoning gap -> medium (<= configured)
+        # Explicit pending requirement gap -> medium (<= configured)
+        run["convergenceState"]["completionCriteria"] = [
+            {"id": "req-1", "kind": "requirement", "required": True, "status": "pending"}
+        ]
         run["convergenceState"]["resolvedTargets"] = ["#card"]
         gap = resolve_step_model_config(base_cfg, run=run, graph_node="craft_node", node_rounds=1)
         self.assertEqual(gap["reasoningEffort"], "medium")
@@ -403,23 +422,16 @@ class TenMinuteLogReplayAndDiagnosticMatrixTests(unittest.TestCase):
                 r_tokens = 450 if effort == "low" else 1600
                 if callable(on_usage):
                     on_usage({"promptTokens": 3200 + step * 400, "completionTokens": 240, "reasoningTokens": r_tokens})
-                if not tools:
-                    # Convergence engine closed exploration tools -> model must answer immediately!
+                if not tools or step >= 2:
+                    # Model finishes naturally once it has the diagnostic evidence.
                     return {
                         "content": "诊断结论：`#chart-title` 不可见的原因是 `.panel-header .title.hidden` 规则在 `app.css` 中设置了 `display: none`。",
                         "tool_calls": [],
                         "_requestParams": {"reasoningEffort": effort, "reasoningEffortSupported": True},
                     }
-                # Model tries to call browser_inspect on round 1, and would have kept looping + clicking if allowed.
-                if step == 1:
-                    return {
-                        "content": "",
-                        "tool_calls": [{"id": f"call_{step}", "type": "function", "function": {"name": "browser_inspect", "arguments": json.dumps({"selector": "#chart-title"})}}],
-                        "_requestParams": {"reasoningEffort": effort, "reasoningEffortSupported": True},
-                    }
                 return {
                     "content": "",
-                    "tool_calls": [{"id": f"call_{step}", "type": "function", "function": {"name": "browser_click", "arguments": json.dumps({"selector": "#chart-title"})}}],
+                    "tool_calls": [{"id": f"call_{step}", "type": "function", "function": {"name": "browser_inspect", "arguments": json.dumps({"selector": "#chart-title"})}}],
                     "_requestParams": {"reasoningEffort": effort, "reasoningEffortSupported": True},
                 }
 
@@ -436,20 +448,17 @@ class TenMinuteLogReplayAndDiagnosticMatrixTests(unittest.TestCase):
         v3_m = ensure_v3_metrics(run)
 
         self.assertFalse(outcome.get("failed"))
-        self.assertEqual(run.get("finalStopReason"), "evidence_sufficient")
+        self.assertEqual(run.get("finalStopReason"), "completed")
         # Acceptance targets verified:
         self.assertLessEqual(elapsed_s, 60.0)
         self.assertLessEqual(metrics["modelRequests"], 5)
         self.assertLessEqual(metrics["toolCalls"], 8)
         self.assertLessEqual(v3_m["totalReasoningTokens"], 5000)
         self.assertLessEqual(v3_m["peakInputTokens"], 24000)
-        self.assertLessEqual(v3_m["postSufficientExtraCalls"], 1)
         self.assertEqual(page_mutations, 0)
         self.assertEqual(sent_efforts[0], "high")
         self.assertEqual(sent_efforts[-1], "low")
         self.assertIsNotNone(v3_m["timeToFirstUsefulEvidenceMs"])
-        self.assertIsNotNone(v3_m["timeToSufficientEvidenceMs"])
-        self.assertEqual(v3_m["convergenceReason"], "evidence_sufficient")
 
     def test_30_browser_diagnostic_cases_x3_runs_runtime_convergence(self):
         """30 distinct browser diagnostic scenarios across CSS, layout, component config,
@@ -551,6 +560,10 @@ class TenMinuteLogReplayAndDiagnosticMatrixTests(unittest.TestCase):
                         step += 1
                         if not tools:
                             return {"content": f"[{case_id}#{trial}] 诊断完成。", "tool_calls": []}
+                        # For non-missing cases, model concludes naturally after inspecting;
+                        # for missing cases, model keeps repeating the same inspect call to verify stagnation convergence.
+                        if not is_missing and step >= 2:
+                            return {"content": f"[{case_id}#{trial}] 诊断完成。", "tool_calls": []}
                         return {
                             "content": "",
                             "tool_calls": [{"id": f"{case_id}_{trial}_{step}", "type": "function", "function": {"name": "browser_inspect", "arguments": json.dumps({"selector": selector})}}],
@@ -562,11 +575,10 @@ class TenMinuteLogReplayAndDiagnosticMatrixTests(unittest.TestCase):
                 self.assertLessEqual(run["metrics"]["modelRequests"], 6, f"Case {case_id} trial {trial} exceeded model request target")
                 self.assertLessEqual(run["metrics"]["toolCalls"], 8, f"Case {case_id} trial {trial} exceeded tool call target")
                 if is_missing:
-                    # V2 P0-1/P0-2: unmatched target MUST NOT falsely converge as evidence_sufficient!
-                    self.assertNotEqual(run.get("finalStopReason"), "evidence_sufficient")
+                    self.assertIn(run.get("finalStopReason"), {"no_info_gain_converged", "blocker_unrecoverable", "tools_exhausted"})
                     self.assertEqual(run.get("convergenceOutcome"), "partial")
                 else:
-                    self.assertEqual(run.get("finalStopReason"), "evidence_sufficient")
+                    self.assertEqual(run.get("finalStopReason"), "completed")
                 total_runs += 1
 
         self.assertEqual(total_runs, 90)

@@ -32,6 +32,7 @@ class ModelStepResult:
 
     response: dict
     stripped_dsml: bool
+    ignored_tool_calls: bool = False
 
 
 class ModelRequestService:
@@ -55,6 +56,7 @@ class ModelRequestService:
         last_failed: bool = False,
         has_repeat_warning: bool = False,
         needs_replan: bool = False,
+        force_tool_choice_none: bool = False,
     ) -> ModelStepResult:
         ledger.check(model=True)
         request = ledger.model_record(model_messages, tools)
@@ -167,6 +169,7 @@ class ModelRequestService:
             if isinstance(budget_meta, dict):
                 request["tokenBudget"] = {
                     "anchorStatus": budget_meta.get("anchorStatus"),
+                    "firstChangedSegment": budget_meta.get("firstChangedSegment"),
                     "anchorEstimate": budget_meta.get("anchorEstimate"),
                     "rawEstimate": budget_meta.get("rawEstimate"),
                     "calibratedEstimate": budget_meta.get("calibratedEstimate"),
@@ -188,6 +191,7 @@ class ModelRequestService:
                                 model_id=step_model_id,
                                 dynamic_tokens=int(meta.get("dynamicTokens") or 0),
                                 compact_gen=int(meta.get("compactGen") or 0),
+                                segment_fingerprints=meta.get("segmentFingerprints"),
                             )
                         except TypeError:
                             ledger.update_token_anchor(actual_prompt, msg_count)
@@ -211,8 +215,10 @@ class ModelRequestService:
                 kwargs["on_reasoning"] = on_reasoning
             if "strict_output_budget" in params or has_varkw:
                 kwargs["strict_output_budget"] = True
-            if final_reply and not tools and ("tool_choice" in params or has_varkw):
+            sent_tool_choice_none = False
+            if final_reply and (force_tool_choice_none or not tools) and ("tool_choice" in params or has_varkw):
                 kwargs["tool_choice"] = "none"
+                sent_tool_choice_none = True
             response = await rt.model.complete(step_model, context.key, model_messages, tools, delta, **kwargs)
         except asyncio.CancelledError:
             finish_reasoning()
@@ -274,15 +280,18 @@ class ModelRequestService:
             if len(params_log) > 60:
                 del params_log[:-60]
 
-        if workflow or (final_reply and not tools):
+        ignored_tool_calls = False
+        if workflow or (final_reply and (force_tool_choice_none or not tools)):
             ignored = response.pop("tool_calls", None)
+            if final_reply and ignored and sent_tool_choice_none and not str(response.get("content") or "").strip():
+                ignored_tool_calls = True
             if final_reply and (ignored or not response.get("content")):
                 content = response.get("content") or ""
                 response["content"] = (content + "\n\n" if content else "") + TOOL_LIMIT_NOTICE
 
         raw_response_content = response.get("content") if isinstance(response.get("content"), str) else ""
         stripped_dsml = False
-        if not response.get("tool_calls") and not workflow and tools:
+        if not response.get("tool_calls") and not workflow and tools and not (final_reply and force_tool_choice_none):
             allowed_names = {definition["function"]["name"] for definition in tools}
             rescued_text, rescued_calls, dsml_seen = extract_dsml_tool_calls(raw_response_content or raw_content, allowed_names)
             if rescued_calls:
@@ -304,4 +313,4 @@ class ModelRequestService:
         if not response.get("tool_calls"):
             _pop_empty_assistant(chat)
         await rt.checkpoint()
-        return ModelStepResult(response=response, stripped_dsml=stripped_dsml)
+        return ModelStepResult(response=response, stripped_dsml=stripped_dsml, ignored_tool_calls=ignored_tool_calls)

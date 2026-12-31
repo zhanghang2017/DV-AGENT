@@ -358,6 +358,8 @@ _NOTE_SCHEMA = {
                     "question": {"type": "string"},
                     "status": {"type": "string", "enum": ["open", "resolved"]},
                     "resolution": {"type": "string"},
+                    "references": {"type": "array", "items": {"type": "string"},
+                                   "description": "直接解决该问题的工具调用 ID"},
                 },
                 "required": ["question"],
                 "additionalProperties": False,
@@ -552,6 +554,7 @@ def register_plan_control_tools(registry, session, run: dict) -> None:
                     related_requirement_ids=item.get("relatedRequirementIds"),
                     last_accessed_round=cur_round,
                     summary=str(item.get("summary") or ""),
+                    source="model",
                 )
         if state is not None:
             run["taskState"] = state

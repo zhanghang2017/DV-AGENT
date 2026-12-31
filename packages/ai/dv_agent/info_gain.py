@@ -892,27 +892,21 @@ def extract_execution_progress(result: Any, *, trusted: bool = False) -> dict[st
     }
 
 
-def _fact_matches_target_id(fact: dict[str, Any], target_id: str) -> bool:
-    ct = normalize_target_id(target_id)
-    if not ct or ct == "page":
-        return False
-    et = normalize_target_id(str(fact.get("targetId") or fact.get("target") or ""))
-    if et == ct:
-        return True
-    covered = fact.get("coveredTargets")
-    if isinstance(covered, list) and ct in {normalize_target_id(str(x)) for x in covered if isinstance(x, str)}:
-        return True
-    if ct.startswith("#") and ct in {tok.lower() for tok in re.findall(r"#[A-Za-z0-9_-]+", et)}:
-        return True
-    if ct.startswith(".") and ct in {tok.lower() for tok in re.findall(r"\.[A-Za-z0-9_-]+", et)}:
-        return True
-    return False
+INFO_GAIN_STATE_VERSION = 4
+
+PROGRESS_STATES = frozenset({
+    "waiting",
+    "advanced",
+    "stalled",
+    "unknown",
+})
 
 
 def ensure_info_gain_state(run: dict) -> dict[str, Any]:
     state = run.get("infoGainState")
     if not isinstance(state, dict):
         state = {
+            "version": INFO_GAIN_STATE_VERSION,
             "consecutiveNoGainRounds": 0,
             "maxConsecutiveNoGainRounds": 0,
             "repeatedExplorationCount": 0,
@@ -928,26 +922,100 @@ def ensure_info_gain_state(run: dict) -> dict[str, Any]:
             "lastPageVersion": None,
             "lastUrl": None,
             "lastAction": None,
+            "lastProgress": None,
+            "lastFailureSignature": None,
+            "consecutiveSameFailure": 0,
             "failedStrategies": [],
-            "openDiscoveryDone": False,
             "progressByScope": {},
             "recentStateHashes": [],
             "strategySwitchCount": 0,
             "lastGoalAdvanced": False,
             "lastObservationChanged": False,
+            "explorationRounds": 0,
+            "explorationReviewPending": False,
+            "explorationPostReviewRounds": 0,
+            "explorationReviewSnapshot": None,
         }
         run["infoGainState"] = state
     else:
+        # Migrate legacy infoGainState on resume: discard unattributed stall streaks and
+        # removed heuristic fields while preserving verified evidence and progress history.
+        if int(state.get("version") or 0) < INFO_GAIN_STATE_VERSION or "opaqueGraceUsed" in state or "openDiscoveryDone" in state:
+            state["version"] = INFO_GAIN_STATE_VERSION
+            state["consecutiveNoGainRounds"] = 0
+            state["lastAction"] = None
+            state["lastProgress"] = None
+            state["explorationRounds"] = 0
+            state["explorationReviewPending"] = False
+            state["explorationPostReviewRounds"] = 0
+            state["explorationReviewSnapshot"] = None
+            state.pop("opaqueGraceUsed", None)
+            state.pop("openDiscoveryDone", None)
+            state.pop("initialSetupSeen", None)
+        state.setdefault("version", INFO_GAIN_STATE_VERSION)
         state.setdefault("conflictResolvedCount", 0)
         state.setdefault("lastUrl", None)
+        state.setdefault("lastProgress", None)
+        state.setdefault("lastFailureSignature", None)
+        state.setdefault("consecutiveSameFailure", 0)
         state.setdefault("failedStrategies", [])
-        state.setdefault("openDiscoveryDone", False)
         state.setdefault("progressByScope", {})
         state.setdefault("recentStateHashes", [])
         state.setdefault("strategySwitchCount", 0)
         state.setdefault("lastGoalAdvanced", False)
         state.setdefault("lastObservationChanged", False)
+        state.setdefault("explorationRounds", 0)
+        state.setdefault("explorationReviewPending", False)
+        state.setdefault("explorationPostReviewRounds", 0)
+        state.setdefault("explorationReviewSnapshot", None)
     return state
+
+
+def _collect_open_and_resolved_questions(run: dict) -> tuple[list[str], dict[str, set[str]]]:
+    task_state = run.get("taskState") if isinstance(run, dict) and isinstance(run.get("taskState"), dict) else {}
+    open_qs: list[str] = []
+    resolved_qs: dict[str, set[str]] = {}
+    for item in task_state.get("openQuestions") or []:
+        if not isinstance(item, dict):
+            continue
+        q_text = str(item.get("question") or "").strip()
+        if not q_text:
+            continue
+        if item.get("status", "open") == "resolved":
+            resolved_qs[q_text] = {r for r in item.get("references") or [] if isinstance(r, str)}
+        else:
+            if q_text not in open_qs:
+                open_qs.append(q_text)
+    return open_qs, resolved_qs
+
+
+def _collect_run_evidence_refs(run: dict) -> set[str]:
+    refs: set[str] = set()
+    ledger = run.get("factLedger") if isinstance(run, dict) and isinstance(run.get("factLedger"), dict) else {}
+    for entry in ledger.values():
+        if not isinstance(entry, dict) or entry.get("status", "active") != "active":
+            continue
+        for ref in entry.get("evidenceRefs") or []:
+            if isinstance(ref, str) and ref.strip():
+                refs.add(ref.strip())
+    for rec in (run.get("evidenceRecords") or []) if isinstance(run, dict) else []:
+        if isinstance(rec, dict):
+            val = rec.get("sourceCallId")
+            if isinstance(val, str) and val.strip():
+                refs.add(val.strip())
+    facts = run.get("executionFacts") if isinstance(run, dict) and isinstance(run.get("executionFacts"), dict) else {}
+    for ref in facts.get("verifiedRefs") or []:
+        if isinstance(ref, str) and ref.strip():
+            refs.add(ref.strip())
+    return refs
+
+
+def reset_exploration_state(ig_state: dict[str, Any]) -> None:
+    """Clear exploration counters and temporary review snapshot upon verified progress or clarification."""
+    ig_state["explorationRounds"] = 0
+    ig_state["explorationReviewPending"] = False
+    ig_state["explorationPostReviewRounds"] = 0
+    ig_state["explorationReviewSnapshot"] = None
 
 
 def invalidate_stale_facts(
@@ -1031,6 +1099,8 @@ def evaluate_batch_info_gain(
     *,
     mutated_page: bool = False,
     wrote_state: bool = False,
+    confirmed_write: bool = False,
+    user_clarified: bool = False,
     is_waiting: bool = False,
     is_passive_only: bool = False,
     page_version: int | str | None = None,
@@ -1039,18 +1109,22 @@ def evaluate_batch_info_gain(
     target_ids: list[str] | None = None,
     has_open_criteria: bool = False,
     verified_deliverable: bool = False,
+    loop_signal: str | None = None,
+    batch_failed: bool = False,
+    failure_signature: str | None = None,
 ) -> dict[str, Any]:
-    """Evaluate normalized facts from a completed tool batch against run['factLedger'].
+    """Evaluate normalized facts from a completed tool batch into four progress states.
 
-    V3 guarantees:
-    - Separates observation_changed (info changed) from goal_advanced (verifiable progress).
-    - Only goal_advanced resets consecutiveNoGainRounds.
-    - External waiting pauses consecutiveNoGainRounds without falsely resetting or escalating.
-    - Passive self-state updates, unrelated new facts, oscillating modal toggles, and
-      unresolved conflicts do NOT reset consecutiveNoGainRounds.
-    - Trusts executionProgress strictly from tools declaring capability support and verifies
-      monotonic progress within the same work scope.
+    States (strict priority: waiting > advanced > stalled > unknown):
+    - waiting:  external wait / user authorization; pauses stagnation counter.
+    - advanced: explicit requirement verified, trusted work scope advanced,
+                verified deliverable, or conflict resolved; resets stagnation counter.
+    - stalled:  repeated operation/result, repeated identical failure, state oscillation,
+                or explicit progress stagnation; increments stagnation counter.
+    - unknown:  new information of undetermined business value; neither increments
+                nor resets stagnation counter.
     """
+    _ = (target_ids, has_open_criteria)
     ig_state = ensure_info_gain_state(run)
     ledger_map = run.setdefault("factLedger", {})
     if not isinstance(ledger_map, dict):
@@ -1309,8 +1383,9 @@ def evaluate_batch_info_gain(
     ig_state["duplicateCount"] = int(ig_state.get("duplicateCount") or 0) + counts["duplicate_observation"]
     ig_state["unknownCount"] = int(ig_state.get("unknownCount") or 0) + counts["unknown_result"]
 
-    # 1. Trusted vertical-domain work_scope_advanced (only from tools declaring supportsExecutionProgress)
+    # 1. Trusted work_scope_advanced with high-water mark (only from tools declaring supportsExecutionProgress)
     work_scope_advanced = False
+    valid_progress_signal_seen = False
     progress_by_scope = ig_state.setdefault("progressByScope", {})
     for sig in progress_signals or ():
         if not isinstance(sig, dict):
@@ -1318,6 +1393,7 @@ def evaluate_batch_info_gain(
         scope = str(sig.get("scope") or "").strip()
         if not scope:
             continue
+        valid_progress_signal_seen = True
         prev = progress_by_scope.get(scope) if isinstance(progress_by_scope.get(scope), dict) else {}
         proc = sig.get("processed")
         cur = sig.get("cursor")
@@ -1325,14 +1401,13 @@ def evaluate_batch_info_gain(
         advanced_this = False
         if isinstance(proc, (int, float)) and not isinstance(proc, bool):
             prev_proc = prev.get("processed")
-            if prev_proc is None:
-                if proc > 0:
-                    advanced_this = True
-            elif proc > prev_proc:
-                advanced_this = True
+            proc = max(proc, prev_proc or 0)
+            advanced_this = proc > (prev_proc or 0)
         if isinstance(cur, str) and cur:
             if cur not in seen_cursors:
-                advanced_this = True
+                # A changing cursor cannot override a stagnant processed count.
+                if proc is None and prev.get("processed") is None:
+                    advanced_this = True
                 seen_cursors.append(cur)
                 if len(seen_cursors) > 200:
                     seen_cursors = seen_cursors[-200:]
@@ -1345,20 +1420,31 @@ def evaluate_batch_info_gain(
             **({"cursor": cur} if cur is not None else {}),
             "seenCursors": seen_cursors,
         }
+    explicit_progress_stalled = bool(valid_progress_signal_seen and not work_scope_advanced)
 
-    # 2. Separate observation_changed vs goal_advanced (V3 Section 4.2)
+    # 2. Separate observation_changed vs verified_progress (four-state progress model)
     environment_changed = page_version_changed or url_changed
+    non_error_unknown_count = sum(
+        1 for f in classified_facts
+        if isinstance(f, dict) and f.get("opaque") and f.get("attribute") != "error"
+    )
+    error_facts = [
+        f for f in classified_facts
+        if isinstance(f, dict) and f.get("attribute") == "error"
+    ]
     observation_changed = (
         not is_passive_only
         and (
             counts["new_fact"] > 0
             or counts["fact_changed"] > 0
+            or non_error_unknown_count > 0
             or environment_changed
             or bool(new_targets_in_batch)
         )
     )
 
-    # State oscillation guard: detect toggling back to an already-seen batch state (e.g. open/close same modal)
+    # State oscillation & identical-state detection (source-agnostic: catches A->B->A->B
+    # and different tools producing the exact same objective state).
     state_sig_items = sorted(
         f"{f.get('targetId') or f.get('target')}:{f.get('attribute')}:{f.get('valueHash')}"
         for f in classified_facts
@@ -1366,123 +1452,144 @@ def evaluate_batch_info_gain(
     )
     batch_state_hash = _hash_value(state_sig_items) if state_sig_items else ""
     recent_hashes: list[str] = list(ig_state.get("recentStateHashes") or [])
-    is_oscillating = bool(batch_state_hash and batch_state_hash in recent_hashes)
+    # Only flag identical/oscillating state when the batch contains no opaque new observation.
+    is_oscillating = bool(
+        not is_waiting
+        and not is_passive_only
+        and batch_state_hash
+        and non_error_unknown_count == 0
+        and batch_state_hash in recent_hashes
+    )
     if batch_state_hash and not is_oscillating:
         recent_hashes.append(batch_state_hash)
         ig_state["recentStateHashes"] = recent_hashes[-16:]
 
-    # Determine explicit targets from parameter or convergenceState
-    conv_state = run.get("convergenceState") if isinstance(run.get("convergenceState"), dict) else {}
-    effective_targets = [
-        normalize_target_id(t)
-        for t in (target_ids if target_ids is not None else (conv_state.get("targets") or []))
-        if isinstance(t, str) and t.strip() and normalize_target_id(t) != "page"
-    ]
-    effective_open_criteria = bool(
-        has_open_criteria
-        or any(
-            isinstance(c, dict) and c.get("required", True) and c.get("status") != "satisfied"
-            for c in (conv_state.get("completionCriteria") or [])
-        )
-    )
+    # Count each verified explicit requirement once, even across retries and restored runs.
+    verified = {
+        str(req["id"]) for req in run.get("taskRequirements") or []
+        if isinstance(req, dict) and req.get("id") and req.get("status") == "fulfilled"
+        and req.get("evidenceRefs") and not req.get("evidenceStale")
+    }
+    seen = set(ig_state.get("verifiedRequirements") or [])
+    newly_verified_reqs = bool(verified - seen)
+    if newly_verified_reqs:
+        ig_state["verifiedRequirements"] = sorted(seen | verified)
 
-    def _is_unmatched_fact(f: dict[str, Any]) -> bool:
-        if str(f.get("attribute") or "") != "matched":
-            return False
-        v = f.get("value")
-        return v is False or (isinstance(v, dict) and v.get("matched") is False)
-
-    positive_facts = [
-        f for f in classified_facts
-        if isinstance(f, dict)
-        and f.get("gainKind") in {"new_fact", "fact_changed", "corroboration"}
-        and not _is_unmatched_fact(f)
-        and str(f.get("source") or "") != "skill_read"
-    ]
-    required_evidence_obtained = False
-    if positive_facts and not is_oscillating:
-        if effective_targets:
-            # Must relate to at least one declared target and carry non-environment evidence
-            required_evidence_obtained = any(
-                str(f.get("evidenceRole") or "") != "environment"
-                and any(_fact_matches_target_id(f, tgt) for tgt in effective_targets)
-                for f in positive_facts
-            )
-        else:
-            non_env_positive = [f for f in positive_facts if str(f.get("evidenceRole") or "") != "environment"]
-            if non_env_positive:
-                if not ig_state.get("openDiscoveryDone"):
-                    required_evidence_obtained = True
-                    ig_state["openDiscoveryDone"] = True
-                elif not effective_open_criteria:
-                    # Unknown-domain open task: non-environment non-oscillating facts advance goal
-                    required_evidence_obtained = True
-                else:
-                    # Pending target location: discovering a concrete non-page element resolves it
-                    required_evidence_obtained = any(
-                        normalize_target_id(str(f.get("targetId") or f.get("target") or "page")) != "page"
-                        for f in non_env_positive
-                    )
-
-    relevant_conflict_resolved = counts["conflict_resolved"] > 0
-    verified_action_completed = (
-        (mutated_page or wrote_state)
-        and not is_passive_only
-        and not is_oscillating
-    )
-    goal_advanced = bool(
-        required_evidence_obtained
-        or relevant_conflict_resolved
-        or verified_action_completed
+    verified_progress = bool(
+        newly_verified_reqs
+        or counts["conflict_resolved"] > 0
         or work_scope_advanced
         or verified_deliverable
     )
-    ig_state["lastGoalAdvanced"] = goal_advanced
+
+    # Mixed-batch protection: if a batch yields substantive new observations alongside
+    # a repeated read, do not classify the entire batch as repeated_result.
+    has_substantive_new_observation = bool(
+        counts["new_fact"] > 0
+        or counts["fact_changed"] > 0
+        or non_error_unknown_count > 0
+        or environment_changed
+        or (counts["corroboration"] > 0 and not is_oscillating)
+    )
+
+    repeated_result = bool(
+        not is_waiting
+        and not is_passive_only
+        and not has_substantive_new_observation
+        and (
+            counts["duplicate_observation"] > 0
+            or loop_signal in {"same_result_nudge", "replan", "loop_blocked"}
+        )
+    )
+
+    # Repeated identical failure detection
+    is_all_error_batch = bool(
+        not is_waiting
+        and not is_passive_only
+        and not has_substantive_new_observation
+        and (batch_failed or (error_facts and len(error_facts) == len(classified_facts)))
+    )
+    repeated_failure = False
+    if is_all_error_batch:
+        fail_sig = str(failure_signature or "").strip() or _hash_value(
+            sorted(
+                f"{f.get('source')}:{f.get('target')}:{f.get('valueHash')}:{f.get('value')}"
+                for f in error_facts
+            )
+            or ["batch_failed"]
+        )
+        if fail_sig == ig_state.get("lastFailureSignature"):
+            ig_state["consecutiveSameFailure"] = int(ig_state.get("consecutiveSameFailure") or 0) + 1
+        else:
+            ig_state["lastFailureSignature"] = fail_sig
+            ig_state["consecutiveSameFailure"] = 1
+        repeated_failure = int(ig_state["consecutiveSameFailure"]) >= 2
+    elif not is_waiting and not is_passive_only:
+        ig_state["lastFailureSignature"] = None
+        ig_state["consecutiveSameFailure"] = 0
+
+    # Strict four-state priority: waiting > advanced > stalled > unknown
+    if is_waiting:
+        progress = "waiting"
+    elif verified_progress:
+        progress = "advanced"
+    elif repeated_result or repeated_failure or is_oscillating or explicit_progress_stalled:
+        progress = "stalled"
+    else:
+        progress = "unknown"
+
+    ig_state["lastProgress"] = progress
+    ig_state["lastGoalAdvanced"] = progress == "advanced"
     ig_state["lastObservationChanged"] = observation_changed
 
-    if not goal_advanced and not is_waiting and not is_passive_only:
-        if counts["duplicate_observation"] > 0 or is_oscillating:
+    if progress == "stalled":
+        ig_state["consecutiveNoGainRounds"] = int(ig_state.get("consecutiveNoGainRounds") or 0) + 1
+        if repeated_result or is_oscillating:
             ig_state["repeatedExplorationCount"] = int(ig_state.get("repeatedExplorationCount") or 0) + 1
         dup_sources = sorted({
             str(f.get("source") or "")
             for f in classified_facts
             if isinstance(f, dict) and f.get("source")
         })
-        if dup_sources and (counts["duplicate_observation"] > 0 or is_oscillating):
+        if dup_sources:
             failed_strats: list[str] = list(ig_state.get("failedStrategies") or [])
-            strat_tag = f"repeat:{','.join(dup_sources)}"
+            tag_prefix = "fail" if repeated_failure else "repeat"
+            strat_tag = f"{tag_prefix}:{','.join(dup_sources)}"
             if strat_tag not in failed_strats:
                 failed_strats.append(strat_tag)
             ig_state["failedStrategies"] = failed_strats[-12:]
-
-    # Only goal_advanced resets consecutiveNoGainRounds; external waiting pauses it.
-    if goal_advanced:
+    elif progress == "advanced":
         ig_state["consecutiveNoGainRounds"] = 0
         ig_state["strategySwitchCount"] = 0
-    elif is_waiting:
-        pass
-    elif is_passive_only:
-        # Updating own task state never resets the streak; if already stalled, keep counting.
-        if int(ig_state.get("consecutiveNoGainRounds") or 0) > 0:
-            ig_state["consecutiveNoGainRounds"] = int(ig_state["consecutiveNoGainRounds"]) + 1
-    elif counts["unknown_result"] > 0 and counts["duplicate_observation"] == 0 and not observation_changed and not is_oscillating and counts["conflict"] == 0:
-        # Single opaque JS call on a healthy run is not immediately penalized as duplicate.
-        if int(ig_state.get("consecutiveNoGainRounds") or 0) > 0:
-            ig_state["consecutiveNoGainRounds"] = int(ig_state["consecutiveNoGainRounds"]) + 1
-    else:
-        ig_state["consecutiveNoGainRounds"] = int(ig_state.get("consecutiveNoGainRounds") or 0) + 1
+    # progress in ("waiting", "unknown"): neither increment nor reset stagnation counter.
+
+    # Lightweight observability counter for consecutive non-mutating batches.
+    # Never triggers a hard stop on its own; convergence relies on objective stagnation
+    # (`consecutiveNoGainRounds`) and execution budgets (`ExecutionLedger`).
+    if progress == "advanced" or confirmed_write or user_clarified:
+        reset_exploration_state(ig_state)
+    elif progress == "waiting" or is_passive_only:
+        pass  # Waiting pauses counting; passive note updates keep counter unchanged.
+    elif progress == "unknown":
+        ig_state["explorationRounds"] = int(ig_state.get("explorationRounds") or 0) + 1
+
+    exploration_rounds = int(ig_state.get("explorationRounds") or 0)
+    exploration_review_pending = False
+    exploration_post_review_rounds = 0
 
     streak = int(ig_state.get("consecutiveNoGainRounds") or 0)
     if streak > int(ig_state.get("maxConsecutiveNoGainRounds") or 0):
         ig_state["maxConsecutiveNoGainRounds"] = streak
 
+    # Trigger intervention ONLY when the current batch confirms objective stagnation.
     action: str | None = None
-    if streak >= 4:
-        action = "force_convergence_eval"
-    elif streak == 3:
-        action = "switch_path"
-    elif streak == 2:
-        action = "reuse_evidence"
+    if progress == "stalled":
+        if streak >= 4:
+            action = "force_convergence_eval"
+        elif streak == 3:
+            action = "switch_path"
+        elif streak == 2:
+            action = "reuse_evidence"
     ig_state["lastAction"] = action
 
     metrics = ensure_v3_metrics(run)
@@ -1490,28 +1597,22 @@ def evaluate_batch_info_gain(
     metrics["maxConsecutiveNoGainCount"] = int(ig_state["maxConsecutiveNoGainRounds"])
     metrics["repeatedExplorationCount"] = int(ig_state["repeatedExplorationCount"])
 
-    if verified_action_completed:
-        progress_kind = "confirmed_write"
-    elif is_waiting:
-        progress_kind = "waiting"
-    elif goal_advanced:
-        progress_kind = "new_evidence"
-    elif counts["duplicate_observation"] > 0 or is_oscillating:
-        progress_kind = "duplicate_observation"
-    elif counts["unknown_result"] > 0:
-        progress_kind = "unknown_result"
-    else:
-        progress_kind = "no_progress"
-
     return {
         "counts": counts,
-        "hasGain": goal_advanced,
-        "goalAdvanced": goal_advanced,
+        "progress": progress,
+        "progressKind": progress,
+        "hasGain": progress == "advanced",
+        "goalAdvanced": progress == "advanced",
         "observationChanged": observation_changed,
         "workScopeAdvanced": work_scope_advanced,
         "oscillating": is_oscillating,
-        "progressKind": progress_kind,
+        "repeatedResult": repeated_result,
+        "repeatedFailure": repeated_failure,
+        "explicitProgressStalled": explicit_progress_stalled,
         "consecutiveNoGainRounds": streak,
+        "explorationRounds": exploration_rounds,
+        "explorationReviewPending": exploration_review_pending,
+        "explorationPostReviewRounds": exploration_post_review_rounds,
         "action": action,
         "conflicts": batch_conflicts,
         "invalidatedFacts": invalidated_count,
@@ -1521,27 +1622,29 @@ def evaluate_batch_info_gain(
 
 
 def build_no_gain_feedback(action: str | None, run: dict) -> str | None:
-    """Return concise runtime guidance for escalating zero-gain streaks (2 / 3 / 4)."""
+    """Return concise, domain-agnostic guidance for confirmed stagnation streaks (2 / 3 / 4)."""
     if not action:
         return None
     ig_state = run.get("infoGainState") if isinstance(run.get("infoGainState"), dict) else {}
     conv = run.get("convergenceState") if isinstance(run.get("convergenceState"), dict) else {}
     total_facts = int(ig_state.get("totalFacts") or 0)
     open_items = [str(x) for x in (conv.get("openItems") or []) if x][:4]
-    gap_hint = f"（尚未解决的证据缺口：{'；'.join(open_items)}）" if open_items else ""
+    failed_strats = [str(x) for x in (ig_state.get("failedStrategies") or []) if x][-3:]
+    gap_hint = f"（未完成要求：{'；'.join(open_items)}）" if open_items else ""
+    repeat_hint = f"（已确认重复/失败模式：{', '.join(failed_strats)}）" if failed_strats else ""
     if action == "reuse_evidence":
         return (
-            f"[信息增量提示] 已连续 2 轮工具观察未产生新的业务事实（当前有效事实 {total_facts} 条）{gap_hint}。"
-            "请复用已有证据，避免重复查询相同目标与属性，仅针对缺口补充取证。"
+            f"[重复操作提示] 已连续 2 轮确认客观停滞（已有观察事实 {total_facts} 条）{repeat_hint}{gap_hint}。"
+            "请复用已有证据，避免重复相同操作或相同参数，仅针对缺失信息采取新动作。"
         )
     if action == "switch_path":
         return (
-            f"[调查路径调整] 已连续 3 轮未产生新的业务事实（当前有效事实 {total_facts} 条）{gap_hint}。"
-            "请立即切换取证策略，优先使用结构化诊断工具（如 browser_inspect）补充缺失证据，切勿重复相同探测。"
+            f"[路径调整建议] 已连续 3 轮确认客观停滞（已有观察事实 {total_facts} 条）{repeat_hint}{gap_hint}。"
+            "建议调整执行路径、更换数据源/参数，或基于已有证据整理结论。"
         )
     if action == "force_convergence_eval":
         return (
-            f"[收敛评估] 已连续 4 轮无新增信息增量{gap_hint}，运行时已触发重新评估；"
+            f"[收敛提示] 已连续 4 轮确认客观停滞{repeat_hint}{gap_hint}，运行时已结束无效循环；"
             "请基于已证实证据输出结论，并明确列出任何未确认缺口。"
         )
     return None

@@ -178,7 +178,14 @@ export async function handleWorkspaceHostMethod(
   }
   if(method==='artifact.write'){
     if(!ctx.artifacts)throw new Error('产物工作区未配置');
-    const written=await ctx.artifacts.write(active.chatId,args.name,args.content,args.encoding==='base64'?'base64':'utf8',args.scoped===true?active.runId:undefined,args.append===true);
+    const written=await ctx.artifacts.write(
+      active.chatId,
+      args.name,
+      args.content,
+      args.encoding==='base64'?'base64':'utf8',
+      args.scoped===true?active.runId:undefined,
+      {append:args.append===true,createOnly:args.createOnly===true},
+    );
     if(ctx.resources&&written?.name){
       await ctx.resources.register(resCtx,{
         provider:'workspace',
@@ -197,15 +204,41 @@ export async function handleWorkspaceHostMethod(
   }
   if(method==='artifact.edit'){
     if(!ctx.artifacts)throw new Error('产物工作区未配置');
-    return ctx.artifacts.edit(active.chatId,args.name,args.edits,args.scoped===true?active.runId:undefined);
+    return ctx.artifacts.edit(
+      active.chatId,
+      args.name,
+      args.edits,
+      args.scoped===true?active.runId:undefined,
+      {
+        expectedVersion:typeof args.expectedVersion==='string'?args.expectedVersion:undefined,
+        expectedDigest:typeof args.expectedDigest==='string'?args.expectedDigest:undefined,
+        expectedStorageScope:args.expectedStorageScope==='draft'||args.expectedStorageScope==='session'?args.expectedStorageScope:undefined,
+      },
+    );
   }
   if(method==='artifact.read'){
     if(!ctx.artifacts)throw new Error('产物工作区未配置');
     if(args.scoped===true){
-      try{return await ctx.artifacts.read(active.chatId,ctx.artifacts.draftName(active.runId,args.name),{offset:args.offset,limit:args.limit});}
-      catch(err:any){if(err?.code==='ENOENT'||String(err?.message||'').includes('不存在'))return ctx.artifacts.read(active.chatId,args.name,{offset:args.offset,limit:args.limit});throw err;}
+      try{
+        return await ctx.artifacts.read(
+          active.chatId,
+          ctx.artifacts.draftName(active.runId,args.name),
+          {offset:args.offset,limit:args.limit,runId:active.runId,storageScope:'draft'},
+        );
+      }
+      catch(err:any){
+        if(err?.code==='ENOENT'||String(err?.message||'').includes('不存在')){
+          const fallback=await ctx.artifacts.read(
+            active.chatId,
+            args.name,
+            {offset:args.offset,limit:args.limit,storageScope:'session'},
+          );
+          return {...fallback,fallbackToSession:true};
+        }
+        throw err;
+      }
     }
-    return ctx.artifacts.read(active.chatId,args.name,{offset:args.offset,limit:args.limit});
+    return ctx.artifacts.read(active.chatId,args.name,{offset:args.offset,limit:args.limit,storageScope:'session'});
   }
   if(method==='artifact.list'){
     if(!ctx.artifacts)throw new Error('产物工作区未配置');

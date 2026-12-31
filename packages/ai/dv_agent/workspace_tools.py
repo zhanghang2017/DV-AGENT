@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import hashlib
 import logging
 from pathlib import Path
 import re
@@ -184,6 +185,53 @@ _DOC_READ_SCHEMA = {
     "additionalProperties": False,
 }
 
+_RUN_INTERNAL_DIRS = frozenset({".run-files", ".deliveries"})
+
+
+def _normalize_artifact_name(raw: object) -> str | None:
+    """Normalize a workspace-relative artifact path; return None if invalid or unsafe."""
+    if not isinstance(raw, str):
+        return None
+    trimmed = raw.strip().replace("\\", "/")
+    if not trimmed or len(trimmed) > 200 or trimmed.startswith("/") or re.match(r"^[A-Za-z]:", trimmed) or "\x00" in trimmed:
+        return None
+    parts = [p for p in trimmed.split("/") if p]
+    if not parts:
+        return None
+    if parts[0].lower() in _RUN_INTERNAL_DIRS:
+        return None
+    for part in parts:
+        if part in (".", "..") or re.search(r'[<>:"|?*\x00-\x1f]', part):
+            return None
+    return "/".join(parts)
+
+
+def register_workspace_candidate_target(run: dict | None, raw_name: object) -> str:
+    """Validate and register a candidate workspace target for ask_user confirmation.
+
+    Candidate registration only allows confirmation via ask_user; it never grants write permission.
+    """
+    norm = _normalize_artifact_name(raw_name)
+    if not norm:
+        raise AppError("无效的工作区目标路径", "INVALID_ARGUMENT")
+    target_id = f"workspace:{norm}"
+    if isinstance(run, dict):
+        candidates = run.setdefault("trustedCandidateTargets", [])
+        if isinstance(candidates, list) and target_id not in candidates:
+            candidates.append(target_id)
+    return target_id
+
+
+def _resolve_artifact_write_targets(args: dict) -> set[str] | None:
+    """Resolve canonical workspace write target(s) from artifact_write/artifact_edit args."""
+    if not isinstance(args, dict):
+        return None
+    norm = _normalize_artifact_name(args.get("name"))
+    if not norm:
+        return None
+    return {norm}
+
+
 _ARTIFACT_WRITE_SCHEMA = {
     "type": "object",
     "properties": {
@@ -191,6 +239,7 @@ _ARTIFACT_WRITE_SCHEMA = {
         "content": {"type": "string", "description": "文件内容（utf8 文本或 base64）"},
         "encoding": {"type": "string", "enum": ["utf8", "base64"], "description": "内容编码，默认 utf8"},
         "append": {"type": "boolean", "description": "是否追加到已有文件末尾（适合分段写入长 HTML 或长脚本，默认 false 覆盖写入）"},
+        "createOnly": {"type": "boolean", "description": "是否仅排他新建（同名文件已存在时拒绝覆盖；Worker 写入强制启用）"},
     },
     "required": ["name", "content"],
     "additionalProperties": False,
@@ -200,6 +249,7 @@ _ARTIFACT_EDIT_SCHEMA = {
     "type": "object",
     "properties": {
         "name": {"type": "string", "description": "已有的相对文件路径（如 subdir/file.txt）"},
+        "expectedVersion": {"type": "string", "description": "可选：宿主返回的可信文件版本，用于条件提交防止过期覆盖"},
         "edits": {
             "type": "array",
             "minItems": 1,
@@ -234,17 +284,14 @@ _SKILL_READ_SCHEMA = {
     "type": "object",
     "properties": {
         "id": {"type": "string", "description": "已启用技能的 ID 或唯一技能名称"},
-        "file": {"type": "string"},
+        "file": {"type": "string", "description": "技能目录内的单个文本文件相对路径（默认 SKILL.md），始终按完整文件读取"},
         "files": {
             "type": "array",
             "items": {"type": "string"},
             "minItems": 1,
             "maxItems": 10,
-            "description": "批量读取技能目录内的多个文本资源路径（最多 10 个），减少轮次",
+            "description": "批量读取技能目录内的多个完整文本文件（最多 10 个）；超预算时按完整文件分配并自动委派分析",
         },
-        "offset": {"type": "integer", "minimum": 0, "description": "可选：定向分段读取的起始字符偏移"},
-        "limit": {"type": "integer", "minimum": 1, "maximum": 16000, "description": "可选：定向分段读取的最大字符数"},
-        "query": {"type": "string", "description": "可选：按关键词定向检索技能文档中的匹配片段"},
     },
     "required": ["id"],
     "additionalProperties": False,
@@ -289,11 +336,32 @@ def register_workspace_tools(registry, session, run: dict, host, config) -> None
 
     read_policy = ExecutionPolicy("isolated", 30, "document.read")
 
-    if run.get("exploration"):
-        run = {**run, "runId": run["parentRunId"]}
-
     def artifact_payload(**fields):
-        return {"runId": run["runId"], "scoped": "deliverables" in run, **fields}
+        effective_run_id = run.get("parentRunId") or run["runId"]
+        return {"runId": effective_run_id, "scoped": "deliverables" in run, **fields}
+
+    def _record_trusted_artifact_version(raw_name: str, meta: object) -> None:
+        if not isinstance(meta, dict):
+            return
+        norm = _normalize_artifact_name(raw_name)
+        if not norm:
+            return
+        ver = str(meta.get("version") or "").strip()
+        dig = str(meta.get("digest") or "").strip()
+        if not ver and not dig:
+            return
+        scope = str(meta.get("storageScope") or ("draft" if "deliverables" in run else "session")).strip()
+        reads = run.setdefault("_trustedArtifactReads", {})
+        if isinstance(reads, dict):
+            reads[norm] = {
+                "version": ver,
+                "digest": dig,
+                "storageScope": scope,
+                "fallbackToSession": bool(meta.get("fallbackToSession")),
+                "runId": str(run.get("parentRunId") or run.get("runId") or ""),
+                "profileId": str(run.get("profileId") or ""),
+                "chatId": str(run.get("chatId") or ""),
+            }
 
     def is_internal_artifact(meta):
         if not isinstance(meta, dict):
@@ -357,25 +425,102 @@ def register_workspace_tools(registry, session, run: dict, host, config) -> None
         await session.checkpoint()
         return receipt
 
+    def _register_trusted_workspace_target(raw_name: object) -> str | None:
+        norm = _normalize_artifact_name(raw_name)
+        if not norm:
+            return None
+        target_id = f"workspace:{norm}"
+        trusted = run.setdefault("trustedResourceIds", [])
+        if isinstance(trusted, list) and target_id not in trusted:
+            trusted.append(target_id)
+        return norm
+
+    def _build_workspace_source_refs(raw_name: object, meta: object) -> list[str]:
+        norm = _normalize_artifact_name(meta.get("name") if isinstance(meta, dict) and meta.get("name") else raw_name)
+        if not norm:
+            return []
+        ver = str(meta.get("version") or meta.get("digest") or "").strip() if isinstance(meta, dict) else ""
+        return [f"workspace:{norm}@{ver}"] if ver else [f"workspace:{norm}"]
+
+    def _verify_controlled_write_meta(
+        meta: object,
+        *,
+        expected_name: str,
+        expected_scope: str,
+        expected_digest: str | None = None,
+    ) -> tuple[str, str]:
+        """Strictly validate host write receipt for controlled writes; returns (norm_name, version)."""
+        if not isinstance(meta, dict):
+            raise AppError("宿主未返回有效写入验证回执", "WRITE_VERIFICATION_FAILED")
+        if meta.get("verified") is not True:
+            raise AppError("宿主未明确确认写入验证通过（缺少 verified=True）", "WRITE_VERIFICATION_FAILED")
+        actual_digest = str(meta.get("digest") or "").strip()
+        actual_version = str(meta.get("version") or "").strip()
+        actual_scope = str(meta.get("storageScope") or "").strip()
+        returned_name = _normalize_artifact_name(meta.get("name"))
+        if not actual_digest or not actual_version or actual_scope not in ("draft", "session"):
+            raise AppError("宿主写入回执缺少有效的版本、摘要或存储作用域", "WRITE_VERIFICATION_FAILED")
+        if actual_scope != expected_scope:
+            raise AppError(
+                f"宿主返回存储作用域（{actual_scope}）与预期（{expected_scope}）不一致",
+                "WRITE_VERIFICATION_FAILED",
+            )
+        if not returned_name or returned_name != expected_name:
+            raise AppError(
+                f"宿主返回目标（{returned_name or 'unknown'}）与授权目标（{expected_name}）不一致",
+                "WRITE_VERIFICATION_FAILED",
+            )
+        if expected_digest and actual_digest != expected_digest:
+            raise AppError("写后内容摘要核验失败，未认定写入完成", "WRITE_VERIFICATION_FAILED")
+        return returned_name, actual_version
+
     async def write_artifact(args):
         if not isinstance(args, dict) or not isinstance(args.get("name"), str) or not isinstance(args.get("content"), str):
             raise AppError("artifact_write 需要 name 与 content 字符串参数", "INVALID_ARGUMENT")
         encoding = args.get("encoding", "utf8")
         if encoding not in ("utf8", "base64"):
             raise AppError("encoding 仅支持 utf8 或 base64", "INVALID_ARGUMENT")
+        is_worker = bool(run.get("parentRunId"))
+        append = bool(args.get("append", False))
+        create_only = bool(args.get("createOnly", False))
+        norm_name = _normalize_artifact_name(args["name"])
+        if not norm_name:
+            raise AppError("无效的产物文件路径", "INVALID_ARGUMENT")
+        target_scope = "draft" if "deliverables" in run else "session"
+        if is_worker:
+            if encoding != "utf8":
+                raise AppError("Worker artifact_write 仅支持 UTF-8 文本新建", "WORKER_PERMISSION")
+            if append:
+                raise AppError("Worker artifact_write 禁止追加写入，仅支持排他新建", "WORKER_PERMISSION")
+            create_only = True
+        expected_digest = hashlib.sha256(args["content"].encode("utf-8")).hexdigest() if encoding == "utf8" else None
         meta = await host(
             "artifact.write",
             artifact_payload(
                 name=args["name"],
                 content=args["content"],
                 encoding=encoding,
-                append=bool(args.get("append", False)),
+                append=append,
+                createOnly=create_only,
             ),
         )
+        if is_worker or create_only:
+            _verify_controlled_write_meta(
+                meta,
+                expected_name=norm_name,
+                expected_scope=target_scope,
+                expected_digest=expected_digest,
+            )
+        _record_trusted_artifact_version(args["name"], meta)
         recorded = await record_artifact(meta)
         await refresh_artifacts_index(run, host)
         if isinstance(recorded, dict):
-            receipt = {**recorded, "verifiedWrite": True}
+            source_refs = _build_workspace_source_refs(args["name"], recorded)
+            receipt = {
+                **recorded,
+                "verifiedWrite": True,
+                **({"sourceRefs": source_refs} if source_refs else {}),
+            }
             if encoding == "utf8":
                 receipt["lineCount"] = args["content"].count("\n") + 1
                 receipt["headPreview"] = "\n".join(args["content"].splitlines()[:3])[:200]
@@ -385,17 +530,70 @@ def register_workspace_tools(registry, session, run: dict, host, config) -> None
     async def edit_artifact(args):
         if not isinstance(args, dict) or not isinstance(args.get("name"), str) or not isinstance(args.get("edits"), list):
             raise AppError("artifact_edit 需要 name 字符串与 edits 数组参数", "INVALID_ARGUMENT")
-        meta = await host("artifact.edit", artifact_payload(name=args["name"], edits=args["edits"]))
+        is_worker = bool(run.get("parentRunId"))
+        norm_name = _normalize_artifact_name(args["name"])
+        if not norm_name:
+            raise AppError("无效的产物文件路径", "INVALID_ARGUMENT")
+        target_scope = "draft" if "deliverables" in run else "session"
+        expected_version = args.get("expectedVersion")
+        expected_version = expected_version.strip() if isinstance(expected_version, str) and expected_version.strip() else None
+        expected_digest: str | None = None
+        expected_scope: str | None = None
+        if is_worker:
+            trusted_map = run.get("_trustedArtifactReads") if isinstance(run.get("_trustedArtifactReads"), dict) else {}
+            trusted = trusted_map.get(norm_name)
+            if not isinstance(trusted, dict) or (not trusted.get("version") and not trusted.get("digest")):
+                raise AppError(
+                    f"Worker 编辑 {norm_name} 前必须先通过 artifact_read 获取宿主返回的可信版本",
+                    "VERSION_CONFLICT",
+                )
+            trusted_ver = str(trusted.get("version") or "").strip()
+            trusted_dig = str(trusted.get("digest") or "").strip()
+            trusted_scope = str(trusted.get("storageScope") or "").strip()
+            if trusted.get("fallbackToSession") is True or (trusted_scope and trusted_scope != target_scope):
+                raise AppError(
+                    f"目标 {norm_name} 读取自 {trusted_scope or 'session'}，与当前写入作用域 {target_scope} 不匹配（禁止跨草稿与会话原件编辑）",
+                    "TARGET_SCOPE_MISMATCH",
+                )
+            if expected_version and trusted_ver and expected_version != trusted_ver:
+                raise AppError(
+                    f"提供的 expectedVersion 与已读取的可信版本不一致，请重新读取 {norm_name}",
+                    "VERSION_CONFLICT",
+                )
+            expected_version = trusted_ver or expected_version
+            expected_digest = trusted_dig or None
+            expected_scope = target_scope
+        payload = artifact_payload(name=args["name"], edits=args["edits"])
+        if expected_version:
+            payload["expectedVersion"] = expected_version
+        if expected_digest:
+            payload["expectedDigest"] = expected_digest
+        if expected_scope:
+            payload["expectedStorageScope"] = expected_scope
+        meta = await host("artifact.edit", payload)
+        if is_worker:
+            _verify_controlled_write_meta(
+                meta,
+                expected_name=norm_name,
+                expected_scope=target_scope,
+            )
+        _record_trusted_artifact_version(args["name"], meta)
         recorded = await record_artifact(meta)
         await refresh_artifacts_index(run, host)
         if isinstance(recorded, dict):
-            return {**recorded, "verifiedWrite": True, "editsApplied": len(args["edits"])}
+            source_refs = _build_workspace_source_refs(args["name"], recorded)
+            return {
+                **recorded,
+                "verifiedWrite": True,
+                "editsApplied": len(args["edits"]),
+                **({"sourceRefs": source_refs} if source_refs else {}),
+            }
         return recorded
 
     async def read_artifact(args):
         if not isinstance(args, dict) or not isinstance(args.get("name"), str):
             raise AppError("artifact_read 需要 name 字符串参数", "INVALID_ARGUMENT")
-        return await host(
+        res = await host(
             "artifact.read",
             {
                 **artifact_payload(),
@@ -404,9 +602,19 @@ def register_workspace_tools(registry, session, run: dict, host, config) -> None
                 "limit": args.get("limit", 8000),
             },
         )
+        _record_trusted_artifact_version(args["name"], res)
+        _register_trusted_workspace_target(res.get("name") if isinstance(res, dict) and res.get("name") else args["name"])
+        return res
 
     async def list_artifacts(_args):
-        return await host("artifact.list", artifact_payload())
+        res = await host("artifact.list", artifact_payload())
+        raw_items = res.get("items") if isinstance(res, dict) else (res if isinstance(res, list) else [])
+        for item in raw_items or []:
+            if isinstance(item, dict) and isinstance(item.get("name"), str):
+                _register_trusted_workspace_target(item["name"])
+            elif isinstance(item, str) and item:
+                _register_trusted_workspace_target(item)
+        return res
 
     async def read_doc(args):
         if not isinstance(args, dict):
@@ -536,16 +744,20 @@ def register_workspace_tools(registry, session, run: dict, host, config) -> None
             HARD_BUDGET_CHARS,
             PER_CALL_INLINE_LIMIT,
             SOFT_BUDGET_CHARS,
-            TARGETED_SINGLE_LIMIT,
+            can_load_skill_file_inline,
             get_reference_budget_state,
-            is_genuine_targeted_read,
             maybe_auto_explore_references,
             release_inline_budget,
-            remaining_inline_budget,
             reserve_inline_budget,
-            reserve_targeted_extra_budget,
             settle_inline_budget,
         )
+        from .context_resources import is_valid_resource_summary
+
+        if isinstance(args, dict) and any(k in args for k in ("offset", "limit", "query")):
+            raise AppError(
+                "skill_read 不支持 offset/limit/query 切片读取，Skill 必须按完整文件读取。请移除切片参数并调用 skill_read(id=..., file=...) 完整读取。",
+                "INVALID_TOOL_ARGS",
+            )
 
         skill_ref = str(args.get("id") or "").strip()
         selected = _resolve_enabled_skill(skill_ref)
@@ -553,9 +765,30 @@ def register_workspace_tools(registry, session, run: dict, host, config) -> None
         allowed = getattr(context, "active_tool_filter", None)
         is_main_agent = not bool(run.get("parentRunId")) and not bool(run.get("exploration"))
         round_idx = int((run.get("metrics") or {}).get("toolCalls") or 0)
+        task_state = run.get("taskState") if isinstance(run.get("taskState"), dict) else {}
+        current_objective = str(getattr(context, "user_text", "") or task_state.get("goal") or "").strip()
 
         def _content_hash(text: str) -> str:
             return hashlib.sha256(text.encode("utf-8", errors="replace")).hexdigest()[:16]
+
+        def _register_entry_contracts(entry_text: str, entry_ver: str) -> bool:
+            activate_skill_tools(run, registry, entry_text, allowed)
+            contracts = extract_skill_capability_contracts(entry_text, skill_id=selected["id"])
+            if contracts:
+                register_active_capability_contracts(run, contracts, source=f"skill:{selected['id']}")
+                res_entry = register_context_resource(
+                    run,
+                    ref=f"skill:{selected['id']}:SKILL.md",
+                    role="constraint",
+                    importance="critical",
+                    version=entry_ver,
+                    last_accessed_round=round_idx,
+                    summary=f"技能 {selected['id']} 能力契约（{len(contracts)} 项）",
+                )
+                if isinstance(res_entry, dict):
+                    res_entry["contractsLoaded"] = True
+                return True
+            return False
 
         if "files" in args:
             files_arg = args["files"]
@@ -566,10 +799,12 @@ def register_workspace_tools(registry, session, run: dict, host, config) -> None
             results: dict[str, Any] = {}
             deferred_files: list[str] = []
             deferred_versions: dict[str, str] = {}
+            failed_files: list[str] = []
             deferred_chars = 0
             unique_files = list(dict.fromkeys(f.strip() for f in files_arg))
             tracker = get_reference_budget_state(run)
             inlined_chars = 0
+            entry_contracts_loaded = False
             over_soft_cross_doc = is_main_agent and len(unique_files) >= 2 and int(tracker.get("totalChars") or 0) >= SOFT_BUDGET_CHARS
             for rel_path in unique_files:
                 if context and any(has_active_skill_read(context.chat, ref, rel_path) for ref in {skill_ref, selected["id"]}):
@@ -579,11 +814,39 @@ def register_workspace_tools(registry, session, run: dict, host, config) -> None
                     file_text = await asyncio.to_thread(read_skill, selected["directory"], rel_path)
                 except AppError as err:
                     results[rel_path] = {"error": str(err)}
+                    failed_files.append(rel_path)
                     continue
                 ver = _content_hash(file_text)
                 if rel_path == "SKILL.md":
-                    # Entry SKILL.md is accounted in stable prefix, never charged against reference inline budget.
+                    entry_contracts_loaded = _register_entry_contracts(file_text, ver) or entry_contracts_loaded
+                    fits_entry, avail_entry, _reason_entry = can_load_skill_file_inline(
+                        run,
+                        len(file_text),
+                        context=context,
+                        is_worker=not is_main_agent,
+                    )
+                    if not fits_entry:
+                        if not is_main_agent:
+                            raise AppError(
+                                f"Worker 上下文容量不足，无法完整读取 SKILL.md（{len(file_text)} 字符，可用 {avail_entry} 字符）；禁止截断或递归委派。",
+                                "SKILL_CAPACITY_EXCEEDED",
+                            )
+                        deferred_files.append(rel_path)
+                        deferred_versions[rel_path] = ver
+                        deferred_chars += len(file_text)
+                        continue
+                    # Entry SKILL.md fits in main/worker context: load whole file without charging reference budget.
                     results[rel_path] = file_text
+                    res_entry = register_context_resource(
+                        run,
+                        ref=f"skill:{selected['id']}:SKILL.md",
+                        role="constraint",
+                        importance="critical",
+                        version=ver,
+                        last_accessed_round=round_idx,
+                    )
+                    if isinstance(res_entry, dict):
+                        res_entry["loadedInFull"] = True
                     continue
                 if is_main_agent:
                     if over_soft_cross_doc:
@@ -592,6 +855,18 @@ def register_workspace_tools(registry, session, run: dict, host, config) -> None
                         deferred_chars += len(file_text)
                         continue
                     batch_remaining = max(0, PER_CALL_INLINE_LIMIT - inlined_chars)
+                    fits_file, _avail_file, _reason_file = can_load_skill_file_inline(
+                        run,
+                        len(file_text),
+                        context=context,
+                        per_call_limit=batch_remaining,
+                        is_worker=False,
+                    )
+                    if not fits_file:
+                        deferred_files.append(rel_path)
+                        deferred_versions[rel_path] = ver
+                        deferred_chars += len(file_text)
+                        continue
                     ok_res, tok, _rem = reserve_inline_budget(run, len(file_text), per_call_limit=batch_remaining)
                     if not ok_res:
                         deferred_files.append(rel_path)
@@ -606,10 +881,21 @@ def register_workspace_tools(registry, session, run: dict, host, config) -> None
                         release_inline_budget(run, tok)
                         raise
                 else:
+                    fits_worker, avail_worker, _reason_w = can_load_skill_file_inline(
+                        run,
+                        inlined_chars + len(file_text),
+                        context=context,
+                        is_worker=True,
+                    )
+                    if not fits_worker:
+                        raise AppError(
+                            f"Worker 上下文容量不足，无法完整读取技能文件 {rel_path}（需 {inlined_chars + len(file_text)} 字符，可用 {avail_worker} 字符）；禁止截断或递归委派。",
+                            "SKILL_CAPACITY_EXCEEDED",
+                        )
                     results[rel_path] = file_text
                     inlined_chars += len(file_text)
                 ref_key = f"skill:{selected['id']}:{rel_path}"
-                register_context_resource(
+                res_entry = register_context_resource(
                     run,
                     ref=ref_key,
                     role="reference",
@@ -618,6 +904,8 @@ def register_workspace_tools(registry, session, run: dict, host, config) -> None
                     last_accessed_round=round_idx,
                     summary=f"技能参考 {rel_path} ({len(file_text)} 字符)",
                 )
+                if isinstance(res_entry, dict):
+                    res_entry["loadedInFull"] = True
                 touch_resource_access(
                     run,
                     ref=ref_key,
@@ -627,19 +915,15 @@ def register_workspace_tools(registry, session, run: dict, host, config) -> None
                     total_chars=len(file_text),
                 )
 
-            activate_skill_tools(run, registry, results.get("SKILL.md"), allowed)
-            if isinstance(results.get("SKILL.md"), str):
-                contracts = extract_skill_capability_contracts(results["SKILL.md"], skill_id=selected["id"])
-                if contracts:
-                    register_active_capability_contracts(run, contracts, source=f"skill:{selected['id']}")
-                    register_context_resource(
-                        run,
-                        ref=f"skill:{selected['id']}:SKILL.md",
-                        role="constraint",
-                        importance="critical",
-                        summary=f"技能 {selected['id']} 能力契约（{len(contracts)} 项）",
-                    )
+            if failed_files and len(failed_files) == len(unique_files):
+                first_err = results[failed_files[0]].get("error") if isinstance(results.get(failed_files[0]), dict) else "读取失败"
+                raise AppError(f"技能文件读取失败：{first_err}", "SKILL_READ_FAILED")
+
             out: dict[str, Any] = {"id": selected["id"], "files": results}
+            if failed_files:
+                out["failedFiles"] = failed_files
+            if entry_contracts_loaded:
+                out["executionContractsLoaded"] = True
             if deferred_files:
                 out["deferredFiles"] = deferred_files
                 if deferred_chars > 0:
@@ -651,10 +935,16 @@ def register_workspace_tools(registry, session, run: dict, host, config) -> None
                     skill_id=selected["id"],
                     deferred_files=deferred_files,
                     deferred_versions=deferred_versions,
+                    objective=current_objective,
                     round_idx=round_idx,
                 )
                 if exploration is not None:
                     out["exploration"] = exploration
+                out["summaryGenerated"] = bool(
+                    exploration
+                    and exploration.get("status") in ("completed", "partial")
+                    and is_valid_resource_summary(exploration.get("summary"))
+                )
                 out["deferredDetails"] = [
                     {
                         "ref": f"skill:{selected['id']}:{df}",
@@ -666,156 +956,118 @@ def register_workspace_tools(registry, session, run: dict, host, config) -> None
                 if suggestion is not None:
                     out["exploreSuggestion"] = suggestion
                     out["exploreHint"] = (
-                        f"本次批量读取已触发参考资料预算控制（单次 {PER_CALL_INLINE_LIMIT} / 累计 {HARD_BUDGET_CHARS} 字符），"
+                        f"本次批量读取已按完整文件分配预算（单次 {PER_CALL_INLINE_LIMIT} / 累计 {HARD_BUDGET_CHARS} 字符），"
                         f"剩余文件 {deferred_files} 未直接灌入主上下文；"
                         + (
-                            "运行时已自动调用隔离 explore 并将结果返回在 exploration 字段（原始 files 未混入摘要）；"
+                            "运行时已自动调用隔离 explore（ScopedWorker）完整读取并将分析结论返回在 exploration 字段（原始 files 未混入摘要）。"
                             if exploration and exploration.get("status") in ("completed", "partial")
-                            else "如需跨多篇候选文档做选型/比对，请调用 explore（参考 exploreSuggestion，注意 refs 位于 tasks[i] 内部）在隔离上下文中汇总，"
+                            else "请调用 explore（参考 exploreSuggestion，注意 refs 位于 tasks[i] 内部）在隔离上下文中完整读取并汇总。"
                         )
-                        + "确需原文片段时请按单文件传 offset/limit/query 定向读取。"
                     )
                 else:
                     out["note"] = (
-                        f"本次批量读取已达到参考资料内联预算（单次 {PER_CALL_INLINE_LIMIT} / 累计 {HARD_BUDGET_CHARS} 字符），"
-                        f"剩余文件 {deferred_files} 请按需单文件传 offset/limit/query 分段读取。"
+                        f"本次批量读取已达到主任务参考资料容量上限（单次 {PER_CALL_INLINE_LIMIT} / 累计 {HARD_BUDGET_CHARS} 字符），"
+                        f"剩余完整文件 {deferred_files} 未内联。"
                     )
             return out
 
         target_file = str(args.get("file") or "SKILL.md").strip() or "SKILL.md"
-        genuine_targeted = is_genuine_targeted_read(args)
-        if not genuine_targeted and context and any(has_active_skill_read(context.chat, ref, target_file) for ref in {skill_ref, selected["id"]}):
+        if context and any(has_active_skill_read(context.chat, ref, target_file) for ref in {skill_ref, selected["id"]}):
             ref_key = f"skill:{selected['id']}:{target_file}"
             acc = touch_resource_access(run, ref=ref_key, round_idx=round_idx)
             return {
                 "id": selected["id"],
                 "file": target_file,
                 "deduplicated": True,
+                "fullFileLoaded": True,
                 "uncoveredRanges": acc.get("uncoveredRanges") or [],
-                "note": "该技能文档已在当前活跃上下文中，无需重复读取，请直接基于已读内容推进执行。",
+                "note": "该技能文档已在当前活跃上下文中完整加载，无需重复读取，请直接基于已读内容推进执行。",
             }
         content = await asyncio.to_thread(read_skill, selected["directory"], target_file)
         ver = _content_hash(content)
-        if target_file == "SKILL.md":
-            activate_skill_tools(run, registry, content, allowed)
-            contracts = extract_skill_capability_contracts(content, skill_id=selected["id"])
-            if contracts:
-                register_active_capability_contracts(run, contracts, source=f"skill:{selected['id']}")
-                register_context_resource(
-                    run,
-                    ref=f"skill:{selected['id']}:SKILL.md",
-                    role="constraint",
-                    importance="critical",
-                    version=ver,
-                    last_accessed_round=round_idx,
-                    summary=f"技能 {selected['id']} 能力契约（{len(contracts)} 项）",
-                )
-            return content
+        is_entry = target_file == "SKILL.md"
+        contracts_loaded = _register_entry_contracts(content, ver) if is_entry else False
 
         ref_key = f"skill:{selected['id']}:{target_file}"
         tracker = get_reference_budget_state(run)
         cumulative_chars = int(tracker.get("totalChars") or 0) + int(tracker.get("reservedChars") or 0)
-        over_hard_budget = is_main_agent and cumulative_chars >= HARD_BUDGET_CHARS
 
-        # Targeted range / query read (genuine targeted only; prevents offset=0 / empty query bypass).
-        if genuine_targeted:
-            raw_limit = int(args.get("limit") or (TARGETED_SINGLE_LIMIT if over_hard_budget else PER_CALL_INLINE_LIMIT))
-            if over_hard_budget:
-                ok_extra, granted = reserve_targeted_extra_budget(run, raw_limit)
-                eff_limit = granted if ok_extra else min(raw_limit, 1000)
-            else:
-                eff_limit = min(raw_limit, PER_CALL_INLINE_LIMIT)
-            query_str = str(args.get("query") or "").strip()
-            if query_str:
-                matches: list[str] = []
-                used = 0
-                lines = content.splitlines()
-                q_low = query_str.casefold()
-                for idx_l, line in enumerate(lines, start=1):
-                    if q_low in line.casefold():
-                        start_i = max(0, idx_l - 2)
-                        end_i = min(len(lines), idx_l + 3)
-                        snippet = f"[L{start_i + 1}-L{end_i}]\n" + "\n".join(lines[start_i:end_i])
-                        if used + len(snippet) > eff_limit and matches:
-                            break
-                        matches.append(snippet[:eff_limit])
-                        used += len(snippet)
-                excerpt_text = "\n---\n".join(matches) if matches else ""
-                acc = touch_resource_access(
-                    run, ref=ref_key, version=ver, query=query_str, round_idx=round_idx, total_chars=len(content)
+        fits, effective_cap, cap_reason = can_load_skill_file_inline(
+            run,
+            len(content),
+            context=context,
+            is_worker=not is_main_agent,
+        )
+        if not fits:
+            if not is_main_agent:
+                raise AppError(
+                    f"Worker 上下文容量不足，无法完整读取技能文件 {target_file}（{len(content)} 字符，可用 {effective_cap} 字符）；禁止截断或递归委派。",
+                    "SKILL_CAPACITY_EXCEEDED",
                 )
-                return {
-                    "id": selected["id"],
-                    "file": target_file,
-                    "query": query_str,
-                    "totalChars": len(content),
-                    "totalLines": len(lines),
-                    "excerpt": excerpt_text,
-                    "matchCount": len(matches),
-                    "uncoveredRanges": acc.get("uncoveredRanges") or [],
-                    **({"exceptionBudgetApplied": True} if over_hard_budget else {}),
-                }
-            offset = max(0, int(args.get("offset") or 0))
-            slice_text = content[offset : offset + eff_limit]
-            acc = touch_resource_access(
-                run,
-                ref=ref_key,
-                version=ver,
-                range_pair=(offset, offset + len(slice_text)),
+            m = ensure_v3_metrics(run)
+            m["exploreOffloadedChars"] = int(m.get("exploreOffloadedChars") or 0) + len(content)
+            exploration, suggestion = await maybe_auto_explore_references(
+                run=run,
+                registry=registry,
+                skill_id=selected["id"],
+                deferred_files=[target_file],
+                deferred_versions={target_file: ver},
+                objective=current_objective,
                 round_idx=round_idx,
-                total_chars=len(content),
             )
-            return {
+            summary_generated = bool(
+                exploration
+                and exploration.get("status") in ("completed", "partial")
+                and is_valid_resource_summary(exploration.get("summary"))
+            )
+            out_budget: dict[str, Any] = {
                 "id": selected["id"],
                 "file": target_file,
-                "offset": offset,
-                "limit": eff_limit,
+                "budgetLimited": True,
+                "capacityExceeded": True,
+                "reason": cap_reason,
+                "fullFileLoaded": False,
+                "summaryGenerated": summary_generated,
+                "executionContractsLoaded": contracts_loaded,
+                "cumulativeReferenceChars": cumulative_chars,
+                "remainingReferenceChars": effective_cap,
                 "totalChars": len(content),
-                "hasMore": (offset + len(slice_text)) < len(content),
-                "text": slice_text,
-                "uncoveredRanges": acc.get("uncoveredRanges") or [],
-                **({"exceptionBudgetApplied": True} if over_hard_budget else {}),
-            }
-
-        # Predictive hard budget check BEFORE returning single non-entry file content on main agent.
-        if is_main_agent:
-            _inline_lim, remaining_hard = remaining_inline_budget(run, per_call_limit=HARD_BUDGET_CHARS)
-            if len(content) > remaining_hard:
-                from .compact import extract_markdown_headings
-
-                m = ensure_v3_metrics(run)
-                m["exploreOffloadedChars"] = int(m.get("exploreOffloadedChars") or 0) + len(content)
-                headings = extract_markdown_headings(content)
-                out_budget: dict[str, Any] = {
-                    "id": selected["id"],
-                    "file": target_file,
-                    "budgetLimited": True,
-                    "cumulativeReferenceChars": cumulative_chars,
-                    "remainingReferenceChars": remaining_hard,
-                    "totalChars": len(content),
-                    "totalLines": len(content.splitlines()),
-                    **({"headings": headings[:20]} if headings else {}),
-                    "preview": content[:800],
-                    "note": (
-                        f"预测读取 {target_file}（{len(content)} 字符）将超出当前任务参考资料硬预算上限（剩余 {remaining_hard} / {HARD_BUDGET_CHARS} 字符），"
-                        "为保护主上下文未直接内联全文。请使用 skill_read(id=..., file=..., query=... 或 offset/limit<=4000) 定向读取所需片段，"
-                        "或调用 explore 在隔离上下文中汇总。"
-                    ),
-                }
-                if "explore" in registry.entries:
-                    from .explore import build_explore_suggestion
-
-                    out_budget["exploreSuggestion"] = build_explore_suggestion(
-                        "research-reference",
-                        f"在隔离上下文中提取 {target_file} 的关键约束与结构",
-                        refs=[f"skill:{selected['id']}"],
+                "totalLines": len(content.splitlines()),
+                "note": (
+                    f"{target_file}（{len(content)} 字符）超过主任务当前可用容量（可用 {effective_cap} 字符），"
+                    "Skill 禁止切片或截断；"
+                    + (
+                        "运行时已自动委派 ScopedWorker 完整读取并返回结构化结论（见 exploration）。"
+                        if summary_generated
+                        else "请通过 explore / parallel_tasks 委派 ScopedWorker 完整读取分析。"
                     )
-                return out_budget
+                ),
+            }
+            if exploration is not None:
+                out_budget["exploration"] = exploration
+            if suggestion is not None:
+                out_budget["exploreSuggestion"] = suggestion
+            return out_budget
+
+        if is_entry:
+            res_entry = register_context_resource(
+                run,
+                ref=ref_key,
+                role="constraint",
+                importance="critical",
+                version=ver,
+                last_accessed_round=round_idx,
+            )
+            if isinstance(res_entry, dict):
+                res_entry["loadedInFull"] = True
+            return content
+
+        if is_main_agent:
             ok_res, tok, _rem = reserve_inline_budget(run, len(content), per_call_limit=HARD_BUDGET_CHARS)
             if ok_res:
                 settle_inline_budget(run, tok, len(content))
 
-        register_context_resource(
+        res_entry = register_context_resource(
             run,
             ref=ref_key,
             role="reference",
@@ -824,6 +1076,8 @@ def register_workspace_tools(registry, session, run: dict, host, config) -> None
             last_accessed_round=round_idx,
             summary=f"技能参考 {target_file} ({len(content)} 字符)",
         )
+        if isinstance(res_entry, dict):
+            res_entry["loadedInFull"] = True
         touch_resource_access(
             run,
             ref=ref_key,
@@ -938,6 +1192,15 @@ def register_workspace_tools(registry, session, run: dict, host, config) -> None
         extra = {"execution": ExecutionPolicy("host")}
         if name in {"skill_read", "resource_read", "resource_list", "artifact_read", "artifact_list", "doc_read"}:
             extra["capabilities"] = {"exploreEligible": True}
+        if name in {"artifact_write", "artifact_edit"}:
+            extra["capabilities"] = {
+                "access": "write",
+                "workerWriteDelegatable": True,
+                "conditionalWrite": True,
+                "resourceNamespace": "workspace",
+            }
+            extra["effect_type"] = "artifact"
+            extra["resolve_write_targets"] = _resolve_artifact_write_targets
         if name == "doc_read":
             extra["execution"] = read_policy
         if name in {"skill_read", "skill_image_read", "image_crop"}:

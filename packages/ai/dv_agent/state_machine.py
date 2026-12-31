@@ -341,21 +341,55 @@ class PlanExecuteStateMachine:
         self.policy = resolve_mode_policy(context.run.get("mode"))
 
     async def _set_node(self, node: str):
-        self.context.run["graphNode"] = node
+        run = self.context.run
+        run["graphNode"] = node
+        # Commit only on exit: a failed verification may still be replanned.
+        decision = run.get("convergenceDecision")
+        if node == "end" and isinstance(decision, dict) and not run.get("browserBlock"):
+            complete = run.get("executionOutcome") == "completed"
+            outcome = "complete" if complete else "partial"
+            stop = "completed" if complete else (run.get("finalStopReason") or run.get("settleReasonCode") or "incomplete")
+            if not complete and stop in {"completed", "evidence_sufficient", "budget_soft_land"}:
+                stop = run.get("settleReasonCode") or "incomplete"
+            run["stopReason"] = stop
+            run["finalStopReason"] = stop
+            run["convergenceOutcome"] = outcome
+            decision.update(
+                action="finalize_success" if complete else "finalize_partial",
+                completionOutcome=outcome, reason=stop, evidenceSufficient=complete,
+            )
+            state = run.get("convergenceState")
+            if isinstance(state, dict):
+                state.update(lastDecision=dict(decision), completionOutcome=outcome,
+                             evidenceSufficient=complete, convergenceReason=stop)
+
         await self.context.runtime.checkpoint()
 
     @staticmethod
     def _is_budget_soft_land(run: dict) -> bool:
         conv_dec = run.get("convergenceDecision") if isinstance(run.get("convergenceDecision"), dict) else {}
-        if conv_dec.get("action") == "finalize_success" or run.get("convergenceOutcome") == "complete":
-            return False
-        if conv_dec.get("action") == "finalize_partial" or run.get("convergenceOutcome") == "partial":
-            return True
+        if conv_dec.get("action") in {"finalize_partial", "finalize_success"}:
+            return conv_dec["action"] == "finalize_partial"
+        if run.get("convergenceOutcome") in {"partial", "complete"}:
+            return run["convergenceOutcome"] == "partial"
         if (conv_dec.get("action") == "request_input" or run.get("convergenceOutcome") == "needs_input") and (
             run.get("browserBlock") or run.get("finalStopReason") == "browser_block_user_input_required"
         ):
             return True
-        if run.get("stopReason") == "budget_soft_land":
+        if run.get("stopReason") in {
+            "budget_soft_land",
+            "budget_requests",
+            "budget_time",
+            "budget_rounds",
+            "loop_blocked",
+            "waiting_timeout",
+            "tools_exhausted",
+            "blocker_unrecoverable",
+            "stagnation_blocked",
+            "no_info_gain_converged",
+            "exploration_converged",
+            "evidence_insufficient",
+        }:
             return True
         if run.get("settleReasonCode") in {
             "budget_requests",
@@ -363,8 +397,11 @@ class PlanExecuteStateMachine:
             "budget_rounds",
             "loop_blocked",
             "waiting_timeout",
+            "tools_exhausted",
+            "blocker_unrecoverable",
             "stagnation_blocked",
             "no_info_gain_converged",
+            "exploration_converged",
             "dynamic_budget_requests",
             "dynamic_budget_time",
             "no_viable_strategy",
@@ -457,7 +494,38 @@ class PlanExecuteStateMachine:
             and not incomplete_visual
             and not unfulfilled_reqs
         )
-        budget_incomplete = self._is_budget_soft_land(run) and not all_deliverables_fulfilled
+        state = run.get("convergenceState") if isinstance(run.get("convergenceState"), dict) else {}
+        conv_dec = run.get("convergenceDecision") if isinstance(run.get("convergenceDecision"), dict) else {}
+        open_items = list(
+            dict.fromkeys(
+                str(x).strip()
+                for x in (*(state.get("openItems") or ()), *(conv_dec.get("openItems") or ()))
+                if isinstance(x, str) and x.strip()
+            )
+        )
+        conflicts = [
+            c for c in (state.get("conflicts") or ())
+            if not (isinstance(c, dict) and c.get("resolved"))
+        ]
+        has_unresolved_work = bool(
+            open_items
+            or conflicts
+            or deliverable_missing
+            or unfinished_todos
+            or unfulfilled_reqs
+            or incomplete_visual
+        )
+        stop_reason = str(run.get("finalStopReason") or run.get("settleReasonCode") or run.get("stopReason") or "")
+        only_exploration_converged = (
+            stop_reason == "exploration_converged"
+            and not has_unresolved_work
+            and self._has_answer()
+        )
+        budget_incomplete = (
+            self._is_budget_soft_land(run)
+            and not only_exploration_converged
+            and (not all_deliverables_fulfilled or bool(open_items or conflicts))
+        )
 
         facts = run.get("executionFacts") if isinstance(run.get("executionFacts"), dict) else {}
         active_fact_blockers = [
@@ -479,10 +547,8 @@ class PlanExecuteStateMachine:
         elif submission and submission.get("status") == "incomplete":
             reason = str(submission.get("summary") or "任务尚未完成，可继续")
         elif budget_incomplete:
-            conv_dec = run.get("convergenceDecision") if isinstance(run.get("convergenceDecision"), dict) else {}
-            open_items = [str(x) for x in (conv_dec.get("openItems") or []) if x][:3]
             if open_items:
-                reason = f"{run.get('settleReason') or '阶段结束，部分完成'}（未补齐：{'；'.join(open_items)}）"
+                reason = f"{run.get('settleReason') or '阶段结束，部分完成'}（未补齐：{'；'.join(open_items[:3])}）"
             else:
                 reason = run.get("settleReason") or "阶段结束，尚未完成，可继续"
         elif verify_passed is False:
@@ -504,6 +570,10 @@ class PlanExecuteStateMachine:
         elif unfulfilled_reqs:
             desc = "、".join(str(r.get("description") or r.get("kind") or r.get("id")) for r in unfulfilled_reqs[:3])
             reason = f"尚未满足必需的任务结果要求：{desc}"
+        elif open_items:
+            reason = f"存在尚未解决的任务缺口：{'；'.join(open_items[:3])}"
+        elif conflicts:
+            reason = "存在尚未消解的证据冲突"
         elif require_answer and not (self._has_answer() or run.get("deliveryReceipts")):
             reason = "任务尚未完成"
 

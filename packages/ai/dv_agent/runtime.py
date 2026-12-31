@@ -25,6 +25,7 @@ from .react_loop import ReactLoopRunner
 from .model_service import _pop_empty_assistant
 from .explore import register_explore
 from .parallel import RunParallelTracker, register_parallel_tool, run_parallel_tasks
+from .scoped_worker import release_all_workers
 from .research_intent import browser_environment
 from .tool_registry import ToolRegistry, activate_skill_tools, activate_tools, register_tool_result_read, register_tool_search
 from .control_tools import register_control_tools
@@ -180,6 +181,7 @@ class RunSession:
         self.sequence = 0
         self.checkpoint_lock = asyncio.Lock()
         self.authorization_lock = asyncio.Lock()
+        self.write_lock = asyncio.Lock()
         self.handoff_lock = asyncio.Lock()
         self.plan_confirm_lock = asyncio.Lock()
         self.plan_decisions: dict[int, dict] = {}
@@ -346,10 +348,15 @@ class RunSession:
             chat_copy = copy.deepcopy(chat)
             checkpoint_payload = chat_copy.pop("_checkpointPayload", None)
             expected_digest = chat_copy.pop("_expectedHistoryDigest", None)
+            run_copy = copy.deepcopy(run)
+            for ref_key in ("_ownResultRefs", "_authorizedRefs"):
+                raw_refs = run_copy.get(ref_key)
+                if isinstance(raw_refs, (set, frozenset, tuple)):
+                    run_copy[ref_key] = sorted(str(r).strip() for r in raw_refs if isinstance(r, str) and r.strip())
             checkpoint_args = {
                 "runId": run["runId"],
                 "sequence": sequence,
-                "run": copy.deepcopy(run),
+                "run": run_copy,
                 "chat": chat_copy,
             }
             if isinstance(checkpoint_payload, dict):
@@ -460,6 +467,20 @@ class TaskRuntime:
         elif user_goal_text:
             run["userGoal"] = user_goal_text
             run.setdefault("goalRevisions", [])
+        if run.get("userGoal"):
+            run["taskState"]["goal"] = str(run["userGoal"])
+        run["confirmedConstraints"] = []
+        if isinstance(prev_ts, dict) and prev_ts.get("resumeForRunId") == run["runId"]:
+            profile = str(args.get("profileId") or run.get("profileId") or "")
+            workspace = str(run.get("workspaceId") or run.get("workspacePath") or "")
+            constraints = prev_ts.get("confirmedConstraints")
+            if isinstance(constraints, list):
+                for item in reversed(constraints):
+                    if not isinstance(item, dict) or item.get("source") != "ask_user" or not item.get("allowedTargetIds"):
+                        continue
+                    if item.get("profileId") == profile and item.get("workspaceKey") == workspace:
+                        run["confirmedConstraints"] = [copy.deepcopy(item)]
+                    break
         prev_visual = prev_ts.get('visualState') if isinstance(prev_ts, dict) else None
         prev_visual_states = prev_ts.get('visualStates') if isinstance(prev_ts, dict) else None
         init_page_key = browser_url_key(tab_url) if isinstance(tab_url, str) and tab_url else ''
@@ -531,6 +552,104 @@ class TaskRuntime:
     def record_skill(context):
         SkillWorkflowService.record_skill(context)
 
+    async def _load_startup_skill(self, context):
+        """Load startup SKILL.md as a whole file when main context fits, or auto-delegate to ScopedWorker."""
+        import hashlib
+        from uuid import uuid4
+        from .capability_contracts import extract_skill_capability_contracts, register_active_capability_contracts
+        from .context_resources import is_valid_resource_summary, register_context_resource
+        from .reference_router import can_load_skill_file_inline, maybe_auto_explore_references
+
+        skill, run, chat = context.skill, context.run, context.chat
+        skill_id = str(skill.record.get("id") or "")
+        skill_text = skill.body if skill.workflow else (skill.text or "")
+        ver = hashlib.sha256(skill_text.encode("utf-8", errors="replace")).hexdigest()[:16]
+        contracts = extract_skill_capability_contracts(skill.text or "", skill_id=skill_id)
+        contracts_loaded = False
+        if contracts:
+            register_active_capability_contracts(run, contracts, source=f"skill:{skill_id}")
+            contracts_loaded = True
+            res_entry = register_context_resource(
+                run,
+                ref=f"skill:{skill_id}:SKILL.md",
+                role="constraint",
+                importance="critical",
+                version=ver,
+                last_accessed_round=0,
+                summary=f"技能 {skill_id} 能力契约（{len(contracts)} 项）",
+            )
+            if isinstance(res_entry, dict):
+                res_entry["contractsLoaded"] = True
+
+        if skill.workflow:
+            self.record_skill(context)
+            return
+
+        fits, effective_cap, cap_reason = can_load_skill_file_inline(
+            run,
+            len(skill_text),
+            context=context,
+            is_worker=False,
+        )
+        if fits:
+            self.record_skill(context)
+            res_entry = register_context_resource(
+                run,
+                ref=f"skill:{skill_id}:SKILL.md",
+                role="constraint",
+                importance="critical",
+                version=ver,
+                last_accessed_round=0,
+            )
+            if isinstance(res_entry, dict):
+                res_entry["loadedInFull"] = True
+            return
+
+        exploration, suggestion = await maybe_auto_explore_references(
+            run=run,
+            registry=context.tools,
+            skill_id=skill_id,
+            deferred_files=["SKILL.md"],
+            deferred_versions={"SKILL.md": ver},
+            objective=context.user_text,
+            round_idx=0,
+        )
+        summary_generated = bool(
+            exploration
+            and exploration.get("status") in ("completed", "partial")
+            and is_valid_resource_summary(exploration.get("summary"))
+        )
+        call_id = "skill_" + uuid4().hex
+        arguments = json.dumps({"id": skill_id, "file": "SKILL.md"}, ensure_ascii=False)
+        payload = {
+            "id": skill_id,
+            "file": "SKILL.md",
+            "budgetLimited": True,
+            "capacityExceeded": True,
+            "reason": cap_reason,
+            "fullFileLoaded": False,
+            "summaryGenerated": summary_generated,
+            "executionContractsLoaded": contracts_loaded,
+            "totalChars": len(skill_text),
+            "remainingReferenceChars": effective_cap,
+            **({"exploration": exploration} if exploration is not None else {}),
+            **({"exploreSuggestion": suggestion} if suggestion is not None else {}),
+        }
+        chat["messages"].extend([
+            {"role": "assistant", "content": "", "tool_calls": [{
+                "id": call_id, "type": "function", "function": {"name": "skill_read", "arguments": arguments}
+            }]},
+            {"role": "tool", "tool_call_id": call_id, "content": json.dumps(payload, ensure_ascii=False)},
+        ])
+        ts = now()
+        chat["traces"].append({
+            "id": call_id, "runId": run["runId"], "name": "skill_read", "target": run["tabId"],
+            "status": "已完成", "detail": "技能 SKILL.md 超过主上下文容量，已自动委派分析", "source": "system_preload",
+            "invocationStatus": "succeeded", "reportedError": False, "arguments": arguments,
+            "startedAt": ts, "endedAt": ts, "durationMs": 0, "wallMs": 0,
+        })
+        run["metrics"]["systemPreloads"] += 1
+
     async def run_skill_workflow(self, context, workflow, session=None):
         return await self.skill_service.run_workflow(
             context,
@@ -600,6 +719,10 @@ class TaskRuntime:
             except Exception as err:
                 session.finalize_errors.append(f"parallel_cancel: {err}")
             try:
+                release_all_workers(session)
+            except Exception as err:
+                session.finalize_errors.append(f"worker_release: {err}")
+            try:
                 await session.checkpoint()
             except Exception as err:
                 session.finalize_errors.append(f"checkpoint: {err}")
@@ -625,7 +748,7 @@ class TaskRuntime:
         try:
             if context.skill:
                 context.skill.require_valid()
-                self.record_skill(context)
+                await self._load_startup_skill(context)
             await within_budget(self.executors[run["kind"]].execute(context), session.execution)
             pending = [
                 str(todo.get("title") or todo.get("id"))
@@ -644,16 +767,24 @@ class TaskRuntime:
             outcome = run.get("executionOutcome", "completed")
             if outcome == "completed":
                 run["status"] = "succeeded"
-            elif run.get("stopReason") == "budget_soft_land":
-                run["status"] = "cancelled"
-                run["error"] = run.get("outcomeReason") or "阶段结束，尚未完成，可继续"
+                run["stopReason"] = "completed"
+                run["finalStopReason"] = "completed"
             else:
-                run["status"] = "failed"
-                run["stopReason"] = "incomplete"
+                raw_stop = run.get("finalStopReason") or run.get("settleReasonCode") or run.get("stopReason") or "incomplete"
+                if raw_stop in {"completed", "evidence_sufficient", "budget_soft_land"}:
+                    raw_stop = run.get("settleReasonCode") or "incomplete"
+                if raw_stop == "cancelled":
+                    run["status"] = "cancelled"
+                    run["stopReason"] = "cancelled"
+                    run["finalStopReason"] = "cancelled"
+                else:
+                    run["status"] = "failed"
+                    run["stopReason"] = raw_stop
+                    run["finalStopReason"] = raw_stop
                 run["error"] = run.get("outcomeReason") or "任务尚未满足完成条件"
         except BudgetExceeded as error:
-            run.update(status='cancelled', stopReason='budget_exhausted', budgetDetail=str(error),
-                       executionOutcome='incomplete', outcomeReason=str(error))
+            run.update(status='failed', stopReason='budget_exhausted', finalStopReason='budget_exhausted',
+                       budgetDetail=str(error), executionOutcome='incomplete', outcomeReason=str(error))
             notes = run.get('taskState') or empty_notes()
             lines = ['执行预算已用尽：' + str(error) + '。本轮已结束，可发送新消息继续。']
             for label, key in (('模型记录的当前步骤', 'currentStep'), ('模型记录的已完成事项', 'completed'), ('模型记录的待处理事项', 'pending'), ('模型记录的阻塞项', 'blockers')):
@@ -665,11 +796,15 @@ class TaskRuntime:
             _append_terminal_assistant_notice(chat, run.get("runId", ""), '\n\n'.join(lines))
         except asyncio.CancelledError:
             run["status"] = "cancelled"
+            if not run.get("stopReason"):
+                run["stopReason"] = "cancelled"
+            if not run.get("finalStopReason"):
+                run["finalStopReason"] = run["stopReason"]
             run["executionOutcome"] = "incomplete"
             _append_terminal_assistant_notice(chat, run.get("runId", ""), _stop_notice(run))
         except StateIntegrityError as error:
             run.update(status="failed", executionOutcome="incomplete", stopReason="state_integrity_error",
-                       outcomeReason=str(error), error=str(error))
+                       finalStopReason="state_integrity_error", outcomeReason=str(error), error=str(error))
             _append_terminal_assistant_notice(chat, run.get("runId", ""), str(error))
         except Exception as error:
             if isinstance(error, AppError) and error.code == "CONTEXT_LIMIT":
@@ -677,6 +812,7 @@ class TaskRuntime:
                     status="failed",
                     executionOutcome="incomplete",
                     stopReason="context_limit",
+                    finalStopReason="context_limit",
                     outcomeReason=str(error),
                     error=str(error),
                 )
@@ -695,6 +831,9 @@ class TaskRuntime:
             else:
                 run["status"] = "failed"
                 run["executionOutcome"] = "incomplete"
+                err_code = str(getattr(error, "code", "") or "").strip().lower() or "execution_error"
+                run["stopReason"] = err_code
+                run["finalStopReason"] = err_code
                 detail = str(error) if isinstance(error, AppError) else "任务执行失败，请检查后端配置"
                 run["error"] = detail
                 _append_terminal_assistant_notice(chat, run.get("runId", ""), "执行失败：" + detail)
@@ -721,7 +860,7 @@ class TaskRuntime:
                 await asyncio.gather(session.task, return_exceptions=True)
             if run["runId"] in self.runs or session.finalize_task is not None:
                 if run.get("status") not in {"succeeded", "failed", "cancelled"}:
-                    run.update(status="cancelled", executionOutcome="incomplete", updated=now())
+                    run.update(status="cancelled", stopReason="cancelled", finalStopReason="cancelled", executionOutcome="incomplete", updated=now())
                     if session.context:
                         _append_terminal_assistant_notice(session.context.chat, run.get("runId", ""), _stop_notice(run))
                 await self._finalize_session(session)

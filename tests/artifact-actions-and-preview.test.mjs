@@ -288,3 +288,168 @@ test('ArtifactsStore deliverablesOnly never leaks .scratch scripts when no deliv
     await rm(tmpBase, { recursive: true, force: true });
   }
 });
+
+test('ArtifactsStore V2 conditional write enforces exclusive create, version checks, and draft/session scope isolation', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'dv-v2-cond-'));
+  try {
+    const store = new ArtifactsStore(path.join(dir, 'artifacts'));
+    // W06: Exclusive create succeeds once and rejects duplicate without overwriting original
+    const created = await store.write('chat-v2', 'notes.md', 'original text', 'utf8', undefined, { createOnly: true });
+    assert.equal(created.verified, true);
+    assert.equal(created.storageScope, 'session');
+    assert.ok(created.version?.startsWith('session:'));
+    await assert.rejects(
+      store.write('chat-v2', 'notes.md', 'overwrite attempt', 'utf8', undefined, { createOnly: true }),
+      (err) => err?.code === 'ALREADY_EXISTS'
+    );
+    const afterDup = await store.read('chat-v2', 'notes.md');
+    assert.equal(afterDup.content, 'original text');
+
+    // W07: Versioned edit succeeds with matching version and rejects stale version
+    const edited = await store.edit('chat-v2', 'notes.md', [{ target: 'original', replacement: 'updated' }], undefined, {
+      expectedVersion: afterDup.version,
+      expectedDigest: afterDup.digest,
+      expectedStorageScope: 'session',
+    });
+    assert.equal(edited.verified, true);
+    assert.notEqual(edited.version, afterDup.version);
+    await assert.rejects(
+      store.edit('chat-v2', 'notes.md', [{ target: 'updated', replacement: 'stale' }], undefined, {
+        expectedVersion: afterDup.version,
+        expectedDigest: afterDup.digest,
+        expectedStorageScope: 'session',
+      }),
+      (err) => err?.code === 'VERSION_CONFLICT'
+    );
+    assert.equal((await store.read('chat-v2', 'notes.md')).content, 'updated text');
+
+    // W08: Session version cannot be used to edit a run draft
+    await store.write('chat-v2', 'notes.md', 'draft body', 'utf8', 'run-v2', { createOnly: true });
+    await assert.rejects(
+      store.edit('chat-v2', 'notes.md', [{ target: 'draft', replacement: 'wrong' }], 'run-v2', {
+        expectedVersion: edited.version,
+        expectedStorageScope: 'draft',
+      }),
+      (err) => err?.code === 'TARGET_SCOPE_MISMATCH'
+    );
+    assert.equal((await store.read('chat-v2', store.draftName('run-v2', 'notes.md'), { runId: 'run-v2', storageScope: 'draft' })).content, 'draft body');
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('W17-W19: ArtifactsStore per-target mutex prevents concurrent version overwrites without global blocking', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'dv-v2-mutex-'));
+  try {
+    const store = new ArtifactsStore(path.join(dir, 'artifacts'));
+    const origWriteUnlocked = store.writeUnlocked.bind(store);
+
+    // W17: Two concurrent edits with the same expectedVersion -> exactly one succeeds, other gets VERSION_CONFLICT.
+    await store.write('chat-m', 'doc.md', 'alpha beta');
+    const v1 = await store.read('chat-m', 'doc.md');
+    let resolveFirstEntered;
+    const firstEntered = new Promise(r => { resolveFirstEntered = r; });
+    let releaseFirst;
+    const firstGate = new Promise(r => { releaseFirst = r; });
+    let pausedOnce = false;
+    store.writeUnlocked = async (...args) => {
+      if (!pausedOnce && args[1] === 'doc.md') {
+        pausedOnce = true;
+        resolveFirstEntered();
+        await firstGate;
+      }
+      return origWriteUnlocked(...args);
+    };
+    const edit1 = store.edit('chat-m', 'doc.md', [{ target: 'alpha', replacement: 'ALPHA' }], undefined, {
+      expectedVersion: v1.version,
+      expectedDigest: v1.digest,
+      expectedStorageScope: 'session',
+    });
+    await firstEntered;
+    const edit2 = store.edit('chat-m', 'doc.md', [{ target: 'beta', replacement: 'BETA' }], undefined, {
+      expectedVersion: v1.version,
+      expectedDigest: v1.digest,
+      expectedStorageScope: 'session',
+    });
+    releaseFirst();
+    const [r1, r2] = await Promise.allSettled([edit1, edit2]);
+    assert.equal(r1.status, 'fulfilled');
+    assert.equal(r2.status, 'rejected');
+    assert.equal(r2.reason?.code, 'VERSION_CONFLICT');
+    assert.equal((await store.read('chat-m', 'doc.md')).content, 'ALPHA beta');
+    assert.equal(store.targetLocks.size, 0);
+
+    // Also verify unhooked real concurrency (including Windows case-equivalent alias if on win32).
+    store.writeUnlocked = origWriteUnlocked;
+    const v2 = await store.read('chat-m', 'doc.md');
+    const aliasName = process.platform === 'win32' ? 'DOC.md' : 'doc.md';
+    const settledRaw = await Promise.allSettled([
+      store.edit('chat-m', 'doc.md', [{ target: 'ALPHA', replacement: 'A1' }], undefined, { expectedVersion: v2.version }),
+      store.edit('chat-m', aliasName, [{ target: 'beta', replacement: 'B1' }], undefined, { expectedVersion: v2.version }),
+    ]);
+    assert.equal(settledRaw.filter(x => x.status === 'fulfilled').length, 1);
+    const rejectedRaw = settledRaw.filter(x => x.status === 'rejected');
+    assert.equal(rejectedRaw.length, 1);
+    assert.equal(rejectedRaw[0].reason?.code, 'VERSION_CONFLICT');
+    assert.equal(store.targetLocks.size, 0);
+
+    // W18: Normal write racing with conditional edit -> serialized; stale edit cannot overwrite new write.
+    await store.write('chat-m', 'race.md', 'v1 content');
+    const raceV1 = await store.read('chat-m', 'race.md');
+    let resolveWriteEntered;
+    const writeEntered = new Promise(r => { resolveWriteEntered = r; });
+    let releaseWrite;
+    const writeGate = new Promise(r => { releaseWrite = r; });
+    let pausedWrite = false;
+    store.writeUnlocked = async (...args) => {
+      if (!pausedWrite && args[1] === 'race.md') {
+        pausedWrite = true;
+        resolveWriteEntered();
+        await writeGate;
+      }
+      return origWriteUnlocked(...args);
+    };
+    const wPromise = store.write('chat-m', 'race.md', 'v2 from write');
+    await writeEntered;
+    const staleEditPromise = store.edit('chat-m', 'race.md', [{ target: 'v1', replacement: 'stale' }], undefined, {
+      expectedVersion: raceV1.version,
+      expectedDigest: raceV1.digest,
+    });
+    releaseWrite();
+    const [wRes, eRes] = await Promise.allSettled([wPromise, staleEditPromise]);
+    assert.equal(wRes.status, 'fulfilled');
+    assert.equal(eRes.status, 'rejected');
+    assert.equal(eRes.reason?.code, 'VERSION_CONFLICT');
+    assert.equal((await store.read('chat-m', 'race.md')).content, 'v2 from write');
+    assert.equal(store.targetLocks.size, 0);
+
+    // W19: Concurrent operations on different target files do not block each other.
+    store.writeUnlocked = origWriteUnlocked;
+    await store.write('chat-m', 'file-a.md', 'A1');
+    await store.write('chat-m', 'file-b.md', 'B1');
+    let resolveAEntered;
+    const aEntered = new Promise(r => { resolveAEntered = r; });
+    let releaseA;
+    const aGate = new Promise(r => { releaseA = r; });
+    store.writeUnlocked = async (...args) => {
+      if (args[1] === 'file-a.md') {
+        resolveAEntered();
+        await aGate;
+      }
+      return origWriteUnlocked(...args);
+    };
+    let aFinished = false;
+    const aPromise = store.write('chat-m', 'file-a.md', 'A2').then(res => { aFinished = true; return res; });
+    await aEntered;
+    await store.write('chat-m', 'file-b.md', 'B2');
+    await store.edit('chat-m', 'file-b.md', [{ target: 'B2', replacement: 'B3' }]);
+    assert.equal(aFinished, false, 'file-b operations must complete without waiting on file-a lock');
+    releaseA();
+    await aPromise;
+    assert.equal((await store.read('chat-m', 'file-a.md')).content, 'A2');
+    assert.equal((await store.read('chat-m', 'file-b.md')).content, 'B3');
+    assert.equal(store.targetLocks.size, 0);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});

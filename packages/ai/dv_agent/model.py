@@ -289,6 +289,10 @@ class ModelClient:
                                     no_response_format.add(model_key)
                                     payload.pop("response_format", None)
                                     retried = True
+                                if payload.get("tool_choice") == "none" and (b"tool_choice" in raw or not retried):
+                                    payload.pop("tool_choice", None)
+                                    payload.pop("tools", None)
+                                    retried = True
                                 if retried:
                                     continue
                             code = ""
@@ -431,11 +435,11 @@ def resolve_step_model_config(
     if node_rounds == 0:
         return model_config
 
-    # Active reasoning gap (e.g., targets resolved, causal evidence still pending) -> medium (<= configured)
+    # Active explicit requirement gap -> medium (<= configured)
     criteria = conv.get("completionCriteria") if isinstance(conv.get("completionCriteria"), list) else []
-    has_reasoning_gap = bool(conv.get("resolvedTargets")) and any(
+    has_reasoning_gap = any(
         isinstance(c, dict)
-        and c.get("kind") in {"cause", "verification"}
+        and c.get("required", True)
         and c.get("status") != "satisfied"
         for c in criteria
     )

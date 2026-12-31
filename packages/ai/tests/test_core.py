@@ -478,7 +478,7 @@ class ToolLimitTests(unittest.IsolatedAsyncioTestCase):
                 runtime.config.settings["executionLimits"] = {"maxActiveMs": 0, "maxModelRequests": 0, "maxToolRounds": rounds}
                 await AgentExecutor().execute(context)
                 self.assertEqual(handler.await_count, expected_calls)
-                self.assertEqual(visible_tools, [['ping'], [] if limit == 1 else ['ping'], []])
+                self.assertEqual(visible_tools, [['ping'], [] if limit == 1 else ['ping'], [] if limit == 1 else ['ping']])
                 self.assertEqual(chat['messages'][-1], {'role': 'assistant', 'content': TOOL_LIMIT_NOTICE, 'runId': 'run'})
                 self.assertEqual(sum(message['role'] == 'tool' for message in chat['messages']), 2)
 

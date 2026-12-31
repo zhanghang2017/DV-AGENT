@@ -114,11 +114,19 @@ class RuntimeOptimizationsTest(unittest.IsolatedAsyncioTestCase):
             registry,
             rt,
         )
-        res = await _run_parallel_tasks(parent_ctx, {"tasks": [{"id": "w1", "prompt": "inspect"}]})
-        self.assertEqual(len(res["results"]), 1)
-        self.assertTrue(res["results"][0]["ok"])
+        res = await _run_parallel_tasks(
+            parent_ctx,
+            {
+                "tasks": [
+                    {"id": "w1", "prompt": "inspect"},
+                    {"id": "w2", "prompt": "inspect low", "reasoningEffort": "low"},
+                ]
+            },
+        )
+        self.assertEqual(len(res["results"]), 2)
+        self.assertTrue(all(r["ok"] for r in res["results"]))
         self.assertEqual(parent_ctx.run["workers"][0]["status"], "succeeded")
-        self.assertEqual(seen_efforts, ["low"])
+        self.assertEqual(seen_efforts, ["medium", "low"])
         self.assertEqual(parent_ctx.model["reasoningEffort"], "medium")
 
     async def test_parallel_tasks_publish_bounded_activity_from_each_worker(self):
@@ -494,11 +502,11 @@ class RuntimeOptimizationsTest(unittest.IsolatedAsyncioTestCase):
         registry = ToolRegistry()
 
         async def ro_tool(_args):
-            return {"ok": True, "round": rounds}
+            return {"ok": True, "round": rounds, "executionProgress": {"scope": "items", "processed": rounds}}
 
         registry.register(
             {"type": "function", "function": {"name": "ro_tool", "parameters": {"type": "object", "properties": {}}}},
-            ro_tool,
+            ro_tool, capabilities={"supportsExecutionProgress": True},
             classification="readonly",
         )
 
@@ -529,7 +537,8 @@ class RuntimeOptimizationsTest(unittest.IsolatedAsyncioTestCase):
         await AgentExecutor().execute(RunContext(run, chat, {}, "", registry, rt))
 
         self.assertEqual(rounds, 9)
-        self.assertEqual(seen_prompts[7][0], [])
+        self.assertEqual([t["function"]["name"] for t in seen_prompts[7][0]], ["ro_tool"])
+        self.assertEqual(seen_prompts[8][0], [])
         self.assertFalse(any("[当前节点：Craft 模式]" in str(c) for c in seen_prompts[7][1]))
         self.assertIn("## 完整分析报告", chat["messages"][-1]["content"])
 
@@ -1248,10 +1257,11 @@ class RuntimeOptimizationsTest(unittest.IsolatedAsyncioTestCase):
         })
         s2 = rt2.runs["r-craft-soft"]
         await s2.task
-        self.assertEqual(s2.running["status"], "cancelled", repr(s2.running))
+        self.assertEqual(s2.running["status"], "failed", repr(s2.running))
         self.assertTrue(s2.running.get("settled"))
         self.assertEqual(s2.running["settleReasonCode"], "budget_requests")
-        self.assertEqual(s2.running["stopReason"], "budget_soft_land")
+        self.assertEqual(s2.running["stopReason"], "budget_requests")
+        self.assertEqual(s2.running["finalStopReason"], "budget_requests")
         self.assertEqual([t["status"] for t in s2.running["todos"]], ["done", "in_progress", "pending"])
 
         # 3. parallel_tasks surfaces BudgetExceeded / exception details instead of swallowing them
@@ -1292,9 +1302,11 @@ class RuntimeOptimizationsTest(unittest.IsolatedAsyncioTestCase):
         ledger_no_wall.active_ms = lambda: 600_000
         self.assertIsNone(ledger_no_wall.soft_land_info()[0])
 
-        ledger_low = ExecutionLedger({"runId": "r-low", "metrics": {"modelRequests": 42}}, {"executionLimits": {"maxActiveMs": 0, "maxModelRequests": 0}})
+        low_run = {"runId": "r-low", "tabId": "t1"}
+        ledger_low = ExecutionLedger(low_run, {"executionLimits": {"maxActiveMs": 0, "maxModelRequests": 0}})
+        low_run["metrics"]["modelRequests"] = 98
         rt_low = SimpleNamespace(config=cfg, model=BudgetWorkerModel(), checkpoint=noop, event=noop, host=host_plan, execution=ledger_low)
-        ctx_low = RunContext({"runId": "r-low", "tabId": "t1", "metrics": {"modelRequests": 42}}, {"id": "c-low", "messages": [], "traces": [], "context": {"tokens": 0, "limit": 32000}}, {"id": "m1", "model": "m1", "maxContextTokens": 32000}, "k", ToolRegistry(), rt_low)
+        ctx_low = RunContext(low_run, {"id": "c-low", "messages": [], "traces": [], "context": {"tokens": 0, "limit": 32000}}, {"id": "m1", "model": "m1", "maxContextTokens": 32000}, "k", ToolRegistry(), rt_low)
         with self.assertRaises(AppError) as err_low:
             await _run_parallel_tasks(ctx_low, {"tasks": [{"id": "t1", "prompt": "do work"}]})
         self.assertEqual(err_low.exception.code, "BUDGET_LOW")
@@ -1386,7 +1398,7 @@ class RuntimeOptimizationsTest(unittest.IsolatedAsyncioTestCase):
         })
         rt_inc = SimpleNamespace(config=cfg_inc, model=IncompleteThenSynthModel(), checkpoint=noop, event=noop, host=host_plan, execution=ExecutionLedger(run_inc, {"executionLimits": {"maxActiveMs": 0, "maxModelRequests": 0}}))
         ctx_inc = RunContext(run_inc, {"id": "c-inc", "messages": [], "traces": [], "context": {"tokens": 0, "limit": 32000}}, {"id": "m1", "model": "m1", "maxContextTokens": 32000}, "k", reg_w2, rt_inc)
-        res_inc = await _run_parallel_tasks(ctx_inc, {"tasks": [{"id": "market2", "prompt": "fetch"}]})
+        res_inc = await _run_parallel_tasks(ctx_inc, {"tasks": [{"id": "market2", "prompt": "fetch", "lifecycle": "run_scoped"}]})
         self.assertTrue(res_inc["results"][0]["ok"], repr(res_inc))
         self.assertIn("React 19.3.1", res_inc["results"][0]["output"])
 
@@ -1610,7 +1622,7 @@ class RuntimeOptimizationsTest(unittest.IsolatedAsyncioTestCase):
         trace: dict = {}
         serialized = asyncio.run(
             service._serialize_and_offload_result(
-                tool_name="skill_read",
+                tool_name="doc_read",
                 args={"id": "skill-dv", "files": list(result["files"].keys())},
                 result=result,
                 failed=False,

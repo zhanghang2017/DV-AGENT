@@ -202,7 +202,8 @@ class LoopDetectionAndPathSwitchingTests(unittest.TestCase):
         ledger = ExecutionLedger(run, {})
         rt = SimpleNamespace(
             model=FakeModel(),
-            config=SimpleNamespace(settings={}),
+            # Exercise the six-cycle ledger fallback in isolation from earlier no-gain stops.
+            config=SimpleNamespace(settings={"v3Flags": {"taskConvergence": False}}),
             checkpoint=AsyncMock(),
             emit=AsyncMock(),
             delta=AsyncMock(),

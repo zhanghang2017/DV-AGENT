@@ -111,21 +111,6 @@ class ReactLoopRunner:
                     )
                 except TypeError:
                     soft_land_reason, soft_land_code = ledger.soft_land_info()
-                if soft_land_reason and not run.get("parentRunId"):
-                    settings_obj = getattr(getattr(rt, "config", None), "settings", None)
-                    active_ms_now = int(ledger.active_ms()) if hasattr(ledger, "active_ms") else 0
-                    conv_budget = evaluate_convergence(
-                        run,
-                        elapsed_ms=active_ms_now,
-                        resource_exhausted=True,
-                        budget_reason_code=soft_land_code,
-                        budget_reason_text=soft_land_reason,
-                        settings=settings_obj,
-                    )
-                    dec_action = (conv_budget.get("decision") or {}).get("action")
-                    if dec_action == "finalize_success":
-                        soft_land_reason = conv_budget.get("softLandReason") or "已收集全部必要证据并完成验证，进入最终回答阶段"
-                        soft_land_code = "evidence_sufficient"
                 final_reply = bool(soft_land_reason)
             if final_reply:
                 run["loopPhase"] = "finishing"
@@ -134,6 +119,21 @@ class ReactLoopRunner:
                     else "tools_exhausted" if only_exhausted
                     else "node_rounds"
                 )
+                # Both pre-request and post-batch limits enter here, including
+                # a limit reached by the last tool batch.
+                if not self.workflow and reason_code in {
+                    "budget_requests", "budget_time", "budget_rounds", "waiting_timeout",
+                    "tools_exhausted", "loop_blocked", "blocker_unrecoverable",
+                }:
+                    result = evaluate_convergence(
+                        run, resource_exhausted=True, last_failed=last_failed,
+                        elapsed_ms=int(ledger.active_ms()) if hasattr(ledger, "active_ms") else None,
+                        budget_reason_code=reason_code, budget_reason_text=soft_land_reason,
+                        settings=getattr(getattr(rt, "config", None), "settings", None),
+                    )
+                    if result.get("shouldConverge") and result["decision"]["action"] == "finalize_success":
+                        reason_code = soft_land_code = "completed"
+                        soft_land_reason = result["softLandReason"]
                 run["settleReasonCode"] = reason_code
                 run["settleReason"] = soft_land_reason or (
                     "工具执行轮数已达到上限" if reason_code == "budget_rounds"
@@ -141,21 +141,20 @@ class ReactLoopRunner:
                     else "本轮已达到收敛条件"
                 )
                 conv_dec = run.get("convergenceDecision") if isinstance(run.get("convergenceDecision"), dict) else {}
-                if reason_code in {"budget_requests", "budget_time", "budget_rounds", "loop_blocked", "waiting_timeout", "tools_exhausted", "authorization_denied", "blocker_unrecoverable"}:
-                    run["stopReason"] = "budget_soft_land"
-                    run["finalStopReason"] = reason_code
-                    if not run.get("convergenceOutcome"):
-                        run["convergenceOutcome"] = "partial"
-                elif reason_code == "evidence_sufficient" and conv_dec.get("action") == "finalize_success":
-                    run["finalStopReason"] = "evidence_sufficient"
+                if reason_code in {"completed", "evidence_sufficient"} and conv_dec.get("action") == "finalize_success":
+                    run["stopReason"] = "completed"
+                    run["finalStopReason"] = "completed"
                     run["convergenceOutcome"] = "complete"
-                elif reason_code in {"no_info_gain_converged", "dynamic_budget_requests", "dynamic_budget_time", "no_viable_strategy", "strategy_exhausted", "browser_block_user_input_required"}:
+                elif reason_code in {
+                    "budget_requests", "budget_time", "budget_rounds", "loop_blocked",
+                    "waiting_timeout", "tools_exhausted", "authorization_denied",
+                    "blocker_unrecoverable", "no_info_gain_converged",
+                    "exploration_converged",
+                    "browser_block_user_input_required",
+                }:
+                    run["stopReason"] = reason_code
                     run["finalStopReason"] = reason_code
-                    if conv_dec.get("action") == "finalize_success":
-                        run["convergenceOutcome"] = "complete"
-                    else:
-                        run["stopReason"] = "budget_soft_land"
-                        run["convergenceOutcome"] = conv_dec.get("completionOutcome") or "partial"
+                    run["convergenceOutcome"] = conv_dec.get("completionOutcome") or "partial"
                 await rt.checkpoint()
 
             step_ctx = await self.context_service.prepare_step(
@@ -199,6 +198,7 @@ class ReactLoopRunner:
                     last_failed=last_failed,
                     has_repeat_warning=step_ctx.has_repeat_warning,
                     needs_replan=bool(getattr(ledger, "no_progress_streak", 0) >= 3),
+                    force_tool_choice_none=bool(getattr(step_ctx, "force_tool_choice_none", False)),
                 )
             except Exception as exc:
                 code = getattr(exc, "code", None)
@@ -239,6 +239,7 @@ class ReactLoopRunner:
             context_limit_retries = 0
             response = model_res.response
             stripped_dsml = model_res.stripped_dsml
+            ignored_tool_calls = bool(getattr(model_res, "ignored_tool_calls", False))
 
             if not response.get("tool_calls"):
                 if getattr(rt, "user_handoff_requested", False):
@@ -247,10 +248,12 @@ class ReactLoopRunner:
                 can_retry_reply = not max_requests or run["metrics"]["modelRequests"] < max_requests
                 if (
                     final_reply
-                    and not step_ctx.tools
+                    and (not step_ctx.tools or bool(getattr(step_ctx, "force_tool_choice_none", False)))
                     and can_retry_reply
-                    and stripped_dsml
-                    and len(str(response.get("content") or "").strip()) < 80
+                    and (
+                        (stripped_dsml and len(str(response.get("content") or "").strip()) < 80)
+                        or (ignored_tool_calls and bool(step_ctx.tools))
+                    )
                     and dsml_retries < 1
                 ):
                     final_reply_text_only = True
@@ -278,14 +281,18 @@ class ReactLoopRunner:
                         return {"mutated_page": mutated_page, "failed": True, "circuit_broken": circuit_broken, "error": last_error, "stop_reason": "malformed_tool_leak"}
                     delivery = deliverables.summary(run)
                     missing_files = delivery["missing"] if delivery and run.get("graphNode") == "craft_node" else []
-                    # V3 Section 4.5: Reject premature completion when explicit criteria or conflicts remain unresolved
+                    # Reject premature completion only when explicit contract requirements or conflicts remain unresolved.
                     conv_state = run.get("convergenceState") if isinstance(run.get("convergenceState"), dict) else {}
+                    has_explicit_reqs = bool(run.get("taskRequirements"))
+                    has_unresolved_conflicts = any(
+                        isinstance(c, dict) and not c.get("resolved")
+                        for c in (run.get("factConflicts") or [])
+                    )
                     premature_conv_reason = ""
                     if (
                         not run.get("parentRunId")
-                        and conv_state.get("bootstrapped")
                         and not run.get("browserBlock")
-                        and (conv_state.get("completionCriteria") or conv_state.get("conflicts"))
+                        and (has_explicit_reqs or has_unresolved_conflicts)
                     ):
                         settings_obj = getattr(getattr(rt, "config", None), "settings", None)
                         premature_eval = evaluate_convergence(
@@ -297,9 +304,9 @@ class ReactLoopRunner:
                         if premature_dec.get("action") != "finalize_success":
                             open_list = [str(x) for x in (premature_dec.get("openItems") or []) if x][:3]
                             premature_conv_reason = (
-                                "必要证据尚未齐备：" + "；".join(open_list)
+                                "明确交付要求尚未满足：" + "；".join(open_list)
                                 if open_list
-                                else "尚未收集足够的有效证据支持结论"
+                                else "存在未满足的明确要求或未消解冲突"
                             )
                     if run.get("browserBlock") or missing_files or premature_conv_reason or callable(stop_gate):
                         nudge_reason = browser_block_reason(run)
@@ -321,7 +328,7 @@ class ReactLoopRunner:
                                 )
                                 continue
                             if premature_conv_reason:
-                                run["stopReason"] = "budget_soft_land"
+                                run["stopReason"] = "evidence_insufficient"
                                 run["finalStopReason"] = "evidence_insufficient"
                                 run["convergenceOutcome"] = "partial"
                             return {
@@ -341,6 +348,7 @@ class ReactLoopRunner:
                             continue
                         return {"mutated_page": mutated_page, "failed": True, "error": last_error}
                 if not policy_blocked and not last_failed and not run.get("finalStopReason"):
+                    run["stopReason"] = "completed"
                     run["finalStopReason"] = "completed"
                     if (
                         isinstance(run.get("convergenceDecision"), dict)
@@ -350,6 +358,7 @@ class ReactLoopRunner:
                         run["convergenceDecision"] = {
                             **run["convergenceDecision"],
                             "action": "finalize_success",
+                            "reason": "completed",
                             "completionOutcome": "complete",
                         }
                         run["convergenceOutcome"] = "complete"
@@ -357,7 +366,7 @@ class ReactLoopRunner:
 
             self.total_tool_rounds += 1
             node_rounds += 1
-            if not self.workflow and not run.get("parentRunId"):
+            if not self.workflow:
                 user_goal_text = str(
                     run.get("userGoal")
                     or getattr(self.context, "text", None)
@@ -384,6 +393,8 @@ class ReactLoopRunner:
             )
             only_exhausted = all_called_exhausted and not has_other_available
 
+            window = getattr(ledger, "loop_window", ())
+            previous_batch = window[-1] if window else None
             batch_res = await self.tool_executor.execute_batch(
                 context=self.context,
                 rt=rt,
@@ -502,19 +513,27 @@ class ReactLoopRunner:
                 if not loop_path_exhausted:
                     soft_land_reason, soft_land_code = ledger.soft_land_info()
 
-            # Unified post-batch convergence & zero-gain evaluation (V3 Section 4.4).
-            if not self.workflow and not run.get("parentRunId") and not loop_path_exhausted and not soft_land_reason:
+            # Unified post-batch convergence & stagnation evaluation (shared by Main and ScopedWorker).
+            if not self.workflow and not loop_path_exhausted and not soft_land_reason:
                 settings_obj = getattr(getattr(rt, "config", None), "settings", None)
-                passive_controls = {"todo_update", "task_state_update", "tool_search", "task_state_read", "plan_submit"}
-                failed_strats = set((run.get("infoGainState") or {}).get("failedStrategies") or ())
-                untried_tools = [
-                    d["function"]["name"]
-                    for d in step_ctx.tools
-                    if d["function"]["name"] not in passive_controls
-                    and not self._exhausted(d["function"]["name"])
-                    and self.tool_counts.get(d["function"]["name"], 0) == 0
-                    and f"repeat:{d['function']['name']}" not in failed_strats
-                ]
+                report = batch_res.info_gain_report or {}
+                # Record strategySwitchCount purely as an observational metric (never triggers termination).
+                streak = int(report.get("consecutiveNoGainRounds") or 0)
+                window = list(getattr(ledger, "loop_window", ()))
+                switched = (
+                    (run.get("convergenceDecision") or {}).get("action") == "change_strategy"
+                    and bool(window) and window[-1] is not previous_batch
+                    and not batch_res.last_failed and batch_res.loop_signal != "loop_blocked"
+                    and window[-1]["batchCallFp"] not in {
+                        entry["batchCallFp"] for entry in window[-max(streak, 4):-1]
+                    }
+                )
+                if switched:
+                    metrics = run.setdefault("v3Metrics", {})
+                    metrics["totalStrategySwitches"] = metrics.get("totalStrategySwitches", 0) + 1
+                    if isinstance(run.get("infoGainState"), dict):
+                        gain = run["infoGainState"]
+                        gain["strategySwitchCount"] = int(gain.get("strategySwitchCount") or 0) + 1
                 conv_eval = evaluate_convergence(
                     run,
                     info_gain_report=batch_res.info_gain_report,
@@ -523,14 +542,14 @@ class ReactLoopRunner:
                     last_failed=batch_res.last_failed,
                     elapsed_ms=int(ledger.active_ms()) if hasattr(ledger, "active_ms") else None,
                     has_viable_action=not only_exhausted,
-                    has_viable_strategy=not only_exhausted,
-                    has_untried_valid_path=bool(untried_tools),
                     waiting=(batch_res.progress_kind == "waiting"),
                     settings=settings_obj,
                 )
                 if conv_eval.get("shouldConverge"):
-                    soft_land_reason = conv_eval.get("softLandReason") or "已收集充分的有效证据，进入最终回答阶段"
-                    soft_land_code = conv_eval.get("reason") or "evidence_sufficient"
+                    soft_land_reason = conv_eval.get("softLandReason") or "已满足收敛条件，进入最终回答阶段"
+                    soft_land_code = conv_eval.get("reason") or "completed"
+                elif conv_eval.get("reason") == "exploration_review_required" and conv_eval.get("feedback"):
+                    pending_feedback = "\n".join(filter(None, (pending_feedback, conv_eval["feedback"])))
                 elif conv_eval.get("feedback") and not pending_feedback:
                     pending_feedback = conv_eval["feedback"]
                 elif batch_res.info_gain_action and not pending_feedback:

@@ -178,7 +178,7 @@ class TestToolSlimmingExprAndDedup(unittest.TestCase):
                 ]
             }
 
-            with patch("dv_agent.parallel.run_parallel_tasks", AsyncMock(return_value=distilled_mock)):
+            with patch("dv_agent.parallel.run_parallel_tasks", AsyncMock(return_value=distilled_mock)) as mocked_auto:
                 msg = await ToolExecutionService()._serialize_and_offload_result(
                     tool_name="mcp_figma_read",
                     args={},
@@ -194,9 +194,11 @@ class TestToolSlimmingExprAndDedup(unittest.TestCase):
                     context=ctx,
                     tool_cls="readonly",
                 )
+            mocked_auto.assert_not_awaited()
             parsed = json.loads(msg)
             self.assertEqual(parsed["resultRef"], "ref-big-1")
-            self.assertEqual(parsed["distilled"]["summary"], "共 60 个节点")
+            self.assertEqual(parsed["topLevelType"], "object")
+            self.assertNotIn("distilled", parsed)
 
             # Inside a worker (parentRunId set), skips subagent and falls back to structure outline
             msg_worker = await ToolExecutionService()._serialize_and_offload_result(
@@ -361,10 +363,8 @@ class TestToolSlimmingExprAndDedup(unittest.TestCase):
         self.assertNotIn("read_img_1", media.transient_images)
         self.assertIn("sourceRef", _READONLY_WORKER_CONTRACT)
 
-    def test_distill_oversized_result_uses_injected_agent_executor_and_tool_whitelist(self) -> None:
-        from dv_agent.distill_agent import distill_oversized_result
+    def test_build_worker_registry_enforces_allowed_tools_whitelist(self) -> None:
         from dv_agent.parallel import build_worker_registry
-        from dv_agent.runtime import AgentExecutor
 
         reg = ToolRegistry()
 
@@ -400,47 +400,6 @@ class TestToolSlimmingExprAndDedup(unittest.TestCase):
         filtered = build_worker_registry(reg, allowed_tools=frozenset({"tool_result_read"}))
         self.assertIn("tool_result_read", filtered.entries)
         self.assertNotIn("skill_read", filtered.entries)
-
-        # Verify distill_oversized_result passes rt.executor_cls (AgentExecutor) to run_parallel_tasks
-        captured: dict[str, Any] = {}
-
-        async def fake_run_parallel_tasks(parent_context, args, **kwargs):
-            captured["args"] = args
-            captured["executor_cls"] = kwargs.get("executor_cls")
-            return {
-                "results": [
-                    {
-                        "id": args["tasks"][0]["id"],
-                        "ok": True,
-                        "structured": {
-                            "summary": "提炼完成",
-                            "items": [{"label": "header", "exact": {"w": 460}, "sourceRef": "r1#node"}],
-                            "omitted": "无",
-                            "uncertainties": [],
-                        },
-                    }
-                ]
-            }
-
-        async def _run() -> None:
-            rt = SimpleNamespace(make_tools=lambda *_: reg, executor_cls=AgentExecutor)
-            ctx = SimpleNamespace(tools=reg)
-            with patch("dv_agent.parallel.run_parallel_tasks", side_effect=fake_run_parallel_tasks):
-                out = await distill_oversized_result(
-                    context=ctx,
-                    rt=rt,
-                    run={"runId": "run-1"},
-                    tool_name="mcp_figma_read",
-                    ref="ref-12345678",
-                    outline={"topLevelType": "object", "keys": ["node"]},
-                    inline_limit=12000,
-                )
-            self.assertIsNotNone(out)
-            self.assertEqual(out["distilled"]["summary"], "提炼完成")
-            self.assertIs(captured["executor_cls"], AgentExecutor)
-            self.assertEqual(captured["args"]["tasks"][0]["allowedTools"], ["tool_result_read"])
-
-        asyncio.run(_run())
 
     def test_media_sticky_reference_and_batch_eviction_without_count_cap(self) -> None:
         media = RunMediaBuffer()
@@ -715,24 +674,13 @@ class TestToolSlimmingExprAndDedup(unittest.TestCase):
         self.assertLess(len(slimmed_tail[-1]["content"]), len(tail[-1]["content"]))
         self.assertIn("ref_2", slimmed_tail[-1]["content"])
 
-    def test_slim_json_payload_recursively_minifies_nested_json_string_and_sanitizes_distill_outline(self) -> None:
-        from dv_agent.distill_agent import _sanitize_outline_for_distill
-
+    def test_slim_json_payload_recursively_minifies_nested_json_string(self) -> None:
         nested = json.dumps({"nodes": [{"id": "1:2", "empty": "", "nullField": None, "arr": []}]}, indent=2) + (" " * 220)
         envelope = json.dumps({"content": [{"type": "text", "text": nested}], "imageId": "img_x"})
         slimmed_str, parsed = _slim_json_payload(envelope)
         self.assertIsInstance(parsed, dict)
         self.assertLess(len(slimmed_str), len(envelope))
         self.assertNotIn("nullField", parsed["content"][0]["text"])
-
-        sanitized = _sanitize_outline_for_distill({
-            "resultRef": "r1",
-            "structure": {"content": "list[1]", "_attachedImages": 1, "imageId": "img_x"},
-            "keyIndex": [{"key": "content", "chars": 100}, {"key": "imageId", "chars": 5}],
-        })
-        self.assertNotIn("imageId", sanitized["structure"])
-        self.assertNotIn("_attachedImages", sanitized["structure"])
-        self.assertEqual([k["key"] for k in sanitized["keyIndex"]], ["content"])
 
     def test_explore_defaults_to_low_and_registers_non_deferred(self) -> None:
         import os
@@ -1271,7 +1219,7 @@ class TestToolSlimmingExprAndDedup(unittest.TestCase):
             }
             # 1. With plenty of budget, the entire ~36KB multi-block reference batch stays 100% inline
             out_full = await executor._serialize_and_offload_result(
-                tool_name="skill_read",
+                tool_name="doc_read",
                 args={"id": "pack_1", "files": list(batch_result["files"].keys())},
                 result=batch_result,
                 failed=False,
@@ -1290,7 +1238,7 @@ class TestToolSlimmingExprAndDedup(unittest.TestCase):
 
             # 2. When remaining budget is tight (safety cap ~22.5KB), packs fitting blocks inline and offloads overflow
             out = await executor._serialize_and_offload_result(
-                tool_name="skill_read",
+                tool_name="doc_read",
                 args={"id": "pack_1", "files": list(batch_result["files"].keys())},
                 result=batch_result,
                 failed=False,

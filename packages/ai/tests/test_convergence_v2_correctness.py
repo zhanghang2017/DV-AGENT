@@ -1,4 +1,9 @@
-"""V2 Convergence Correctness (Layer 1: 12 scenarios) & Historical Log Replay (Layer 2: 4338b96c)."""
+"""Generic Task Convergence & Four-State Info Gain Regression Suite.
+
+Covers all 13 universal mechanism regression scenarios from the architecture
+simplification plan, plus default-enabled convergence integration tests and
+unified termination reason checks.
+"""
 
 from __future__ import annotations
 
@@ -8,25 +13,30 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
-from dv_agent import deliverables
 from dv_agent.browser_state import RunBrowserState
 from dv_agent.convergence import (
+    CONVERGENCE_STATE_VERSION,
     bootstrap_convergence_state,
     build_convergence_snapshot,
+    ensure_convergence_state,
     evaluate_convergence,
-    extract_initial_targets,
 )
 from dv_agent.execution import ExecutionLedger, build_task_snapshot
-from dv_agent.info_gain import evaluate_batch_info_gain, extract_execution_progress, normalize_target_id, normalize_tool_facts
-from dv_agent.model import resolve_step_model_config
+from dv_agent.info_gain import (
+    INFO_GAIN_STATE_VERSION,
+    ensure_info_gain_state,
+    evaluate_batch_info_gain,
+    extract_execution_progress,
+    normalize_tool_facts,
+)
 from dv_agent.react_loop import ReactLoopRunner
-from dv_agent.state_machine import PlanExecuteStateMachine
+from dv_agent.state_machine import PlanExecuteStateMachine, ensure_task_requirement, fulfill_task_requirement
 from dv_agent.tool_registry import ToolRegistry
 
 
 def _make_run(user_text: str, *, mode: str = "craft", extra: dict | None = None) -> dict:
     return {
-        "runId": "r_v2_test",
+        "runId": "r_generic_conv",
         "tabId": "t1",
         "profileId": "p1",
         "status": "running",
@@ -38,10 +48,10 @@ def _make_run(user_text: str, *, mode: str = "craft", extra: dict | None = None)
     }
 
 
-def _make_sm_env(reg: ToolRegistry, model_obj, *, user_text: str, settings: dict | None = None):
-    run = _make_run(user_text)
+def _make_sm_env(reg: ToolRegistry, model_obj, *, user_text: str, settings: dict | None = None, mode: str = "craft"):
+    run = _make_run(user_text, mode=mode)
     chat = {
-        "id": "chat_v2",
+        "id": "chat_generic",
         "messages": [{"role": "user", "content": user_text, "runId": run["runId"]}],
         "traces": [],
         "context": {"tokens": 0, "limit": 128000},
@@ -74,794 +84,564 @@ def _make_sm_env(reg: ToolRegistry, model_obj, *, user_text: str, settings: dict
     return run, chat, ledger, rt, ctx, runner, sm
 
 
-class Layer1ConvergenceCorrectnessTests(unittest.TestCase):
-    """Layer 1: All 12 convergence correctness scenarios from V2 Section 5."""
+class UniversalConvergenceMechanismTests(unittest.TestCase):
+    """Covers all 13 universal convergence mechanism scenarios."""
 
-    def test_01_snapshot_and_skill_only_cannot_converge_success(self):
-        run = _make_run("id cfg 和 id sources 没有居中，分析一下原因")
-        state = bootstrap_convergence_state(
-            run,
-            user_text=run["userGoal"],
-            first_tool_calls=[
-                {"function": {"name": "skill_read", "arguments": json.dumps({"name": "css-debug"})}},
-                {"function": {"name": "browser_snapshot", "arguments": "{}"}},
-            ],
-        )
-        self.assertTrue(state["needsCausalEvidence"])
-        self.assertEqual(state["targets"], ["#cfg", "#sources"])
-
-        f_skill = normalize_tool_facts("skill_read", {"name": "css-debug"}, {"content": "check flex"}, call_id="c1", page_version=1)
-        f_snap = normalize_tool_facts("browser_snapshot", {}, {"text": "page tree #cfg #sources"}, call_id="c2", page_version=1)
-        rep = evaluate_batch_info_gain(run, [*f_skill, *f_snap], page_version=1)
-        ev = evaluate_convergence(run, info_gain_report=rep, batch_tool_names=("skill_read", "browser_snapshot"), elapsed_ms=1500)
-
-        self.assertFalse(ev["shouldConverge"])
-        self.assertEqual(ev["decision"]["action"], "continue")
-        self.assertFalse(ev["decision"]["evidenceSufficient"])
-
-    def test_02_browser_inspect_unmatched_cannot_converge_success(self):
-        run = _make_run("id cfg 没有居中，分析一下原因")
-        bootstrap_convergence_state(run, user_text=run["userGoal"])
-        facts = normalize_tool_facts(
-            "browser_inspect",
-            {"targets": ["#cfg"]},
-            {
-                "page": {"url": "https://app.test", "pageRevision": 1},
-                "elements": [{"targetId": "#cfg", "selector": "#cfg", "matched": False, "matchCount": 0, "limitations": ["element_not_found"]}],
-            },
-            call_id="c1",
-            page_version=1,
-        )
-        rep = evaluate_batch_info_gain(run, facts, page_version=1)
-        ev = evaluate_convergence(run, info_gain_report=rep, batch_tool_names=("browser_inspect",), elapsed_ms=1000)
-
-        self.assertFalse(ev["shouldConverge"])
-        self.assertEqual(ev["decision"]["action"], "continue")
-        self.assertIn("#cfg", run["convergenceState"]["unmatchedTargets"])
-        self.assertEqual(run["convergenceState"]["resolvedTargets"], [])
-
-    def test_03_two_targets_only_one_found_cannot_converge_success(self):
-        run = _make_run("id cfg 和 id sources 没有居中，分析一下原因")
-        bootstrap_convergence_state(run, user_text=run["userGoal"])
-        facts = normalize_tool_facts(
-            "browser_inspect",
-            {"targets": ["#cfg", "#sources"]},
-            {
-                "page": {"url": "https://app.test", "pageRevision": 1},
-                "elements": [
-                    {
-                        "targetId": "#cfg",
-                        "selector": "#cfg",
-                        "matched": True,
-                        "matchCount": 1,
-                        "box": {"x": 10, "y": 20, "width": 300, "height": 100},
-                        "computedStyles": {"margin-left": "0px"},
-                        "matchedRules": [{"selector": "#cfg", "origin": "regular", "source": "a.css", "properties": {"margin-left": "0"}}],
-                    },
-                    {
-                        "targetId": "#sources",
-                        "selector": "#sources",
-                        "matched": False,
-                        "matchCount": 0,
-                        "limitations": ["element_not_found"],
-                    },
+    # 1. 用户输入包含 URL、文件路径及特殊字符 -> 不生成错误的强制目标
+    def test_01_urls_filepaths_and_special_chars_never_create_inferred_targets(self):
+        prompts = [
+            "实现 https://www.figma.com/design/J91jXmBXEsNDzrwNe2lPxP/%E9%A6%96%E9%A1%B5?node-id=101-62&m=dev 效果",
+            r"请检查 C:\Users\alice\repo\src\app.config.ts 和 #not-a-target 以及 .env.local 为什么报错",
+            "id cfg 和 id=sources 以及 class card-box 没有居中，分析一下原因",
+        ]
+        for text in prompts:
+            run = _make_run(text)
+            state = bootstrap_convergence_state(
+                run,
+                user_text=text,
+                first_tool_calls=[
+                    {"function": {"name": "browser_inspect", "arguments": json.dumps({"selector": "#cfg"})}},
                 ],
-            },
-            call_id="c1",
-            page_version=1,
-        )
-        rep = evaluate_batch_info_gain(run, facts, page_version=1)
-        ev = evaluate_convergence(run, info_gain_report=rep, batch_tool_names=("browser_inspect",), elapsed_ms=1200)
+            )
+            self.assertEqual(state["goal"], text)
+            self.assertEqual(state["targets"], [], f"Should not infer targets for: {text}")
+            self.assertEqual(state["completionCriteria"], [], f"Should not infer criteria for: {text}")
+            self.assertNotIn("needsCausalEvidence", state)
 
-        self.assertFalse(ev["shouldConverge"])
-        self.assertEqual(ev["decision"]["action"], "continue")
-        self.assertEqual(run["convergenceState"]["resolvedTargets"], ["#cfg"])
-        self.assertEqual(run["convergenceState"]["unmatchedTargets"], ["#sources"])
-
-    def test_04_found_element_without_root_cause_continues(self):
-        run = _make_run("id cfg 没有居中，分析一下原因")
-        bootstrap_convergence_state(run, user_text=run["userGoal"])
-        facts = normalize_tool_facts(
-            "browser_inspect",
-            {"targets": ["#cfg"]},
-            {
-                "page": {"url": "https://app.test", "pageRevision": 1},
-                "elements": [{
-                    "targetId": "#cfg",
-                    "selector": "#cfg",
-                    "matched": True,
-                    "matchCount": 1,
-                    "dom": {"tagName": "div", "id": "cfg", "visible": True},
-                    "box": {"x": 0, "y": 20, "width": 300, "height": 100},
-                }],
-            },
-            call_id="c1",
-            page_version=1,
-        )
-        rep = evaluate_batch_info_gain(run, facts, page_version=1)
-        ev = evaluate_convergence(run, info_gain_report=rep, batch_tool_names=("browser_inspect",), elapsed_ms=1200)
-
-        self.assertFalse(ev["shouldConverge"])
-        self.assertEqual(ev["decision"]["action"], "continue")
-        self.assertTrue(any("根因" in item for item in ev["decision"]["openItems"]))
-
-    def test_05_two_targets_sharing_verified_root_cause_converges_success(self):
-        run = _make_run("id cfg 和 id sources 没有居中，分析一下原因")
-        bootstrap_convergence_state(run, user_text=run["userGoal"])
-        # Locate + symptom for both elements
-        f1 = normalize_tool_facts(
-            "browser_inspect",
-            {"targets": ["#cfg", "#sources"]},
-            {
-                "page": {"url": "https://app.test", "pageRevision": 1},
-                "elements": [
-                    {"targetId": "#cfg", "selector": "#cfg", "matched": True, "matchCount": 1, "box": {"x": 0, "y": 10, "width": 400, "height": 80}},
-                    {"targetId": "#sources", "selector": "#sources", "matched": True, "matchCount": 1, "box": {"x": 0, "y": 100, "width": 400, "height": 80}},
-                ],
-            },
-            call_id="c1",
-            page_version=1,
-        )
-        evaluate_batch_info_gain(run, f1, page_version=1)
-
-        # Shared root-cause + verification covering both #cfg and #sources
-        f2 = normalize_tool_facts(
-            "browser_evaluate",
-            {"selector": ".panel-container"},
-            {
-                "selector": ".panel-container",
-                "coveredTargets": ["#cfg", "#sources"],
-                "computedStyles": {"display": "flex", "justify-content": "flex-start"},
-                "matchedRules": [{"selector": ".panel-container", "source": "layout.css", "properties": {"justify-content": "flex-start"}}],
-                "verification": {"leftOffset": 0, "expectedCenterOffset": 200, "confirmed": True},
-            },
-            call_id="c2",
-            page_version=1,
-        )
-        rep2 = evaluate_batch_info_gain(run, f2, page_version=1)
-        ev = evaluate_convergence(run, info_gain_report=rep2, batch_tool_names=("browser_evaluate",), elapsed_ms=2400)
-
-        self.assertTrue(ev["shouldConverge"])
-        self.assertEqual(ev["decision"]["action"], "finalize_success")
-        self.assertTrue(ev["decision"]["evidenceSufficient"])
-        self.assertEqual(ev["reason"], "evidence_sufficient")
-
-    def test_06_four_no_gain_rounds_insufficient_evidence_is_partial_incomplete(self):
+    # 2. 完全未知的垂直领域任务 -> Runtime 能正常执行
+    def test_02_unknown_vertical_domain_executes_normally_without_runtime_rules(self):
         reg = ToolRegistry()
 
-        async def inspect_unmatched(args):
-            return {
-                "tool": "browser_inspect",
-                "readOnly": True,
-                "page": {"url": "https://app.test", "pageRevision": 1},
-                "elements": [{"targetId": "#cfg", "selector": "#cfg", "matched": False, "matchCount": 0, "limitations": ["element_not_found"]}],
-            }
+        async def quantum_query(args):
+            return {"qubit": args.get("q", "q0"), "coherenceUs": 142.5, "fidelity": 0.994}
 
         reg.register(
-            {"type": "function", "function": {"name": "browser_inspect", "parameters": {"type": "object", "properties": {"selector": {"type": "string"}}}}},
-            inspect_unmatched,
+            {"type": "function", "function": {"name": "quantum_bench_read", "parameters": {"type": "object", "properties": {"q": {"type": "string"}}}}},
+            quantum_query,
             classification="readonly",
         )
 
         step = 0
-        # Vary arguments slightly each round (semantic repetition rather than identical-arg circuit break)
-        # so info_gain reaches 4 consecutive no-gain rounds and triggers no_info_gain_converged.
-        arg_variants = [
-            {"selector": "#cfg", "include": ["dom"]},
-            {"selector": "#cfg", "include": ["box"]},
-            {"selector": "#cfg", "include": ["styles"]},
-            {"selector": "#cfg", "include": ["rules"]},
-            {"selector": "#cfg", "include": ["ancestors"]},
-        ]
 
-        class RepeatModel:
+        class VerticalModel:
             async def complete(self, config, key, messages, tools, delta, **kwargs):
                 nonlocal step
                 step += 1
-                if not tools:
-                    return {"content": "未能找到 #cfg 元素，以下为已确认信息与缺口。", "tool_calls": []}
-                args_obj = arg_variants[(step - 1) % len(arg_variants)]
-                return {
-                    "content": "",
-                    "tool_calls": [{"id": f"c_{step}", "type": "function", "function": {"name": "browser_inspect", "arguments": json.dumps(args_obj)}}],
-                }
-
-        run, _chat, _ledger, _rt, _ctx, _runner, sm = _make_sm_env(reg, RepeatModel(), user_text="为什么 #cfg 没有居中？")
-        asyncio.run(sm.run())
-
-        self.assertEqual(run.get("finalStopReason"), "no_info_gain_converged")
-        self.assertEqual(run.get("convergenceOutcome"), "partial")
-        self.assertEqual(run["convergenceDecision"]["action"], "finalize_partial")
-        # P0-2: Must NOT be falsely marked completed!
-        self.assertEqual(run.get("executionOutcome"), "incomplete")
-
-    def test_07_budget_exhausted_insufficient_evidence_is_partial_incomplete(self):
-        run = _make_run("id cfg 和 id sources 没有居中，分析一下原因")
-        bootstrap_convergence_state(run, user_text=run["userGoal"])
-        ev = evaluate_convergence(
-            run,
-            elapsed_ms=61_000,
-            budget_exhausted=True,
-            budget_reason_code="dynamic_budget_time",
-            budget_reason_text="simple_diagnosis 任务已到达软时限",
-        )
-        self.assertTrue(ev["shouldConverge"])
-        self.assertEqual(ev["decision"]["action"], "finalize_partial")
-        self.assertFalse(ev["decision"]["evidenceSufficient"])
-        self.assertEqual(run["convergenceState"]["completionOutcome"], "partial")
-
-    def test_08_and_09_conflict_blocks_success_and_authoritative_resolution_allows_success(self):
-        run = _make_run("为什么 #cfg 没有居中？")
-        bootstrap_convergence_state(run, user_text=run["userGoal"])
-
-        f1 = normalize_tool_facts(
-            "browser_evaluate",
-            {"selector": "#cfg"},
-            {
-                "selector": "#cfg",
-                "box": {"x": 0, "y": 10, "width": 300, "height": 50},
-                "computedStyles": {"margin-left": "auto"},
-                "matchedRules": [{"selector": "#cfg", "source": "app.css", "properties": {"margin-left": "auto"}}],
-            },
-            call_id="c1",
-            page_version=1,
-        )
-        evaluate_batch_info_gain(run, f1, page_version=1)
-
-        # Contradictory observation on same pageVersion -> disputed!
-        f2 = normalize_tool_facts(
-            "browser_evaluate",
-            {"selector": "#cfg"},
-            {"selector": "#cfg", "computedStyles": {"margin-left": "0px"}},
-            call_id="c2",
-            page_version=1,
-        )
-        rep2 = evaluate_batch_info_gain(run, f2, page_version=1)
-        self.assertEqual(rep2["counts"]["conflict"], 1)
-        self.assertEqual(run["factLedger"]["#cfg::style.margin-left"]["status"], "disputed")
-
-        ev_conflict = evaluate_convergence(run, info_gain_report=rep2, batch_tool_names=("browser_evaluate",), elapsed_ms=2000)
-        self.assertFalse(ev_conflict["shouldConverge"])
-        self.assertEqual(ev_conflict["phase"], "verifying_conflict")
-
-        # Authoritative browser_inspect resolves the margin-left conflict -> now allowed to succeed!
-        f3 = normalize_tool_facts(
-            "browser_inspect",
-            {"selector": "#cfg"},
-            {
-                "page": {"url": "https://app.test", "pageRevision": 1},
-                "elements": [{
-                    "selector": "#cfg",
-                    "matched": True,
-                    "matchCount": 1,
-                    "box": {"x": 0, "y": 10, "width": 300, "height": 50},
-                    "computedStyles": {"margin-left": "0px"},
-                }],
-            },
-            call_id="c3",
-            page_version=1,
-        )
-        rep3 = evaluate_batch_info_gain(run, f3, page_version=1)
-        self.assertGreaterEqual(rep3["counts"]["conflict_resolved"], 1)
-        self.assertEqual(run["factLedger"]["#cfg::style.margin-left"]["status"], "active")
-        self.assertTrue(all(c["resolved"] for c in run["factConflicts"]))
-
-        ev_ok = evaluate_convergence(run, info_gain_report=rep3, batch_tool_names=("browser_inspect",), elapsed_ms=3000)
-        self.assertTrue(ev_ok["shouldConverge"])
-        self.assertEqual(ev_ok["decision"]["action"], "finalize_success")
-
-    def test_10_page_reload_invalidates_old_evidence_and_blocks_stale_convergence(self):
-        run = _make_run("为什么 #cfg 没有居中？")
-        bootstrap_convergence_state(run, user_text=run["userGoal"])
-
-        # Collect complete evidence on pageVersion=1
-        f1 = normalize_tool_facts(
-            "browser_inspect",
-            {"selector": "#cfg"},
-            {
-                "page": {"url": "https://app.test", "pageRevision": 1},
-                "elements": [{
-                    "selector": "#cfg",
-                    "matched": True,
-                    "matchCount": 1,
-                    "box": {"x": 0, "y": 10, "width": 300, "height": 50},
-                    "computedStyles": {"margin-left": "0px"},
-                    "matchedRules": [{"selector": "#cfg", "source": "app.css", "properties": {"margin-left": "0px"}}],
-                }],
-            },
-            call_id="c1",
-            page_version=1,
-        )
-        evaluate_batch_info_gain(run, f1, page_version=1, page_url="https://app.test/v1")
-
-        # Page reloads (pageVersion=2) with only an environment snapshot -> old facts MUST be superseded!
-        f2 = normalize_tool_facts("browser_snapshot", {}, {"text": "reloaded page"}, call_id="c2", page_version=2)
-        rep2 = evaluate_batch_info_gain(run, f2, page_version=2, page_url="https://app.test/v1")
-        self.assertGreater(rep2["invalidatedFacts"], 0)
-        self.assertEqual(run["factLedger"]["#cfg::style.margin-left"]["status"], "superseded")
-
-        ev = evaluate_convergence(run, info_gain_report=rep2, batch_tool_names=("browser_snapshot",), elapsed_ms=4000)
-        self.assertFalse(ev["shouldConverge"])
-        self.assertEqual(ev["decision"]["action"], "continue")
-
-    def test_11_post_compaction_snapshot_retains_facts_gaps_conflicts_and_budget(self):
-        run = _make_run("id cfg 和 id sources 没有居中，分析一下原因")
-        bootstrap_convergence_state(run, user_text=run["userGoal"])
-
-        f1 = normalize_tool_facts(
-            "browser_inspect",
-            {"targets": ["#cfg"]},
-            {
-                "page": {"url": "https://app.test", "pageRevision": 1},
-                "elements": [{"selector": "#cfg", "matched": True, "matchCount": 1, "box": {"x": 0, "y": 0, "width": 200, "height": 40}}],
-            },
-            call_id="c1",
-            page_version=1,
-        )
-        evaluate_batch_info_gain(run, f1, page_version=1)
-        evaluate_convergence(run, batch_tool_names=("browser_inspect",), elapsed_ms=1500)
-
-        snap = build_convergence_snapshot(run, remaining_budget={"remainingRequests": 4, "remainingTimeMs": 45000})
-        self.assertIsNotNone(snap)
-        self.assertEqual(snap["goal"], run["userGoal"])
-        self.assertTrue(len(snap["satisfiedCriteria"]) >= 1)
-        self.assertTrue(len(snap["unsatisfiedCriteria"]) >= 1)
-        self.assertTrue(len(snap["activeFacts"]) >= 1)
-        self.assertEqual(snap["remainingBudget"]["remainingRequests"], 4)
-
-        task_snap = build_task_snapshot(run)
-        self.assertIn("convergence", task_snap)
-        self.assertIn("unsatisfiedCriteria", task_snap["convergence"])
-
-    def test_12_edit_task_unverified_deliverables_cannot_converge_success(self):
-        run = _make_run("帮我修改 #cfg 的样式并导出报告")
-        run["deliverables"] = [{"id": "d1", "requirement": "report.md", "required": True}]
-        bootstrap_convergence_state(run, user_text=run["userGoal"])
-
-        ev = evaluate_convergence(run, batch_tool_names=("browser_inspect",), elapsed_ms=3000)
-        self.assertFalse(ev["shouldConverge"])
-        self.assertEqual(ev["decision"]["action"], "continue")
-
-    def test_target_normalization_no_substring_match_and_declared_vs_computed_separation(self):
-        # Natural expressions
-        targets = extract_initial_targets("id cfg 和 id=sources 以及 class card-box 没有居中")
-        self.assertEqual(targets, ["#cfg", "#sources", ".card-box"])
-        self.assertEqual(normalize_target_id('id="cfg"'), "#cfg")
-
-        # No bidirectional substring matching: #cfg-wrapper must NOT satisfy #cfg!
-        run = _make_run("id cfg 没有居中，分析一下原因")
-        bootstrap_convergence_state(run, user_text=run["userGoal"])
-        f_wrap = normalize_tool_facts(
-            "browser_inspect",
-            {"selector": "#cfg-wrapper"},
-            {
-                "page": {"url": "https://app.test", "pageRevision": 1},
-                "elements": [{
-                    "selector": "#cfg-wrapper",
-                    "matched": True,
-                    "matchCount": 1,
-                    "box": {"x": 0, "y": 0, "width": 800, "height": 400},
-                    "computedStyles": {"display": "block"},
-                    "matchedRules": [{"selector": "#cfg-wrapper", "source": "a.css", "properties": {"display": "block"}}],
-                }],
-            },
-            call_id="c1",
-            page_version=1,
-        )
-        evaluate_batch_info_gain(run, f_wrap, page_version=1)
-        ev = evaluate_convergence(run, batch_tool_names=("browser_inspect",), elapsed_ms=1000)
-        self.assertFalse(ev["shouldConverge"])
-        self.assertEqual(run["convergenceState"]["resolvedTargets"], [])
-
-        # Declared vs computed styles stored separately -> never conflict
-        f_both = normalize_tool_facts(
-            "browser_evaluate",
-            {"selector": "#cfg"},
-            {"selector": "#cfg", "declaredStyles": {"margin-left": "auto"}, "computedStyles": {"margin-left": "0px"}},
-            call_id="c2",
-            page_version=1,
-        )
-        rep = evaluate_batch_info_gain(run, f_both, page_version=1)
-        self.assertEqual(rep["counts"]["conflict"], 0)
-        self.assertIn("#cfg::declared.margin-left", run["factLedger"])
-        self.assertIn("#cfg::style.margin-left", run["factLedger"])
-
-    def test_single_stage_reasoning_schedule(self):
-        run = _make_run("为什么 #cfg 没有居中？")
-        bootstrap_convergence_state(run, user_text=run["userGoal"])
-        cfg = {"id": "m1", "model": "m1", "reasoningEffort": "high"}
-
-        # Initial task understanding -> keep user configured effort
-        self.assertEqual(resolve_step_model_config(cfg, run=run, graph_node="craft_node", node_rounds=0)["reasoningEffort"], "high")
-        # Routine tool execution (before target resolved) -> low
-        self.assertEqual(resolve_step_model_config(cfg, run=run, graph_node="craft_node", node_rounds=1)["reasoningEffort"], "low")
-        # Reasoning gap after target resolved (cause pending) -> medium (<= configured)
-        run["convergenceState"]["resolvedTargets"] = ["#cfg"]
-        self.assertEqual(resolve_step_model_config(cfg, run=run, graph_node="craft_node", node_rounds=1)["reasoningEffort"], "medium")
-        # Conflict analysis -> keep user configured effort
-        run["convergenceState"]["phase"] = "verifying_conflict"
-        self.assertEqual(resolve_step_model_config(cfg, run=run, graph_node="craft_node", node_rounds=2)["reasoningEffort"], "high")
-        # Final synthesis (no conflicts) -> low
-        run["convergenceState"]["phase"] = "ready_to_answer"
-        run["convergenceState"]["conflicts"] = []
-        self.assertEqual(resolve_step_model_config(cfg, run=run, graph_node="craft_node", node_rounds=3, final_reply=True)["reasoningEffort"], "low")
-
-
-class Layer2HistoricalLogReplayTests(unittest.TestCase):
-    """Layer 2: Batch-by-batch replay of run 4338b96c-bb35-483c-a477-49a84a4721bc
-    ('id cfg 和 id sources 没有居中，分析一下原因').
-    """
-
-    def test_replay_4338b96c_batch_by_batch_no_false_early_convergence_and_instance_invalidation(self):
-        reg = ToolRegistry()
-        page_mutations = 0
-        inspect_calls = 0
-
-        async def skill_read(args):
-            return {"name": "css-layout-debug", "content": "Inspect computed styles, parent flex/grid, and matched rules."}
-
-        async def browser_snapshot(args):
-            return {"text": "RootWebArea\n  section#cfg\n  section#sources", "pageRevision": 1}
-
-        async def browser_inspect(args):
-            nonlocal inspect_calls
-            inspect_calls += 1
-            if inspect_calls == 1:
-                # Batch 2: Wrong candidate / only #cfg located on rev 1 (instance A), #sources unmatched
-                return {
-                    "tool": "browser_inspect",
-                    "readOnly": True,
-                    "page": {"url": "https://app.local/settings", "pageRevision": 1},
-                    "elements": [
-                        {
-                            "targetId": "#cfg",
-                            "selector": "#cfg",
-                            "matched": True,
-                            "matchCount": 1,
-                            "elementInstance": "div#cfg@#cfg#0@rev1",
-                            "box": {"x": 16, "y": 80, "width": 600, "height": 220},
-                            "computedStyles": {"margin-left": "0px"},
-                        },
-                        {
-                            "targetId": "#sources",
-                            "selector": "#sources",
-                            "matched": False,
-                            "matchCount": 0,
-                            "limitations": ["element_not_found"],
-                        },
-                    ],
-                }
-            # Batch 3: Modal reopened / pageRevision=2, new element instances, BOTH #cfg and #sources matched with full cause + matchedRules
-            return {
-                "tool": "browser_inspect",
-                "readOnly": True,
-                "page": {"url": "https://app.local/settings", "pageRevision": 2},
-                "elements": [
-                    {
-                        "targetId": "#cfg",
-                        "selector": "#cfg",
-                        "matched": True,
-                        "matchCount": 1,
-                        "elementInstance": "div#cfg@#cfg#0@rev2",
-                        "box": {"x": 16, "y": 80, "width": 600, "height": 220},
-                        "parentLayout": {"tagName": "main", "display": "flex", "justifyContent": "flex-start", "width": 1200},
-                        "computedStyles": {"margin-left": "0px", "margin-right": "0px", "align-self": "auto"},
-                        "matchedRules": [{"selector": ".modal-body > section", "origin": "regular", "source": "settings.css", "properties": {"margin": "0"}}],
-                    },
-                    {
-                        "targetId": "#sources",
-                        "selector": "#sources",
-                        "matched": True,
-                        "matchCount": 1,
-                        "elementInstance": "div#sources@#sources#1@rev2",
-                        "box": {"x": 16, "y": 320, "width": 600, "height": 220},
-                        "parentLayout": {"tagName": "main", "display": "flex", "justifyContent": "flex-start", "width": 1200},
-                        "computedStyles": {"margin-left": "0px", "margin-right": "0px", "align-self": "auto"},
-                        "matchedRules": [{"selector": ".modal-body > section", "origin": "regular", "source": "settings.css", "properties": {"margin": "0"}}],
-                    },
-                ],
-            }
-
-        async def browser_click(args):
-            nonlocal page_mutations
-            page_mutations += 1
-            return {"ok": True}
-
-        reg.register({"type": "function", "function": {"name": "skill_read", "parameters": {"type": "object"}}}, skill_read, classification="readonly")
-        reg.register({"type": "function", "function": {"name": "browser_snapshot", "parameters": {"type": "object"}}}, browser_snapshot, classification="readonly")
-        reg.register({"type": "function", "function": {"name": "browser_inspect", "parameters": {"type": "object"}}}, browser_inspect, classification="readonly")
-        reg.register({"type": "function", "function": {"name": "browser_click", "parameters": {"type": "object"}}}, browser_click, classification="side_effect")
-
-        step = 0
-        early_tools_closed = False
-
-        class Replay4338Model:
-            async def complete(self, config, key, messages, tools, delta, **kwargs):
-                nonlocal step, early_tools_closed
-                step += 1
-                on_usage = kwargs.get("on_usage")
-                if callable(on_usage):
-                    on_usage({"promptTokens": 4000 + step * 500, "cachedTokens": 3000, "completionTokens": 200, "reasoningTokens": 500})
                 if step == 1:
-                    # Batch 1: skill_read + browser_snapshot (MUST NOT trigger early convergence!)
-                    return {
-                        "content": "",
-                        "tool_calls": [
-                            {"id": "b1_skill", "type": "function", "function": {"name": "skill_read", "arguments": json.dumps({"name": "css-layout-debug"})}},
-                            {"id": "b1_snap", "type": "function", "function": {"name": "browser_snapshot", "arguments": "{}"}},
-                        ],
-                    }
+                    return {"content": "", "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "quantum_bench_read", "arguments": '{"q":"q0"}'}}]}
                 if step == 2:
-                    if not tools:
-                        early_tools_closed = True
-                        return {"content": "错误提前收敛！", "tool_calls": []}
-                    # Batch 2: partial match on rev 1
-                    return {
-                        "content": "",
-                        "tool_calls": [
-                            {"id": "b2_insp", "type": "function", "function": {"name": "browser_inspect", "arguments": json.dumps({"targets": ["#cfg", "#sources"]})}},
-                        ],
-                    }
-                if step == 3:
-                    if not tools:
-                        early_tools_closed = True
-                        return {"content": "错误提前收敛！", "tool_calls": []}
-                    # Batch 3: full match on rev 2 after modal reopen
-                    return {
-                        "content": "",
-                        "tool_calls": [
-                            {"id": "b3_insp", "type": "function", "function": {"name": "browser_inspect", "arguments": json.dumps({"targets": ["#cfg", "#sources"], "include": ["geometry", "parentLayout", "computedStyles", "matchedRules", "styleSources"]})}},
-                        ],
-                    }
-                if not tools:
-                    # Step 4: Convergence engine closed tools after full evidence -> final answer!
-                    return {
-                        "content": "诊断结论：`#cfg` 和 `#sources` 未居中的共同根因是父容器 `<main>` 为 `display: flex; justify-content: flex-start`，且 `settings.css` 中 `.modal-body > section` 规则将两者的 `margin` 设为 `0`。",
-                        "tool_calls": [],
-                    }
-                # Would have kept exploring / mutating if not stopped
-                return {
-                    "content": "",
-                    "tool_calls": [{"id": f"extra_{step}", "type": "function", "function": {"name": "browser_click", "arguments": "{}"}}],
-                }
+                    return {"content": "", "tool_calls": [{"id": "c2", "type": "function", "function": {"name": "quantum_bench_read", "arguments": '{"q":"q1"}'}}]}
+                return {"content": "已完成未知垂直领域的量子比特相干时间分析。", "tool_calls": []}
 
         run, _chat, _ledger, _rt, _ctx, _runner, sm = _make_sm_env(
             reg,
-            Replay4338Model(),
-            user_text="id cfg 和 id sources 没有居中，分析一下原因",
+            VerticalModel(),
+            user_text="评估 q0 和 q1 量子比特的相干时间与保真度",
         )
         asyncio.run(sm.run())
-
-        self.assertFalse(early_tools_closed, "Batch 1 (skill_read+snapshot) and Batch 2 (partial) MUST NOT converge early")
         self.assertEqual(run.get("executionOutcome"), "completed")
-        self.assertEqual(run.get("finalStopReason"), "evidence_sufficient")
-        self.assertEqual(run.get("convergenceOutcome"), "complete")
-        self.assertEqual(page_mutations, 0)
-        self.assertLessEqual(run["metrics"]["modelRequests"], 5)
-        self.assertLessEqual(run["metrics"]["toolCalls"], 8)
-        # Verify rev 1 fact history recorded supersession when rev 2 arrived
-        cfg_box = run["factLedger"].get("#cfg::box")
-        self.assertIsNotNone(cfg_box)
-        self.assertEqual(cfg_box["pageVersion"], "2")
-        self.assertEqual(cfg_box["status"], "active")
-        self.assertTrue(len(cfg_box.get("history") or []) >= 1)
-        # Verify cache hit telemetry recorded in actualReasoningParams
-        params_log = run["v3Metrics"]["actualReasoningParams"]
-        self.assertTrue(any(p.get("cachedTokens") == 3000 and p.get("cacheHitRatio", 0) > 0 for p in params_log))
+        self.assertEqual(run.get("finalStopReason"), "completed")
+        self.assertEqual(run.get("stopReason"), "completed")
+        self.assertEqual(run["infoGainState"]["consecutiveNoGainRounds"], 0)
 
-
-class V3ArchitectureSimplificationRegressionTests(unittest.TestCase):
-    """V3 Section 6: All architecture simplification & domain-agnostic convergence regression cases."""
-
-    def test_v3_01_same_task_different_phrasing_identical_resource_limits(self):
-        prompts = [
-            "query all records",
-            "请帮我把当前系统里所有记录全部查询出来并整理一下" + "，详细说明每一项" * 60,
-        ]
-        snapshots = []
-        for p in prompts:
-            run = _make_run(p, mode="craft")
-            bootstrap_convergence_state(run, user_text=p)
-            ledger = ExecutionLedger(run, {})
-            snapshots.append(ledger.budget_snapshot())
-        self.assertEqual(snapshots[0]["maxRequests"], snapshots[1]["maxRequests"])
-        self.assertEqual(snapshots[0]["maxActiveMs"], snapshots[1]["maxActiveMs"])
-
-    def test_v3_02_ask_and_craft_modes_identical_resource_limits(self):
-        run_ask = _make_run("query all records", mode="ask", extra={"metrics": {"modelRequests": 3}})
-        run_craft = _make_run("query all records", mode="craft", extra={"metrics": {"modelRequests": 3}})
-        bootstrap_convergence_state(run_ask, user_text="query all records")
-        bootstrap_convergence_state(run_craft, user_text="query all records")
-        ledger_ask = ExecutionLedger(run_ask, {})
-        ledger_craft = ExecutionLedger(run_craft, {})
-        self.assertEqual(ledger_ask.budget_snapshot()["maxRequests"], ledger_craft.budget_snapshot()["maxRequests"])
-        self.assertEqual(ledger_ask.soft_land_info(), (None, None))
-        self.assertEqual(ledger_craft.soft_land_info(), (None, None))
-
-    def test_v3_03_calling_tool_search_does_not_change_budget_or_criteria(self):
-        run = _make_run("query all records", mode="ask")
-        bootstrap_convergence_state(run, user_text="query all records")
-        ledger = ExecutionLedger(run, {})
-        before_budget = ledger.budget_snapshot()
-        before_criteria = list(run["convergenceState"]["completionCriteria"])
-
-        evaluate_convergence(run, batch_tool_names=("tool_search",), elapsed_ms=5000)
-        self.assertEqual(ledger.budget_snapshot()["maxRequests"], before_budget["maxRequests"])
-        self.assertEqual(run["convergenceState"]["completionCriteria"], before_criteria)
-        self.assertNotIn("taskType", run["convergenceState"])
-
-    def test_v3_04_and_05_unknown_vertical_domain_and_batch_1000_records_with_trusted_progress(self):
-        run = _make_run("对账 1000 条财务订单记录并核对差异", mode="craft")
+    # 3. 连续多次读取不同有效内容 -> 不因未知语义误判停滞，且前 5 批保持 continue、第 6 批仅触发重新决策不提前终止
+    def test_03_consecutive_reads_of_different_content_never_prematurely_terminate(self):
+        run = _make_run("还原 Figma 首页布局并核对样式")
         bootstrap_convergence_state(run, user_text=run["userGoal"])
-        # Ordinary untrusted tool returning business 'page'/'cursor'/'progress' MUST NOT be trusted
-        self.assertIsNone(extract_execution_progress({"page": 2, "cursor": "c2", "progress": 50}, trusted=False))
-        self.assertIsNone(extract_execution_progress({"executionProgress": {"scope": "orders", "processed": 200, "total": 1000}}, trusted=False))
-
-        # Trusted tool declaring supportsExecutionProgress advances work scope monotonically across 5 batches
-        for batch_idx in range(1, 6):
-            ep = extract_execution_progress(
-                {"executionProgress": {"scope": "orders", "processed": batch_idx * 200, "total": 1000}},
-                trusted=True,
+        for i in range(1, 7):
+            facts = normalize_tool_facts(
+                "mcp_figma_get_node",
+                {"nodeId": f"101-{i}"},
+                {"nodeId": f"101-{i}", "layout": f"flex-row-{i}", "width": 100 + i},
+                call_id=f"c_{i}",
+                page_version=1,
             )
-            self.assertIsNotNone(ep)
-            rep = evaluate_batch_info_gain(run, [], progress_signals=[ep], page_version=1)
-            self.assertTrue(rep["goalAdvanced"])
-            self.assertTrue(rep["workScopeAdvanced"])
+            rep = evaluate_batch_info_gain(run, facts, page_version=1)
+            self.assertEqual(rep["progress"], "unknown")
             self.assertEqual(rep["consecutiveNoGainRounds"], 0)
-            ev = evaluate_convergence(run, info_gain_report=rep, has_untried_valid_path=False)
+            self.assertIsNone(rep["action"])
+            ev = evaluate_convergence(run, info_gain_report=rep, batch_tool_names=("mcp_figma_get_node",))
+            self.assertFalse(ev["shouldConverge"])
             self.assertEqual(ev["decision"]["action"], "continue")
+
+        # Opaque arbitrary JS outputs across multiple rounds also stay unknown and never falsely trigger stagnation.
+        run_js = _make_run("还原 Figma 首页布局并核对样式")
+        bootstrap_convergence_state(run_js, user_text=run_js["userGoal"])
+        for i in range(1, 6):
+            facts = normalize_tool_facts(
+                "browser_evaluate",
+                {"function": f"() => dump({i})"},
+                f"unstructured-js-output-{i}",
+                call_id=f"js_{i}",
+                page_version=1,
+            )
+            rep = evaluate_batch_info_gain(run_js, facts, page_version=1)
+            self.assertEqual(rep["progress"], "unknown")
+            self.assertEqual(rep["consecutiveNoGainRounds"], 0)
+            ev = evaluate_convergence(run_js, info_gain_report=rep, batch_tool_names=("browser_evaluate",))
             self.assertFalse(ev["shouldConverge"])
 
-        # Compaction snapshot preserves progressByScope and real ledger remaining budget
-        ledger = ExecutionLedger(run, {"executionLimits": {"maxModelRequests": 20}})
-        snap = build_convergence_snapshot(run, remaining_budget={"remainingRequests": ledger.budget_snapshot()["remainingRequests"]})
-        self.assertIn("orders", snap["progressByScope"])
-        self.assertEqual(snap["progressByScope"]["orders"]["processed"], 1000)
-        self.assertEqual(snap["remainingBudget"]["remainingRequests"], 20)
-
-    def test_v3_06_repeated_modal_open_close_oscillation_triggers_no_gain(self):
-        run = _make_run("排查 #cfg 为什么没有居中")
+    # 4. 相同操作持续返回相同结果 -> 触发渐进式收敛 (1记录 / 2复用 / 3切换路径 / 4结束)
+    def test_04_repeated_same_operation_and_result_triggers_progressive_convergence(self):
+        run = _make_run("排查面板渲染异常")
         bootstrap_convergence_state(run, user_text=run["userGoal"])
-        modal_open = normalize_tool_facts("browser_inspect", {"selector": "#modal"}, {"page": {"pageRevision": 1}, "elements": [{"selector": "#modal", "matched": True, "computedStyles": {"display": "block"}}]}, call_id="m1", page_version=1)
-        modal_closed = normalize_tool_facts("browser_inspect", {"selector": "#modal"}, {"page": {"pageRevision": 2}, "elements": [{"selector": "#modal", "matched": True, "computedStyles": {"display": "none"}}]}, call_id="m2", page_version=2)
+        payload = {"selector": "#panel", "computedStyles": {"display": "none"}}
 
-        # Open -> Close -> Open -> Close -> Open (oscillating back to previously seen states)
-        evaluate_batch_info_gain(run, modal_open, mutated_page=True, page_version=1)
-        evaluate_batch_info_gain(run, modal_closed, mutated_page=True, page_version=2)
-        r3 = evaluate_batch_info_gain(run, modal_open, mutated_page=True, page_version=3)
-        r4 = evaluate_batch_info_gain(run, modal_closed, mutated_page=True, page_version=4)
-        r5 = evaluate_batch_info_gain(run, modal_open, mutated_page=True, page_version=5)
-        self.assertTrue(r3["oscillating"])
-        self.assertFalse(r3["goalAdvanced"])
-        self.assertEqual(r5["consecutiveNoGainRounds"], 3)
-        ev3 = evaluate_convergence(run, info_gain_report=r5, has_untried_valid_path=False)
-        self.assertEqual(ev3["decision"]["action"], "change_strategy")
-
-        r6 = evaluate_batch_info_gain(run, modal_closed, mutated_page=True, page_version=6)
-        self.assertEqual(r6["consecutiveNoGainRounds"], 4)
-        ev4 = evaluate_convergence(run, info_gain_report=r6, has_untried_valid_path=False)
-        self.assertEqual(ev4["decision"]["action"], "finalize_partial")
-
-    def test_v3_07_continuously_fetching_unrelated_new_facts_triggers_no_gain(self):
-        run = _make_run("id cfg 和 id sources 没有居中，分析一下原因")
-        bootstrap_convergence_state(run, user_text=run["userGoal"])
-        for i in range(1, 5):
-            unrelated = normalize_tool_facts(
-                "browser_inspect",
-                {"selector": f"#unrelated-{i}"},
-                {"page": {"pageRevision": 1}, "elements": [{"selector": f"#unrelated-{i}", "matched": True, "computedStyles": {"color": f"rgb({i},0,0)"}}]},
-                call_id=f"u{i}",
-                page_version=1,
-            )
-            rep = evaluate_batch_info_gain(run, unrelated, page_version=1)
-            self.assertTrue(rep["observationChanged"])
-            self.assertFalse(rep["goalAdvanced"])
-            self.assertEqual(rep["consecutiveNoGainRounds"], i)
-        ev = evaluate_convergence(run, info_gain_report=rep, has_untried_valid_path=False)
-        self.assertEqual(ev["decision"]["action"], "finalize_partial")
-        self.assertEqual(ev["reason"], "no_info_gain_converged")
-
-    def test_v3_08_persistent_unresolvable_conflict_terminates_partial_after_bounded_exploration(self):
-        run = _make_run("为什么 #cfg 没有居中？")
-        bootstrap_convergence_state(run, user_text=run["userGoal"])
-        f1 = normalize_tool_facts(
-            "browser_inspect",
-            {"selector": "#cfg"},
-            {"page": {"pageRevision": 1}, "elements": [{"selector": "#cfg", "matched": True, "computedStyles": {"margin-left": "auto"}}]},
-            call_id="c1",
+        # Round 0: initial observation -> unknown (streak=0)
+        r0 = evaluate_batch_info_gain(
+            run,
+            normalize_tool_facts("browser_evaluate", {"selector": "#panel"}, payload, call_id="c0", page_version=1),
             page_version=1,
         )
-        evaluate_batch_info_gain(run, f1, page_version=1)
-        # 4 rounds of contradictory/unresolvable low-confidence observations
-        for i in range(4):
-            f_bad = normalize_tool_facts(
+        self.assertEqual(r0["progress"], "unknown")
+        self.assertEqual(r0["consecutiveNoGainRounds"], 0)
+
+        # Stall 1: record only
+        r1 = evaluate_batch_info_gain(
+            run,
+            normalize_tool_facts("browser_evaluate", {"selector": "#panel"}, payload, call_id="c1", page_version=1),
+            page_version=1,
+        )
+        self.assertEqual(r1["progress"], "stalled")
+        self.assertEqual(r1["consecutiveNoGainRounds"], 1)
+        self.assertIsNone(r1["action"])
+        ev1 = evaluate_convergence(run, info_gain_report=r1)
+        self.assertEqual(ev1["decision"]["action"], "continue")
+
+        # Stall 2: reuse_evidence feedback
+        r2 = evaluate_batch_info_gain(
+            run,
+            normalize_tool_facts("browser_evaluate", {"selector": "#panel"}, payload, call_id="c2", page_version=1),
+            page_version=1,
+        )
+        self.assertEqual(r2["progress"], "stalled")
+        self.assertEqual(r2["consecutiveNoGainRounds"], 2)
+        self.assertEqual(r2["action"], "reuse_evidence")
+        ev2 = evaluate_convergence(run, info_gain_report=r2)
+        self.assertEqual(ev2["decision"]["action"], "continue")
+        self.assertTrue(ev2.get("feedback"))
+
+        # Stall 3: change_strategy
+        r3 = evaluate_batch_info_gain(
+            run,
+            normalize_tool_facts("browser_evaluate", {"selector": "#panel"}, payload, call_id="c3", page_version=1),
+            page_version=1,
+        )
+        self.assertEqual(r3["progress"], "stalled")
+        self.assertEqual(r3["consecutiveNoGainRounds"], 3)
+        self.assertEqual(r3["action"], "switch_path")
+        ev3 = evaluate_convergence(run, info_gain_report=r3)
+        self.assertEqual(ev3["decision"]["action"], "change_strategy")
+
+        # Unknown batch between stall 3 and stall 4 MUST NOT re-trigger change_strategy or finalize_partial!
+        r_unk = evaluate_batch_info_gain(
+            run,
+            normalize_tool_facts("browser_evaluate", {"selector": "#other"}, {"selector": "#other", "computedStyles": {"color": "red"}}, call_id="c_u", page_version=1),
+            page_version=1,
+        )
+        self.assertEqual(r_unk["progress"], "unknown")
+        self.assertEqual(r_unk["consecutiveNoGainRounds"], 3)
+        self.assertIsNone(r_unk["action"])
+        ev_unk = evaluate_convergence(run, info_gain_report=r_unk)
+        self.assertEqual(ev_unk["decision"]["action"], "continue")
+        self.assertFalse(ev_unk["shouldConverge"])
+
+        # Stall 4: confirmed stagnation -> finalize_partial(no_info_gain_converged)
+        r4 = evaluate_batch_info_gain(
+            run,
+            normalize_tool_facts("browser_evaluate", {"selector": "#panel"}, payload, call_id="c4", page_version=1),
+            page_version=1,
+        )
+        self.assertEqual(r4["progress"], "stalled")
+        self.assertEqual(r4["consecutiveNoGainRounds"], 4)
+        self.assertEqual(r4["action"], "force_convergence_eval")
+        ev4 = evaluate_convergence(run, info_gain_report=r4)
+        self.assertTrue(ev4["shouldConverge"])
+        self.assertEqual(ev4["decision"]["action"], "finalize_partial")
+        self.assertEqual(ev4["reason"], "no_info_gain_converged")
+
+    # 5. 不同工具重复产生相同客观状态 -> 能识别无效循环
+    def test_05_different_tools_producing_same_objective_state_detected_as_stalled(self):
+        run = _make_run("核对按钮状态")
+        bootstrap_convergence_state(run, user_text=run["userGoal"])
+
+        # Tool A observes #btn style.display=none
+        f_a = normalize_tool_facts(
+            "browser_evaluate",
+            {"selector": "#btn"},
+            {"selector": "#btn", "computedStyles": {"display": "none"}},
+            call_id="c_a",
+            page_version=1,
+        )
+        r0 = evaluate_batch_info_gain(run, f_a, page_version=1)
+        self.assertEqual(r0["progress"], "unknown")
+        self.assertEqual(r0["consecutiveNoGainRounds"], 0)
+
+        # Tool B, C, D, E (different tools!) all produce the exact same objective state (#btn style.display=none)
+        for idx, tool_name in enumerate(("custom_probe_1", "custom_probe_2", "custom_probe_3", "custom_probe_4"), start=1):
+            same_state_fact = [{
+                "target": "#btn",
+                "targetId": "#btn",
+                "operation": tool_name,
+                "attribute": "style.display",
+                "value": "none",
+                "valueHash": r0["classifiedFacts"][0]["valueHash"],
+                "source": tool_name,
+                "pageVersion": "1",
+                "observationScope": {"pageVersion": "1"},
+                "callId": f"c_{idx}",
+                "opaque": False,
+                "confidence": "medium",
+                "evidenceRole": "cause",
+            }]
+            rep = evaluate_batch_info_gain(run, same_state_fact, page_version=1)
+            self.assertEqual(rep["progress"], "stalled")
+            self.assertTrue(rep["oscillating"])
+            self.assertEqual(rep["consecutiveNoGainRounds"], idx)
+            ev = evaluate_convergence(run, info_gain_report=rep)
+            if idx == 4:
+                self.assertTrue(ev["shouldConverge"])
+                self.assertEqual(ev["reason"], "no_info_gain_converged")
+
+    # 6. 状态 A -> B -> A -> B -> 能识别振荡
+    def test_06_state_oscillation_a_b_a_b_detected_and_converges(self):
+        run = _make_run("处理弹窗")
+        bootstrap_convergence_state(run, user_text=run["userGoal"])
+
+        def _modal_fact(open_state: bool, pv: int, cid: str):
+            return normalize_tool_facts(
                 "browser_evaluate",
-                {"selector": "#cfg"},
-                {"selector": "#cfg", "computedStyles": {"margin-left": f"{i + 1}px"}},
-                call_id=f"bad{i}",
-                page_version=1,
+                {"selector": "#modal"},
+                {"selector": "#modal", "visible": open_state},
+                call_id=cid,
+                page_version=pv,
             )
-            rep = evaluate_batch_info_gain(run, f_bad, page_version=1)
-            self.assertFalse(rep["goalAdvanced"])
-        self.assertGreaterEqual(rep["consecutiveNoGainRounds"], 4)
-        ev = evaluate_convergence(run, info_gain_report=rep, has_untried_valid_path=False)
-        self.assertEqual(ev["decision"]["action"], "finalize_partial")
-        self.assertFalse(ev["decision"]["evidenceSufficient"])
 
-    def test_v3_09_model_premature_finish_without_evidence_rejected_then_completes(self):
+        # A (new), B (new) -> unknown
+        ra1 = evaluate_batch_info_gain(run, _modal_fact(True, 1, "c1"), mutated_page=True, page_version=1)
+        rb1 = evaluate_batch_info_gain(run, _modal_fact(False, 2, "c2"), mutated_page=True, page_version=2)
+        self.assertEqual(ra1["progress"], "unknown")
+        self.assertEqual(rb1["progress"], "unknown")
+        self.assertEqual(rb1["consecutiveNoGainRounds"], 0)
+
+        # A -> B -> A -> B -> oscillating -> stalled 1, 2, 3, 4
+        for idx, state_val in enumerate((True, False, True, False), start=1):
+            rep = evaluate_batch_info_gain(run, _modal_fact(state_val, idx + 2, f"osc_{idx}"), mutated_page=True, page_version=idx + 2)
+            self.assertEqual(rep["progress"], "stalled")
+            self.assertTrue(rep["oscillating"])
+            self.assertEqual(rep["consecutiveNoGainRounds"], idx)
+            ev = evaluate_convergence(run, info_gain_report=rep)
+            if idx == 4:
+                self.assertTrue(ev["shouldConverge"])
+                self.assertEqual(ev["reason"], "no_info_gain_converged")
+
+    # 7 & 8. 明确工作进度持续推进不受固定轮次限制；已验证进度出现后再次停滞重新累计；高水位防回退
+    def test_07_and_08_trusted_work_progress_advances_high_water_mark_and_restarts_stall(self):
+        run = _make_run("批量处理 200 条记录")
+        bootstrap_convergence_state(run, user_text=run["userGoal"])
+
+        # Advance 10 rounds continuously -> never stalled, never forced to stop
+        for i in range(1, 11):
+            sig = extract_execution_progress(
+                {"executionProgress": {"scope": "batch-job", "processed": i * 10, "total": 200}},
+                trusted=True,
+            )
+            rep = evaluate_batch_info_gain(run, [], progress_signals=[sig], page_version=1)
+            self.assertEqual(rep["progress"], "advanced")
+            self.assertEqual(rep["consecutiveNoGainRounds"], 0)
+            ev = evaluate_convergence(run, info_gain_report=rep)
+            self.assertFalse(ev["shouldConverge"])
+
+        # Progress regresses (100 -> 50) then returns to 100: high-water mark prevents fake advance -> stalled!
+        sig_reg1 = extract_execution_progress({"executionProgress": {"scope": "batch-job", "processed": 50, "total": 200}}, trusted=True)
+        r_s1 = evaluate_batch_info_gain(run, [], progress_signals=[sig_reg1], page_version=1)
+        self.assertEqual(r_s1["progress"], "stalled")
+        self.assertEqual(r_s1["consecutiveNoGainRounds"], 1)
+
+        sig_reg2 = extract_execution_progress({"executionProgress": {"scope": "batch-job", "processed": 100, "total": 200}}, trusted=True)
+        r_s2 = evaluate_batch_info_gain(run, [], progress_signals=[sig_reg2], page_version=1)
+        self.assertEqual(r_s2["progress"], "stalled")
+        self.assertEqual(r_s2["consecutiveNoGainRounds"], 2)
+
+        # Genuine new high-water mark (110) resets stagnation counter to 0
+        sig_adv = extract_execution_progress({"executionProgress": {"scope": "batch-job", "processed": 110, "total": 200}}, trusted=True)
+        r_adv = evaluate_batch_info_gain(run, [], progress_signals=[sig_adv], page_version=1)
+        self.assertEqual(r_adv["progress"], "advanced")
+        self.assertEqual(r_adv["consecutiveNoGainRounds"], 0)
+
+        # Stagnating again restarts count from 1
+        sig_stagnant = extract_execution_progress({"executionProgress": {"scope": "batch-job", "processed": 110, "total": 200}}, trusted=True)
+        r_again = evaluate_batch_info_gain(run, [], progress_signals=[sig_stagnant], page_version=1)
+        self.assertEqual(r_again["progress"], "stalled")
+        self.assertEqual(r_again["consecutiveNoGainRounds"], 1)
+
+    # 9. 外部等待与用户授权 -> 不计入停滞，不重复触发历史干预
+    def test_09_external_waiting_pauses_stagnation_without_retriggering(self):
+        run = _make_run("等待后台导出完成")
+        bootstrap_convergence_state(run, user_text=run["userGoal"])
+        payload = {"selector": "#status", "text": "running"}
+        evaluate_batch_info_gain(run, normalize_tool_facts("browser_evaluate", {"selector": "#status"}, payload, call_id="c0", page_version=1), page_version=1)
+        # Build up streak=2
+        for cid in ("c1", "c2"):
+            evaluate_batch_info_gain(run, normalize_tool_facts("browser_evaluate", {"selector": "#status"}, payload, call_id=cid, page_version=1), page_version=1)
+        self.assertEqual(run["infoGainState"]["consecutiveNoGainRounds"], 2)
+
+        # Waiting rounds must pause counter at 2 and emit wait action without re-triggering reuse_evidence
+        for _ in range(3):
+            r_w = evaluate_batch_info_gain(run, [], is_waiting=True, page_version=1)
+            self.assertEqual(r_w["progress"], "waiting")
+            self.assertEqual(r_w["consecutiveNoGainRounds"], 2)
+            self.assertIsNone(r_w["action"])
+            ev_w = evaluate_convergence(run, info_gain_report=r_w, waiting=True)
+            self.assertEqual(ev_w["decision"]["action"], "wait")
+            self.assertFalse(ev_w["shouldConverge"])
+
+    # 10. 显式要求尚未满足（含运行中途新增）-> 不允许虚假成功
+    def test_10_explicit_requirements_added_mid_run_prevent_false_success(self):
+        run = _make_run("导出报表并核实")
+        bootstrap_convergence_state(run, user_text=run["userGoal"])
+        # No criteria initially
+        self.assertEqual(run["convergenceState"]["completionCriteria"], [])
+
+        # Model declares an explicit requirement mid-run via task_state_update
+        ensure_task_requirement(
+            run,
+            req_id="req-export-csv",
+            kind="artifact",
+            description="生成并校验 sales.csv",
+            required=True,
+        )
+
+        # Model tries to finish before fulfilling req-export-csv -> MUST NOT finalize_success
+        ev_block = evaluate_convergence(run, model_finished=True)
+        self.assertFalse(ev_block["shouldConverge"])
+        self.assertEqual(ev_block["decision"]["action"], "continue")
+        self.assertIn("生成并校验 sales.csv", ev_block["decision"]["openItems"])
+
+        # Once fulfilled with evidenceRef -> advances and allows finalize_success
+        fulfill_task_requirement(run, "artifact", req_id="req-export-csv", evidence_ref="call_artifact_1")
+        rep = evaluate_batch_info_gain(run, [], page_version=1)
+        self.assertEqual(rep["progress"], "advanced")
+        ev_ok = evaluate_convergence(run, info_gain_report=rep, model_finished=True)
+        self.assertTrue(ev_ok["shouldConverge"])
+        self.assertEqual(ev_ok["decision"]["action"], "finalize_success")
+        self.assertEqual(ev_ok["reason"], "completed")
+
+    # 11. 纯问答、分析任务 -> 不强制执行写入
+    def test_11_pure_qa_and_analysis_never_forces_writes(self):
         reg = ToolRegistry()
+        writes = 0
 
-        async def browser_inspect(args):
-            return {
-                "tool": "browser_inspect",
-                "readOnly": True,
-                "page": {"url": "https://app.test", "pageRevision": 1},
-                "elements": [{
-                    "targetId": "#cfg",
-                    "selector": "#cfg",
-                    "matched": True,
-                    "matchCount": 1,
-                    "box": {"x": 16, "y": 80, "width": 600, "height": 220},
-                    "computedStyles": {"margin-left": "0px"},
-                    "matchedRules": [{"selector": "#cfg", "source": "app.css", "properties": {"margin-left": "0px"}}],
-                }],
-            }
+        async def read_doc(_args):
+            return {"summary": "Q3 revenue grew 18% YoY."}
 
-        async def browser_snapshot(args):
-            return {"text": "RootWebArea #cfg", "pageRevision": 1}
+        async def write_doc(_args):
+            nonlocal writes
+            writes += 1
+            return {"ok": True}
 
-        reg.register({"type": "function", "function": {"name": "browser_snapshot", "parameters": {"type": "object", "properties": {}}}}, browser_snapshot, classification="readonly")
-        reg.register({"type": "function", "function": {"name": "browser_inspect", "parameters": {"type": "object", "properties": {}}}}, browser_inspect, classification="readonly")
+        reg.register({"type": "function", "function": {"name": "read_doc", "parameters": {"type": "object", "properties": {}}}}, read_doc, classification="readonly")
+        reg.register({"type": "function", "function": {"name": "write_doc", "parameters": {"type": "object", "properties": {}}}}, write_doc, classification="mutating")
 
         step = 0
 
-        class PrematureModel:
+        class AnalysisModel:
             async def complete(self, config, key, messages, tools, delta, **kwargs):
                 nonlocal step
                 step += 1
                 if step == 1:
-                    return {"content": "", "tool_calls": [{"id": "s1", "type": "function", "function": {"name": "browser_snapshot", "arguments": "{}"}}]}
-                if step == 2:
-                    # Prematurely claims done after only a snapshot!
-                    return {"content": "已经分析完毕，应该是 flexbox 问题。", "tool_calls": []}
-                if step == 3:
-                    # After runtime rejects premature finish, calls browser_inspect
-                    return {"content": "", "tool_calls": [{"id": "s3", "type": "function", "function": {"name": "browser_inspect", "arguments": '{"selector":"#cfg"}'}}]}
-                return {"content": "实测确认：#cfg 未居中原因是 app.css 中 margin-left: 0px。", "tool_calls": []}
+                    return {"content": "", "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "read_doc", "arguments": "{}"}}]}
+                return {"content": "根据文档分析，Q3 营收同比增长 18%。", "tool_calls": []}
 
-        run, chat, ledger, rt, ctx, runner, sm = _make_sm_env(
-            reg, PrematureModel(), user_text="id cfg 没有居中，分析一下原因"
+        run, _chat, _ledger, _rt, _ctx, _runner, sm = _make_sm_env(
+            reg,
+            AnalysisModel(),
+            user_text="分析一下 Q3 营收增长原因",
         )
         asyncio.run(sm.run())
-        self.assertGreaterEqual(step, 4, "Runtime must reject premature finish on step 2 and require evidence")
+        self.assertEqual(writes, 0)
         self.assertEqual(run.get("executionOutcome"), "completed")
-        self.assertEqual(run.get("finalStopReason"), "evidence_sufficient")
+        self.assertEqual(run.get("finalStopReason"), "completed")
 
-    def test_v3_10_user_strict_execution_limits_strictly_enforced(self):
+    # 12. 未知结果持续产生 -> 保留全局安全上限
+    def test_12_continuous_unknown_results_still_bounded_by_global_budget_limit(self):
+        reg = ToolRegistry()
+        counter = 0
+
+        async def opaque_tool(_args):
+            nonlocal counter
+            counter += 1
+            return f"opaque-payload-{counter}"
+
+        reg.register({"type": "function", "function": {"name": "opaque_probe", "parameters": {"type": "object", "properties": {"n": {"type": "integer"}}}}}, opaque_tool, classification="readonly")
+
+        step = 0
+
+        class EndlessUnknownModel:
+            async def complete(self, config, key, messages, tools, delta, **kwargs):
+                nonlocal step
+                step += 1
+                if not tools:
+                    return {"content": "达到全局上限，已汇总当前观察。", "tool_calls": []}
+                return {"content": "", "tool_calls": [{"id": f"c_{step}", "type": "function", "function": {"name": "opaque_probe", "arguments": json.dumps({"n": step})}}]}
+
+        run, _chat, _ledger, _rt, _ctx, _runner, sm = _make_sm_env(
+            reg,
+            EndlessUnknownModel(),
+            user_text="持续探测未知接口",
+            settings={"executionLimits": {"maxModelRequests": 4, "maxActiveMs": 60000}},
+        )
+        asyncio.run(sm.run())
+        self.assertEqual(run.get("executionOutcome"), "incomplete")
+        self.assertEqual(run.get("finalStopReason"), "budget_requests")
+        self.assertEqual(run.get("stopReason"), "budget_requests")
+        self.assertNotEqual(run.get("stopReason"), "budget_soft_land")
+        self.assertEqual(run["infoGainState"]["consecutiveNoGainRounds"], 0)
+
+    # 13. 历史任务恢复 -> 不继承错误语义判断，保留已验证证据和已执行记录
+    def test_13_legacy_run_recovery_discards_inferred_state_but_preserves_evidence(self):
+        legacy_run = {
+            "runId": "r_legacy_resume",
+            "userGoal": "实现 https://www.figma.com/design/abc?node-id=1-2 效果",
+            "factLedger": {
+                "page::url": {
+                    "target": "page",
+                    "targetId": "page",
+                    "attribute": "url",
+                    "value": "https://www.figma.com/design/abc",
+                    "valueHash": "abc123",
+                    "sources": ["browser_inspect"],
+                    "status": "active",
+                    "evidenceRefs": ["call_prev_1"],
+                    "evidenceRole": "environment",
+                },
+            },
+            "evidenceRecords": [{"id": "ev_1", "sourceCallId": "call_prev_1", "method": "state"}],
+            "executionFacts": {"appliedMutations": [{"callId": "call_mut_1", "verified": True}]},
+            "taskRequirements": [
+                {"id": "req-explicit", "kind": "artifact", "description": "生成页面代码", "required": True, "status": "pending", "evidenceRefs": []},
+            ],
+            "convergenceState": {
+                "version": 3,
+                "goal": "实现 https://www.figma.com/design/abc?node-id=1-2 效果",
+                "bootstrapped": True,
+                "needsCausalEvidence": True,
+                "targets": [".figma", ".com"],
+                "resolvedTargets": [],
+                "unmatchedTargets": [".figma"],
+                "completionCriteria": [
+                    {"id": "locate:.figma", "kind": "locate", "target": ".figma", "required": True, "status": "pending"},
+                    {"id": "confirm_cause", "kind": "cause", "target": "*", "required": True, "status": "pending"},
+                ],
+                "convergenceReason": "strategy_exhausted",
+            },
+            "infoGainState": {
+                "consecutiveNoGainRounds": 4,
+                "opaqueGraceUsed": True,
+                "openDiscoveryDone": True,
+                "progressByScope": {"job": {"processed": 20, "seenCursors": ["p2"]}},
+                "verifiedRequirements": ["req-prev"],
+            },
+        }
+
+        conv = ensure_convergence_state(legacy_run)
+        ig = ensure_info_gain_state(legacy_run)
+
+        self.assertEqual(conv["version"], CONVERGENCE_STATE_VERSION)
+        self.assertFalse(conv.get("needsCausalEvidence"))
+        self.assertEqual(conv["targets"], [])
+        self.assertEqual([c["id"] for c in conv["completionCriteria"]], ["req-explicit"])
+        self.assertIsNone(conv["convergenceReason"])
+
+        self.assertEqual(ig["version"], INFO_GAIN_STATE_VERSION)
+        self.assertEqual(ig["consecutiveNoGainRounds"], 0)
+        self.assertNotIn("opaqueGraceUsed", ig)
+        self.assertNotIn("openDiscoveryDone", ig)
+        # Verified evidence, progress history, and executed actions are preserved
+        self.assertIn("page::url", legacy_run["factLedger"])
+        self.assertEqual(len(legacy_run["evidenceRecords"]), 1)
+        self.assertEqual(len(legacy_run["executionFacts"]["appliedMutations"]), 1)
+        self.assertEqual(ig["progressByScope"]["job"]["processed"], 20)
+        self.assertEqual(ig["verifiedRequirements"], ["req-prev"])
+
+    # Additional invariant checks: mixed batch, strategySwitchCount downgraded, repeated failure
+    def test_14_mixed_batch_with_new_observation_not_marked_stalled(self):
+        run = _make_run("检查多组件状态")
+        bootstrap_convergence_state(run, user_text=run["userGoal"])
+        f_a = normalize_tool_facts("browser_evaluate", {"selector": "#a"}, {"selector": "#a", "visible": True}, call_id="c1", page_version=1)
+        evaluate_batch_info_gain(run, f_a, page_version=1)
+
+        # Mixed batch: repeats #a (duplicate) AND adds #b (new_fact) -> must be unknown, NOT stalled
+        f_a_dup = normalize_tool_facts("browser_evaluate", {"selector": "#a"}, {"selector": "#a", "visible": True}, call_id="c2a", page_version=1)
+        f_b_new = normalize_tool_facts("browser_evaluate", {"selector": "#b"}, {"selector": "#b", "visible": False}, call_id="c2b", page_version=1)
+        rep = evaluate_batch_info_gain(run, [*f_a_dup, *f_b_new], page_version=1)
+        self.assertGreater(rep["counts"]["duplicate_observation"], 0)
+        self.assertGreater(rep["counts"]["new_fact"], 0)
+        self.assertEqual(rep["progress"], "unknown")
+        self.assertEqual(rep["consecutiveNoGainRounds"], 0)
+
+    def test_15_strategy_switch_count_is_observational_only_and_never_forces_stop(self):
+        run = _make_run("多路径调试")
+        bootstrap_convergence_state(run, user_text=run["userGoal"])
+        ig = ensure_info_gain_state(run)
+        ig["strategySwitchCount"] = 5  # High observational count must not force termination on streak=3
+
+        payload = {"selector": "#x", "visible": False}
+        evaluate_batch_info_gain(run, normalize_tool_facts("browser_evaluate", {"selector": "#x"}, payload, call_id="c0", page_version=1), page_version=1)
+        for cid in ("c1", "c2"):
+            evaluate_batch_info_gain(run, normalize_tool_facts("browser_evaluate", {"selector": "#x"}, payload, call_id=cid, page_version=1), page_version=1)
+        r3 = evaluate_batch_info_gain(run, normalize_tool_facts("browser_evaluate", {"selector": "#x"}, payload, call_id="c3", page_version=1), page_version=1)
+        ev3 = evaluate_convergence(run, info_gain_report=r3)
+        self.assertFalse(ev3["shouldConverge"])
+        self.assertEqual(ev3["decision"]["action"], "change_strategy")
+        self.assertNotEqual(ev3.get("reason"), "strategy_exhausted")
+
+    def test_16_default_enabled_convergence_integration_on_repeated_identical_failures(self):
+        """End-to-end integration test with taskConvergence enabled by default (not disabled)."""
         reg = ToolRegistry()
 
-        async def browser_snapshot(args):
-            return {"text": "RootWebArea", "pageRevision": 1}
+        async def broken_tool(_args):
+            raise RuntimeError("remote endpoint 503")
 
-        reg.register({"type": "function", "function": {"name": "browser_snapshot", "parameters": {"type": "object", "properties": {}}}}, browser_snapshot, classification="readonly")
+        async def other_tool(_args):
+            return {"ok": True}
 
-        calls = 0
+        reg.register({"type": "function", "function": {"name": "broken_api", "parameters": {"type": "object", "properties": {}}}}, broken_tool, classification="readonly")
+        reg.register({"type": "function", "function": {"name": "other_api", "parameters": {"type": "object", "properties": {}}}}, other_tool, classification="readonly")
 
-        class SlowModel:
+        step = 0
+
+        class RepeatingFailureModel:
             async def complete(self, config, key, messages, tools, delta, **kwargs):
-                nonlocal calls
-                calls += 1
-                if tools:
-                    return {"content": "", "tool_calls": [{"id": f"c{calls}", "type": "function", "function": {"name": "browser_snapshot", "arguments": "{}"}}]}
-                return {"content": "已达用户限制，输出阶段性结果。", "tool_calls": []}
+                nonlocal step
+                step += 1
+                if not tools:
+                    return {"content": "接口持续 503，已停止无效重试并汇报缺口。", "tool_calls": []}
+                return {"content": "", "tool_calls": [{"id": f"fail_{step}", "type": "function", "function": {"name": "broken_api", "arguments": "{}"}}]}
 
-        run, chat, ledger, rt, ctx, runner, sm = _make_sm_env(
-            reg, SlowModel(), user_text="对未知领域系统执行深度核查", settings={"executionLimits": {"maxModelRequests": 3}}
+        # Note: v3Flags NOT overridden -> taskConvergence is enabled by default!
+        run, _chat, _ledger, _rt, _ctx, _runner, sm = _make_sm_env(
+            reg,
+            RepeatingFailureModel(),
+            user_text="查询远程接口状态",
         )
         asyncio.run(sm.run())
-        self.assertLessEqual(run["metrics"]["modelRequests"], 3)
         self.assertEqual(run.get("executionOutcome"), "incomplete")
-        self.assertEqual(run.get("convergenceOutcome"), "partial")
+        self.assertIn(run.get("finalStopReason"), {"no_info_gain_converged", "blocker_unrecoverable"})
+        self.assertEqual(run.get("stopReason"), run.get("finalStopReason"))
+        self.assertNotEqual(run.get("stopReason"), "budget_soft_land")
+        self.assertLessEqual(run["metrics"]["modelRequests"], 8)
+
+    def test_17_convergence_snapshot_exposes_ambient_context_without_inferred_fields(self):
+        run = _make_run("核对报表")
+        ensure_task_requirement(run, req_id="req-1", kind="answer", description="输出核对结论", required=True)
+        bootstrap_convergence_state(run, user_text=run["userGoal"])
+        snap = build_convergence_snapshot(run)
+        self.assertIsInstance(snap, dict)
+        self.assertEqual(snap["goal"], "核对报表")
+        self.assertEqual(len(snap["unsatisfiedCriteria"]), 1)
+        task_snap = build_task_snapshot(run)
+        self.assertIn("convergence", task_snap)
 
 
 if __name__ == "__main__":

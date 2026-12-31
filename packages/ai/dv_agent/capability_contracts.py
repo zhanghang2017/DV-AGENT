@@ -330,6 +330,252 @@ def _find_available_preferred_tools(
     return preferred
 
 
+def get_active_scope_targets(run: dict | None) -> set[str] | None:
+    """Return active runtime-owned resource scope targets from run['confirmedConstraints'].
+
+    Never reads model-editable taskState.decisions. Invalidates constraints whose
+    profileId or workspaceKey no longer matches the current run context.
+    Returns None when no explicit resource scope constraint is active.
+    """
+    if not isinstance(run, dict):
+        return None
+    constraints = run.get("confirmedConstraints")
+    if not isinstance(constraints, list) or not constraints:
+        return None
+    run_profile = str(run.get("profileId") or "")
+    run_workspace = str(run.get("workspaceId") or run.get("workspacePath") or "")
+    for item in reversed(constraints):
+        if not isinstance(item, dict) or item.get("source") != "ask_user":
+            continue
+        raw_ids = item.get("allowedTargetIds")
+        if not isinstance(raw_ids, list) or not raw_ids:
+            continue
+        if item.get("profileId") and item["profileId"] != run_profile:
+            return None
+        if item.get("workspaceKey") and item["workspaceKey"] != run_workspace:
+            return None
+        return {tid.strip() for tid in raw_ids if isinstance(tid, str) and tid.strip()}
+    return None
+
+
+def check_write_scope(
+    allowed_targets: set[str] | None,
+    actual_targets: set[str] | None,
+    *,
+    tool_name: str = "",
+) -> None:
+    """Kernel-level set validation for explicit user-confirmed write scopes."""
+    if allowed_targets is None:
+        return
+    if actual_targets is None:
+        raise AppError(
+            "无法可靠确认操作影响范围",
+            "SCOPE_UNVERIFIABLE",
+            data={
+                **({"tool": tool_name} if tool_name else {}),
+                "allowedTargetIds": sorted(allowed_targets),
+            },
+        )
+    if not actual_targets.issubset(allowed_targets):
+        raise AppError(
+            "操作超出用户确认范围",
+            "SCOPE_VIOLATION",
+            data={
+                **({"tool": tool_name} if tool_name else {}),
+                "actualTargets": sorted(actual_targets),
+                "allowedTargetIds": sorted(allowed_targets),
+            },
+        )
+
+
+def _norm_ws_path(path: Any) -> str:
+    import os
+
+    if not isinstance(path, str) or not path.strip():
+        return ""
+    return os.path.normcase(os.path.normpath(path.strip()))
+
+
+def enforce_write_scope_pre_dispatch(
+    *,
+    run: dict,
+    tool_name: str,
+    desc: Any,
+    args: Any,
+    tool_cls: str | None = None,
+    parent_run: dict | None = None,
+) -> dict[str, Any]:
+    """Unconditionally enforce runtime-confirmed resource write scopes before tool dispatch.
+
+    Cannot be bypassed by disabling capabilityContracts, omitting capabilities metadata,
+    or invoking unknown/proxy/subtask tools.
+    For ScopedWorkers (runs with `parentRunId`), any non-readonly dispatch is fail-closed
+    and requires an active, unrevoked, identity-bound runtime `_workerWriteGrant`.
+    """
+    caps = getattr(desc, "capabilities", None) if desc is not None else None
+    caps_dict = caps if isinstance(caps, dict) else {}
+    effective_cls = tool_cls or (getattr(desc, "category", None) if desc is not None else None) or "unknown"
+    effect_type = getattr(desc, "effect_type", None) if desc is not None else None
+
+    is_trusted_non_mutating = (
+        effective_cls in ("readonly", "control", "navigation")
+        and effect_type != "mutation"
+        and effect_type != "artifact"
+        and caps_dict.get("mutatesPage") is not True
+        and caps_dict.get("access") not in ("write", "eval")
+    )
+    if is_trusted_non_mutating:
+        return {"checked": True, "reason": "trusted_non_mutating"}
+
+    # Worker fail-closed write authorization enforcement (V2).
+    if isinstance(run, dict) and run.get("parentRunId"):
+        grant = run.get("_workerWriteGrant")
+        if not isinstance(grant, dict):
+            raise AppError(
+                f"子任务缺少明确写入授权，拒绝执行 {tool_name}",
+                "WORKER_PERMISSION",
+                data={"tool": tool_name},
+            )
+        scope_id = str(grant.get("scopeId") or "").strip()
+        if not scope_id or grant.get("revoked") is True:
+            raise AppError(
+                f"子任务写入授权无效或已撤销，拒绝执行 {tool_name}",
+                "WORKER_PERMISSION",
+                data={"tool": tool_name, "scopeId": scope_id},
+            )
+        if isinstance(parent_run, dict):
+            if str(parent_run.get("mode") or "").strip().lower() in {"ask", "plan"}:
+                raise AppError(
+                    f"父任务当前处于只读模式，拒绝执行 {tool_name}",
+                    "WORKER_PERMISSION",
+                    data={"tool": tool_name, "scopeId": scope_id},
+                )
+            revoked = parent_run.get("_revokedWriteScopes")
+            if isinstance(revoked, (list, set, frozenset, tuple)) and scope_id in revoked:
+                raise AppError(
+                    f"子任务写入授权已撤销（scope={scope_id}），拒绝执行 {tool_name}",
+                    "WORKER_PERMISSION",
+                    data={"tool": tool_name, "scopeId": scope_id},
+                )
+            if str(parent_run.get("runId") or "") != str(grant.get("parentRunId") or ""):
+                raise AppError("子任务写入授权与父 Run 不匹配", "WORKER_PERMISSION", data={"tool": tool_name})
+            if str(parent_run.get("profileId") or "") != str(grant.get("profileId") or ""):
+                raise AppError("子任务写入授权与当前身份不匹配", "WORKER_PERMISSION", data={"tool": tool_name})
+            p_ws_id = str(parent_run.get("workspaceId") or "")
+            g_ws_id = str(grant.get("workspaceId") or "")
+            if p_ws_id or g_ws_id:
+                if p_ws_id != g_ws_id:
+                    raise AppError("子任务写入授权与当前工作区不匹配", "WORKER_PERMISSION", data={"tool": tool_name})
+            elif _norm_ws_path(parent_run.get("workspacePath")) != _norm_ws_path(grant.get("workspacePath")):
+                raise AppError("子任务写入授权与当前工作区路径不匹配", "WORKER_PERMISSION", data={"tool": tool_name})
+        if str(run.get("parentRunId") or "") != str(grant.get("parentRunId") or ""):
+            raise AppError("子任务写入授权与当前 Run 不匹配", "WORKER_PERMISSION", data={"tool": tool_name})
+        if str(run.get("profileId") or "") != str(grant.get("profileId") or ""):
+            raise AppError("子任务写入授权与当前身份不匹配", "WORKER_PERMISSION", data={"tool": tool_name})
+        grant_chat_id = str(grant.get("chatId") or "")
+        run_chat_id = str(run.get("chatId") or "")
+        if grant_chat_id and run_chat_id and grant_chat_id != run_chat_id:
+            raise AppError("子任务写入授权与当前会话不匹配", "WORKER_PERMISSION", data={"tool": tool_name})
+        allowed_tools = {str(t).strip() for t in (grant.get("allowedTools") or ()) if isinstance(t, str) and t.strip()}
+        if tool_name not in allowed_tools:
+            raise AppError(
+                f"工具 {tool_name} 未在子任务写入授权列表中",
+                "WORKER_PERMISSION",
+                data={"tool": tool_name, "scopeId": scope_id},
+            )
+        if (
+            caps_dict.get("workerWriteDelegatable") is not True
+            or caps_dict.get("conditionalWrite") is not True
+            or caps_dict.get("access") == "eval"
+        ):
+            raise AppError(
+                f"工具 {tool_name} 不具备受控条件写入能力，拒绝委派执行",
+                "SCOPE_UNVERIFIABLE",
+                data={"tool": tool_name, "scopeId": scope_id},
+            )
+        grant_targets = {str(t).strip() for t in (grant.get("allowedTargets") or ()) if isinstance(t, str) and t.strip()}
+        if not grant_targets:
+            raise AppError(
+                f"子任务写入目标范围为空，拒绝执行 {tool_name}",
+                "SCOPE_VIOLATION",
+                data={"tool": tool_name, "scopeId": scope_id},
+            )
+        parent_scope_targets = get_active_scope_targets(parent_run) if isinstance(parent_run, dict) else get_active_scope_targets(run)
+        if not parent_scope_targets:
+            raise AppError(
+                f"父任务缺少有效写入授权或授权已失效，拒绝执行 {tool_name}",
+                "WORKER_PERMISSION",
+                data={"tool": tool_name, "scopeId": scope_id},
+            )
+        effective_targets = grant_targets & parent_scope_targets
+        if not effective_targets:
+            raise AppError(
+                "子任务写入范围超出父任务当前有效授权",
+                "SCOPE_VIOLATION",
+                data={"tool": tool_name, "scopeId": scope_id},
+            )
+        resolver = getattr(desc, "resolve_write_targets", None) if desc is not None else None
+        if not callable(resolver):
+            check_write_scope(effective_targets, None, tool_name=tool_name)
+        raw_targets = resolver(args if isinstance(args, dict) else {})
+        if raw_targets is None:
+            actual_targets: set[str] | None = None
+        else:
+            ns = str(caps_dict.get("resourceNamespace") or "").strip()
+            actual_targets = set()
+            for item in raw_targets:
+                if not isinstance(item, str) or not item.strip():
+                    continue
+                clean = item.strip()
+                if ns and not clean.startswith(f"{ns}:"):
+                    clean = f"{ns}:{clean}"
+                actual_targets.add(clean)
+            if not actual_targets:
+                actual_targets = None
+        check_write_scope(effective_targets, actual_targets, tool_name=tool_name)
+        return {
+            "checked": True,
+            "reason": "worker_scope_verified",
+            "scopeId": scope_id,
+            "actualTargets": sorted(actual_targets or set()),
+            "allowedTargetIds": sorted(effective_targets),
+        }
+
+    allowed_targets = get_active_scope_targets(run)
+    if allowed_targets is None:
+        return {"checked": False, "reason": "no_scope_constraint"}
+
+    if caps_dict.get("access") == "eval":
+        check_write_scope(allowed_targets, None, tool_name=tool_name)
+
+    resolver = getattr(desc, "resolve_write_targets", None) if desc is not None else None
+    if callable(resolver):
+        raw_targets = resolver(args if isinstance(args, dict) else {})
+        if raw_targets is None:
+            actual_targets = None
+        else:
+            ns = str(caps_dict.get("resourceNamespace") or "").strip()
+            actual_targets = set()
+            for item in raw_targets:
+                if not isinstance(item, str) or not item.strip():
+                    continue
+                clean = item.strip()
+                if ns and not clean.startswith(f"{ns}:"):
+                    clean = f"{ns}:{clean}"
+                actual_targets.add(clean)
+        check_write_scope(allowed_targets, actual_targets, tool_name=tool_name)
+        return {
+            "checked": True,
+            "reason": "scope_verified",
+            "actualTargets": sorted(actual_targets or set()),
+            "allowedTargetIds": sorted(allowed_targets),
+        }
+
+    # Tool is mutating or unknown and does not provide resolve_write_targets -> fail closed.
+    check_write_scope(allowed_targets, None, tool_name=tool_name)
+    return {"checked": True, "reason": "scope_verified"}
+
+
 def check_capability_contract_pre_dispatch(
     *,
     run: dict,
@@ -353,6 +599,7 @@ def check_capability_contract_pre_dispatch(
     caps = getattr(desc, "capabilities", None)
     if not isinstance(caps, dict):
         return {"checked": False, "reason": "no_capabilities"}
+
     # Section 2.4 boundary: arbitrary script execution cannot be verified for internal capability semantics.
     if caps.get("access") == "eval":
         return {"checked": False, "reason": "arbitrary_script_boundary"}

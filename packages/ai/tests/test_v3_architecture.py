@@ -367,7 +367,7 @@ class V3CompletionAndEvidenceTests(unittest.TestCase):
 
 
 class V3ReferenceBudgetAndExploreTests(unittest.IsolatedAsyncioTestCase):
-    async def test_hard_reference_budget_enforces_outline_and_targeted_read_even_without_explore(self):
+    async def test_hard_reference_budget_blocks_slicing_and_returns_capacity_limit_without_explore(self):
         with tempfile.TemporaryDirectory() as tmp:
             skill_dir = Path(tmp) / "demo-skill"
             skill_dir.mkdir()
@@ -385,21 +385,22 @@ class V3ReferenceBudgetAndExploreTests(unittest.IsolatedAsyncioTestCase):
 
             register_workspace_tools(reg, session, run, dummy_host, config)
 
-            # Without explore registered, over-48K single large file returns outline instead of dumping full text.
+            # Without explore registered, over-48K single large file returns structured budget limit without slicing.
             out = await reg.call("skill_read", {"id": "s1", "file": "large.md"})
             self.assertIsInstance(out, dict)
             self.assertTrue(out.get("budgetLimited"))
+            self.assertFalse(out.get("fullFileLoaded"))
+            self.assertNotIn("preview", out)
             self.assertNotIn("exploreSuggestion", out)
 
-            # Targeted query/offset read still works when explore is disabled and respects 4K cap.
-            targeted = await reg.call("skill_read", {"id": "s1", "file": "large.md", "offset": 0, "limit": 8000})
-            self.assertEqual(targeted["limit"], 4000)
-            self.assertLessEqual(len(targeted["text"]), 4000)
-            self.assertTrue(targeted["exceptionBudgetApplied"])
+            # Slicing parameters (offset/limit/query) are strictly rejected for Skill files.
+            with self.assertRaises(AppError) as ctx_slice:
+                await reg.call("skill_read", {"id": "s1", "file": "large.md", "offset": 0, "limit": 8000})
+            self.assertEqual(ctx_slice.exception.code, "INVALID_TOOL_ARGS")
 
-            queried = await reg.call("skill_read", {"id": "s1", "file": "large.md", "query": "keyword-match"})
-            self.assertGreater(queried["matchCount"], 0)
-            self.assertLessEqual(len(queried["excerpt"]), 4000)
+            with self.assertRaises(AppError) as ctx_query:
+                await reg.call("skill_read", {"id": "s1", "file": "large.md", "query": "keyword-match"})
+            self.assertEqual(ctx_query.exception.code, "INVALID_TOOL_ARGS")
 
     async def test_explore_contract_fields_and_permission_isolation(self):
         # Permission isolation: write/eval/explore tools are stripped by guard_reads.
@@ -456,19 +457,12 @@ class V3ReferenceBudgetAndExploreTests(unittest.IsolatedAsyncioTestCase):
 
 
 class V41ReferenceRouterAndConvergenceTests(unittest.IsolatedAsyncioTestCase):
-    async def test_predictive_48k_budget_blocks_47k_plus_15k_and_3k_and_fake_targeted_read(self):
+    async def test_predictive_48k_budget_blocks_47k_plus_15k_and_3k_and_rejects_slicing_args(self):
         from dv_agent.reference_router import (
             HARD_BUDGET_CHARS,
-            is_genuine_targeted_read,
             release_inline_budget,
             reserve_inline_budget,
         )
-
-        # offset=0 without limit or empty query must NOT count as genuine targeted read
-        self.assertFalse(is_genuine_targeted_read({"id": "s1", "file": "a.md", "offset": 0}))
-        self.assertFalse(is_genuine_targeted_read({"id": "s1", "file": "a.md", "query": "   "}))
-        self.assertTrue(is_genuine_targeted_read({"id": "s1", "file": "a.md", "offset": 4000, "limit": 2000}))
-        self.assertTrue(is_genuine_targeted_read({"id": "s1", "file": "a.md", "query": "schema"}))
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -498,10 +492,10 @@ class V41ReferenceRouterAndConvergenceTests(unittest.IsolatedAsyncioTestCase):
             self.assertIsInstance(res3, dict)
             self.assertTrue(res3.get("budgetLimited"))
 
-            # Fake targeted read (offset=0, no limit) still blocked predictively
-            res_fake = await reg.call("skill_read", {"id": "s1", "file": "f3k.md", "offset": 0})
-            self.assertIsInstance(res_fake, dict)
-            self.assertTrue(res_fake.get("budgetLimited"))
+            # Slicing attempt (offset=0) is rejected with compatibility error
+            with self.assertRaises(AppError) as ctx_off:
+                await reg.call("skill_read", {"id": "s1", "file": "f3k.md", "offset": 0})
+            self.assertEqual(ctx_off.exception.code, "INVALID_TOOL_ARGS")
 
             # 47K + 500 -> fits within remaining 1000 chars and settles cleanly
             res_small = await reg.call("skill_read", {"id": "s1", "file": "f500.md"})

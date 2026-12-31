@@ -67,6 +67,7 @@ class StepContext:
     reset_streak: bool
     history_message_count: int = 0
     budget_meta: dict[str, Any] | None = None
+    force_tool_choice_none: bool = False
 
 
 class ContextService:
@@ -136,14 +137,10 @@ class ContextService:
             # enforces watermark/remaining budget limits without busting the KV prefix cache mid-run.
             desc = context.tools.descriptor(name) if hasattr(context.tools, "descriptor") else None
             if desc and desc.visibility_check:
-                already_dynamic = name in activated_set and not final_reply
+                already_dynamic = name in activated_set
                 if not already_dynamic and not desc.visibility_check(run):
                     return False
-            if final_reply and (
-                final_reply_text_only
-                or (not run.get("deliverables") and not run.get("confirmedDocumentTargets"))
-                or not (desc and desc.allow_in_final_reply_with_deliverables)
-            ):
+            if final_reply and final_reply_text_only:
                 return False
             entry = tool_entries.get(name)
             original_name = entry[3] if entry and entry[3] else name
@@ -165,10 +162,10 @@ class ContextService:
         tool_invoke_def = None
         if not workflow:
             raw_search = tool_entries.get("tool_search")
-            if raw_search and not final_reply and base_tool_allowed(raw_search[0]):
+            if raw_search and not (final_reply and final_reply_text_only) and base_tool_allowed(raw_search[0]):
                 tool_search_def = raw_search[0]
             raw_invoke = tool_entries.get("tool_invoke")
-            if raw_invoke and not final_reply and base_tool_allowed(raw_invoke[0]):
+            if raw_invoke and not (final_reply and final_reply_text_only) and base_tool_allowed(raw_invoke[0]):
                 tool_invoke_def = raw_invoke[0]
             for definition in tool_defs:
                 name = definition["function"]["name"]
@@ -180,17 +177,18 @@ class ContextService:
                 if exploring and is_deferred_fn(name):
                     unactivated_deferred.append(definition)
                     continue
-                if desc and desc.visibility_check and not final_reply:
+                if desc and desc.visibility_check:
                     # Monotonic tail-append for dynamically visible tools so unlocking them mid-run
                     # never shifts core_tools or invalidates the KV prefix cache.
-                    if name not in activated_set:
+                    if not final_reply and name not in activated_set:
                         activated_set.add(name)
                         activated_rank[name] = len(activated_order)
                         activated_order.append(name)
                         persisted_activated = run.setdefault("activatedTools", [])
                         if isinstance(persisted_activated, list) and name not in persisted_activated:
                             persisted_activated.append(name)
-                    activated_deferred_tools.append((activated_rank.get(name, len(activated_rank)), definition))
+                    if name in activated_set:
+                        activated_deferred_tools.append((activated_rank.get(name, len(activated_rank)), definition))
                     continue
                 if callable(is_deferred_fn) and is_deferred_fn(name):
                     if name not in activated_set and (tool_search_def is not None or name == "workspace_exec"):
@@ -212,10 +210,12 @@ class ContextService:
         def tool_allowed_by_name(name: str, _original: str = "") -> bool:
             return name in tool_entries and base_tool_allowed(tool_entries[name][0])
 
-        if final_reply and not tools:
+        if final_reply:
             context.active_tool_filter = lambda *_: False
+            context.final_reply_block_tools = True
         else:
             context.active_tool_filter = tool_allowed_by_name
+            context.final_reply_block_tools = False
         context.deferred_tool_names = frozenset(
             definition["function"]["name"] for definition in unactivated_deferred
         ) if tool_search_def is not None else frozenset()
@@ -339,44 +339,13 @@ class ContextService:
                     watermark_payload["deliverables"] = deliverables.snapshot(run)
 
         def _assemble_request(curr_history: list[dict], *, was_compacted: bool = False) -> dict[str, Any]:
+            # Stable prefix: only compaction-frozen pinned core skill specs belong before history.
             stable_skill_prefix: list[dict[str, Any]] = []
             if pinned_skills := pinned_skill_contents(chat):
                 stable_skill_prefix.append({
                     "role": "user",
                     "content": "[已加载的技能核心规范（跨压缩保留，无需重复调用 skill_read）]\n" + json.dumps(pinned_skills, ensure_ascii=False),
                 })
-            if archived := archived_skill_reads(chat):
-                stable_skill_prefix.append({
-                    "role": "user",
-                    "content": "[已归档的技能参考索引，按需用 skill_read 读取]\n" + json.dumps(archived, ensure_ascii=False),
-                })
-            if not final_reply and (archived_tools := archived_discovered_tool_schemas(
-                chat,
-                run,
-                context.tools,
-                allowed=tool_allowed_by_name,
-                visible_tool_names=visible_tool_names,
-            )):
-                stable_skill_prefix.append({
-                    "role": "user",
-                    "content": "[已压缩的扩展工具 Schema 快照（跨压缩保留，可直接通过 tool_invoke 调用）]\n" + json.dumps(archived_tools, ensure_ascii=False),
-                })
-
-            # Inject bounded (<= 4K tokens) active capability contracts & critical ContextResource recovery index.
-            if not final_reply and (run.get("activeCapabilityContracts") or run.get("contextResources") or run.get("capabilityDecisions")):
-                recovery_idx = build_compact_recovery_index(run)
-                if recovery_idx.get("contracts") or recovery_idx.get("resources") or recovery_idx.get("decisions"):
-                    payload_parts: dict[str, Any] = {}
-                    if recovery_idx.get("contracts"):
-                        payload_parts["activeContracts"] = recovery_idx["contracts"]
-                    if recovery_idx.get("decisions"):
-                        payload_parts["capabilityDecisions"] = recovery_idx["decisions"]
-                    if recovery_idx.get("resources"):
-                        payload_parts["contextResources"] = recovery_idx["resources"]
-                    stable_skill_prefix.append({
-                        "role": "user",
-                        "content": "[当前有效能力契约与关键上下文资源索引（跨压缩保留，按需用 ref 取回原文）]\n" + json.dumps(payload_parts, ensure_ascii=False),
-                    })
 
             ambient_messages: list[dict[str, Any]] = [{
                 "role": "user",
@@ -408,6 +377,38 @@ class ContextService:
                 ambient_messages.append({"role": "user", "content": node_prompt.strip()})
 
             tail_dynamic: list[dict[str, Any]] = []
+            # Dynamic / runtime-mutating recovery & archive indexes strictly stay in tail_dynamic
+            # so they never mutate the stable prefix or invalidate KV cache reuse.
+            if archived := archived_skill_reads(chat):
+                tail_dynamic.append({
+                    "role": "user",
+                    "content": "[已归档的技能参考索引，按需用 skill_read 读取]\n" + json.dumps(archived, ensure_ascii=False),
+                })
+            if not final_reply and (archived_tools := archived_discovered_tool_schemas(
+                chat,
+                run,
+                context.tools,
+                allowed=tool_allowed_by_name,
+                visible_tool_names=visible_tool_names,
+            )):
+                tail_dynamic.append({
+                    "role": "user",
+                    "content": "[已压缩的扩展工具 Schema 快照（跨压缩保留，可直接通过 tool_invoke 调用）]\n" + json.dumps(archived_tools, ensure_ascii=False),
+                })
+            if not final_reply and (run.get("activeCapabilityContracts") or run.get("contextResources") or run.get("capabilityDecisions")):
+                recovery_idx = build_compact_recovery_index(run)
+                if recovery_idx.get("contracts") or recovery_idx.get("resources") or recovery_idx.get("decisions"):
+                    payload_parts: dict[str, Any] = {}
+                    if recovery_idx.get("contracts"):
+                        payload_parts["activeContracts"] = recovery_idx["contracts"]
+                    if recovery_idx.get("decisions"):
+                        payload_parts["capabilityDecisions"] = recovery_idx["decisions"]
+                    if recovery_idx.get("resources"):
+                        payload_parts["contextResources"] = recovery_idx["resources"]
+                    tail_dynamic.append({
+                        "role": "user",
+                        "content": "[当前有效能力契约与关键上下文资源索引（跨压缩保留，按需用 ref 取回原文）]\n" + json.dumps(payload_parts, ensure_ascii=False),
+                    })
             if run.get("deliverables"):
                 tail_dynamic.append({"role": "user", "content": "[本轮文件交付状态，仅作数据参考]\n" + json.dumps(deliverables.snapshot(run), ensure_ascii=False)})
             artifacts_index = run.get("_artifactsIndex")
@@ -426,11 +427,7 @@ class ContextService:
                 lead = soft_land_model_instruction(soft_land_code or run.get("settleReasonCode"), soft_land_reason)
                 notice = (
                     lead
-                    + (
-                        "\n这是本轮最后一次执行机会，仅允许使用当前保留的交付工具提交已有成果，或直接输出完整总结与未完成项说明。"
-                        if tools
-                        else "\n当前已禁止调用任何工具。请勿输出任何工具调用或代码块伪调用，直接基于已有结果与上下文向用户输出完整总结，并明确说明未完成的部分及原因。"
-                    )
+                    + "\n当前已禁止调用任何工具。请勿输出任何工具调用或代码块伪调用，直接基于已有结果与上下文向用户输出完整总结，并明确说明未完成的部分及原因。"
                 )
                 tail_dynamic.append({"role": "user", "origin": "runtime", "content": notice})
             compact = chat.get("compact")
@@ -448,6 +445,7 @@ class ContextService:
             snap_facts = snapshot.get("facts") or {}
             has_snapshot_signal = bool(
                 snapshot.get("decisions")
+                or snapshot.get("confirmedConstraints")
                 or snapshot.get("openQuestions")
                 or snap_facts.get("resources")
                 or snap_facts.get("appliedMutationsCount")
@@ -458,7 +456,11 @@ class ContextService:
             )
             current_notes = run.get("taskState") if isinstance(run.get("taskState"), dict) else {}
             prev_notes = run.get("previousTaskState") if isinstance(run.get("previousTaskState"), dict) else {}
-            has_current_notes = any(current_notes.values())
+            has_current_notes = any(
+                bool(v)
+                for k, v in current_notes.items()
+                if not (k == "goal" and str(v or "").strip() == str(run.get("userGoal") or "").strip())
+            )
             has_prev_notes = any(prev_notes.values())
             recent_note_visible = any(
                 msg.get("role") == "tool"
@@ -504,6 +506,7 @@ class ContextService:
                     **({"goalRevisions": snapshot["goalRevisions"]} if snapshot["goalRevisions"] else {}),
                     **({"currentStep": snapshot["currentStep"]} if snapshot["currentStep"] else {}),
                     **({"decisions": snapshot["decisions"]} if snapshot["decisions"] else {}),
+                    **({"confirmedConstraints": snapshot["confirmedConstraints"]} if snapshot.get("confirmedConstraints") else {}),
                     **({"openQuestions": snapshot["openQuestions"]} if snapshot["openQuestions"] else {}),
                     "requirements": snapshot["requirementsSummary"],
                     "facts": snap_facts,
@@ -621,6 +624,19 @@ class ContextService:
 
             anchor_est: int | None = None
             anchor_status = "no_anchor"
+            prev_anchor_count = int(getattr(ledger, "last_message_count", 0) or 0)
+            prev_hist_slice_len = max(0, prev_anchor_count - 1 - len(stable_skill_prefix))
+            current_segments = {
+                "system_prompt": stable_prefix_fingerprint([prompt]),
+                "stable_skill_prefix": stable_prefix_fingerprint(stable_skill_prefix),
+                "history_prefix": stable_prefix_fingerprint(curr_history[:prev_hist_slice_len]) if prev_hist_slice_len > 0 else "",
+            }
+            next_segments = {
+                "system_prompt": current_segments["system_prompt"],
+                "stable_skill_prefix": current_segments["stable_skill_prefix"],
+                "history_prefix": stable_prefix_fingerprint(curr_history),
+            }
+            first_changed_segment: str | None = None
             if hasattr(ledger, "evaluate_token_anchor"):
                 anchor_est, anchor_status = ledger.evaluate_token_anchor(
                     stable_messages,
@@ -629,6 +645,8 @@ class ContextService:
                     model_id=model_id,
                     compact_gen=c_gen,
                 )
+                if hasattr(ledger, "detect_first_changed_segment"):
+                    first_changed_segment = ledger.detect_first_changed_segment(anchor_status, current_segments)
             elif hasattr(ledger, "estimate_with_anchor"):
                 legacy_est = ledger.estimate_with_anchor(stable_messages)
                 if isinstance(legacy_est, int) and legacy_est > 0:
@@ -647,6 +665,8 @@ class ContextService:
                     "ambientTokens": ambient_tokens,
                     "imageTokens": image_tokens,
                     "boundaryFingerprint": stable_prefix_fingerprint(stable_messages),
+                    "segmentFingerprints": next_segments,
+                    "firstChangedSegment": first_changed_segment,
                     "toolsFingerprint": tools_fp,
                     "modelId": model_id,
                     "configFingerprint": config_fp,
@@ -803,4 +823,5 @@ class ContextService:
             reset_streak=reset_streak,
             history_message_count=len(assembly["stable_messages"]),
             budget_meta=assembly["budget_meta"],
+            force_tool_choice_none=bool(final_reply),
         )

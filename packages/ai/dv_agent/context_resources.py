@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import json
+import re
 from typing import Any
 
 from .capability_contracts import ensure_v3_metrics, render_active_contracts_summary
@@ -15,6 +16,30 @@ DEFAULT_ACTIVE_RESOURCE_BUDGET_RATIO = 0.20
 DEFAULT_RECENT_PROTECT_BUDGET_RATIO = 0.15
 DEFAULT_RESIDENT_INDEX_MAX_TOKENS = 4000
 DEFAULT_SINGLE_RESOURCE_SUMMARY_MAX_TOKENS = 512
+
+_PLACEHOLDER_SUMMARY_RE = re.compile(
+    r"^(?:"
+    r"read_full_result|"
+    r"已(?:隔离)?探索(?:\s*\S+){0,2}|"
+    r"[\w./:\\-]+\.(?:md|txt|json|yaml|yml|py|ts|js|tsx|jsx|html|css|csv|xml)|"
+    r"\{\s*\}|\[\s*\]|null|none|n/a|\.\.\.|…"
+    r")$",
+    re.IGNORECASE,
+)
+
+
+def is_valid_resource_summary(summary: Any) -> bool:
+    """Return True only when summary contains a substantive non-placeholder conclusion."""
+    if not isinstance(summary, str):
+        return False
+    text = summary.strip()
+    if not text:
+        return False
+    if _PLACEHOLDER_SUMMARY_RE.match(text):
+        return False
+    if text.lower() in {"read_full_result", "empty", "no_findings", "none", "null", "{}", "[]"}:
+        return False
+    return True
 
 
 def _approx_tokens(text: str) -> int:
@@ -44,6 +69,7 @@ def register_context_resource(
     summary: str = "",
     source_call_id: str = "",
     has_summary: bool = False,
+    source: str = "runtime",
 ) -> dict[str, Any]:
     """Register or update a ContextResource entry on run['contextResources']."""
     clean_ref = str(ref or "").strip()
@@ -61,6 +87,7 @@ def register_context_resource(
 
     existing = next((r for r in resources if isinstance(r, dict) and r.get("ref") == clean_ref), None)
     clean_summary = _trim_to_token_cap(str(summary or "").strip(), DEFAULT_SINGLE_RESOURCE_SUMMARY_MAX_TOKENS)
+    valid_summary = is_valid_resource_summary(clean_summary)
     clean_reqs = [str(x).strip() for x in (related_requirement_ids or []) if isinstance(x, str) and x.strip()]
 
     if existing is not None:
@@ -80,12 +107,16 @@ def register_context_resource(
             existing["relatedRequirementIds"] = merged_reqs
         if last_accessed_round > int(existing.get("lastAccessedRound") or 0):
             existing["lastAccessedRound"] = int(last_accessed_round)
-        if clean_summary:
+        if valid_summary:
+            existing["summary"] = clean_summary
+        elif clean_summary and not existing.get("summary"):
             existing["summary"] = clean_summary
         if source_call_id:
             existing["sourceCallId"] = str(source_call_id)
+        if source == "runtime" or not existing.get("source"):
+            existing["source"] = source
         if has_summary:
-            existing["hasSummary"] = True
+            existing["hasSummary"] = valid_summary or is_valid_resource_summary(existing.get("summary"))
         existing["superseded"] = False
         return existing
 
@@ -96,7 +127,8 @@ def register_context_resource(
         "lastAccessedRound": int(last_accessed_round or 0),
         "rereadWeight": 0,
         "superseded": False,
-        "hasSummary": bool(has_summary),
+        "hasSummary": bool(has_summary and valid_summary),
+        "source": source,
     }
     if version is not None and str(version).strip():
         entry["version"] = str(version).strip()
@@ -135,11 +167,16 @@ def mark_resource_summarized(run: dict, ref: str, summary: str = "") -> bool:
     resources = run.get("contextResources")
     if not isinstance(resources, list):
         return False
+    clean = _trim_to_token_cap(str(summary or "").strip(), DEFAULT_SINGLE_RESOURCE_SUMMARY_MAX_TOKENS)
     for r in resources:
         if isinstance(r, dict) and r.get("ref") == ref:
+            candidate = clean if clean else str(r.get("summary") or "").strip()
+            if not is_valid_resource_summary(candidate):
+                r["hasSummary"] = False
+                return False
             r["hasSummary"] = True
-            if summary:
-                r["summary"] = _trim_to_token_cap(summary, DEFAULT_SINGLE_RESOURCE_SUMMARY_MAX_TOKENS)
+            if clean:
+                r["summary"] = clean
             return True
     return False
 

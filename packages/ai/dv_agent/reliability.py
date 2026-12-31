@@ -264,6 +264,7 @@ def completion_record(run, pending, missing, chat=None):
     explicit_str = explicit_outcome.strip() if isinstance(explicit_outcome, str) and explicit_outcome.strip() else ""
     if explicit_str and explicit_str != "completed":
         outcome = explicit_str
+        can_complete = False
     elif has_blocker:
         outcome = "blocked"
     elif degraded_violates_required:

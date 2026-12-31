@@ -78,8 +78,25 @@ export interface ArtifactMeta{
   mimeType:string;
   version?:string;
   digest?:string;
+  storageScope?:'draft'|'session';
+  verified?:boolean;
   sizeBytes:number;
   updatedAt:number;
+}
+
+function artifactVersion(storageScope:'draft'|'session',digest:string,runId?:string):string{
+  return storageScope==='draft'&&runId?`draft:${runKey(runId)}:${digest}`:`session:${digest}`;
+}
+
+export interface ArtifactWriteOptions{
+  append?:boolean;
+  createOnly?:boolean;
+}
+
+export interface ArtifactEditOptions{
+  expectedVersion?:string;
+  expectedDigest?:string;
+  expectedStorageScope?:'draft'|'session';
 }
 
 /** Per-conversation controlled artifact workspace with safe artifact:// URL mapping. */
@@ -96,7 +113,40 @@ function isHelperScript(name:string){
 }
 
 export class ArtifactsStore{
+  private targetLocks=new Map<string,Promise<void>>();
+
   constructor(private directory:string){}
+
+  private async normalizeLockKey(target:string):Promise<string>{
+    const resolvedBase=this.baseDir();
+    let realBase=resolvedBase;
+    try{
+      realBase=await realpath(resolvedBase);
+    }catch{
+      // Base directory may not exist yet before the first write.
+    }
+    const rel=path.relative(resolvedBase,path.resolve(target));
+    const canonical=path.resolve(realBase,rel);
+    return process.platform==='win32'?canonical.toLowerCase():canonical;
+  }
+
+  private async withTargetLock<T>(target:string,fn:()=>Promise<T>):Promise<T>{
+    const key=await this.normalizeLockKey(target);
+    const prev=this.targetLocks.get(key)??Promise.resolve();
+    let release!:()=>void;
+    const gate=new Promise<void>(resolve=>{release=resolve;});
+    const tail=prev.then(()=>gate,()=>gate);
+    this.targetLocks.set(key,tail);
+    await prev.catch(()=>{});
+    try{
+      return await fn();
+    }finally{
+      release();
+      if(this.targetLocks.get(key)===tail){
+        this.targetLocks.delete(key);
+      }
+    }
+  }
 
   private baseDir(){return path.resolve(this.directory);}
 
@@ -160,13 +210,18 @@ export class ArtifactsStore{
     return realTarget;
   }
 
-  async write(chatId:string,filename:unknown,content:unknown,encoding:'utf8'|'base64'='utf8',runId?:string,append=false):Promise<ArtifactMeta>{
-    if(typeof content!=='string')throw new Error('产物内容必须为字符串');
-    const chunk=encoding==='base64'?Buffer.from(content,'base64'):Buffer.from(content,'utf8');
-    if(chunk.byteLength>MAX_ARTIFACT_BYTES)throw new Error('产物文件超过 10 MiB 大小上限');
-    const relative=normalizeArtifactName(filename);
-    if(isRunDirectory(relative.split('/')[0]))throw new Error('内部产物目录不可写');
-    const {name,dir,target}=this.resolvePath(chatId,runId?this.draftName(runId,relative):relative);
+  private async writeUnlocked(
+    chatId:string,
+    relative:string,
+    name:string,
+    dir:string,
+    target:string,
+    chunk:Buffer,
+    storageScope:'draft'|'session',
+    runId:string|undefined,
+    append:boolean,
+    createOnly:boolean,
+  ):Promise<ArtifactMeta>{
     await mkdir(dir,{recursive:true});
     const dirStat=await lstat(dir);
     if(dirStat.isSymbolicLink())throw new Error('产物目录不允许包含符号链接');
@@ -199,75 +254,168 @@ export class ArtifactsStore{
       }
     }
     await mkdir(path.dirname(target),{recursive:true});
-    // Publish a complete revision so concurrent readers cannot see a partial overwrite.
-    const temporary=path.join(path.dirname(target),`.write-${randomUUID()}`);
-    const file=await open(temporary,'wx');
-    try{
-      try{await file.writeFile(buf);}finally{await file.close();}
-      await rename(temporary,target);
-    }finally{
-      await rm(temporary,{force:true});
+    const expectedDigest=createHash('sha256').update(buf).digest('hex');
+    if(createOnly){
+      // Exclusive creation via O_CREAT | O_EXCL guarantees existing files are never overwritten.
+      let file;
+      try{
+        file=await open(target,'wx');
+      }catch(error:any){
+        if(error?.code==='EEXIST'){
+          const existsErr:any=new Error(`文件已存在，排他创建已拒绝覆盖：${relative}`);
+          existsErr.code='ALREADY_EXISTS';
+          throw existsErr;
+        }
+        throw error;
+      }
+      try{
+        await file.writeFile(buf);
+      }finally{
+        await file.close();
+      }
+    }else{
+      // Publish a complete revision so concurrent readers cannot see a partial overwrite.
+      const temporary=path.join(path.dirname(target),`.write-${randomUUID()}`);
+      const file=await open(temporary,'wx');
+      try{
+        try{await file.writeFile(buf);}finally{await file.close();}
+        await rename(temporary,target);
+      }finally{
+        await rm(temporary,{force:true});
+      }
     }
     const realTarget=await this.assertExistingWithin(dir,target);
+    const actualBuf=await readFile(realTarget);
+    const actualDigest=createHash('sha256').update(actualBuf).digest('hex');
+    if(actualDigest!==expectedDigest){
+      const verifyErr:any=new Error(`写后内容核验失败：${relative}`);
+      verifyErr.code='WRITE_VERIFICATION_FAILED';
+      throw verifyErr;
+    }
     const st=await stat(realTarget);
     const meta=this.meta(chatId,name,target,st.size,Math.round(st.mtimeMs));
-    meta.version=randomUUID();
-    meta.digest=createHash('sha256').update(buf).digest('hex');
+    meta.storageScope=storageScope;
+    meta.digest=actualDigest;
+    meta.version=artifactVersion(storageScope,actualDigest,runId);
+    meta.verified=true;
     return runId?{...meta,name:relative}:meta;
   }
 
-  async edit(chatId:string,filename:unknown,edits:unknown,runId?:string):Promise<ArtifactMeta&{replacements:number;previews:string[]}>{
+  async write(
+    chatId:string,
+    filename:unknown,
+    content:unknown,
+    encoding:'utf8'|'base64'='utf8',
+    runId?:string,
+    appendOrOptions:boolean|ArtifactWriteOptions=false,
+  ):Promise<ArtifactMeta>{
+    const opts:ArtifactWriteOptions=typeof appendOrOptions==='boolean'?{append:appendOrOptions}:(appendOrOptions??{});
+    const append=opts.append===true;
+    const createOnly=opts.createOnly===true;
+    if(createOnly&&append)throw new Error('排他新建模式禁止追加写入');
+    if(createOnly&&encoding!=='utf8')throw new Error('排他新建模式仅支持 UTF-8 文本');
+    if(typeof content!=='string')throw new Error('产物内容必须为字符串');
+    const chunk=encoding==='base64'?Buffer.from(content,'base64'):Buffer.from(content,'utf8');
+    if(chunk.byteLength>MAX_ARTIFACT_BYTES)throw new Error('产物文件超过 10 MiB 大小上限');
+    const relative=normalizeArtifactName(filename);
+    if(isRunDirectory(relative.split('/')[0]))throw new Error('内部产物目录不可写');
+    const storageScope:'draft'|'session'=runId?'draft':'session';
+    const {name,dir,target}=this.resolvePath(chatId,runId?this.draftName(runId,relative):relative);
+    return this.withTargetLock(target,()=>this.writeUnlocked(chatId,relative,name,dir,target,chunk,storageScope,runId,append,createOnly));
+  }
+
+  async edit(
+    chatId:string,
+    filename:unknown,
+    edits:unknown,
+    runId?:string,
+    options:ArtifactEditOptions={},
+  ):Promise<ArtifactMeta&{replacements:number;previews:string[]}>{
     if(!Array.isArray(edits)||edits.length===0||edits.length>50){
       throw new Error('edits 必须为包含 1 到 50 项的非空数组');
     }
     const relative=normalizeArtifactName(filename);
     if(isRunDirectory(relative.split('/')[0]))throw new Error('内部产物目录不可写');
+    const storageScope:'draft'|'session'=runId?'draft':'session';
+    const expectedScope=options.expectedStorageScope;
+    if(expectedScope&&expectedScope!==storageScope){
+      const scopeErr:any=new Error(`目标存储作用域不匹配：预期 ${expectedScope}，实际 ${storageScope}`);
+      scopeErr.code='TARGET_SCOPE_MISMATCH';
+      throw scopeErr;
+    }
+    if(typeof options.expectedVersion==='string'&&options.expectedVersion.trim()){
+      const ev=options.expectedVersion.trim();
+      const expectedPrefix=storageScope==='draft'&&runId?`draft:${runKey(runId)}:`:'session:';
+      if(!ev.startsWith(expectedPrefix)){
+        const scopeErr:any=new Error(`版本作用域不匹配（禁止跨草稿与会话原件编辑）：${relative}`);
+        scopeErr.code='TARGET_SCOPE_MISMATCH';
+        throw scopeErr;
+      }
+    }
     const targetName=runId?this.draftName(runId,relative):relative;
-    const realTarget=await this.resolveExisting(chatId,targetName);
-    const st=await stat(realTarget);
-    if(st.size>MAX_ARTIFACT_BYTES)throw new Error('产物文件超过 10 MiB 大小上限');
-    const original=await readFile(realTarget,'utf8');
-    const located:Array<{start:number;end:number;replacement:string}>=[];
-    for(let idx=0;idx<edits.length;idx++){
-      const item=edits[idx];
-      const prefix=`第 ${idx+1} 项 edit `;
-      if(!item||typeof item!=='object'||Array.isArray(item)){
-        throw new Error(`${prefix}必须为包含 target 和 replacement 的对象`);
+    const {name,dir,target}=this.resolvePath(chatId,targetName);
+    return this.withTargetLock(target,async()=>{
+      const realTarget=await this.resolveExisting(chatId,targetName);
+      const st=await stat(realTarget);
+      if(st.size>MAX_ARTIFACT_BYTES)throw new Error('产物文件超过 10 MiB 大小上限');
+      const originalBuf=await readFile(realTarget);
+      const originalDigest=createHash('sha256').update(originalBuf).digest('hex');
+      const originalVersion=artifactVersion(storageScope,originalDigest,runId);
+      if(typeof options.expectedVersion==='string'&&options.expectedVersion.trim()&&options.expectedVersion.trim()!==originalVersion){
+        const conflictErr:any=new Error(`文件版本已变化，拒绝过期编辑：${relative}`);
+        conflictErr.code='VERSION_CONFLICT';
+        throw conflictErr;
       }
-      const {target,replacement}=item as {target?:unknown;replacement?:unknown};
-      if(typeof target!=='string'||target.length===0||typeof replacement!=='string'){
-        throw new Error(`${prefix}需要非空字符串 target 和字符串 replacement`);
+      if(typeof options.expectedDigest==='string'&&options.expectedDigest.trim()&&options.expectedDigest.trim()!==originalDigest){
+        const conflictErr:any=new Error(`文件内容摘要已变化，拒绝过期编辑：${relative}`);
+        conflictErr.code='VERSION_CONFLICT';
+        throw conflictErr;
       }
-      if(target===replacement){
-        throw new Error(`${prefix}replacement 与 target 完全相同，无需重复替换`);
+      const original=originalBuf.toString('utf8');
+      const located:Array<{start:number;end:number;replacement:string}>=[];
+      for(let idx=0;idx<edits.length;idx++){
+        const item=edits[idx];
+        const prefix=`第 ${idx+1} 项 edit `;
+        if(!item||typeof item!=='object'||Array.isArray(item)){
+          throw new Error(`${prefix}必须为包含 target 和 replacement 的对象`);
+        }
+        const {target:editTarget,replacement}=item as {target?:unknown;replacement?:unknown};
+        if(typeof editTarget!=='string'||editTarget.length===0||typeof replacement!=='string'){
+          throw new Error(`${prefix}需要非空字符串 target 和字符串 replacement`);
+        }
+        if(editTarget===replacement){
+          throw new Error(`${prefix}replacement 与 target 完全相同，无需重复替换`);
+        }
+        const first=original.indexOf(editTarget);
+        if(first===-1){
+          const hint=closestLineHint(original,editTarget);
+          throw new Error(`${prefix}未在产物中找到目标文本片段：${editTarget.slice(0,80)}${hint}`);
+        }
+        if(original.indexOf(editTarget,first+1)!==-1){
+          throw new Error(`${prefix}目标文本片段匹配多处，请补充更多上下文使其唯一：${editTarget.slice(0,80)}`);
+        }
+        located.push({start:first,end:first+editTarget.length,replacement});
       }
-      const first=original.indexOf(target);
-      if(first===-1){
-        const hint=closestLineHint(original,target);
-        throw new Error(`${prefix}未在产物中找到目标文本片段：${target.slice(0,80)}${hint}`);
+      located.sort((a,b)=>a.start-b.start);
+      for(let i=1;i<located.length;i++){
+        if(located[i].start<located[i-1].end)throw new Error('多个 edit 的目标区间存在重叠');
       }
-      if(original.indexOf(target,first+1)!==-1){
-        throw new Error(`${prefix}目标文本片段匹配多处，请补充更多上下文使其唯一：${target.slice(0,80)}`);
+      let updated='',cursor=0;
+      const updatedRanges:Array<{start:number;end:number}>=[];
+      for(const span of located){
+        updated+=original.slice(cursor,span.start);
+        const newStart=updated.length;
+        updated+=span.replacement;
+        updatedRanges.push({start:newStart,end:updated.length});
+        cursor=span.end;
       }
-      located.push({start:first,end:first+target.length,replacement});
-    }
-    located.sort((a,b)=>a.start-b.start);
-    for(let i=1;i<located.length;i++){
-      if(located[i].start<located[i-1].end)throw new Error('多个 edit 的目标区间存在重叠');
-    }
-    let updated='',cursor=0;
-    const updatedRanges:Array<{start:number;end:number}>=[];
-    for(const span of located){
-      updated+=original.slice(cursor,span.start);
-      const newStart=updated.length;
-      updated+=span.replacement;
-      updatedRanges.push({start:newStart,end:updated.length});
-      cursor=span.end;
-    }
-    updated+=original.slice(cursor);
-    const previews=updatedRanges.map(r=>updated.slice(Math.max(0,r.start-40),Math.min(updated.length,r.end+40)));
-    const meta=await this.write(chatId,relative,updated,'utf8',runId);
-    return {...meta,replacements:located.length,previews};
+      updated+=original.slice(cursor);
+      const updatedBuf=Buffer.from(updated,'utf8');
+      if(updatedBuf.byteLength>MAX_ARTIFACT_BYTES)throw new Error('产物文件超过 10 MiB 大小上限');
+      const previews=updatedRanges.map(r=>updated.slice(Math.max(0,r.start-40),Math.min(updated.length,r.end+40)));
+      const meta=await this.writeUnlocked(chatId,relative,name,dir,target,updatedBuf,storageScope,runId,false,false);
+      return {...meta,replacements:located.length,previews};
+    });
   }
 
   draftName(runId:string,filename:unknown){
@@ -365,7 +513,7 @@ export class ArtifactsStore{
     }
   }
 
-  async read(chatId:string,filename:unknown,options:{offset?:unknown;limit?:unknown}={}){
+  async read(chatId:string,filename:unknown,options:{offset?:unknown;limit?:unknown;runId?:string;storageScope?:'draft'|'session'}={}){
     const {name,dir,target}=this.resolvePath(chatId,filename);
     const realTarget=await this.assertExistingWithin(dir,target);
     const st=await stat(realTarget);
@@ -375,11 +523,15 @@ export class ArtifactsStore{
     const limit=Math.min(MAX_READ_LIMIT,Math.trunc(rawLimit));
     const rawOffset=options.offset===undefined?0:Number(options.offset);
     if(!Number.isFinite(rawOffset)||rawOffset<0)throw new Error('无效起始偏移量');
-    const text=await readFile(realTarget,'utf8');
+    const rawBuf=await readFile(realTarget);
+    const digest=createHash('sha256').update(rawBuf).digest('hex');
+    const storageScope:'draft'|'session'=options.storageScope??(name.startsWith(`${RUN_DRAFTS}/`)?'draft':'session');
+    const version=artifactVersion(storageScope,digest,options.runId);
+    const text=rawBuf.toString('utf8');
     const offset=Math.min(text.length,Math.trunc(rawOffset));
     const slice=text.slice(offset,offset+limit);
     const nextOffset=offset+slice.length<text.length?offset+slice.length:null;
-    return {name,path:target,previewUrl:this.previewUrl(chatId,name),mimeType:artifactMimeType(name),sizeBytes:st.size,offset,limit,hasMore:nextOffset!==null,nextOffset,content:slice};
+    return {name,path:target,previewUrl:this.previewUrl(chatId,name),mimeType:artifactMimeType(name),sizeBytes:st.size,digest,version,storageScope,offset,limit,hasMore:nextOffset!==null,nextOffset,content:slice};
   }
 
   async list(chatId:string,options:{includeInternal?:boolean;deliverablesOnly?:boolean;runId?:string}={}):Promise<ArtifactMeta[]>{

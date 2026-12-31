@@ -167,6 +167,9 @@ class TestTodoStateMechanisms(unittest.IsolatedAsyncioTestCase):
 
         _rt, _session, context, run, chat, ledger = _make_runtime_env(complete)
 
+        # Test the circuit breaker independently of the earlier stall guard.
+        _session.config.settings["v3Flags"] = {"taskConvergence": False}
+
         async def flaky(_args):
             raise AppError("工具暂时不可用", "TEMP_ERR")
 

@@ -107,7 +107,7 @@ class TestParallelOrchestration(unittest.IsolatedAsyncioTestCase):
             )
         self.assertEqual(ctx.exception.code, "BUDGET_LOW")
 
-    async def test_worker_consumption_does_not_spend_parent_allowance(self):
+    async def test_worker_consumption_shares_parent_root_budget(self):
         settings = {"skills": [], "executionLimits": {"maxModelRequests": 10}}
         run = {"runId": "parent", "tabId": "tab"}
         ledger = ExecutionLedger(run, settings)
@@ -115,9 +115,8 @@ class TestParallelOrchestration(unittest.IsolatedAsyncioTestCase):
         rt = SimpleNamespace(config=SimpleNamespace(settings=settings), execution=ledger,
                              model=None, checkpoint=None)
         context = RunContext(run, {"id": "chat", "messages": []}, {}, "", ToolRegistry(), rt)
-        include_descendants = False
 
-        class EightRequests:
+        class GreedyWorker:
             async def execute(self, child):
                 budget = child.runtime.execution
                 for _ in range(8):
@@ -127,38 +126,24 @@ class TestParallelOrchestration(unittest.IsolatedAsyncioTestCase):
                     budget.record_usage(record, {"promptTokens": 10, "completionTokens": 3, "cachedTokens": 5})
                     await asyncio.sleep(0)
                     budget.finish(record, "succeeded")
-                with self_test.assertRaises(BudgetExceeded):
-                    budget.check(model=True)
-                # An eventual grandchild is reported once, without inflating own metrics.
-                child.run["descendantMetrics"] = {"modelRequests": 2} if include_descendants else {}
                 child.run["executionOutcome"] = "completed"
                 child.chat["messages"].append({"role": "assistant", "content": "done"})
 
-        self_test = self
-        for batch in range(2):
-            result = await run_parallel_tasks(
-                context, {"tasks": [{"id": "a", "prompt": "a"}, {"id": "b", "prompt": "b"}]},
-                executor_cls=EightRequests, registry_cls=ToolRegistry, context_cls=RunContext)
-            self.assertTrue(all(item["ok"] for item in result["results"]))
-            if batch == 0:
-                self.assertEqual(run["descendantMetrics"]["modelRequests"], 16)
-                self.assertEqual(run["metrics"]["modelRequests"] + run["descendantMetrics"]["modelRequests"], 20)
-                include_descendants = True
+        result = await run_parallel_tasks(
+            context, {"tasks": [{"id": "a", "prompt": "a"}, {"id": "b", "prompt": "b"}]},
+            executor_cls=GreedyWorker, registry_cls=ToolRegistry, context_cls=RunContext)
+        # Combined parent (4) + workers (max 4) must reserve the last 2 requests for the main task (root limit 10).
         self.assertEqual(run["metrics"]["modelRequests"], 4)
-        self.assertEqual(run["descendantMetrics"]["modelRequests"], 36)
-        self.assertEqual(run["descendantMetrics"]["completionTokens"], 96)
-        self.assertEqual(run["descendantMetrics"]["promptTokens"], 320)
-        for _ in range(6):
-            ledger.check(model=True)
-            record = ledger.model_record()
-            ledger.begin(record, "model")
-            ledger.finish(record, "succeeded")
-        with self.assertRaises(BudgetExceeded):
-            ledger.check(model=True)
+        self.assertEqual(run["descendantMetrics"]["modelRequests"], 4)
+        self.assertEqual(ledger.total_model_requests(), 8)
+        self.assertEqual(ledger.remaining_model_requests(), 2)
+        self.assertFalse(all(item["ok"] for item in result["results"]))
+        # Main task can still use its reserved last 2 requests.
+        ledger.check(model=True)
 
-    async def test_failed_worker_is_accounted_without_changing_sibling_budget(self):
+    async def test_failed_worker_is_accounted_within_shared_root_budget(self):
         run = {"runId": "parent", "tabId": "tab"}
-        settings = {"skills": [], "executionLimits": {"maxModelRequests": 8}}
+        settings = {"skills": [], "executionLimits": {"maxModelRequests": 12}}
         ledger = ExecutionLedger(run, settings)
         parent = SimpleNamespace(config=SimpleNamespace(settings=settings), execution=ledger, model=None, checkpoint=None)
 
@@ -178,11 +163,12 @@ class TestParallelOrchestration(unittest.IsolatedAsyncioTestCase):
 
         result = await run_parallel_tasks(
             RunContext(run, {"messages": []}, {}, "", ToolRegistry(), parent),
-            {"tasks": [{"id": "fail", "prompt": "fail"}, {"id": "ok", "prompt": "ok"}]},
+            {"tasks": [{"id": "fail", "prompt": "fail"}, {"id": "ok", "prompt": "ok", "lifecycle": "run_scoped"}]},
             executor_cls=Worker, registry_cls=ToolRegistry, context_cls=RunContext)
         self.assertEqual([r["ok"] for r in result["results"]], [False, True])
         self.assertEqual(run["metrics"]["modelRequests"], 0)
         self.assertEqual(run["descendantMetrics"]["modelRequests"], 10)
+        self.assertEqual(ledger.total_model_requests(), 10)
 
     async def test_summary_is_metered_and_skipped_when_request_or_time_budget_is_exhausted(self):
         run = {"runId": "worker"}
@@ -230,20 +216,21 @@ class TestParallelOrchestration(unittest.IsolatedAsyncioTestCase):
         class ExhaustedWorker:
             async def execute(self, child):
                 budget = child.runtime.execution
+                child.chat["messages"].append({"role": "tool", "tool_call_id": "read", "content": "observed evidence"})
                 for _ in range(8):
                     record = budget.model_record()
                     budget.begin(record, "model")
                     budget.finish(record, "succeeded")
-                child.chat["messages"].append({"role": "tool", "tool_call_id": "read", "content": "observed evidence"})
                 budget.check(model=True)
 
         result = await run_parallel_tasks(
             RunContext(run, {"messages": []}, {}, "", ToolRegistry(), parent),
-            {"tasks": [{"id": "exhausted", "prompt": "research"}]},
+            {"tasks": [{"id": "exhausted", "prompt": "research", "lifecycle": "run_scoped"}]},
             executor_cls=ExhaustedWorker, registry_cls=ToolRegistry, context_cls=RunContext)
         self.assertTrue(result["results"][0]["partial"])
         self.assertEqual(result["results"][0]["partialOutput"], "observed evidence")
-        self.assertEqual(run["descendantMetrics"]["modelRequests"], 8)
+        self.assertEqual(run["descendantMetrics"]["modelRequests"], 6)
+        self.assertEqual(ledger.remaining_model_requests(), 2)
         model.complete.assert_not_awaited()
 
     async def test_runtime_stop_persists_terminal_workers_and_isolates_other_session(self):

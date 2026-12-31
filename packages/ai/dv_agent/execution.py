@@ -3,6 +3,7 @@ import copy
 import hashlib
 import json
 import re
+import threading
 import time
 import asyncio
 import inspect
@@ -22,6 +23,7 @@ DEFAULT_LIMITS = {
     "maxWaitingMs": DEFAULT_MAX_WAITING_MS,
 }
 DEFAULT_SAFETY_MAX_REQUESTS = 100
+MAIN_RESERVED_MODEL_REQUESTS = 2
 DEFAULT_TOOL_CLEAR = {"toolClearTriggerTokens": 72000}
 NOTE_FIELDS = {"goal", "currentStep", "completed", "pending", "blockers", "references"}
 OPTIONAL_NOTE_FIELDS = {"decisions", "openQuestions"}
@@ -146,6 +148,10 @@ def validate_notes(value, chat):
     if len(json.dumps(value, ensure_ascii=False).encode("utf-8")) > 16384:
         raise AppError("任务笔记不得超过 16 KiB")
     ids = {trace["id"] for trace in chat["traces"]}
+    for question in value.get("openQuestions", []):
+        refs = question.get("references", [])
+        if not isinstance(refs, list) or any(not isinstance(ref, str) or ref not in ids for ref in refs):
+            raise AppError("问题引用必须是已有工具调用 ID 列表", "INVALID_ARGUMENT")
     invalid = [ref for ref in value["references"] if ref not in ids]
     if invalid:
         raise AppError("任务笔记引用了不存在的工具调用；references 可为空。" + json.dumps(
@@ -154,10 +160,14 @@ def validate_notes(value, chat):
 
 
 class ExecutionLedger:
-    def __init__(self, run, settings, clock=None, waiting_source=None):
+    def __init__(self, run, settings, clock=None, waiting_source=None, *, parent_ledger=None):
         self.run, self.clock = run, clock
-        self.waiting_source = waiting_source
-        self.waiting_origin = waiting_source() if waiting_source else 0
+        self.parent_ledger = parent_ledger
+        self.root_ledger = parent_ledger.root_ledger if parent_ledger is not None else self
+        self._budget_lock = self.root_ledger._budget_lock if parent_ledger is not None else threading.Lock()
+        self._shared_descendant_model_requests = 0
+        self.waiting_source = waiting_source or (parent_ledger.waiting_ms if parent_ledger is not None else None)
+        self.waiting_origin = self.waiting_source() if self.waiting_source else 0
         limits = settings.get("executionLimits") or {}
         self.limits = {key: limits.get(key, default) for key, default in DEFAULT_LIMITS.items()}
         for key, default in DEFAULT_LIMITS.items():
@@ -214,6 +224,7 @@ class ExecutionLedger:
         self.anchor_model_id = ""
         self.anchor_dynamic_tokens = 0
         self.anchor_compact_gen = 0
+        self.anchor_segment_fingerprints: dict[str, str] = {}
         self.last_anchor_invalid_reason = "no_anchor"
         self._usage_calibration: dict[tuple[str, str, str], list[tuple[int, int]]] = {}
         # Restore persisted loop detector checkpoint (digests + alert/block/waiting state only).
@@ -305,16 +316,71 @@ class ExecutionLedger:
             return self.run["timing"]["elapsedMs"]
         return max(0, (time.monotonic() - self.origin) * 1000 - self.waiting_ms())
 
-    def check(self, *, model=False):
+    def total_model_requests(self) -> int:
+        own = int((self.run.get("metrics") or {}).get("modelRequests") or 0)
+        return own + int(self._shared_descendant_model_requests)
+
+    def remaining_model_requests(self) -> int:
+        max_reqs = self.effective_max_requests()
+        if max_reqs <= 0:
+            return 0
+        return max(0, max_reqs - self.total_model_requests())
+
+    def is_exhausted(self, *, model: bool = False) -> bool:
+        try:
+            self.check(model=model)
+            return False
+        except BudgetExceeded:
+            return True
+
+    def worker_available_model_requests(self) -> int:
+        root = self.root_ledger
+        root_max_reqs = root.effective_max_requests()
+        if root_max_reqs <= 0:
+            return 0
+        return max(0, root_max_reqs - root.total_model_requests() - MAIN_RESERVED_MODEL_REQUESTS)
+
+    def _check_budget_unlocked(self, *, model: bool = False) -> None:
         if self.limits["maxActiveMs"] and self.active_ms() >= self.limits["maxActiveMs"]:
             raise BudgetExceeded("有效执行时限已用尽")
         if model and self.limits["maxModelRequests"] and self.run["metrics"]["modelRequests"] >= self.limits["maxModelRequests"]:
             raise BudgetExceeded("模型请求次数已用尽")
+        if self.parent_ledger is not None:
+            root = self.root_ledger
+            root_max_ms = int(root.limits.get("maxActiveMs") or 0)
+            if root_max_ms and root.active_ms() >= root_max_ms:
+                raise BudgetExceeded("根任务有效执行时限已用尽")
+            if model:
+                root_max_reqs = root.effective_max_requests()
+                if root_max_reqs > 0:
+                    root_remaining = root_max_reqs - root.total_model_requests()
+                    if root_remaining <= MAIN_RESERVED_MODEL_REQUESTS:
+                        raise BudgetExceeded("根任务模型请求总预算已触及主任务预留额度")
+        elif model:
+            # Root ledger checks combined own + descendant requests when explicit limit is set.
+            explicit_max = int(self.limits.get("maxModelRequests") or 0)
+            if explicit_max > 0 and self.total_model_requests() >= explicit_max:
+                raise BudgetExceeded("模型请求次数已用尽")
+
+    def check(self, *, model=False):
+        with self._budget_lock:
+            self._check_budget_unlocked(model=model)
 
     def begin(self, record, kind):
-        record.update(startedAt=now(), invocationStatus="running")
-        self.starts[record["id"]] = (time.monotonic(), self.waiting_ms(), kind)
-        self.run["metrics"]["modelRequests" if kind == "model" else "toolCalls"] += 1
+        with self._budget_lock:
+            if kind == "model":
+                try:
+                    self._check_budget_unlocked(model=True)
+                except BudgetExceeded:
+                    reqs = self.run.get("modelRequests")
+                    if isinstance(reqs, list) and record in reqs:
+                        reqs.remove(record)
+                    raise
+            record.update(startedAt=now(), invocationStatus="running")
+            self.starts[record["id"]] = (time.monotonic(), self.waiting_ms(), kind)
+            self.run["metrics"]["modelRequests" if kind == "model" else "toolCalls"] += 1
+            if kind == "model" and self.parent_ledger is not None:
+                self.root_ledger._shared_descendant_model_requests += 1
 
     def finish(self, record, status, error=None):
         started, waiting, kind = self.starts.pop(record["id"])
@@ -416,6 +482,8 @@ class ExecutionLedger:
         "DOC_WRITE_NOT_AUTHORIZED",
         "WORKSPACE_CONTRACT_CHANGED",
         "MODAL_IMAGE_PREP_FAILED",
+        "SCOPE_VIOLATION",
+        "SCOPE_UNVERIFIABLE",
     })
 
     _PARAM_ERROR_CODES = frozenset({
@@ -718,8 +786,21 @@ class ExecutionLedger:
         effective_max_reqs = max_reqs if (max_reqs > 0 or is_worker) else DEFAULT_SAFETY_MAX_REQUESTS
         effective_max_ms = max_ms if max_ms > 0 else 0
         effective_max_rounds = self.effective_max_tool_rounds(max_tool_rounds)
-        if effective_max_reqs > 1 and self.run["metrics"]["modelRequests"] >= effective_max_reqs - 1:
+        used_reqs_for_soft_land = (
+            self.run["metrics"]["modelRequests"]
+            if is_worker
+            else self.total_model_requests()
+        )
+        if effective_max_reqs > 1 and used_reqs_for_soft_land >= effective_max_reqs - 1:
             return "单次任务执行轮数即将达到上限，已自动收尾", "budget_requests"
+        if is_worker and self.parent_ledger is not None:
+            root = self.root_ledger
+            root_max_reqs = root.effective_max_requests()
+            if root_max_reqs > 0 and (root_max_reqs - root.total_model_requests()) <= MAIN_RESERVED_MODEL_REQUESTS:
+                return "根任务模型请求总预算即将达到上限，已自动收尾", "budget_requests"
+            root_max_ms = int(root.limits.get("maxActiveMs") or 0)
+            if root_max_ms > 0 and root.active_ms() >= root_max_ms:
+                return "根任务有效执行时间即将到达上限，已自动收尾", "budget_time"
         if effective_max_rounds > 0 and (
             (effective_max_rounds >= 5 and total_tool_rounds >= effective_max_rounds - 1)
             or total_tool_rounds >= effective_max_rounds
@@ -746,6 +827,7 @@ class ExecutionLedger:
         model_id: str = "",
         dynamic_tokens: int = 0,
         compact_gen: int = 0,
+        segment_fingerprints: dict[str, str] | None = None,
     ):
         if type(prompt_tokens) is int and prompt_tokens > 0 and type(message_count) is int and message_count > 0:
             self.last_prompt_tokens = prompt_tokens
@@ -756,6 +838,7 @@ class ExecutionLedger:
             self.anchor_model_id = model_id
             self.anchor_dynamic_tokens = max(0, int(dynamic_tokens or 0))
             self.anchor_compact_gen = int(compact_gen or 0)
+            self.anchor_segment_fingerprints = dict(segment_fingerprints) if isinstance(segment_fingerprints, dict) else {}
             self.last_anchor_invalid_reason = ""
 
     def reset_token_anchor(self, reason: str = "reset"):
@@ -767,7 +850,33 @@ class ExecutionLedger:
         self.anchor_model_id = ""
         self.anchor_dynamic_tokens = 0
         self.anchor_compact_gen = 0
+        self.anchor_segment_fingerprints = {}
         self.last_anchor_invalid_reason = reason or "reset"
+
+    def detect_first_changed_segment(
+        self,
+        anchor_status: str,
+        current_segments: dict[str, str] | None = None,
+    ) -> str | None:
+        """Identify the earliest context segment that changed when the prefix anchor invalidated."""
+        if anchor_status in ("valid", "legacy", "no_anchor", ""):
+            return None
+        if anchor_status in ("compacted", "mechanical_shrink"):
+            return "compacted_history"
+        if anchor_status == "model_changed":
+            return "model_config"
+        if anchor_status == "tools_changed":
+            return "tools_schema"
+        if anchor_status == "history_shrunk":
+            return "history_prefix"
+        if anchor_status == "projection_changed":
+            return "projection"
+        prev = getattr(self, "anchor_segment_fingerprints", None) or {}
+        curr = current_segments if isinstance(current_segments, dict) else {}
+        for seg in ("system_prompt", "stable_skill_prefix", "history_prefix"):
+            if prev.get(seg) and curr.get(seg) and prev[seg] != curr[seg]:
+                return seg
+        return "stable_prefix"
 
     def evaluate_token_anchor(
         self,
@@ -887,7 +996,8 @@ class ExecutionLedger:
 
     def budget_snapshot(self, *, total_tool_rounds: int = 0, max_tool_rounds: int | None = None) -> dict[str, Any]:
         """Compute unified remaining budget across model requests, tool rounds, and active time."""
-        used_reqs = int((self.run.get("metrics") or {}).get("modelRequests") or 0)
+        is_worker = bool(self.run.get("parentRunId"))
+        used_reqs = int((self.run.get("metrics") or {}).get("modelRequests") or 0) if is_worker else self.total_model_requests()
         max_reqs = self.effective_max_requests()
         effective_max_rounds = self.effective_max_tool_rounds(max_tool_rounds)
         max_ms = int(self.limits.get("maxActiveMs") or 0)
@@ -982,6 +1092,8 @@ def soft_land_model_instruction(code: str | None, reason: str | None = None) -> 
         return "已收集全部必要证据并完成验证，请直接基于已证实事实向用户输出清晰、完整的最终回答，勿再调用探索工具。"
     if code == "no_info_gain_converged":
         return "连续多轮未产生新增有效信息且部分必要证据尚未补齐，请如实输出已证实结论，并明确列出尚未确认的缺口。"
+    if code == "exploration_converged":
+        return "重新决策后连续多批探索仍未取得有效目标进展，请如实输出已证实事实、已有成果及未完成项，便于用户继续推进。"
     if code == "no_viable_strategy":
         return "当前无可行替代取证策略，请如实输出已证实结论与未解决缺口。"
     if code == "strategy_exhausted":
@@ -1069,6 +1181,7 @@ def record_execution_fact(
     tool_source: str | None = None,
     scope_key: str | None = None,
     is_internal: bool = False,
+    trusted_output: bool = False,
 ) -> dict:
     """Idempotently merge a normalized tool call outcome into run.executionFacts.
 
@@ -1163,6 +1276,7 @@ def record_execution_fact(
                     "status": str(eff.get("status") or "observed"),
                 }
                 if existing_res is not None:
+                    existing_res.pop("trustedTarget", None)
                     existing_res.update(res_entry)
                 else:
                     facts["resources"].append(res_entry)
@@ -1195,6 +1309,8 @@ def record_execution_fact(
                 **({"name": str(item["name"])} if item.get("name") else {}),
                 "callId": call_id,
                 "outputIndex": idx,
+                **({"trustedTarget": True} if trusted_output and not is_internal and not effect_unknown
+                   and verified_read and item.get("status", "ready") in ("ready", "observed", "applied") else {}),
                 "trustLevel": trust_level,
                 "status": str(item.get("status") or "ready"),
             }
@@ -1204,6 +1320,8 @@ def record_execution_fact(
             )
             if existing_out is None:
                 facts["resources"].append(entry)
+            elif entry.get("trustedTarget"):
+                existing_out.update(entry)
         if not res_items and tool_name in {"browser_evaluate", "browser_eval"}:
             fp = ExecutionLedger.compute_result_fingerprint(result)
             if fp != "empty":
@@ -1260,6 +1378,7 @@ def build_task_snapshot(run: dict) -> dict:
         "goalRevisions": list(run.get("goalRevisions") or []),
         "currentStep": current_step,
         "decisions": copy.deepcopy(notes.get("decisions") or []),
+        "confirmedConstraints": copy.deepcopy(run.get("confirmedConstraints") or []),
         "openQuestions": copy.deepcopy(notes.get("openQuestions") or []),
         "modelNotes": {
             "goal": str(notes.get("goal") or ""),

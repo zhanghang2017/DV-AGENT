@@ -309,10 +309,12 @@ export class DesktopApplication {
           selectedSkill=await this.backend.request('skill.prepare',{id:args.skillId});
         }
         const created=now();
-        const run={runId,kind:args.kind??'agent',mode,chatId:args.chatId,modelId:args.modelId,tabId,...(this.profileId?{profileId:this.profileId}:{}),status:'pending',created,updated:created,checkpoint:0,timing:{elapsedMs:0,sampledAt:created}};
+        const workspacePath=settings.mcp.find(c=>c.id===FILESYSTEM_ID)?.directory;
+        const run={runId,...(workspacePath?{workspacePath}:{}),kind:args.kind??'agent',mode,chatId:args.chatId,modelId:args.modelId,tabId,...(this.profileId?{profileId:this.profileId}:{}),status:'pending',created,updated:created,checkpoint:0,timing:{elapsedMs:0,sampledAt:created}};
         this.liveTimings.set(runId,{runId,elapsedMs:0,anchor:performance.now(),status:'pending'});
         const chat=await this.repository.startRun({...args,attachments,run});
-        const previousTaskState=await this.repository.call('previousTaskState',{chatId:args.chatId});
+        const resumePrevious=!ids.length&&!selectedSkill&&['继续','/continue'].includes(args.text.trim());
+        const previousTaskState=await this.repository.call('previousTaskState',{chatId:args.chatId,...(resumePrevious?{resumeForRunId:runId}:{})});
         const {skills,mcp,toolLimits,executionLimits}=this.repository.runtimeConfig();
         run.timing.elapsedMs=Math.floor(Math.max(0,performance.now()-this.liveTimings.get(runId)!.anchor));
         const rawTabs=Array.isArray(args.tabContext)?args.tabContext:[];

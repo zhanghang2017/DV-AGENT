@@ -149,7 +149,7 @@ class ExecutionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(records[0]['outputToolCount'], 2)
         self.assertEqual(records[1]['outputToolNames'], [])
         self.assertNotIn('没有可接续的历史任务笔记', requests[0][0]['content'])
-        self.assertEqual(final['run']['taskState'], empty_notes())
+        self.assertEqual(final['run']['taskState'], {**empty_notes(), 'goal': 'go'})
 
     async def test_cancellation_stops_remaining_batch_and_preserves_tool_pairs(self):
         async def cancel():
@@ -188,7 +188,8 @@ class ExecutionTests(unittest.IsolatedAsyncioTestCase):
             final, calls = await self.runtime(responses, {'maxActiveMs': 1000, 'maxModelRequests': 100}, slow)
         self.assertEqual(len(calls), 1)
         self.assertEqual(final['run']['stopReason'], 'budget_exhausted')
-        self.assertEqual(final['run']['status'], 'cancelled')
+        self.assertEqual(final['run']['finalStopReason'], 'budget_exhausted')
+        self.assertEqual(final['run']['status'], 'failed')
         self.assertEqual(final['run']['taskState'], notes)
         tools = {m['tool_call_id']: m for m in final['chat']['messages'] if m['role'] == 'tool'}
         self.assertEqual(set(tools), {'note', 'first', 'skipped'})
@@ -442,10 +443,13 @@ class ExecutionTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn('browser_eval', tool_names)
             self.assertNotIn('parallel_tasks', tool_names)
         by_id = {r['id']: r for r in out['results']}
-        self.assertEqual(by_id['m1'], {'id': 'm1', 'ok': True, 'output': 'plan:mod-1'})
-        self.assertEqual(by_id['m2'], {'id': 'm2', 'ok': True, 'output': 'plan:mod-2'})
-        self.assertEqual(by_id['m3'], {'id': 'm3', 'ok': False, 'error': 'worker boom'})
-        self.assertEqual(by_id['m4'], {'id': 'm4', 'ok': True, 'output': 'plan:mod-4'})
+        for mid, expected_out in (('m1', 'plan:mod-1'), ('m2', 'plan:mod-2'), ('m4', 'plan:mod-4')):
+            self.assertTrue(by_id[mid]['ok'])
+            self.assertEqual(by_id[mid]['output'], expected_out)
+            self.assertEqual(by_id[mid]['status'], 'completed')
+            self.assertTrue(by_id[mid].get('workerId'))
+        self.assertFalse(by_id['m3']['ok'])
+        self.assertEqual(by_id['m3']['error'], 'worker boom')
 
     async def test_circuit_breaker_blocks_fourth_identical_failure_and_disables_tool_after_six_failures(self):
         registry = ToolRegistry()
@@ -472,7 +476,7 @@ class ExecutionTests(unittest.IsolatedAsyncioTestCase):
         async def noop(*_, **__):
             pass
 
-        rt = SimpleNamespace(config=SimpleNamespace(settings={'skills': []}), model=SimpleNamespace(complete=complete), checkpoint=noop, event=noop)
+        rt = SimpleNamespace(config=SimpleNamespace(settings={'skills': [], 'v3Flags': {'taskConvergence': False}}), model=SimpleNamespace(complete=complete), checkpoint=noop, event=noop)
         run = {'runId': 'r', 'tabId': 't'}
         chat = {'id': 'c', 'messages': [{'role': 'user', 'content': 'go'}], 'traces': []}
         await AgentExecutor().execute(RunContext(run, chat, {}, '', registry, rt))
@@ -490,9 +494,11 @@ class ExecutionTests(unittest.IsolatedAsyncioTestCase):
 
         registry.register({'type': 'function', 'function': {'name': 'ping'}}, ok_tool, classification="readonly")
         seen_tools = []
+        seen_choices = []
 
-        async def complete(config, key, messages, tools, delta):
+        async def complete(config, key, messages, tools, delta, **kwargs):
             seen_tools.append([t['function']['name'] for t in tools])
+            seen_choices.append(kwargs.get('tool_choice'))
             if len(seen_tools) < 3:
                 return {'role': 'assistant', 'content': '', 'tool_calls': [{'id': f'c{len(seen_tools)}', 'function': {'name': 'ping', 'arguments': '{}'}}]}
             return {'role': 'assistant', 'content': '阶段性总结完成'}
@@ -505,7 +511,8 @@ class ExecutionTests(unittest.IsolatedAsyncioTestCase):
         chat = {'id': 'c', 'messages': [{'role': 'user', 'content': 'go'}], 'traces': []}
         await AgentExecutor().execute(RunContext(run, chat, {}, '', registry, rt))
         self.assertEqual(len(seen_tools), 3)
-        self.assertEqual(seen_tools[-1], [])
+        self.assertEqual(seen_tools[-1], ['ping'])
+        self.assertEqual(seen_choices[-1], 'none')
         self.assertEqual(chat['messages'][-1]['content'], '阶段性总结完成')
 
     async def test_pre_execution_block_and_caller_errors_do_not_disable_tool(self):
